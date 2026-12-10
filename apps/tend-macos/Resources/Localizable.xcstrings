@@ -23392,12 +23392,12 @@
         }
       }
     },
-    "tendd takes one automatically every 15 minutes when the workspace changes. You can also save one now from Explore \"…\" → Save Snapshot." : {
+    "tendd takes one automatically every 5 minutes when the workspace changes. You can also save one now from Explore \"…\" → Save Snapshot." : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "작업 공간이 바뀌면 tendd가 15분마다 자동으로 저장합니다. Explore \"…\" → 스냅샷 저장으로 지금 저장할 수도 있습니다."
+            "value" : "작업 공간이 바뀌면 tendd가 5분마다 자동으로 저장합니다. Explore \"…\" → 스냅샷 저장으로 지금 저장할 수도 있습니다."
           }
         }
       }

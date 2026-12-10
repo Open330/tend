@@ -248,14 +248,15 @@ pub(super) fn claude_trust_prompt(screen: &str) -> Option<TrustPrompt> {
     let rest = &lines[path_start + path_len..];
     let question = rest
         .iter()
-        .position(|line| line.contains("Is this a project you created or one you trust?"))?;
+        // The question wraps in a narrow pane: its first row is enough.
+        .position(|line| line.contains("Is this a project you"))?;
     let rest = &rest[question + 1..];
 
     let mut yes = None;
     let mut no = None;
     let mut footer = None;
     for (index, line) in rest.iter().enumerate() {
-        if line.starts_with("Enter to confirm") {
+        if line.to_lowercase().starts_with("enter to confirm") {
             footer = Some(index);
             break;
         }
@@ -627,6 +628,48 @@ mod tests {
         assert_eq!(claude_trust_prompt(&wrapped), None);
     }
 
+    /// Captured from Claude Code 2.1.341 in a 66-column pane: the question
+    /// wraps and the footer is lowercase.
+    const TRUST_PROMPT_2_1_341: &str = "\
+──────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /home/june/personal/agent-skills
+
+ Quick safety check: Is this a project you created or one you
+ trust? (Like your own code, a well-known open source project, or
+ work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+";
+
+    #[test]
+    fn a_narrow_lowercase_footer_trust_prompt_is_still_read() {
+        assert_eq!(
+            claude_trust_prompt(TRUST_PROMPT_2_1_341),
+            Some(TrustPrompt {
+                workspace: "/home/june/personal/agent-skills".into(),
+                cursor: TrustCursor::OnNo,
+            })
+        );
+        let mut watch = TrustWatch::new([(
+            "=a:0.0".to_owned(),
+            vec!["/home/june/personal/agent-skills".to_owned()],
+        )]);
+        assert_eq!(
+            watch.observe("=a:0.0", Duration::ZERO, TRUST_PROMPT_2_1_341),
+            Some(TrustKey::Down)
+        );
+    }
+
     #[test]
     fn a_windows_workspace_is_read_as_a_whole_path() {
         let windows =
@@ -784,11 +827,11 @@ mod tests {
 
     #[test]
     fn a_dialog_the_parser_does_not_know_is_still_held_back() {
-        // A narrow pane wraps the question: no automatic answer, but the
-        // pane is not let go either, even with banner text around it.
+        // A trust dialog worded some other way: no automatic answer, but
+        // the pane is not let go either, even with banner text around it.
         let wrapped = TRUST_PROMPT_NO.replace(
             " Quick safety check: Is this a project you created or one you trust?",
-            " Quick safety check: Is this a project you created\n or one you trust?",
+            " Do you trust the files in this folder?",
         );
         assert_eq!(claude_trust_prompt(&wrapped), None);
         assert!(may_be_trust_prompt(&wrapped));

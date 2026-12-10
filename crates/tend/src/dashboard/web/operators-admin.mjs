@@ -51,12 +51,16 @@ export function devicePairing(request) {
       pending = code;
       return data.request;
     },
-    /// Approve the looked-up request. `{ external, name, kind }` approves it
-    /// as an external participant (the OAuth flow's external path); otherwise
-    /// `scope` approves it as a device. The server refuses an external
-    /// approval for a request that is not external-eligible, so the UI can
-    /// never turn a phone pairing into an external participant.
-    async approve({ scope, external = false, name = "", kind = "agent" } = {}) {
+    /// Approve the looked-up request. A bare scope string (`approve("operate")`)
+    /// — the existing device-pairing signature — approves it as a device with
+    /// that scope. An options object `{ external, name, kind }` approves it as
+    /// an external participant (the OAuth flow's external path); `{ scope }`
+    /// still approves as a device. The server refuses an external approval for
+    /// a request that is not external-eligible, so the UI can never turn a
+    /// phone pairing into an external participant.
+    async approve(options = {}) {
+      const opts = typeof options === "string" ? { scope: options } : options;
+      const { scope, external = false, name = "", kind = "agent" } = opts;
       if (pending === null) throw new Error("Look the code up first.");
       const code = pending;
       pending = null;

@@ -91,16 +91,23 @@ pub(super) fn delete(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The automatic snapshots beyond the newest `keep`, oldest last. Manual and
-/// reload snapshots are someone's deliberate save and are never pruned.
-pub(super) fn prunable(entries: &[Entry], keep: usize) -> Vec<&Entry> {
+/// The automatic snapshots of `snapshot`'s server beyond its newest `keep`,
+/// oldest last. Manual and reload snapshots are someone's deliberate save
+/// and are never pruned, and another server's snapshots do not eat into
+/// this one's history.
+pub(super) fn prunable_of_server<'a>(
+    entries: &'a [Entry],
+    snapshot: &Snapshot,
+    keep: usize,
+) -> Vec<&'a Entry> {
     entries
         .iter()
         .filter(|entry| {
-            entry
-                .snapshot
-                .as_ref()
-                .is_ok_and(|snapshot| snapshot.origin == SnapshotOrigin::Auto)
+            entry.snapshot.as_ref().is_ok_and(|other| {
+                other.origin == SnapshotOrigin::Auto
+                    && other.host == snapshot.host
+                    && other.socket == snapshot.socket
+            })
         })
         .skip(keep)
         .collect()
@@ -234,12 +241,43 @@ mod tests {
             write_snapshot(&snapshot(origin), &root.path().join(id)).unwrap();
         }
         let entries = entries(root.path());
-        let pruned: Vec<_> = prunable(&entries, 2)
+        let this = snapshot(SnapshotOrigin::Auto);
+        let pruned: Vec<_> = prunable_of_server(&entries, &this, 2)
             .into_iter()
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(pruned, ["1000"]);
-        assert!(prunable(&entries, 10).is_empty());
+        assert!(prunable_of_server(&entries, &this, 10).is_empty());
+    }
+
+    #[test]
+    fn each_server_keeps_its_own_automatic_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let mut other = snapshot(SnapshotOrigin::Auto);
+        other.socket = "/tmp/other.sock".into();
+        for id in ["1000", "1002", "1004"] {
+            write_snapshot(&snapshot(SnapshotOrigin::Auto), &root.path().join(id)).unwrap();
+        }
+        for id in ["1001", "1003", "1005"] {
+            write_snapshot(&other, &root.path().join(id)).unwrap();
+        }
+        let entries = entries(root.path());
+        let ids = |pruned: Vec<&Entry>| {
+            pruned
+                .into_iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        };
+        // The other server's newer snapshots do not push this one's out.
+        assert_eq!(
+            ids(prunable_of_server(
+                &entries,
+                &snapshot(SnapshotOrigin::Auto),
+                2
+            )),
+            ["1000"]
+        );
+        assert_eq!(ids(prunable_of_server(&entries, &other, 2)), ["1001"]);
     }
 
     #[test]

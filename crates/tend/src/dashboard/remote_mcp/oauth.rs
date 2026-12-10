@@ -1215,21 +1215,10 @@ async fn exchange_code(
             "the code does not match this client, redirect URI or verifier",
         );
     }
-    // An external authorization: mint the participant and its `tex_`/`ter_`
-    // pair now, at exchange (never at approval), so an unexchanged code leaves
-    // no participant behind. No device, no scope — external authority is
-    // engagement-scoped, and the "scope omitted means Operate" default never
-    // applies here. A refresh token only for a client registered for it.
-    if let Some(external) = code.external {
-        let wants_refresh = known.is_some_and(|known| known.client.refresh);
-        return issue_external_token(
-            state,
-            &code.client_id,
-            &code.binding,
-            wants_refresh,
-            external,
-        )
-        .await;
+    // An external authorization is minted and handed back (retry-safe) by its
+    // own helper; a device authorization continues below.
+    if code.external.is_some() {
+        return exchange_external_code(state, code, known).await;
     }
     // A client registered for refresh tokens gets one, and a device token
     // that lasts an hour; any other keeps the device's own lifetime.
@@ -1309,23 +1298,68 @@ async fn refuse_code(state: &AppState, code: &Code, reason: &str) {
     }
 }
 
-/// Mint the external participant and its `tex_`/`ter_` credential now, at code
-/// exchange, and hand the pair back. Creating it here (not at approval) means
-/// an unexchanged or refused code never leaves a participant behind. No scope:
-/// an external credential is engagement-scoped, never a device scope. A client
-/// registered only for `authorization_code` gets no refresh token.
+/// Exchange a verified external authorization code: mint the participant and
+/// its `tex_`/`ter_` pair now (never at approval), so an unexchanged code
+/// leaves no participant behind. No device, no scope — external authority is
+/// engagement-scoped, and the "scope omitted means Operate" default never
+/// applies here.
+///
+/// Retry-safe: the code was removed up-front (a code is tried once), but a
+/// *transient* store failure means nothing was issued, so the code is put back
+/// and the client may retry. A hard failure (the participant cap) stays
+/// consumed. The participant is minted only after its durable write succeeds,
+/// so a `temporarily_unavailable` never leaves a half-issued credential.
+async fn exchange_external_code(
+    state: &AppState,
+    mut code: Code,
+    known: Option<&Known>,
+) -> Response {
+    let wants_refresh = known.is_some_and(|known| known.client.refresh);
+    let external = code
+        .external
+        .take()
+        .expect("exchange_external_code is only called for an external code");
+    let (response, restore) = issue_external_token(
+        state,
+        &code.client_id,
+        &code.binding,
+        wants_refresh,
+        external,
+    )
+    .await;
+    if let Some(external) = restore {
+        // Nothing was issued durably; put the code back so a retry can try
+        // again rather than seeing `invalid_grant` for a consumed code.
+        code.external = Some(external);
+        state.remote_mcp.inner().codes.push(code);
+    }
+    response
+}
+
+/// Mint the external participant and its `tex_`/`ter_` credential, and hand the
+/// pair back. No scope: an external credential is engagement-scoped, never a
+/// device scope. A client registered only for `authorization_code` gets no
+/// refresh token.
+///
+/// Returns the response and, when nothing was issued durably because of a
+/// *transient* store failure, the [`ExternalCode`] intent so the caller can
+/// put the code back for a retry. A success or a hard refusal (the participant
+/// cap) returns `None`.
 async fn issue_external_token(
     state: &AppState,
     client_id: &str,
     binding: &str,
     client_wants_refresh: bool,
     external: ExternalCode,
-) -> Response {
+) -> (Response, Option<ExternalCode>) {
     let Some(key) = external_refresh_key(state) else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "remote MCP is unavailable",
+        return (
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "remote MCP is unavailable",
+            ),
+            None,
         );
     };
     let minted = match state.external.approve_participant(
@@ -1336,18 +1370,28 @@ async fn issue_external_token(
     ) {
         Ok(Some(minted)) => minted,
         Ok(None) => {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_grant",
-                "this dashboard has as many external participants as it allows; revoke one, then connect again",
+            return (
+                oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "this dashboard has as many external participants as it allows; revoke one, then connect again",
+                ),
+                None,
             )
         }
         Err(error) => {
+            // Nothing durable was written (the participant and its credential
+            // are inserted in one transaction). Hand the code back so a retry
+            // can try again instead of hitting `invalid_grant` for a consumed
+            // code.
             tracing::warn!(%error, "external participant store failed");
-            return oauth_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "the external participant store is unavailable",
+            return (
+                oauth_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "the external participant store is unavailable; try again",
+                ),
+                Some(external),
             );
         }
     };
@@ -1372,7 +1416,7 @@ async fn issue_external_token(
     if client_wants_refresh {
         answer["refresh_token"] = json!(credential.refresh_token);
     }
-    Json(answer).into_response()
+    (Json(answer).into_response(), None)
 }
 
 /// `grant_type=refresh_token` (RFC 6749 §6): a new device token and refresh
