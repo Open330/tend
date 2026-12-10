@@ -1138,19 +1138,21 @@ impl Relay {
                         )
                         .await
                         .map_err(|e| e.to_string())?;
-                    // Record the approved answer's OWN update sequence — not the
-                    // request's generation, which drifts as later updates arrive
-                    // and would make the external projection drop the answer. The
-                    // answer the owner-answer path appended is the one with
-                    // `answers == answers_seq`.
+                    // Record the approved answer with the mailbox update sequence
+                    // the owner-answer path appended (the one with `answers ==
+                    // answers_seq`), and the approved body itself. If the mailbox
+                    // cannot name that sequence (it aged out of history before
+                    // this ran), record `None`: the answer still counts as
+                    // delivered and is served from C's stored body — never a
+                    // fallback to the drifting request generation.
                     let answer_seq = updated
                         .updates
                         .iter()
                         .rev()
                         .find(|u| u.answers == Some(*answers_seq))
-                        .map_or_else(|| updated.generation(), |u| u.sequence);
+                        .map(|u| u.sequence);
                     self.store
-                        .set_relayed(&row.id, request_id, answer_seq)
+                        .set_relayed(&row.id, request_id, answer_seq, body)
                         .map_err(|e| e.to_string())?;
                 }
                 request_id.clone()
@@ -1186,6 +1188,92 @@ impl Relay {
         Ok(request_id)
     }
 
+    /// Recover a bound row left `AwaitingApproval` with no linked card: a crash
+    /// between `insert_deduped` and either `set_approval` (needs approval) or
+    /// `execute` (a direct send). Idempotent — the mailbox dedupes a resent
+    /// assignment by its dispatch id and an answer by its owner-answer identity,
+    /// and `set_approval` only links a card while the row is still unlinked, so
+    /// re-running this never sends or cards twice. An unbound row (the
+    /// open-engagement flow) is created card-first, so it never reaches here
+    /// without a card; such a row is left for its retry to re-propose.
+    async fn recover_unlinked(&self, row: &Row) {
+        if row.engagement_id.is_empty() {
+            return;
+        }
+        let Ok(engagement) = self.live_engagement(
+            &row.participant_id,
+            &row.participant_name,
+            &row.engagement_id,
+            match row.payload {
+                Payload::Answer { .. } => Action::Converse,
+                _ => Action::TextResult,
+            },
+            &row.workspace_id,
+            &row.work_id,
+        ) else {
+            return;
+        };
+        let Ok(proposer) = serde_json::from_str::<Participant>(&row.proposer) else {
+            return;
+        };
+        let Ok(reason) = self.approval_reason(&engagement.id, &row.payload) else {
+            return;
+        };
+        // It needed approval: create the card idempotently and link it.
+        if let Some(reason) = reason {
+            let Ok(card) = self.card(row, &engagement, &proposer, &reason) else {
+                return;
+            };
+            let Ok(approval) = Box::pin(self.collaboration.create(
+                outbound_sender(),
+                relay_console(),
+                card,
+            ))
+            .await
+            else {
+                return;
+            };
+            let _ = self.store.set_approval(&row.id, &approval.id, now_unix());
+            self.audit(row, "recovery", "awaiting_approval_recovered")
+                .await;
+            return;
+        }
+        // It was a direct send (within the fixed set): resend it. The mailbox
+        // dedupes by dispatch id, so an interrupted send is completed, not
+        // doubled.
+        let mut done = row.clone();
+        match self.execute(row).await {
+            Ok(request_id) => {
+                if self
+                    .store
+                    .transition(
+                        &row.id,
+                        State::AwaitingApproval,
+                        State::Sent,
+                        Some(&request_id),
+                        None,
+                        now_unix(),
+                    )
+                    .unwrap_or(false)
+                {
+                    done.state = State::Sent;
+                    done.request_id = Some(request_id);
+                    self.audit(&done, "recovery", "sent_recovered").await;
+                }
+            }
+            Err(error) => {
+                let _ = self.store.transition(
+                    &row.id,
+                    State::AwaitingApproval,
+                    State::Refused,
+                    None,
+                    Some(&error),
+                    now_unix(),
+                );
+            }
+        }
+    }
+
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
@@ -1194,6 +1282,13 @@ impl Relay {
         };
         for row in rows {
             let Some(approval_id) = row.approval_request_id.as_deref() else {
+                // A row with no linked card was interrupted between its insert
+                // and either creating its card or recording a direct send. Both
+                // are recovered here, idempotently: the mailbox dedupes a resent
+                // assignment/answer by its dispatch id / owner-answer identity,
+                // and `set_approval` only links a card while the row is still
+                // unlinked. Next sweep picks up the card it just created.
+                self.recover_unlinked(&row).await;
                 continue;
             };
             let Ok(card) = self
@@ -1482,7 +1577,15 @@ impl Relay {
                 let checkout = self
                     .work_checkout(&proposal.workspace_id, &proposal.work_id)
                     .await;
-                let payload = agent_assignment(&request, checkout.as_deref())?;
+                // `agent_assignment` reads excerpt files (confined, O_NOFOLLOW):
+                // run it off the async runtime so a FIFO or a slow disk cannot
+                // stall a worker thread.
+                let request_for_blocking = request.clone();
+                let payload = tokio::task::spawn_blocking(move || {
+                    agent_assignment(&request_for_blocking, checkout.as_deref())
+                })
+                .await
+                .map_err(|_| "building the assignment payload failed".to_owned())??;
                 match self.engagement_by_name(
                     &recipient,
                     &proposal.workspace_id,
@@ -1777,6 +1880,20 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
     })
 }
 
+/// Whether a request (the actual fetched row) is an external participant's
+/// thread or an outbound approval card: its sender session is the outbound
+/// relay or an external endpoint, or it is addressed to an external endpoint.
+/// Decided on the request itself so it holds for a request read locally or
+/// fetched from a Fleet host.
+pub(in crate::dashboard) fn is_external_request(
+    request: &collaboration::CollaborationRequest,
+) -> bool {
+    let from = request.from.agent_session_id.as_str();
+    from == OUTBOUND_SESSION
+        || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
+        || request.to.external.is_some()
+}
+
 /// Whether a request is an external participant's thread or an outbound
 /// approval card: its sender session is the outbound relay, or an external
 /// endpoint. Used to keep these out of device-readable decision queues and to
@@ -1789,10 +1906,7 @@ pub(in crate::dashboard) async fn is_external_decision(
     let Ok(request) = state.collaboration.peek_for(&relay_console(), id).await else {
         return false;
     };
-    let from = request.from.agent_session_id.as_str();
-    from == OUTBOUND_SESSION
-        || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
-        || request.to.external.is_some()
+    is_external_request(&request)
 }
 
 /// Mark the decision queue's external items: the relay's approval cards and
@@ -1823,13 +1937,18 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
 
 /// True when a queue item's sender is the outbound relay or an external
 /// participant — the items [`strip_external_for_device`] removes from a
-/// device-readable queue.
+/// device-readable queue. The sender id sits at the item's top level in the
+/// `/api/decisions` queue shape and under `entry` in a Home lane-group item, so
+/// both are checked.
 fn is_external_item(item: &Value) -> bool {
-    item.get("from_session_id")
-        .and_then(Value::as_str)
-        .is_some_and(|from| {
-            from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
-        })
+    let is_external_session = |from: &str| {
+        from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
+    };
+    let top = item.get("from_session_id").and_then(Value::as_str);
+    let nested = item
+        .pointer("/entry/from_session_id")
+        .and_then(Value::as_str);
+    top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
 }
 
 /// Remove external/outbound cards from a decision queue before it is serialized

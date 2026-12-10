@@ -120,21 +120,29 @@ fn read_confined(root: &Path, path: &str) -> Result<String, String> {
     if *last == ".." || is_git_component(last) {
         return Err(format!("excerpt {path}: not inside the checkout"));
     }
+    // Open the final component O_NONBLOCK|O_NOFOLLOW: a symlink still fails with
+    // ELOOP, and O_NONBLOCK keeps a FIFO (or a device) from blocking the open
+    // before we can check the file type. We fstat the opened fd and require a
+    // regular file before reading, so a FIFO swapped in cannot hang a worker.
     let file_fd: OwnedFd = openat(
         &dir,
         *last,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|_| format!("excerpt {path}: no such file inside the checkout"))?;
-    let mut file: std::fs::File = file_fd.into();
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("excerpt {path}: not a file inside the checkout"));
+    let meta = rustix::fs::fstat(&file_fd).map_err(|e| e.to_string())?;
+    if rustix::fs::FileType::from_raw_mode(meta.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(format!(
+            "excerpt {path}: not a regular file inside the checkout"
+        ));
     }
-    if meta.len() > MAX_FILE_BYTES {
+    if u64::try_from(meta.st_size).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
         return Err(format!("excerpt {path}: the file is too large to cut"));
     }
+    // A regular file: O_NONBLOCK has no effect on a regular-file read, so read
+    // it normally through its own descriptor.
+    let mut file: std::fs::File = file_fd.into();
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|_| format!("excerpt {path}: unreadable"))?;

@@ -308,26 +308,49 @@ fn projection(
     row: &super::store::Row,
     engagement: &Engagement,
     request: &CollaborationRequest,
-    relayed: &[u64],
+    relayed: &[super::store::RelayedAnswer],
 ) -> Value {
     let me = endpoint(engagement);
-    let thread: Vec<Value> = request
+    // The sequences of approved answers the mailbox could name; for these the
+    // thread shows the mailbox update in place. Answers C relayed but the
+    // mailbox could not name a sequence for (it aged out of history) are
+    // appended from C's own record below, so an approved answer is always shown.
+    let relayed_seqs: Vec<u64> = relayed.iter().filter_map(|a| a.sequence).collect();
+    let mut thread: Vec<Value> = request
         .updates
         .iter()
-        // The participant's own updates, and answers the relay sent after
-        // the owner's rules allowed them. Nothing else on the request.
+        // The participant's own updates, and approved answers the relay sent
+        // (named by C's recorded sequence). Nothing else on the request.
         .filter(|update| {
-            update.author == me || (update.author.console && relayed.contains(&update.sequence))
+            update.author == me
+                || (update.author.console && relayed_seqs.contains(&update.sequence))
         })
         .map(|update| {
             json!({
                 "seq": update.sequence,
                 "from": if update.author == me { "you" } else { "requester" },
-                "body": update.body,
+                // An approved answer's text comes from C's own approved record,
+                // never read back from mailbox history.
+                "body": if update.author == me {
+                    update.body.clone()
+                } else {
+                    relayed
+                        .iter()
+                        .find(|a| a.sequence == Some(update.sequence))
+                        .map_or_else(|| update.body.clone(), |a| a.body.clone())
+                },
                 "at": update.at.unix_timestamp(),
             })
         })
         .collect();
+    // Approved answers the mailbox could not name a sequence for: append them
+    // from C's record so the participant still sees the approved text.
+    for answer in relayed.iter().filter(|a| a.sequence.is_none()) {
+        thread.push(json!({
+            "from": "requester",
+            "body": answer.body,
+        }));
+    }
     let mut out = json!({
         "id": request.id,
         "engagement": engagement.id,
@@ -474,10 +497,7 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
         "ext_get_assignment" => {
             let (row, engagement, request) =
                 locate(&relay, principal, arg(args, "id")?, &ANY).await?;
-            let relayed = relay
-                .store
-                .relayed_sequences(&request.id)
-                .unwrap_or_default();
+            let relayed = relay.store.relayed_answers(&request.id).unwrap_or_default();
             Ok(projection(&row, &engagement, &request, &relayed))
         }
         "ext_claim" => {

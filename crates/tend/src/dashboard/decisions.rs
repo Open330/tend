@@ -1527,6 +1527,16 @@ async fn answer_remote(
             "that request is not addressed to you",
         );
     }
+    // An external participant's `ext_message` is an ordinary console question, so
+    // the `to.console` guard above does not catch it. A paired device must never
+    // answer one: only the local owner may, through the external owner-answer
+    // path. Decide this on the ACTUAL fetched request, not a local-store lookup.
+    if super::external_work::is_external_request(&stored) {
+        return failure(
+            StatusCode::FORBIDDEN,
+            "an external participant's message is answered only by the owner on its host",
+        );
+    }
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {
         return failure(
             StatusCode::CONFLICT,

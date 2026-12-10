@@ -10,9 +10,8 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `MXEO`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_454F;
-/// Bumped when a column or table is added; [`Store::migrate`] brings an older
-/// database up before anything reads the new columns.
-const SCHEMA_VERSION: i64 = 2;
+/// The whole schema, created in one batch. The feature never shipped a v1, so
+/// there is no older database to migrate from: every column and table is here.
 const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS outbound (id TEXT PRIMARY KEY, kind TEXT NOT NULL, \
       engagement_id TEXT NOT NULL, participant_id TEXT NOT NULL, \
@@ -22,7 +21,8 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
       note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
       dispatch_id TEXT); \
     CREATE INDEX IF NOT EXISTS outbound_request ON outbound(request_id); \
-    CREATE INDEX IF NOT EXISTS outbound_dispatch ON outbound(engagement_id, dispatch_id); \
+    CREATE UNIQUE INDEX IF NOT EXISTS outbound_dispatch \
+      ON outbound(participant_id, dispatch_id) WHERE dispatch_id IS NOT NULL; \
     CREATE TABLE IF NOT EXISTS fixed_inputs (engagement_id TEXT NOT NULL, \
       input_key TEXT NOT NULL, created_at INTEGER NOT NULL, \
       PRIMARY KEY (engagement_id, input_key)); \
@@ -32,7 +32,7 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS notified (request_id TEXT PRIMARY KEY, \
       sequence INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
-      request_id TEXT NOT NULL, sequence INTEGER NOT NULL);";
+      request_id TEXT NOT NULL, sequence INTEGER, body TEXT);";
 
 /// Where a proposal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -155,39 +155,10 @@ impl Store {
         connection
             .execute_batch(&format!("PRAGMA synchronous=FULL; {SCHEMA}"))
             .map_err(io::Error::other)?;
-        // Bring a database written by an older schema up before any read: the
-        // `dispatch_id` column and `approved_payloads` table were added in v2,
-        // and `CREATE TABLE IF NOT EXISTS` never adds a column to an existing
-        // table.
-        Self::migrate(&connection)?;
-        connection
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(io::Error::other)?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: Some(lock),
         })
-    }
-
-    /// Add columns/tables a database from an older `SCHEMA_VERSION` lacks. Run
-    /// once at open, before anything reads the migrated columns. Idempotent:
-    /// a column that already exists is left alone.
-    fn migrate(connection: &Connection) -> io::Result<()> {
-        let has_dispatch: bool = connection
-            .prepare("SELECT 1 FROM pragma_table_info('outbound') WHERE name = 'dispatch_id'")
-            .and_then(|mut s| s.exists([]))
-            .map_err(io::Error::other)?;
-        if !has_dispatch {
-            connection
-                .execute_batch(
-                    "ALTER TABLE outbound ADD COLUMN dispatch_id TEXT; \
-                     CREATE INDEX IF NOT EXISTS outbound_dispatch ON outbound(engagement_id, dispatch_id);",
-                )
-                .map_err(io::Error::other)?;
-        }
-        // `approved_payloads` is a plain `CREATE TABLE IF NOT EXISTS`, so SCHEMA
-        // already made it; nothing more to migrate for it.
-        Ok(())
     }
 
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -240,14 +211,23 @@ impl Store {
     /// (the owner CLI path) this is a plain insert. Returns the row that is now
     /// on record (the existing one, or the freshly inserted `row`), and whether
     /// it was freshly inserted.
+    /// Insert `row`, unless a proposal for `(participant_id, dispatch_id)`
+    /// already exists — then return that existing row and insert nothing. A
+    /// `UNIQUE` index on `(participant_id, dispatch_id)` makes this atomic even
+    /// across the open-engagement and bound paths: the check and the insert run
+    /// under one connection lock inside a transaction, and the unique index is
+    /// the final backstop (a losing concurrent insert gets the existing row).
+    /// With no `dispatch_id` (the owner CLI path) this is a plain insert.
+    /// Returns the row that is now on record (the existing one, or the freshly
+    /// inserted `row`), and whether it was freshly inserted.
     pub(in crate::dashboard) fn insert_deduped(&self, row: &Row) -> io::Result<(Row, bool)> {
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
         if let Some(dispatch_id) = row.dispatch_id.as_deref() {
             let existing = Self::rows_in(
                 &transaction,
-                "engagement_id = ?1 AND dispatch_id = ?2",
-                params![row.engagement_id, dispatch_id],
+                "participant_id = ?1 AND dispatch_id = ?2",
+                params![row.participant_id, dispatch_id],
             )?
             .pop();
             if let Some(existing) = existing {
@@ -255,9 +235,31 @@ impl Store {
                 return Ok((existing, false));
             }
         }
-        Self::insert_in(&transaction, row)?;
-        transaction.commit().map_err(io::Error::other)?;
-        Ok((row.clone(), true))
+        match Self::insert_in(&transaction, row) {
+            Ok(()) => {
+                transaction.commit().map_err(io::Error::other)?;
+                Ok((row.clone(), true))
+            }
+            // A concurrent insert won the (participant, dispatch_id) race between
+            // our read and our insert: the unique index refused the duplicate.
+            // Roll back and return the row that landed.
+            Err(error) if row.dispatch_id.is_some() => {
+                drop(transaction);
+                let dispatch_id = row.dispatch_id.as_deref().unwrap_or_default();
+                let existing = Self::rows_in(
+                    &connection,
+                    "participant_id = ?1 AND dispatch_id = ?2",
+                    params![row.participant_id, dispatch_id],
+                )
+                .ok()
+                .and_then(|mut rows| rows.pop());
+                match existing {
+                    Some(existing) => Ok((existing, false)),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// `from`: a row another pass already moved is left alone (`false`), so
@@ -531,48 +533,84 @@ impl Store {
             .map_err(io::Error::other)
     }
 
-    /// The update sequence an approved answer row became, if it was sent.
-    pub(in crate::dashboard) fn relayed(&self, row_id: &str) -> io::Result<Option<u64>> {
+    /// Whether an approved answer row was already relayed (so a crash-retry does
+    /// not relay it twice). `Some` once recorded, regardless of whether a mailbox
+    /// sequence could be named.
+    pub(in crate::dashboard) fn relayed(&self, row_id: &str) -> io::Result<Option<RelayedAnswer>> {
         self.connection()
             .query_row(
-                "SELECT sequence FROM relayed WHERE row_id = ?1",
+                "SELECT sequence, body FROM relayed WHERE row_id = ?1",
                 params![row_id],
-                |row| row.get::<_, i64>(0),
+                |row| {
+                    Ok(RelayedAnswer {
+                        sequence: row
+                            .get::<_, Option<i64>>(0)?
+                            .and_then(|s| u64::try_from(s).ok()),
+                        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    })
+                },
             )
             .optional()
-            .map(|seq| seq.and_then(|s| u64::try_from(s).ok()))
             .map_err(io::Error::other)
     }
 
+    /// Record that an approved answer `row_id` was relayed onto `request_id`. C
+    /// stores the approved body itself (so the external projection serves the
+    /// exact approved text without searching mailbox history) and the answer's
+    /// own update `sequence` when the mailbox could name it — `None` when it
+    /// could not (e.g. the answer aged out of history before this recorded): the
+    /// answer still counts as delivered, never re-sent.
     pub(in crate::dashboard) fn set_relayed(
         &self,
         row_id: &str,
         request_id: &str,
-        sequence: u64,
+        sequence: Option<u64>,
+        body: &str,
     ) -> io::Result<()> {
-        let sequence = i64::try_from(sequence).unwrap_or(i64::MAX);
+        let sequence = sequence.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
         self.connection()
             .execute(
-                "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence) VALUES (?1, ?2, ?3)",
-                params![row_id, request_id, sequence],
+                "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![row_id, request_id, sequence, body],
             )
             .map(|_| ())
             .map_err(io::Error::other)
     }
 
-    /// The update sequences the relay wrote on `request_id`: the only
-    /// requester text an external participant is shown.
-    pub(in crate::dashboard) fn relayed_sequences(&self, request_id: &str) -> io::Result<Vec<u64>> {
+    /// The approved answers C relayed onto `request_id`, each with its mailbox
+    /// `sequence` (when one was named) and the exact approved `body`. The
+    /// external projection serves these as the only requester text — the body
+    /// comes from C's own record, never from reading back mailbox history.
+    pub(in crate::dashboard) fn relayed_answers(
+        &self,
+        request_id: &str,
+    ) -> io::Result<Vec<RelayedAnswer>> {
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT sequence FROM relayed WHERE request_id = ?1")
+            .prepare("SELECT sequence, body FROM relayed WHERE request_id = ?1 ORDER BY sequence")
             .map_err(io::Error::other)?;
-        let sequences = statement
-            .query_map(params![request_id], |row| row.get::<_, i64>(0))
+        let answers = statement
+            .query_map(params![request_id], |row| {
+                Ok(RelayedAnswer {
+                    sequence: row
+                        .get::<_, Option<i64>>(0)?
+                        .and_then(|s| u64::try_from(s).ok()),
+                    body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                })
+            })
             .map_err(io::Error::other)?
             .filter_map(Result::ok)
-            .filter_map(|s| u64::try_from(s).ok())
             .collect();
-        Ok(sequences)
+        Ok(answers)
     }
+}
+
+/// One approved answer C relayed onto an external request: its mailbox update
+/// `sequence` when the mailbox named one (`None` when it could not), and the
+/// exact approved `body` C recorded.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct RelayedAnswer {
+    pub sequence: Option<u64>,
+    pub body: String,
 }

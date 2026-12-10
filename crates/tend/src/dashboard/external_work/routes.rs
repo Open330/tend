@@ -101,15 +101,24 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
     for input in body.inputs {
         match input {
             super::Input::Excerpt { path, lines, .. } => {
-                let Some(root) = checkout.as_deref() else {
+                let Some(root) = checkout.clone() else {
                     return error(
                         StatusCode::CONFLICT,
                         "this Work has no checkout to read an excerpt from; send the input at repo level",
                     );
                 };
-                let text = match super::read_excerpt(root, &path, lines.as_deref()) {
-                    Ok(text) => text,
-                    Err(message) => return error(StatusCode::CONFLICT, &message),
+                // The confined read opens files (O_NOFOLLOW) and may touch a slow
+                // disk or a FIFO: run it off the async runtime.
+                let read_path = path.clone();
+                let read_lines = lines.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    super::read_excerpt(&root, &read_path, read_lines.as_deref())
+                })
+                .await;
+                let text = match read {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(message)) => return error(StatusCode::CONFLICT, &message),
+                    Err(_) => return error(StatusCode::CONFLICT, "reading the excerpt failed"),
                 };
                 inputs.push(super::Input::Excerpt { path, lines, text });
             }

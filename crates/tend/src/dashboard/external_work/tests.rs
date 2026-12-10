@@ -1893,3 +1893,242 @@ async fn revoking_an_engagement_closes_its_open_requests() {
         "a revoked engagement's open request must be closed"
     );
 }
+
+/// Finding 1 (review round 4): `/api/decisions/turn` and `/api/device/home` —
+/// the device board routes — must also strip external cards, not only
+/// `/api/decisions`. A paired device's board never carries the payload.
+#[tokio::test]
+async fn device_boards_never_carry_an_external_card() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
+    env.bind_checkout(WORK, checkout.path()).await;
+    let (status, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "excerpt", "path": "a.txt", "text": ""}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval");
+    let device = device_token(&env).await;
+    // Both device board routes: neither leaks the outbound relay's card.
+    for route in ["/api/decisions/turn", "/api/device/home"] {
+        let (status, board) = env.get(route, &device).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {board}");
+        assert!(
+            !board.to_string().contains(super::OUTBOUND_SESSION),
+            "{route} leaked an external card: {board}"
+        );
+    }
+    // The owner's own Home board still shows it (not device-filtered).
+    let (status, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+}
+
+/// Finding 2 (review round 4): an `ext_message` question is refused for a device
+/// on the fetched request itself (so the Fleet-remote path refuses it too),
+/// decided by `is_external_request`, not a local-store lookup.
+#[tokio::test]
+async fn is_external_request_flags_an_ext_message_thread() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    // The actual request is flagged external: an ordinary console question from
+    // an external endpoint. The remote device answer path checks exactly this.
+    assert!(
+        super::is_external_request(&request),
+        "an ext_message thread must be flagged external on the request itself"
+    );
+    // And a plain pane→console question is NOT flagged.
+    let mut pane = relay_console();
+    pane.console = false;
+    pane.agent_session_id = "sess-pane".into();
+    pane.pane = "%9".into();
+    let plain = env
+        .state
+        .collaboration
+        .create(
+            pane,
+            relay_console(),
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Approval),
+                body: "ordinary question".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!super::is_external_request(&plain));
+}
+
+/// Finding 3 (review round 4): a bound row left `AwaitingApproval` with no linked
+/// card (a crash between insert and `set_approval`) is recovered by the approval
+/// worker — the card is created idempotently.
+#[tokio::test]
+async fn the_worker_recovers_a_row_with_no_linked_card() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // A bound row that needs approval (an excerpt input) but never got its card:
+    // simulate the crash by inserting the row directly without a card.
+    let proposer = agent(None);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The worker recovers it: the row now has a linked card.
+    env.relay().process_approvals().await;
+    let recovered = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert!(
+        recovered.approval_request_id.is_some(),
+        "the worker must create the missing card: {recovered:?}"
+    );
+}
+
+/// Finding 4 (review round 4): the external projection serves the approved answer
+/// from C's own relay record (with its stored body), even when the mailbox could
+/// not name the sequence — never the current generation.
+#[tokio::test]
+async fn an_answer_with_no_named_sequence_is_still_shown_from_cs_record() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    // Record a relayed answer with no mailbox sequence (the eviction case).
+    env.state
+        .outbound
+        .set_relayed(
+            &format!("xo_{}", uuid::Uuid::new_v4().simple()),
+            &id,
+            None,
+            "the approved answer",
+        )
+        .unwrap();
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    let bodies: Vec<&str> = view["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["body"].as_str().unwrap())
+        .collect();
+    assert!(
+        bodies.contains(&"the approved answer"),
+        "an answer with no named sequence must still show from C's record: {view}"
+    );
+}
+
+/// Finding 5 (review round 4): the outbound store opens from an empty file with
+/// one schema batch (no v1, no migration) — every column and table is present.
+#[tokio::test]
+async fn the_outbound_store_opens_with_one_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = super::store::Store::open(&dir.path().join("outbound.sqlite3")).unwrap();
+    // A dedup insert needs the dispatch_id column and its unique index; an
+    // approved-payload check needs that table. Exercising both proves the single
+    // schema created everything.
+    let at = 1;
+    let row = super::store::Row {
+        id: "xo_1".into(),
+        engagement_id: "e1".into(),
+        participant_id: "p1".into(),
+        participant_name: "dots".into(),
+        proposer: "{}".into(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Answer {
+            request_id: "r1".into(),
+            body: "b".into(),
+            answers_seq: 1,
+        },
+        state: State::Sent,
+        approval_request_id: None,
+        request_id: Some("r1".into()),
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: Some("d1".into()),
+    };
+    let (_, fresh) = store.insert_deduped(&row).unwrap();
+    assert!(fresh);
+    // A second insert with the same (participant, dispatch_id) reuses the row.
+    let (_, fresh2) = store.insert_deduped(&row).unwrap();
+    assert!(
+        !fresh2,
+        "a (participant, dispatch_id) retry must reuse the row"
+    );
+    store.approve_payload("e1", "hash", at).unwrap();
+    assert!(store.payload_approved("e1", "hash").unwrap());
+}
+
+/// Finding 6 (review round 4): the confined reader refuses a FIFO (it opens
+/// `O_NONBLOCK|O_NOFOLLOW` and requires a regular file) instead of blocking.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_excerpt_reader_refuses_a_fifo_without_blocking() {
+    let checkout = tempfile::tempdir().unwrap();
+    let fifo = checkout.path().join("pipe");
+    // Create the FIFO with the `mkfifo` command (rustix's mkfifoat is disabled
+    // on macOS, and the workspace forbids unsafe libc calls).
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed");
+    // No writer is attached; a blocking open would hang. The reader must return
+    // promptly with a refusal. A timeout guards against a regression to blocking.
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || crate::excerpt::read(checkout.path(), "pipe", None)),
+    )
+    .await
+    .expect("the FIFO read must not block")
+    .unwrap();
+    assert!(
+        read.is_err(),
+        "a FIFO is not a regular file and must be refused: {read:?}"
+    );
+}
