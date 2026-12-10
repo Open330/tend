@@ -41,7 +41,7 @@ pub(crate) mod dismiss_seen;
 #[cfg(feature = "dashboard")]
 pub(crate) mod home;
 #[cfg(feature = "dashboard")]
-mod oidc;
+pub(crate) mod oidc;
 #[cfg(feature = "dashboard")]
 pub(crate) mod older;
 #[cfg(feature = "dashboard")]

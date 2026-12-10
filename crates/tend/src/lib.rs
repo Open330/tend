@@ -114,6 +114,8 @@ pub mod state;
 pub mod subject_evidence;
 #[doc(hidden)]
 pub mod swap_api;
+#[doc(hidden)]
+pub mod team;
 pub mod timeline;
 pub mod tmux;
 pub mod topology;
