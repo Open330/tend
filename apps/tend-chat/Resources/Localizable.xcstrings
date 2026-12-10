@@ -115,7 +115,18 @@
         }
       }
     },
+    "%@ · Ended": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · 종료됨"
+          }
+        }
+      }
+    },
     "%@, %@": {
+      "extractionState": "stale",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -250,6 +261,7 @@
       }
     },
     "%lld rooms, %lld need you": {
+      "extractionState": "stale",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -682,6 +694,7 @@
       }
     },
     "Back": {
+      "extractionState": "stale",
       "localizations": {
         "ko": {
           "stringUnit": {
@@ -692,6 +705,7 @@
       }
     },
     "Back to %@": {
+      "extractionState": "stale",
       "localizations": {
         "ko": {
           "stringUnit": {
@@ -1089,6 +1103,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "내 컴퓨터에서 일하는 에이전트 하나하나예요. 저마다 얼굴과 대화방이 있어요."
+          }
+        }
+      }
+    },
+    "Ended": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "종료됨"
+          }
+        }
+      }
+    },
+    "Ended session": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "종료된 세션"
           }
         }
       }
@@ -2036,6 +2070,7 @@
       }
     },
     "Previous or next room": {
+      "extractionState": "stale",
       "localizations": {
         "ko": {
           "stringUnit": {

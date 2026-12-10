@@ -14,15 +14,17 @@ struct CrewRoom: View {
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = .infinity
-    /// Told whether the end of the conversation is on screen.
-    var atEnd: (Bool) -> Void = { _ in }
+    /// Told, while the end of the conversation is on screen, the number
+    /// (ChatMessage.seq) of the last message there; nil when it is not.
+    var atEnd: (Int?) -> Void = { _ in }
     @Environment(ChatStore.self) private var store
 
     var body: some View {
         let crew = store.crew(crewID)
         let look = crew?.look ?? .seeded(crewID)
         let target = crew.flatMap { store.target(in: $0) }
-        let thread = crew.map { store.messages(in: $0) } ?? []
+        // An ended session keeps its conversation, to read.
+        let thread = store.messages(inRoom: crewID)
         let several = (crew?.members.count ?? 0) > 1
         let working = crew?.members.filter { $0.state == .working } ?? []
         ScrollViewReader { proxy in
@@ -32,7 +34,8 @@ struct CrewRoom: View {
                         if let crew {
                             if let one = crew.single { SummaryCard(helper: one) } else { CrewCard(crew: crew, target: target?.id) }
                         } else {
-                            Text("This session has ended.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
+                            Label("This session has ended.", systemImage: "moon.zzz")
+                                .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
                         }
                     }
                     .tucks(top)
@@ -78,6 +81,10 @@ struct CrewRoom: View {
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("end", anchor: .bottom) }
             }
             .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
+            .onChange(of: thread.last?.seq, initial: true) { _, seq in
+                endShown.last = seq
+                Task { @MainActor in await Task.yield(); checkEnd() }
+            }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
@@ -94,13 +101,13 @@ struct CrewRoom: View {
     /// The end is on screen (laid out, not just near). Worked out as the
     /// geometry changes, never in body: reading it there would redraw the
     /// room on every scroll step.
-    private var seesEnd: Bool { viewport.height > 0 && endY.isFinite && endY <= viewport.maxY + 8 }
+    private var seesEnd: Bool { viewport.height > 0 && endY.isFinite && endY >= viewport.minY && endY <= viewport.maxY + 8 }
     @State private var endShown = EndInView()
 
     private func checkEnd() {
-        let now = seesEnd
-        guard now != endShown.shown else { return }
-        endShown.shown = now
+        let now = seesEnd ? endShown.last ?? 0 : nil
+        guard now != endShown.reported else { return }
+        endShown.reported = now
         atEnd(now)
     }
 }

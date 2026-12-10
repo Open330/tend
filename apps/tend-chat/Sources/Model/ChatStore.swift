@@ -69,10 +69,13 @@ final class ChatStore {
             styledHelpers = nil; newsCache = nil
             let live = Set(rawHelpers.map(\.roomID))
             if live != liveRooms { liveRooms = live }
+            for helper in rawHelpers { formerHandles[helper.id] = helper.handle }
         }
     }
     /// Sessions with a helper in them (hidden computers' too).
     private var liveRooms: Set<String> = []
+    /// Handles of helpers seen in this run, to name a room after they left.
+    @ObservationIgnored private var formerHandles: [String: String] = [:]
     private(set) var messages: [ChatMessage] = [] {
         didSet {
             if !stamping { stampRooms(from: oldValue.count) }
@@ -109,8 +112,7 @@ final class ChatStore {
         stamping = false
     }
     private var mainFilter: MainMessageFilter {
-        MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news,
-                          live: liveRooms)
+        MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
     }
     /// The newest arrival's ChatMessage.seq.
     @ObservationIgnored private var lastSeq = 0
@@ -124,9 +126,6 @@ final class ChatStore {
         let hiddenComputers: Set<String>
         let styles: [String: HelperStyle]
         let news: NewsLevel
-        /// Sessions with a helper in them: results from any other (ended)
-        /// session stay in Tend's room, the only way back to them.
-        let live: Set<String>
     }
 
     private struct HelperStyling: Equatable {
@@ -225,12 +224,37 @@ final class ChatStore {
     /// Everything between you and the helpers of one room: what was said
     /// in it (its room fixed then), and older lines by who it was with,
     /// helpers that have left included.
-    func messages(in crew: Crew) -> [ChatMessage] {
+    func messages(in crew: Crew) -> [ChatMessage] { messages(inRoom: crew.id) }
+
+    func messages(inRoom id: String) -> [ChatMessage] {
         messages.filter { message in
-            if let room = room(of: message) { return room == crew.id }
-            return message.recipients.contains { home($0) == crew.id }
+            if let room = room(of: message) { return room == id }
+            return message.recipients.contains { home($0) == id }
         }
     }
+
+    /// Sessions whose helpers have all left, with what was said there:
+    /// they stay open to read (latest first), not to write in.
+    var endedRooms: [String] {
+        let news = news
+        let hidden = prefs.hiddenComputers
+        return news.keys
+            .filter { $0 != ChatHome.tend && !liveRooms.contains($0) && !hidden.contains(Self.host(ofRoom: $0)) }
+            .sorted { (news[$0]?.last?.at ?? .distantPast) > (news[$1]?.last?.at ?? .distantPast) }
+    }
+
+    /// An ended room's name: its tmux session, or the helper it was.
+    func endedName(_ room: String) -> String {
+        if let hash = room.firstIndex(of: "#") { return String(room[room.index(after: hash)...]) }
+        return formerHandles[room].map { "@\($0)" } ?? String(localized: "Ended session")
+    }
+
+    static func host(ofRoom room: String) -> String {
+        String(room.prefix { $0 != "#" && $0 != "/" })
+    }
+
+    /// The room a helper was last in, even after it left.
+    func lastRoom(of helper: String) -> String? { home(helper) }
 
     /// The room a line belongs to: fixed when it was said, or (for older
     /// lines) where its one helper was first seen. Nil for a line to
@@ -310,9 +334,13 @@ final class ChatStore {
     @ObservationIgnored private var newsFilter: MainMessageFilter?
 
     /// You have seen everything in this room so far.
-    func markRead(_ room: String) {
-        guard (news[room]?.unread ?? 0) > 0 else { return }
-        readMarks[room] = lastSeq
+    func markRead(_ room: String) { markRead(room, through: lastSeq) }
+
+    /// You have seen this room up to the message numbered `seq` (the
+    /// last one that reached the screen); later arrivals stay unread.
+    func markRead(_ room: String, through seq: Int) {
+        guard (news[room]?.unread ?? 0) > 0, seq > (readMarks[room] ?? 0) else { return }
+        readMarks[room] = min(seq, lastSeq)
     }
 
     /// Who a message typed in this room goes to: the helper picked (kept
@@ -485,12 +513,8 @@ final class ChatStore {
         // answers, and helpers' questions. Their results and small news stay
         // in their rooms; the room list and the session news card point there.
         let main = messages.filter { message in
-            if case .helper = message.author, !message.isQuestion {
-                // Even one gathered into a "finished" card: its room is gone.
-                guard let room = room(of: message), !filter.live.contains(room) else { return false }
-            } else if !message.inMain {
-                return false
-            }
+            guard message.inMain else { return false }
+            if case .helper = message.author, !message.isQuestion { return false }
             if message.isFinishedRoster { return false }
             guard let thread = message.thread else { return true }
             if !filter.hiddenComputers.isEmpty, let host = thread.split(separator: "/").first,

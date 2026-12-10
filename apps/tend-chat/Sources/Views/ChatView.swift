@@ -18,8 +18,9 @@ struct TendRoom: View {
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = .infinity
-    /// Told whether the end of the conversation is on screen.
-    var atEnd: (Bool) -> Void = { _ in }
+    /// Told, while the end of the conversation is on screen, the number
+    /// (ChatMessage.seq) of the last message there; nil when it is not.
+    var atEnd: (Int?) -> Void = { _ in }
 
     var body: some View {
         let main = store.mainMessages
@@ -62,6 +63,12 @@ struct TendRoom: View {
                 if nearEnd || main.last?.author == .me { scrollToEnd(proxy) }
             }
             .onChange(of: store.tendTyping) { _, _ in if nearEnd { scrollToEnd(proxy) } }
+            // A new last message: checked once laid out (one near the end
+            // scrolls into view, see above).
+            .onChange(of: main.last?.seq, initial: true) { _, seq in
+                endShown.last = seq
+                Task { @MainActor in await Task.yield(); checkEnd() }
+            }
             .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
@@ -73,13 +80,13 @@ struct TendRoom: View {
     /// The end is on screen (laid out, not just near). Worked out as the
     /// geometry changes, never in body: reading it there would redraw the
     /// room on every scroll step.
-    private var seesEnd: Bool { viewport.height > 0 && endY.isFinite && endY <= viewport.maxY + 8 }
+    private var seesEnd: Bool { viewport.height > 0 && endY.isFinite && endY >= viewport.minY && endY <= viewport.maxY + 8 }
     @State private var endShown = EndInView()
 
     private func checkEnd() {
-        let now = seesEnd
-        guard now != endShown.shown else { return }
-        endShown.shown = now
+        let now = seesEnd ? endShown.last ?? 0 : nil
+        guard now != endShown.reported else { return }
+        endShown.reported = now
         atEnd(now)
     }
 

@@ -51,7 +51,7 @@ struct ChatHome: View {
 
     private var current: String? {
         guard let selection else { return nil }
-        return selection == Self.tend || store.crew(selection) != nil ? selection : nil
+        return selection == Self.tend || store.crew(selection) != nil || store.endedRooms.contains(selection) ? selection : nil
     }
 
     var body: some View {
@@ -109,7 +109,9 @@ struct ChatHome: View {
             if let id = store.takeOpenRequest() { open(id) }
         }
         .onChange(of: store.rooms) { _, rooms in
-            if let selection, selection != Self.tend, !rooms.contains(selection) {
+            // A session that ended stays open, to read; one that vanished
+            // with nothing said goes.
+            if let selection, selection != Self.tend, !rooms.contains(selection), !store.endedRooms.contains(selection) {
                 if compact { close() } else { self.selection = Self.tend }
             }
         }
@@ -130,6 +132,10 @@ struct ChatHome: View {
     /// A room, or a helper: its room, with it picked to talk to.
     private func room(for id: String) -> String? {
         if id == Self.tend || store.crew(id) != nil { return id }
+        // A helper that left, or its session: the ended room, to read.
+        let ended = store.endedRooms
+        if ended.contains(id) { return id }
+        if store.helper(id) == nil, let last = store.lastRoom(of: id), store.crew(last) != nil || ended.contains(last) { return last }
         guard let helper = store.helper(id), store.crew(helper.roomID) != nil else { return nil }
         // A draft being written there keeps its helper: going somewhere
         // (here or in another window) only picks when nothing is written.
@@ -261,6 +267,14 @@ struct RoomList: View {
                 } header: {
                     Text("Sessions")
                 }
+                let ended = store.endedRooms.filter { onComputer == nil || ChatStore.host(ofRoom: $0) == onComputer }
+                if !ended.isEmpty {
+                    Section {
+                        ForEach(ended, id: \.self) { id in endedRow(id, news: news[id]) }
+                    } header: {
+                        Text("Ended")
+                    }
+                }
             } else {
                 let found = matches(crews)
                 if found.isEmpty {
@@ -303,6 +317,56 @@ struct RoomList: View {
         .listRowBackground(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(selected ? tint.opacity(0.14) : Color.clear)
+                .padding(.horizontal, 6)
+        )
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// A session whose helpers have left: grey, to read what was said.
+    private func endedRow(_ id: String, news: ChatStore.RoomNews?) -> some View {
+        let selected = selection == id
+        let unread = news?.unread ?? 0
+        return Button { open(id) } label: {
+            HStack(alignment: .top, spacing: 11) {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 17))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 42, height: 42)
+                    .background(Theme.hairline, in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(store.endedName(id))
+                            .font(.rounded(.subheadline, weight: unread > 0 ? .heavy : .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if unread > 0 {
+                            Text("\(unread)")
+                                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .frame(minWidth: 20, minHeight: 20)
+                                .background(Theme.accent, in: Capsule())
+                        }
+                    }
+                    Text("\(ChatStore.host(ofRoom: id)) · Ended")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    if let last = news?.last {
+                        Text(last.text.plain)
+                            .font(.caption)
+                            .foregroundStyle(unread > 0 ? .primary : .secondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(selected ? Theme.hairline : Color.clear)
                 .padding(.horizontal, 6)
         )
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -576,9 +640,13 @@ struct RoomRow: View {
 
 // MARK: A room
 
-/// Whether a room's last line is on screen.
+/// A room's last message (ChatMessage.seq) and, while the end of the
+/// conversation is on screen, the one reported read through. Not view
+/// state: it changes while scrolling, and redrawing then would pull the
+/// scroll back to the end.
 final class EndInView {
-    var shown = false
+    var last: Int?
+    var reported: Int?
 }
 
 /// One room on screen: its header, the conversation, the composer, and the
@@ -607,13 +675,13 @@ struct RoomScreen: View {
     /// marks it.
     @State private var unreadFrom: String?
     @State private var opened = false
-    /// The end of the conversation is on screen: only then is what is
-    /// there read (reading older lines higher up leaves new ones unread).
-    /// Not view state: it flips while scrolling, and redrawing the room
-    /// then would pull the scroll back to the end.
+    /// Read only as far as reached the screen: reading older lines higher
+    /// up leaves new ones unread.
     @State private var end = EndInView()
 
     private var crew: Crew? { id == ChatHome.tend ? nil : store.crew(id) }
+    /// A session whose helpers have all left: read, not written in.
+    private var ended: Bool { id != ChatHome.tend && crew == nil }
     /// Who a message typed here goes to.
     private var target: Helper? { crew.flatMap { store.target(in: $0) } }
     private var tint: Color? { crew.map { Theme.tint($0.look) } }
@@ -662,8 +730,10 @@ struct RoomScreen: View {
         .background(Theme.paper.ignoresSafeArea())
         .overlay(alignment: .top) { header }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Composer(room: crew?.id, thread: target?.id)
-                .environment(\.roomLook, crew?.look)
+            if !ended {
+                Composer(room: crew?.id, thread: target?.id)
+                    .environment(\.roomLook, crew?.look)
+            }
         }
         .environment(\.inspect) { item in
             withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspecting = item }
@@ -677,11 +747,6 @@ struct RoomScreen: View {
             opened = true
             unreadFrom = store.news[id]?.firstUnread
         }
-        // Read as things arrive while the end shows (and on reaching it,
-        // in endChanged).
-        .onChange(of: store.news[id]?.unread ?? 0) { _, unread in
-            if unread > 0, end.shown, phase == .active { store.markRead(id) }
-        }
         // Back in the app: what came meanwhile gets its line, and is read
         // if the end shows, unless a notification takes you to another
         // room first (this one then goes away and the wait is cancelled).
@@ -690,14 +755,14 @@ struct RoomScreen: View {
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled, phase == .active else { return }
             unreadFrom = store.news[id]?.firstUnread ?? unreadFrom
-            if end.shown { store.markRead(id) }
+            if let seq = end.reported { store.markRead(id, through: seq) }
         }
     }
 
-    private func endChanged(_ shown: Bool) {
-        let reached = shown && !end.shown
-        end.shown = shown
-        if reached, phase == .active { store.markRead(id) }
+    /// The end shows (through message `seq`) or not (nil).
+    private func endChanged(_ seq: Int?) {
+        end.reported = seq
+        if let seq, phase == .active { store.markRead(id, through: seq) }
     }
 
     private var top: RoomTop {
@@ -809,6 +874,12 @@ struct RoomScreen: View {
             } else {
                 CrewFace(crew: crew, size: 36)
             }
+        } else if ended {
+            Image(systemName: "moon.zzz.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .frame(width: 36, height: 36)
+                .background(Theme.hairline, in: Circle())
         } else {
             TendMark(size: 34)
         }
@@ -874,11 +945,13 @@ struct RoomScreen: View {
     }
 
     private var name: String {
+        if ended { return store.endedName(id) }
         guard let crew else { return "Tend" }
         return crew.single.map { "@\($0.handle)" } ?? crew.name
     }
 
     private var subtitle: String {
+        if ended { return String(localized: "\(ChatStore.host(ofRoom: id)) · Ended") }
         if let crew {
             if let helper = crew.single {
                 return [helper.host, helper.project, helper.state.label].compactMap { $0 }.joined(separator: " · ")
@@ -894,6 +967,7 @@ struct RoomScreen: View {
 
     /// The top card in one line, once it has scrolled away.
     private var compactSummary: String {
+        if ended { return String(localized: "This session has ended.") }
         if let crew {
             if let helper = crew.single { return SummaryCard.summary(of: helper) }
             return crew.members.map { "@\($0.handle) \($0.state.label)" }.joined(separator: " · ")

@@ -591,20 +591,42 @@ private final class Marker {}
         #expect(RoomList.namesUsedTwice(crews) == ["work"])
     }
 
-    @Test func resultsOfAnEndedSessionStayInTendsRoom() throws {
+    @Test func anEndedSessionStaysOpenToRead() throws {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let result = try #require(store.messages.first { message in
             if case .helper = message.author, !message.isQuestion, message.kind != .note, store.room(of: message) != nil { return true }
             return false
         })
-        #expect(!store.mainMessages.contains { $0.id == result.id }, "a result stays in its room while the session lives")
-        // Every session ends: their rooms leave the list, and what they
-        // said can only be reached from Tend's room.
+        let room = try #require(store.room(of: result))
+        #expect(store.endedRooms.isEmpty)
+        // Every session ends: they leave the list of sessions, and stay
+        // under Ended with all that was said, unread included.
+        let unread = store.news[room]?.unread ?? 0
         let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(#"{"hosts":[]}"#.utf8))
         store.applyBenchmarkFleet(fleet)
         #expect(store.rooms.isEmpty)
-        #expect(store.mainMessages.contains { $0.id == result.id })
+        #expect(store.endedRooms.contains(room))
+        #expect(store.messages(inRoom: room).contains { $0.id == result.id })
+        #expect(store.news[room]?.unread == unread)
+        #expect(!store.endedName(room).isEmpty)
+    }
+
+    @Test func readingStopsAtTheLastMessageSeen() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let room = try #require(store.rooms.first { (store.news[$0]?.unread ?? 0) > 1 })
+        let unread = store.messages(inRoom: room).filter { $0.author != .me && $0.kind != .note && $0.id != "" }
+        let first = try #require(store.news[room]?.firstUnread)
+        let seen = try #require(unread.first { $0.id == first }?.seq)
+        let before = store.news[room]?.unread ?? 0
+        // Only the first unread one reached the screen.
+        store.markRead(room, through: seen)
+        #expect(store.news[room]?.unread == before - 1)
+        #expect(store.news[room]?.firstUnread != first)
+        // An older position never moves the mark back.
+        store.markRead(room, through: seen - 1)
+        #expect(store.news[room]?.unread == before - 1)
     }
 
     @Test func aRoomAskedForOpensInOneWindow() {
