@@ -558,8 +558,11 @@ pub struct RoomId {
     pub window_id: String,
 }
 
-/// The daemon supports the external-participant mailbox endpoint and its
-/// operator-console-level dispatch/claim/update/submit/cancel/events ops.
+/// The daemon supports the external-participant mailbox endpoint. On the
+/// socket this advertises only the read-only `external_events` inspection op;
+/// the mutating external operations (dispatch/claim/update/submit/cancel) are
+/// the in-process [`CollaborationStore`] API the dashboard calls after the
+/// owner-approval gate, never reachable over the socket.
 pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
 
 /// Room host used by every external endpoint. It is not a tmux server, so the
