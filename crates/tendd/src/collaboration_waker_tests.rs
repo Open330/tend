@@ -2058,13 +2058,13 @@ async fn reply_wake_prompt_names_stale_requests() {
     assert!(prompt.contains("3 more will follow."), "{prompt}");
 }
 
-/// Finding 1 (round 4): the external-question nudge must point to a command that
-/// actually prints the question body. `tend msg list --request-id <id>` selects
-/// the metadata view (no bodies); `--after-update <seq-1>` selects the progress
-/// view that shows the question text. The cursor is the question's sequence minus
-/// one, so the question is the first body shown.
+/// Finding 1 (round 5): the external-question nudge must point to the pending
+/// *question's* sequence minus one — NOT the generation at reservation. A
+/// progress update arriving after the question bumps the generation; using the
+/// generation would send the reader past the question, hiding it. The cursor
+/// must stay the question's own sequence minus one.
 #[tokio::test]
-async fn external_question_wake_prompt_points_to_the_body_command() {
+async fn external_question_wake_prompt_points_to_the_question_not_later_progress() {
     use tend::collaboration::{CollaborationUpdate, Participant};
     let now = time::OffsetDateTime::now_utc();
     let store = tend::Store::shared();
@@ -2084,13 +2084,19 @@ async fn external_question_wake_prompt_points_to_the_body_command() {
         )
         .await
         .unwrap();
-    // Two updates: the question is the latest, at sequence 2 (generation 2), so
-    // the read cursor is 1.
-    for (sequence, question) in [(1u64, false), (2u64, true)] {
+    // The question is at sequence 2; a progress update at sequence 3 follows it.
+    // The read cursor must be 1 (question seq - 1), not 2 (generation - 1), so the
+    // question body is printed, not skipped past.
+    for (sequence, question) in [(1u64, false), (2u64, true), (3u64, false)] {
         request.updates.push(CollaborationUpdate {
             sequence,
             author: Participant::external("dots", "eng-1"),
-            body: "which config?".into(),
+            body: if question {
+                "which config?"
+            } else {
+                "progress"
+            }
+            .into(),
             at: now,
             key: None,
             question,
@@ -2108,7 +2114,7 @@ async fn external_question_wake_prompt_points_to_the_body_command() {
             "tend msg list --request-id {} --after-update 1",
             request.id
         )),
-        "the wake points to the progress view that prints the question body: {prompt}"
+        "the wake cursor is the question's seq-1 even with later progress: {prompt}"
     );
 }
 

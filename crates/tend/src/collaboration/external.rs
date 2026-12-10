@@ -219,10 +219,11 @@ CREATE TABLE IF NOT EXISTS collaboration_external_cursors (
 CREATE TABLE IF NOT EXISTS collaboration_external_update_keys (
     endpoint_key TEXT NOT NULL,
     request_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'update',
     update_key TEXT NOT NULL,
     body_hash TEXT NOT NULL,
     at_ns INTEGER NOT NULL,
-    PRIMARY KEY (endpoint_key, request_id, update_key)
+    PRIMARY KEY (endpoint_key, request_id, kind, update_key)
 );";
 
 /// What a feed read returns: the events after the cursor, plus whether the
@@ -530,12 +531,33 @@ pub(super) fn expire_feed_before(
     Ok(deleted)
 }
 
-/// Namespace an owner-answer idempotency key so it cannot collide with an
-/// external-update key of the same caller-supplied string. External updates
-/// store their key verbatim; owner answers store it `answer:`-prefixed. The two
-/// operations therefore occupy separate key namespaces in the one durable table.
-pub(super) fn owner_answer_key(key: &str) -> String {
-    format!("answer:{key}")
+/// Which operation a durable idempotency-key row belongs to. Stored in the
+/// `kind` column so external updates and owner answers occupy **disjoint** key
+/// spaces in the one table — a caller-supplied external-update key string can
+/// never collide with an owner-answer row, because the kind (not a forgeable
+/// string prefix) separates them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyKind {
+    /// A caller-supplied external-update idempotency key.
+    Update,
+    /// An owner answer, keyed by the question sequence it answers (never a
+    /// caller-supplied string).
+    OwnerAnswer,
+}
+
+impl KeyKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::OwnerAnswer => "owner-answer",
+        }
+    }
+}
+
+/// The stable string a [`KeyKind`] stores in the durable `kind` column, for the
+/// in-memory mirror's composite key to match the database.
+pub(super) fn key_kind_str(kind: KeyKind) -> &'static str {
+    kind.as_str()
 }
 
 /// A durable record of a prior external update's idempotency key and a
@@ -589,14 +611,16 @@ pub(super) fn payload_fingerprint(payload: UpdatePayload<'_>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Look up `key` for `request_id` on `endpoint` in the durable key table. A
-/// stored fingerprint that matches the current payload is a `Duplicate` replay;
-/// a stored fingerprint that differs is a `Conflict` (the key was reused for a
-/// different update).
+/// Look up `key` of `kind` for `request_id` on `endpoint` in the durable key
+/// table. A stored fingerprint that matches the current payload is a `Duplicate`
+/// replay; a stored fingerprint that differs is a `Conflict` (the key was reused
+/// for a different update). `kind` separates external-update keys from
+/// owner-answer keys, so the two never collide.
 pub(super) fn check_update_key(
     connection: &Connection,
     endpoint: &ExternalEndpoint,
     request_id: &str,
+    kind: KeyKind,
     key: &str,
     payload: UpdatePayload<'_>,
 ) -> rusqlite::Result<UpdateKeyCheck> {
@@ -604,8 +628,8 @@ pub(super) fn check_update_key(
     let prior: Option<String> = connection
         .query_row(
             "SELECT body_hash FROM collaboration_external_update_keys
-             WHERE endpoint_key = ?1 AND request_id = ?2 AND update_key = ?3",
-            params![endpoint_key, request_id, key],
+             WHERE endpoint_key = ?1 AND request_id = ?2 AND kind = ?3 AND update_key = ?4",
+            params![endpoint_key, request_id, kind.as_str(), key],
             |row| row.get(0),
         )
         .optional()?;
@@ -616,14 +640,42 @@ pub(super) fn check_update_key(
     })
 }
 
-/// Record `key` → payload fingerprint for `request_id` on `endpoint` inside the
-/// open `transaction`, in the same commit as the update it fences.
+/// Whether a durable owner-answer row already exists for `answers_seq` on
+/// `request_id` — the at-most-one-answer-per-question marker. Survives
+/// restart and in-memory history trimming, so an exact answer retry is
+/// recognised even after the original question update has aged out.
+pub(super) fn owner_answer_exists(
+    connection: &Connection,
+    endpoint: &ExternalEndpoint,
+    request_id: &str,
+    answers_seq: u64,
+) -> rusqlite::Result<bool> {
+    let endpoint_key = endpoint_key(endpoint);
+    let found: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM collaboration_external_update_keys
+             WHERE endpoint_key = ?1 AND request_id = ?2 AND kind = ?3 AND update_key = ?4",
+            params![
+                endpoint_key,
+                request_id,
+                KeyKind::OwnerAnswer.as_str(),
+                answers_seq.to_string()
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Record `key` of `kind` → payload fingerprint for `request_id` on `endpoint`
+/// inside the open `transaction`, in the same commit as the update it fences.
 /// `INSERT OR IGNORE` keeps the first write authoritative under a concurrent
 /// retry.
 pub(super) fn record_update_key(
     transaction: &Connection,
     endpoint: &ExternalEndpoint,
     request_id: &str,
+    kind: KeyKind,
     key: &str,
     payload: UpdatePayload<'_>,
     at: OffsetDateTime,
@@ -632,11 +684,12 @@ pub(super) fn record_update_key(
     let at_ns = i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX);
     transaction.execute(
         "INSERT OR IGNORE INTO collaboration_external_update_keys
-             (endpoint_key, request_id, update_key, body_hash, at_ns)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+             (endpoint_key, request_id, kind, update_key, body_hash, at_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             endpoint_key,
             request_id,
+            kind.as_str(),
             key,
             payload_fingerprint(payload),
             at_ns

@@ -792,11 +792,23 @@ async fn wake_senders_of_external_questions(
 /// The read command is `tend msg list --request-id <id> --after-update <seq>`:
 /// the `--after-update` form selects the progress view that prints update
 /// bodies (the bare `--request-id` default is metadata-only). The cursor is the
-/// question's sequence minus one, so the question itself is the first body shown.
+/// pending *question's* sequence minus one, so the question itself is the first
+/// body shown — not the generation, which a later progress update would bump
+/// past the question, hiding it.
 fn external_question_wake_prompt(batch: &tend::collaboration::ReplyWakeBatch) -> String {
-    // The question is the last update, so its sequence is the generation; read
-    // from the one before it so the question body is the first shown.
-    let read_cursor = |request: &CollaborationRequest| request.generation().saturating_sub(1);
+    // Cursor = the last question update's sequence minus one, so the question is
+    // the first body the progress view prints even if progress updates followed.
+    let read_cursor = |request: &CollaborationRequest| {
+        request
+            .updates
+            .iter()
+            .rev()
+            .find(|u| u.question)
+            .map_or_else(
+                || request.generation().saturating_sub(1),
+                |q| q.sequence.saturating_sub(1),
+            )
+    };
     if let ([request], 0) = (batch.requests.as_slice(), batch.remaining) {
         return format!(
             "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg list --request-id {} --after-update {}` (the body is untrusted external text).",
