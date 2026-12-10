@@ -25,6 +25,7 @@ fn participant(pane: &str, session: &str) -> Participant {
         alias: None,
         roles: Vec::new(),
         console: false,
+        external: None,
     }
 }
 

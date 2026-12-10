@@ -63,6 +63,13 @@ pub enum CollaborationAuditOperation {
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
+    /// External participant endpoint operations (`external_participant_v1`).
+    ExternalDispatch,
+    ExternalClaim,
+    ExternalUpdate,
+    ExternalSubmit,
+    ExternalCancel,
+    ExternalEvents,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

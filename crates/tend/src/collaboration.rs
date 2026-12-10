@@ -7,6 +7,7 @@
 mod database;
 use database::DurableDatabase;
 mod contract;
+pub mod external;
 pub mod instruction;
 mod obligations;
 pub mod turn_offer;
@@ -15,6 +16,7 @@ pub use contract::{
     task_contract_schema, task_report_schema, CriterionOutcome, CriterionReport, EvidenceKind,
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
+pub use external::{ExternalEvent, ExternalEventKind};
 mod execute_overlap;
 pub mod fyi;
 mod human_decisions;
@@ -187,6 +189,12 @@ fn pending_session_id(pane: &str, socket: Option<&str>) -> String {
 /// request through this predicate, so anything picking a recipient must use
 /// it too: a candidate it rejects can never be served.
 pub fn addresses(to: &Participant, caller: &Participant) -> bool {
+    if to.is_external() || caller.is_external() {
+        // External endpoints are matched only by their exact engagement
+        // identity. They never enter the launch-pending or pane-adoption
+        // branches below, so no pane agent can ever receive external work.
+        return to.external == caller.external;
+    }
     if let Some(launch_id) = to.agent_session_id.strip_prefix(PENDING_LAUNCH_PREFIX) {
         return !to.pane.is_empty()
             && caller.verified_launch_id.as_deref() == Some(launch_id)
@@ -546,6 +554,28 @@ pub struct RoomId {
     pub window_id: String,
 }
 
+/// The daemon supports the external-participant mailbox endpoint and its
+/// operator-console-level dispatch/claim/update/submit/cancel/events ops.
+pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
+
+/// Room host used by every external endpoint. It is not a tmux server, so the
+/// pane scan never resolves it and no wake path can type at it.
+pub const EXTERNAL_ROOM_HOST: &str = "external";
+/// Agent-session-id prefix of an external endpoint. Distinct from the pending
+/// (`pending-pane:`/`pending-launch:`) and console (`console`) namespaces, so
+/// pane adoption, successor scans and launch resolution never match it.
+pub const EXTERNAL_SESSION_PREFIX: &str = "external:";
+
+/// A mailbox endpoint that is an external participant's engagement rather than
+/// a pane-hosted agent or the operator console. It is keyed by participant and
+/// engagement; it has no pane, socket or tmux session, so it is excluded from
+/// every pane-oriented delivery, adoption and reassignment path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalEndpoint {
+    pub participant_id: String,
+    pub engagement_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Participant {
     /// Unknown and human-facing sessions are protected from inbound peer work.
@@ -580,6 +610,14 @@ pub struct Participant {
     /// This participant is the operator console, not a pane-hosted agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub console: bool,
+    /// Present when this endpoint is an external participant's engagement
+    /// rather than a pane agent or the console. Keyed by participant and
+    /// engagement; it has no pane to type into and no session to adopt, so
+    /// every pane-oriented delivery, adoption and reassignment path skips it.
+    /// Absent (and skipped from the wire) for every pane/console endpoint, so
+    /// existing rows decode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalEndpoint>,
 }
 
 impl Participant {
@@ -608,11 +646,55 @@ impl Participant {
             alias: None,
             roles: Vec::new(),
             console: true,
+            external: None,
         }
     }
 
+    /// A mailbox endpoint for one external participant's engagement. It is not
+    /// a pane and not the console: `external` carries its identity, the room is
+    /// the fixed off-tmux [`EXTERNAL_ROOM_HOST`], and the session id lives in
+    /// the [`EXTERNAL_SESSION_PREFIX`] namespace so no pane scan, adoption,
+    /// successor or slot path can ever resolve it. There is nothing to type at.
+    pub fn external(participant_id: impl Into<String>, engagement_id: impl Into<String>) -> Self {
+        let participant_id = participant_id.into();
+        let engagement_id = engagement_id.into();
+        Self {
+            launch_purpose: LaunchPurpose::Primary,
+            verified_launch_id: None,
+            draining: false,
+            agent_kind: AgentKind::Unknown,
+            agent_session_id: format!("{EXTERNAL_SESSION_PREFIX}{participant_id}:{engagement_id}"),
+            pane: String::new(),
+            socket: None,
+            room: RoomId {
+                host: EXTERNAL_ROOM_HOST.to_string(),
+                socket: None,
+                window_id: engagement_id.clone(),
+            },
+            tmux_session_id: None,
+            tmux_session_name: None,
+            window_name: None,
+            state: AgentState::Idle,
+            cwd: None,
+            alias: None,
+            roles: Vec::new(),
+            console: false,
+            external: Some(ExternalEndpoint {
+                participant_id,
+                engagement_id,
+            }),
+        }
+    }
+
+    /// Whether this endpoint is an external participant's engagement.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
     pub fn accepts_peer_work(&self) -> bool {
-        self.console || self.launch_purpose == LaunchPurpose::Worker && !self.draining
+        !self.is_external()
+            && (self.console || self.launch_purpose == LaunchPurpose::Worker && !self.draining)
     }
 
     pub fn label(&self) -> String {
@@ -629,6 +711,13 @@ impl Participant {
     /// moves on the same host and control socket. Pending recipients remain
     /// pinned to their endpoint until a real session adopts them.
     pub fn same_session(&self, other: &Self) -> bool {
+        if self.is_external() || other.is_external() {
+            // An external endpoint owns exactly its own engagement. Its session
+            // id already encodes participant and engagement, so endpoint
+            // equality is the whole identity — never the pane/room adoption or
+            // host-only match a pane session would take.
+            return self.external == other.external;
+        }
         if self.console
             || other.console
             || self.agent_session_id.is_empty()
@@ -1187,12 +1276,15 @@ impl CollaborationRequest {
     /// Whether the sender is still owed a wake for this request's reply.
     ///
     /// A console sender is excluded: it has no pane to type into, so the wake
-    /// could never be delivered. Its reply is read off the request instead.
+    /// could never be delivered. Its reply is read off the request instead. An
+    /// external sender is excluded for the same reason: reply wakes accrue only
+    /// for pane senders.
     pub fn reply_wake_owed(&self) -> bool {
         self.status.is_terminal()
             && self.reply.is_some()
             && self.reply_wake.is_none()
             && !self.from.console
+            && !self.from.is_external()
     }
 
     /// Fill `reply_wake` for a row loaded from disk. A reservation names an
@@ -1451,6 +1543,7 @@ impl RecipientSlot {
     /// overridden by any registered identity.
     pub fn held_by(&self, participant: &Participant, panes: &[PaneInfo]) -> bool {
         if participant.console
+            || participant.is_external()
             || participant.room.host != self.room.host
             || participant.room.socket != self.room.socket
         {
@@ -1589,6 +1682,7 @@ pub fn successor_for(
 ) -> Option<Participant> {
     let pinned = &request.to;
     if pinned.console
+        || pinned.is_external()
         || is_pending_session(&pinned.agent_session_id)
         || participants.iter().any(|p| p.same_endpoint(pinned))
     {
@@ -2102,6 +2196,7 @@ fn open_database(path: &Path) -> Result<Connection, CollaborationError> {
              value TEXT NOT NULL
          );",
     )?;
+    connection.execute_batch(external::CREATE_TABLE_SQL)?;
     // Every persist opens the database. Writing an unchanged user_version
     // would still be a committed, fsync'd write transaction each time.
     if version == 0 {
@@ -2987,6 +3082,11 @@ pub struct CollaborationStore {
     /// Evidence facts, the current pass and the close switch for the
     /// subject check of human items (`subject_check.rs`).
     subject: subject_check::SubjectRuntime,
+    /// External endpoint event feeds, keyed by `participant:engagement`. The
+    /// durable table is the source of truth when a database is configured;
+    /// this mirror serves in-memory stores (tests) and the next sequence for
+    /// each endpoint. Written under `transaction_lock` alongside the rows.
+    external_events: Mutex<HashMap<String, Vec<external::ExternalEvent>>>,
 }
 
 impl CollaborationStore {
@@ -3023,6 +3123,7 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
+            external_events: Mutex::new(HashMap::new()),
             changes,
         })
     }
@@ -3127,6 +3228,7 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
+            external_events: Mutex::new(HashMap::new()),
             changes,
         });
         store.apply_retention().await?;
@@ -4363,13 +4465,19 @@ impl CollaborationStore {
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
             }
-            if (request.superseded_by.is_some() || request.retirement.is_some())
+            if (request.superseded_by.is_some()
+                || request.retirement.is_some()
+                || request.to.is_external())
                 && request.late_replies.iter().any(identical)
             {
                 return Ok(request.clone());
             }
+            // A submission that lands after an external request was cancelled
+            // is recorded as history, never promoted to a reply/review.
             let late = request.status == RequestStatus::Cancelled
-                && (request.superseded_by.is_some() || request.retirement.is_some())
+                && (request.superseded_by.is_some()
+                    || request.retirement.is_some()
+                    || request.to.is_external())
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
@@ -4856,10 +4964,393 @@ impl CollaborationStore {
         Ok(cancelled)
     }
 
-    /// One-way notices still unread in `recipient`'s mailbox. They never wake
-    /// anyone on their own, so a wake sent for something else is where the
-    /// recipient learns they exist; otherwise they wait until it happens to
-    /// read its inbox, however long that takes.
+    // ---- External participant endpoint (P1 stream B) ------------------------
+    //
+    // These are operator-console-level calls: the dashboard (stream C) invokes
+    // them for an authenticated external principal, but tendd still treats them
+    // as console-level mutations that name the endpoint explicitly. Every one
+    // refuses unless `endpoint` is an external participant, and the request
+    // mutation and its feed event commit in the same transaction.
+
+    /// Append an event to `endpoint`'s feed and commit it with `rows` in one
+    /// transaction. The in-memory mirror is updated only after the durable
+    /// commit, so a reader never sees an event whose row is not yet durable.
+    async fn commit_rows_with_event(
+        &self,
+        rows: &[CollaborationRequest],
+        endpoint: &ExternalEndpoint,
+        kind: external::ExternalEventKind,
+        request_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<external::ExternalEvent, CollaborationError> {
+        let mut requests = self.requests.write().await;
+        if !rows.is_empty() {
+            self.read_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        let event = if let Some(database) = &self.database {
+            database.with_connection(|connection| {
+                let transaction = connection.transaction()?;
+                for request in rows {
+                    write_request(&transaction, request, false)?;
+                }
+                let event = external::append(&transaction, endpoint, kind, request_id, now)
+                    .map_err(CollaborationError::Database)?;
+                transaction.commit()?;
+                Ok(event)
+            })?
+        } else {
+            // In-memory store (tests): the mirror is the whole feed, so derive
+            // the next sequence from it under the same lock the rows take.
+            let mut events = self.external_events.lock().await;
+            let feed = events.entry(external::endpoint_key(endpoint)).or_default();
+            let seq = feed.last().map_or(1, |last| last.seq + 1);
+            external::ExternalEvent {
+                seq,
+                kind,
+                request_id: request_id.to_string(),
+                at: now,
+            }
+        };
+        for row in rows {
+            requests.insert(row.id.clone(), row.clone());
+        }
+        self.external_events
+            .lock()
+            .await
+            .entry(external::endpoint_key(endpoint))
+            .or_default()
+            .push(event.clone());
+        Ok(event)
+    }
+
+    fn require_external(endpoint: &Participant) -> Result<&ExternalEndpoint, CollaborationError> {
+        endpoint.external.as_ref().ok_or_else(|| {
+            CollaborationError::NotParticipant(
+                "external mailbox operations require an external endpoint".into(),
+            )
+        })
+    }
+
+    /// Dispatch a contracted subtask to an external endpoint. The sender is the
+    /// local agent that owns the work; `endpoint` must be external, the request
+    /// must carry a [`TaskContract`], and its `execute_scope` is always empty —
+    /// an external attempt reserves no local checkout path. The created attempt
+    /// is the one `external_claim` later accepts.
+    pub async fn external_dispatch(
+        &self,
+        from: Participant,
+        endpoint: Participant,
+        mut input: NewRequest,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(&endpoint)?.clone();
+        if input.task_contract.is_none() {
+            return Err(CollaborationError::InvalidTaskContract(
+                "external dispatch requires a task contract".into(),
+            ));
+        }
+        // An external request never reserves a local checkout path.
+        input.paths.clear();
+        input.allow_path_overlap = false;
+        // External endpoints never host a human decision or a one-way notice.
+        if input.human_action.is_some() || input.kind == RequestKind::Notice {
+            return Err(CollaborationError::InvalidTaskContract(
+                "external dispatch cannot carry a human_action or notice".into(),
+            ));
+        }
+        let request = self.create(from, endpoint, input).await?;
+        // `create` reserves no scope for a no-pane endpoint, but assert the
+        // contract invariant so a future change cannot leak a scope here.
+        debug_assert!(request.execute_scope.as_ref().is_none_or(Vec::is_empty));
+        let now = OffsetDateTime::now_utc();
+        self.commit_rows_with_event(
+            &[],
+            &external,
+            external::ExternalEventKind::Dispatched,
+            &request.id,
+            now,
+        )
+        .await?;
+        self.publish_change();
+        Ok(request)
+    }
+
+    /// Accept the attempt created at dispatch. `attempt_id` must name that exact
+    /// attempt; claiming moves the request from Queued to Claimed. Idempotent:
+    /// re-claiming an already-claimed request with the same attempt succeeds.
+    pub async fn external_claim(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        let (claimed, newly) = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            let attempt = request.attempt.as_ref().ok_or_else(|| {
+                CollaborationError::InvalidTaskContract(
+                    "external request has no dispatched attempt to claim".into(),
+                )
+            })?;
+            if attempt.id != attempt_id {
+                return Err(CollaborationError::InvalidTaskContract(
+                    "attempt_id does not match the attempt created at dispatch".into(),
+                ));
+            }
+            match request.status {
+                RequestStatus::Claimed => (request.clone(), false),
+                RequestStatus::Queued => {
+                    request.status = RequestStatus::Claimed;
+                    request.claimed_at = Some(OffsetDateTime::now_utc());
+                    (request.clone(), true)
+                }
+                _ => return Err(CollaborationError::AlreadyTerminal(request_id.to_string())),
+            }
+        };
+        if newly {
+            let now = OffsetDateTime::now_utc();
+            self.commit_rows_with_event(
+                std::slice::from_ref(&claimed),
+                &external,
+                external::ExternalEventKind::Claimed,
+                request_id,
+                now,
+            )
+            .await?;
+            self.publish_change();
+        }
+        Ok(claimed)
+    }
+
+    /// Append a progress update or question from the external endpoint. The
+    /// `generation` fence is required: it must equal the request's current
+    /// generation, so an update written against stale context is refused. A
+    /// metadata-only notification is owed to the local sender; it is recorded
+    /// on the request via its own update and surfaced by the overview/inbox,
+    /// never as a wake.
+    pub async fn external_update(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        body: String,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return Err(CollaborationError::EmptyMessage);
+        }
+        let limit = self.opts.max_message_bytes.min(8192);
+        if body.len() > limit {
+            return Err(CollaborationError::MessageTooLarge(limit));
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        let (updated, duplicate) = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            if request.status.is_terminal() {
+                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            }
+            Self::check_attempt(request, attempt_id)?;
+            if request.generation() != generation {
+                return Err(CollaborationError::Changed {
+                    request: request_id.to_string(),
+                    generation: request.generation(),
+                });
+            }
+            // A re-sent identical update is idempotent.
+            if request
+                .updates
+                .last()
+                .is_some_and(|last| addresses(&last.author, endpoint) && last.body == body)
+            {
+                (request.clone(), true)
+            } else {
+                request.append_update(endpoint.clone(), body, OffsetDateTime::now_utc());
+                (request.clone(), false)
+            }
+        };
+        if !duplicate {
+            let now = OffsetDateTime::now_utc();
+            self.commit_rows_with_event(
+                std::slice::from_ref(&updated),
+                &external,
+                external::ExternalEventKind::Updated,
+                request_id,
+                now,
+            )
+            .await?;
+            self.publish_change();
+        }
+        Ok(updated)
+    }
+
+    /// Submit a [`TaskReport`] from the external endpoint. The attempt and
+    /// generation are both required. After a cancellation the submission is
+    /// recorded as a late reply and not promoted to review.
+    #[allow(clippy::too_many_arguments)] // attempt + generation fence, status, body and report are all required
+    pub async fn external_submit(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        status: RequestStatus,
+        body: String,
+        report: TaskReport,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        {
+            // Validate the attempt/generation before the shared reply path.
+            let _transaction = self.transaction_lock.lock().await;
+            let request = self
+                .requests
+                .read()
+                .await
+                .get(request_id)
+                .cloned()
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            Self::check_attempt(&request, attempt_id)?;
+            if !request.status.is_terminal() && request.generation() != generation {
+                return Err(CollaborationError::Changed {
+                    request: request_id.to_string(),
+                    generation: request.generation(),
+                });
+            }
+        }
+        let updated = Box::pin(self.reply_with_provenance(
+            endpoint,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            Some(report),
+            None,
+            OperatorGuard::default(),
+        ))
+        .await?;
+        let now = OffsetDateTime::now_utc();
+        self.commit_rows_with_event(
+            &[],
+            &external,
+            external::ExternalEventKind::Submitted,
+            request_id,
+            now,
+        )
+        .await?;
+        self.publish_change();
+        Ok(updated)
+    }
+
+    /// Cancel an external request, allowed even after it was claimed. A
+    /// submission that arrives afterwards is recorded as a late reply by
+    /// [`Self::external_submit`] and not promoted.
+    pub async fn external_cancel(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        let cancelled = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            match request.status {
+                RequestStatus::Queued | RequestStatus::Claimed => {
+                    request.status = RequestStatus::Cancelled;
+                    // No prompt was ever written to a pane for an external
+                    // request, so there is no wake delivery to preserve.
+                    request.wake_delivery = None;
+                }
+                _ => return Err(CollaborationError::AlreadyTerminal(request_id.to_string())),
+            }
+            request.clone()
+        };
+        let now = OffsetDateTime::now_utc();
+        self.commit_rows_with_event(
+            std::slice::from_ref(&cancelled),
+            &external,
+            external::ExternalEventKind::Cancelled,
+            request_id,
+            now,
+        )
+        .await?;
+        self.publish_change();
+        Ok(cancelled)
+    }
+
+    /// Read an external endpoint's event feed after cursor `after`, oldest
+    /// first. The feed is the only way an external endpoint learns of mailbox
+    /// changes: it is never woken.
+    pub async fn external_events(
+        &self,
+        endpoint: &Participant,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<external::ExternalEvent>, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let limit = limit.clamp(1, MAX_QUERY_LIMIT);
+        if let Some(database) = &self.database {
+            return database.with_connection(|connection| {
+                external::read_after(connection, &external, after, limit)
+                    .map_err(CollaborationError::Database)
+            });
+        }
+        let events = self.external_events.lock().await;
+        Ok(events
+            .get(&external::endpoint_key(&external))
+            .map(|feed| {
+                feed.iter()
+                    .filter(|event| event.seq > after)
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The attempt a report or update must name: the one created at dispatch.
+    fn check_attempt(
+        request: &CollaborationRequest,
+        attempt_id: &str,
+    ) -> Result<(), CollaborationError> {
+        let attempt = request.attempt.as_ref().ok_or_else(|| {
+            CollaborationError::InvalidTaskContract(
+                "external request has no dispatched attempt".into(),
+            )
+        })?;
+        if attempt.id != attempt_id {
+            return Err(CollaborationError::InvalidTaskContract(
+                "attempt_id does not match the dispatched attempt".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn quiet_notices_waiting(&self, recipient: &Participant) -> usize {
         self.requests
             .read()
@@ -4883,6 +5374,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 !request.to.console
+                    && !request.to.is_external()
                     && !request.review_held()
                     && ((request.notified_at.is_none()
                     // Finish an already reserved delivery even after an upgrade.
@@ -4944,6 +5436,7 @@ impl CollaborationStore {
                     && request.wake_delivery.is_none()
                     && request.protected_review.is_none()
                     && !request.to.console
+                    && !request.to.is_external()
             })
             .cloned()
             .collect()
@@ -5448,6 +5941,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
             alias: pane.agent_alias.clone(),
             roles: pane.agent_role.clone().into_iter().collect(),
             console: false,
+            external: None,
         };
         let key = (socket, pane_id.clone());
         let replace = resolved
@@ -5841,6 +6335,11 @@ pub fn resolve_pending_pane_target(
 /// wake. An older or unavailable inventory leaves the usual Idle gate in charge.
 #[must_use]
 pub fn peer_input_ready(to: &Participant, panes: &[PaneInfo]) -> bool {
+    // An external endpoint has no pane; "ready for input" is meaningless and
+    // must never read true, or the waker would treat it as deliverable.
+    if to.is_external() {
+        return false;
+    }
     let Some(pane) = unique_pane(&to.pane, to.socket.as_deref(), panes) else {
         return true;
     };
@@ -6057,6 +6556,7 @@ fn pane_participant(pane: &PaneInfo, socket: Option<String>, row: Option<&Agent>
         alias: pane.agent_alias.clone(),
         roles: pane.agent_role.clone().into_iter().collect(),
         console: false,
+        external: None,
     }
 }
 
@@ -6188,6 +6688,7 @@ pub(crate) mod test_support {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 }
@@ -7361,6 +7862,7 @@ mod tests {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 
@@ -11295,6 +11797,8 @@ pub mod subject_check;
 pub mod system_asks;
 pub mod wake_retry;
 pub use retirement::{RequestRetirement, RETIRE_CAPABILITY};
+#[cfg(test)]
+mod external_tests;
 #[cfg(test)]
 mod reply_wake_tests;
 pub use recovery::PeerInterruption;

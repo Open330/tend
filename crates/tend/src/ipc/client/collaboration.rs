@@ -66,6 +66,126 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    /// Dispatch a contracted subtask to an external endpoint. Operator-console
+    /// origin only; the daemon refuses a non-external endpoint
+    /// (`external_participant_v1`).
+    pub async fn external_dispatch(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        request: &collaboration::NewRequest,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_dispatch",
+                "origin": origin, "endpoint": endpoint, "request": request,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Accept the attempt created at dispatch.
+    pub async fn external_claim(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        request_id: &str,
+        attempt_id: &str,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_claim",
+                "origin": origin, "endpoint": endpoint,
+                "request_id": request_id, "attempt_id": attempt_id,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Append a progress update or question; `generation` is required.
+    pub async fn external_update(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        body: &str,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_update",
+                "origin": origin, "endpoint": endpoint,
+                "request_id": request_id, "attempt_id": attempt_id,
+                "generation": generation, "body": body,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Submit a task report; attempt and generation are required.
+    #[allow(clippy::too_many_arguments)] // mirrors the store's external_submit fence + payload
+    pub async fn external_submit(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        status: collaboration::RequestStatus,
+        body: &str,
+        report: &collaboration::TaskReport,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_submit",
+                "origin": origin, "endpoint": endpoint,
+                "request_id": request_id, "attempt_id": attempt_id,
+                "generation": generation, "status": status, "body": body,
+                "report": report,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Cancel an external request; allowed even after claim.
+    pub async fn external_cancel(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        request_id: &str,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_cancel",
+                "origin": origin, "endpoint": endpoint, "request_id": request_id,
+            }))
+            .await?;
+        serde_json::from_value(response["collaboration_request"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Read an external endpoint's event feed after `after`, oldest first.
+    pub async fn external_events(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        after: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<collaboration::ExternalEvent>, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_events",
+                "origin": origin, "endpoint": endpoint, "after": after, "limit": limit,
+            }))
+            .await?;
+        serde_json::from_value(response["external_events"].clone()).map_err(RuntimeError::Json)
+    }
+
     pub async fn worker_drain_plan(
         &self,
         origin: &CollaborationOrigin,
