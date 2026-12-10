@@ -59,15 +59,6 @@ struct RootView: View {
             store.onScreen = now == .active
             #endif
         }
-        #if os(macOS)
-        // Polls slow down while no window shows (hidden, covered, the
-        // screen locked) and speed up as soon as one does.
-        .task {
-            while !Task.isCancelled {
-                store.onScreen = NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-        #endif
+
     }
 }

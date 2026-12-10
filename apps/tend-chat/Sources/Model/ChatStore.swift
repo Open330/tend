@@ -725,7 +725,7 @@ final class ChatStore {
                     try? await Task.sleep(for: .seconds(1))
                     waited += 1
                     guard let self else { return }
-                    let every = self.onScreen ? self.prefs.pollSeconds : max(self.prefs.pollSeconds, 15)
+                    let every = self.seen ? self.prefs.pollSeconds : max(self.prefs.pollSeconds, 15)
                     if waited >= every { break }
                 }
             }
@@ -752,8 +752,6 @@ final class ChatStore {
         rawHelpers = []
         roomOrder = []
         listShape = []
-        lastFleetData = nil
-        lastFleetApplied = nil
         roomOf = [:]
         receivedPulse = [:]
         byID = [:]
@@ -780,17 +778,7 @@ final class ChatStore {
     private func poll(first: Bool) async {
         guard let client else { return }
         do {
-            // The same bytes are skipped, but not for long: "finished"
-            // turns back to idle with time alone.
-            let recent = lastFleetApplied.map { Date().timeIntervalSince($0) < 30 } ?? false
-            let (fetched, data) = try await client.fleet(unlessSameAs: first || !recent ? nil : lastFleetData)
-            lastFleetData = data
-            if fetched != nil { lastFleetApplied = Date() }
-            guard let fleet = fetched else {
-                if problem != nil, problem == lastPollProblem { problem = nil }
-                lastPollProblem = nil
-                return
-            }
+            let fleet = try await client.fleet()
             if resumed {
                 apply(fleet, first: false, stagger: true, resumedNow: true)
             } else {
@@ -815,12 +803,18 @@ final class ChatStore {
     #endif
 
     private var lastPollProblem: String?
-    /// The last fleet as it came: an identical one is not decoded again.
-    @ObservationIgnored private var lastFleetData: Data?
-    @ObservationIgnored private var lastFleetApplied: Date?
-    /// A window of the app is on screen (or, on iOS, the app is in front):
-    /// polls come every pollSeconds, otherwise every 15 s at most.
+    /// iOS: the app is in front. Polls come every pollSeconds while the
+    /// app is seen, otherwise every 15 s at most.
     @ObservationIgnored var onScreen = true
+
+    /// Looked at by the poller itself, each second: it outlives windows.
+    private var seen: Bool {
+        #if os(macOS)
+        NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+        #else
+        onScreen
+        #endif
+    }
 
     /// `resumedNow`: the first look after picking the chat up from the
     /// archive; what changed meanwhile goes under a "New" line.

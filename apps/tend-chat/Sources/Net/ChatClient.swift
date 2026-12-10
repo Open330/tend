@@ -163,16 +163,9 @@ struct ChatClient: Sendable {
     }
 
     func fleet() async throws -> WireFleet {
-        try await fleet(unlessSameAs: nil).fleet!
-    }
-
-    /// The fleet, and its bytes; no fleet when they are the same as
-    /// `previous` (nothing to decode or apply).
-    func fleet(unlessSameAs previous: Data?) async throws -> (fleet: WireFleet?, data: Data) {
         let (status, data) = try await send("GET", "/api/device/fleet")
         try check(status, data)
-        if let previous, previous == data { return (nil, data) }
-        return (try decode(WireFleet.self, data), data)
+        return try decode(WireFleet.self, data)
     }
 
     func capture(host: String, sessionID: String) async throws -> String {
