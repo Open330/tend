@@ -2362,6 +2362,16 @@
         }
       }
     },
+    "The helper you were replying to has left. Clear the reply (×) to send this to Tend instead.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "답장하던 도우미가 떠났어요. 답장을 지우면(×) 대신 Tend에게 보내요."
+          }
+        }
+      }
+    },
     "The one you talk to. Ask for something and it finds a computer and a helper for it.": {
       "localizations": {
         "ko": {

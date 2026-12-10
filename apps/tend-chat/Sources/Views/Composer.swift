@@ -53,6 +53,11 @@ struct Composer: View {
                 }
             }
             if !files.isEmpty || fileProblem != nil { fileChips }
+            if replyGone {
+                Label("The helper you were replying to has left. Clear the reply (×) to send this to Tend instead.", systemImage: "person.crop.circle.badge.xmark")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if tooLong {
                 Label("Too long for one message (8 KB). Shorten it or remove a file.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
@@ -149,7 +154,10 @@ struct Composer: View {
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty }
     /// The dashboard refuses anything over 8 KiB; say so before sending.
     private var tooLong: Bool { hasContent && !ChatStore.fits(text, files: files) }
-    private var canSend: Bool { hasContent && !tooLong }
+    /// Replying to a helper that has left: hold the message until the
+    /// reply is cleared, so it does not become a new task by surprise.
+    private var replyGone: Bool { thread == nil && store.replyTarget.map { store.helper($0) == nil } == true }
+    private var canSend: Bool { hasContent && !tooLong && !replyGone }
 
     private var placeholder: String {
         if let thread, let helper = store.helper(thread) { return String(localized: "Tell @\(helper.handle)…") }
