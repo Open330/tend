@@ -1417,7 +1417,10 @@ impl CollaborationRequest {
         // not silently committed over the byte cap. An owner answer rarely hits
         // this: appending it makes its question evictable, so eviction frees that
         // question's bytes first.
-        if self.updates.last().is_some_and(|u| u.sequence == sequence)
+        // An owner answer is never refused here: pending questions always leave
+        // room for one, and answering makes its question evictable.
+        if answers.is_none()
+            && self.updates.last().is_some_and(|u| u.sequence == sequence)
             && Self::updates_over(&self.updates, max_count, max_bytes)
         {
             self.updates.retain(|u| u.sequence != sequence);
@@ -4113,6 +4116,14 @@ impl CollaborationStore {
         self.commit_request_rows_keyed(&changed, &[], external_deadline)
             .await?;
         self.publish_change();
+        // The commit may have stored it already cancelled (past the deadline).
+        let request = self
+            .requests
+            .read()
+            .await
+            .get(&request.id)
+            .cloned()
+            .unwrap_or(request);
         Ok(request)
     }
 
@@ -6756,15 +6767,47 @@ impl CollaborationStore {
         // Recheck the engagement deadline at the write boundary: acquiring the
         // write lock may have awaited past it. Only external rows carry a
         // deadline; a `None` deadline (every non-external write) never refuses.
+        let mut expired_rows: Option<Vec<CollaborationRequest>> = None;
         if let Some(expires_at) = expires_at {
-            if OffsetDateTime::now_utc() >= expires_at {
-                if let Some(external) = rows.iter().find_map(|row| row.to.external.as_ref()) {
+            let now = OffsetDateTime::now_utc();
+            if now >= expires_at {
+                // A write to an existing external row is refused, naming that
+                // row's own endpoint. A NEW external row (a dispatch that waited
+                // past the deadline) is not refused — the caller already did
+                // work it cannot undo, such as admitting the sender — but is
+                // committed already cancelled, so no open row outlives the
+                // engagement.
+                if let Some(external) = rows
+                    .iter()
+                    .filter(|row| requests.contains_key(&row.id))
+                    .find_map(|row| row.to.external.as_ref())
+                {
                     return Err(CollaborationError::EndpointExpired(external::endpoint_key(
                         external,
                     )));
                 }
+                let cancelled = rows
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        if row.to.external.is_some()
+                            && !requests.contains_key(&row.id)
+                            && !row.status.is_terminal()
+                        {
+                            row.status = RequestStatus::Cancelled;
+                            row.retirement = Some(RequestRetirement {
+                                reason: "engagement expired".into(),
+                                evidence: "dispatch committed after the engagement deadline".into(),
+                                at: now,
+                            });
+                        }
+                        row
+                    })
+                    .collect();
+                expired_rows = Some(cancelled);
             }
         }
+        let rows: &[CollaborationRequest] = expired_rows.as_deref().unwrap_or(rows);
         let events = Self::derive_external_events(&requests, rows);
         self.persist_requests_with_events(rows, &events, update_keys)?;
         for row in rows {

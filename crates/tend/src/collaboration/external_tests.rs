@@ -2778,3 +2778,44 @@ async fn a_full_question_backlog_still_admits_a_maximal_answer() {
     let bytes: usize = answered.updates.iter().map(|u| u.body.len()).sum();
     assert!(bytes <= 32 * 1024 && answered.updates.len() <= 32);
 }
+
+/// A dispatch that reaches its commit after the engagement deadline is stored
+/// already cancelled (never open past the engagement), while a write to an
+/// existing external row is refused naming that row's own endpoint.
+#[tokio::test]
+async fn a_late_dispatch_commits_cancelled_and_a_late_write_names_its_endpoint() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let existing = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let past = OffsetDateTime::now_utc() - time::Duration::seconds(1);
+
+    let mut fresh = existing.clone();
+    fresh.id = "req_late_dispatch".into();
+    store
+        .commit_request_rows_keyed(std::slice::from_ref(&fresh), &[], Some(past))
+        .await
+        .expect("a late new row is committed, not refused");
+    let stored = store.row_for_test(&fresh.id).await.unwrap();
+    assert_eq!(stored.status, RequestStatus::Cancelled);
+
+    let other = Participant::external("muse", "eng-2");
+    let mut unrelated_new = existing.clone();
+    unrelated_new.id = "req_new_other".into();
+    unrelated_new.to = other;
+    let refused = store
+        .commit_request_rows_keyed(&[unrelated_new, existing.clone()], &[], Some(past))
+        .await;
+    match refused {
+        Err(CollaborationError::EndpointExpired(key)) => {
+            assert_eq!(
+                key,
+                external::endpoint_key(endpoint.external.as_ref().unwrap())
+            );
+        }
+        other => panic!("expected EndpointExpired for the existing row: {other:?}"),
+    }
+}
