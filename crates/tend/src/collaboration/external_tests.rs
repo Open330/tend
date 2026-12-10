@@ -2819,3 +2819,37 @@ async fn a_late_dispatch_commits_cancelled_and_a_late_write_names_its_endpoint()
         other => panic!("expected EndpointExpired for the existing row: {other:?}"),
     }
 }
+
+/// An external dispatch commits alone: it may not withdraw reply wakes or
+/// supersede another request, so a late commit can never cancel or change
+/// anything but its own new row.
+#[tokio::test]
+async fn an_external_dispatch_refuses_side_effects_on_other_requests() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let first = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let superseding = NewRequest {
+        supersedes_request_id: Some(first.id.clone()),
+        ..dispatch_input()
+    };
+    assert!(matches!(
+        store
+            .external_dispatch(sender.clone(), endpoint.clone(), superseding, None)
+            .await,
+        Err(CollaborationError::InvalidDispatch(_))
+    ));
+    let withdrawing = NewRequest {
+        withdraw_reply_wakes: vec![first.id.clone()],
+        ..dispatch_input()
+    };
+    assert!(matches!(
+        store
+            .external_dispatch(sender, endpoint, withdrawing, None)
+            .await,
+        Err(CollaborationError::InvalidDispatch(_))
+    ));
+}

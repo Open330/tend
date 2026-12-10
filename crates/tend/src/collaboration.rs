@@ -3890,6 +3890,15 @@ impl CollaborationStore {
         // waited on the lock past the deadline is refused rather than committed.
         if let Some(external) = to.external.as_ref() {
             self.ensure_endpoint_live(external, input.external_expires_at)?;
+            // An external dispatch commits alone: no side effects on other
+            // requests, so a dispatch that reaches its commit after the
+            // deadline can be stored cancelled without touching anything else.
+            if !input.withdraw_reply_wakes.is_empty() || input.supersedes_request_id.is_some() {
+                return Err(CollaborationError::InvalidDispatch(
+                    "an external dispatch cannot withdraw reply wakes or supersede a request"
+                        .into(),
+                ));
+            }
         }
         // Rechecked at the write boundary too: staging awaits after this.
         let external_deadline = input.external_expires_at;
