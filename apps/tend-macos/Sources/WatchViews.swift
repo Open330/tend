@@ -2,17 +2,85 @@
 import AppKit
 import SwiftUI
 
+/// Owns only the temporary attachment this panel opened. The underlying
+/// agent keeps running when the panel closes.
+@MainActor
+final class FleetPaneAttachment: ObservableObject {
+    @Published private(set) var sessionID: String?
+    @Published private(set) var error: String?
+    private var attachTask: Task<Void, Never>?
+    private var exitedSessionID: String?
+
+    func start(pane: TendWatchPane, model: AppModel) {
+        guard sessionID == nil, attachTask == nil, !model.isAttachingPane else { return }
+        error = nil
+        exitedSessionID = nil
+        attachTask = Task {
+            let session = await model.attach(pane: pane, selectShell: false)
+            if Task.isCancelled {
+                if let session { Self.terminate(session.id, model: model) }
+                return
+            }
+            attachTask = nil
+            sessionID = session?.id
+            if session == nil { error = model.attachError }
+        }
+    }
+
+    func stop(model: AppModel) {
+        attachTask?.cancel()
+        attachTask = nil
+        error = nil
+        exitedSessionID = nil
+        guard let sessionID else { return }
+        self.sessionID = nil
+        Self.terminate(sessionID, model: model)
+    }
+
+    func openInShell(pane: TendWatchPane, model: AppModel) {
+        if let sessionID {
+            self.sessionID = nil
+            model.select(.shell(sessionID))
+        } else {
+            Task { await model.attach(pane: pane) }
+        }
+    }
+
+    func exited(_ id: String, model: AppModel) {
+        guard sessionID == id else { return }
+        sessionID = nil
+        exitedSessionID = id
+        Task {
+            let output = try? await model.client.readSession(id: id, offset: 0)
+            await model.refresh()
+            guard exitedSessionID == id, let status = output?.exitStatus, status != 0 else { return }
+            let details = output?.bytes.map { FleetQuickLookText.plain(String(decoding: $0, as: UTF8.self), lines: 3) }
+            error = details?.isEmpty == false ? details : String(localized: "Terminal attachment exited with status \(status).")
+        }
+    }
+
+    private static func terminate(_ id: String, model: AppModel) {
+        Task {
+            do {
+                try await model.client.terminateSession(id: id)
+            } catch {
+                TendLog.app.error("ending Live Pane session \(id, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            }
+            await model.refresh()
+        }
+    }
+}
+
 struct WatchLivePanePanel: View {
     let pane: TendWatchPane
     @ObservedObject var model: AppModel
-    let attachedSessionID: String?
-    let startAttach: () -> Void
-    let stopAttach: () -> Void
-    let sessionExited: () -> Void
+    @ObservedObject var attachment: FleetPaneAttachment
     @Environment(\.colorScheme) private var colorScheme
     @State private var prompt = ""
     @State private var sending = false
     @State private var feedback: PromptFeedback?
+
+    private var attachedSessionID: String? { attachment.sessionID }
 
     private var attachedSession: TendSession? {
         attachedSessionID.flatMap { id in model.sessions.first(where: { $0.id == id }) }
@@ -49,7 +117,7 @@ struct WatchLivePanePanel: View {
                 }
                 if attachedSessionID == nil {
                     Button {
-                        startAttach()
+                        attachment.start(pane: pane, model: model)
                     } label: {
                         Label("Click to Type", systemImage: "keyboard")
                     }
@@ -59,9 +127,9 @@ struct WatchLivePanePanel: View {
                     .help(canAttach ? "Attach this pane here and enable keyboard input" : "This host is available in observe mode only")
                 } else {
                     Button {
-                        stopAttach()
+                        attachment.stop(model: model)
                     } label: {
-                        Label("Stop", systemImage: "stop.fill")
+                        Label("Detach", systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .buttonStyle(.tendGhost)
                 }
@@ -72,13 +140,21 @@ struct WatchLivePanePanel: View {
 
             Divider()
 
+            if let error = attachment.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .textSelection(.enabled)
+            }
+
             if let session = attachedSession, !session.exited {
                 TerminalPane(
                     client: model.client,
                     sessionID: session.id,
                     replayInitialHistory: session.hasBeenAttached == true,
                     showsToolbar: false,
-                    onExit: sessionExited
+                    onExit: { attachment.exited(session.id, model: model) }
                 )
                 .id(session.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -92,8 +168,8 @@ struct WatchLivePanePanel: View {
                 .id(pane.id)
                 .help(canAttach ? "Use Click to Type to enter interactive mode" : "Read-only pane preview")
                 .task(id: attachedSessionID) {
-                    if attachedSessionID != nil, attachedSession?.exited == true {
-                        sessionExited()
+                    if let attachedSessionID, attachedSession?.exited == true {
+                        attachment.exited(attachedSessionID, model: model)
                     }
                 }
 
@@ -117,6 +193,7 @@ struct WatchLivePanePanel: View {
             Rectangle()
                 .stroke(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.5)
         }
+        .onDisappear { attachment.stop(model: model) }
     }
 }
 

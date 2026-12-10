@@ -1774,7 +1774,12 @@ fn handle_key(
                     agent_session_id: None,
                 };
                 terminal.suspend()?;
-                let result = crate::fleet_cli::attach_exact(cfg, &host_alias, &target, false);
+                let result = crate::fleet_cli::attach_exact(
+                    cfg,
+                    &host_alias,
+                    &target,
+                    crate::fleet_cli::AttachFit::None,
+                );
                 terminal.resume()?;
                 if let Err(error) = result {
                     app.status(format!("attach failed: {error}"));

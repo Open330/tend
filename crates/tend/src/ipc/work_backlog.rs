@@ -43,7 +43,17 @@ pub(super) async fn response(
                 },
             )
         }
-        RequestBody::WorkRecordShow { identity, newest } => {
+        RequestBody::WorkRecordShow {
+            identity,
+            team_publication: true,
+            ..
+        } => (
+            "work_record_show",
+            team_preview(work_store, &identity).await,
+        ),
+        RequestBody::WorkRecordShow {
+            identity, newest, ..
+        } => {
             let record = work_store.lock().await.get(&identity);
             let run = pipeline_runs.get(&identity).await;
             let items = reviews
@@ -97,5 +107,39 @@ pub(super) async fn response(
             )
         }
         _ => ("work", Response::err("not a Work backlog request")),
+    }
+}
+
+async fn team_preview(
+    work_store: &SharedWorkStore,
+    identity: &crate::work::WorkIdentity,
+) -> Response {
+    let store = work_store.lock().await;
+    let (Some(record), Some(path)) = (store.get(identity), store.team_instance_path()) else {
+        return Response::err("team publication requires a persistent local Work record");
+    };
+    let result =
+        tokio::task::spawn_blocking(move || crate::fleet::load_or_create_node_id(&path)).await;
+    drop(store);
+    let instance_id = match result {
+        Ok(Ok(id)) => match uuid::Uuid::parse_str(id.as_str()) {
+            Ok(id) => id,
+            Err(error) => return Response::err(format!("invalid team instance ID: {error}")),
+        },
+        Ok(Err(error)) => return Response::err(format!("team instance ID: {error}")),
+        Err(error) => return Response::err(format!("team instance store: {error}")),
+    };
+    let work = crate::team::share::WorkPreview {
+        source: crate::team::share::WorkSource {
+            instance_id,
+            workspace_id: record.identity.workspace_id.clone(),
+            work_id: record.identity.work_id.clone(),
+            created_at: record.created_at,
+        },
+        fields: crate::team::share::ShareableWorkFields::from_local(&record, None),
+    };
+    Response {
+        team_work: Some(Box::new(work)),
+        ..Response::ok()
     }
 }

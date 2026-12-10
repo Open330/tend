@@ -1,11 +1,24 @@
 // Fleet Home's quick look: a short look at one agent without leaving the
-// board. A summary of where it is (the question or what it is doing, what
-// it was asked, its latest result, its own recap), the answer field, and
-// the raw pane one click away; Open Pane goes to the full view.
+// board. The same scoped view holds the answer, conversation and terminal.
 import SwiftUI
+
+enum FleetQuickLookTab: String, CaseIterable, Identifiable {
+    case summary, conversation, terminal
+
+    var id: Self { self }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .summary: "Summary"
+        case .conversation: "Conversation"
+        case .terminal: "Terminal"
+        }
+    }
+}
 
 struct FleetQuickLookTarget: Identifiable, Equatable {
     let agentID: String
+    var initialTab: FleetQuickLookTab = .summary
     var id: String { agentID }
 }
 
@@ -64,10 +77,8 @@ struct FleetQuickLookView: View {
     let submit: () -> Void
     let openFull: (TendHostedAgent) -> Void
     @Environment(\.dismiss) private var dismiss
-
-    @State private var screen: String?
-    @State private var captureError: String?
-    @State private var showsPane = false
+    @State private var tab: FleetQuickLookTab = .summary
+    @StateObject private var attachment = FleetPaneAttachment()
 
     private var hosted: TendHostedAgent? {
         model.hostedAgent(id: target.agentID)
@@ -85,30 +96,56 @@ struct FleetQuickLookView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if let hosted {
-                if ["waiting_input", "waiting_choice"].contains(hosted.agent.state), hosted.pane != nil {
-                    // The screen decides: option buttons or the answer field.
-                    FleetChoicePanel(model: model, hosted: hosted) {
-                        if showsReply, let work {
-                            FleetReplyField(work: work, draft: $draft, submit: submit)
+                let tabs: [FleetQuickLookTab] = hosted.hasQuickLookTerminal ? FleetQuickLookTab.allCases : [.summary, .conversation]
+                TendSegmented(selection: $tab, options: tabs) { Text($0.title) }
+                    .accessibilityLabel("Agent detail")
+                switch tabs.contains(tab) ? tab : .summary {
+                case .summary:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if ["waiting_input", "waiting_choice"].contains(hosted.agent.state), hosted.pane != nil {
+                                FleetChoicePanel(model: model, hosted: hosted) {
+                                    if showsReply, let work {
+                                        FleetReplyField(work: work, draft: $draft, submit: submit)
+                                    }
+                                }
+                                summary(hosted)
+                            } else {
+                                summary(hosted)
+                                if showsReply, let work {
+                                    FleetReplyField(work: work, draft: $draft, submit: submit)
+                                }
+                            }
                         }
                     }
-                    summary(hosted)
-                } else {
-                    summary(hosted)
-                    if showsReply, let work {
-                        FleetReplyField(work: work, draft: $draft, submit: submit)
+                case .conversation:
+                    ScrollView { FleetAgentConversation(agent: hosted.agent).padding(12) }
+                case .terminal:
+                    if let pane = hosted.pane {
+                        let watchPane = TendWatchPane(host: hosted.host, pane: pane, agent: hosted.agent)
+                        WatchLivePanePanel(pane: watchPane, model: model, attachment: attachment)
+                            .id(watchPane.id)
+                    } else if let id = hosted.localTerminalID,
+                              let session = model.sessions.first(where: { $0.id == id && !$0.exited }) {
+                        TerminalPane(
+                            client: model.client,
+                            sessionID: id,
+                            replayInitialHistory: session.hasBeenAttached == true,
+                            showsToolbar: false,
+                            onExit: { Task { await model.refresh() } }
+                        )
+                        .id(id)
+                    } else {
+                        ConsoleUnavailableView(
+                            title: "Terminal unavailable", systemImage: "terminal",
+                            description: "The agent no longer has a live terminal."
+                        )
                     }
                 }
             } else {
                 Text("This agent is no longer running.")
                     .foregroundStyle(.secondary)
-            }
-            if let hosted, hosted.pane != nil {
-                DisclosureGroup("Show pane", isExpanded: $showsPane) {
-                    preview(hosted)
-                        .padding(.top, 6)
-                }
-                .font(TendType.detail)
+                Spacer(minLength: 0)
             }
             HStack {
                 Spacer()
@@ -126,8 +163,8 @@ struct FleetQuickLookView: View {
             }
         }
         .padding(20)
-        .frame(width: 560)
-        .task(id: showsPane) { if showsPane { await follow() } }
+        .frame(minWidth: 640, idealWidth: 760, minHeight: 500, idealHeight: 600)
+        .onAppear { tab = target.initialTab }
     }
 
     private var header: some View {
@@ -220,64 +257,13 @@ struct FleetQuickLookView: View {
         }
     }
 
-    @ViewBuilder
-    private func preview(_ hosted: TendHostedAgent) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Bottom of the pane")
-                    .font(TendType.meta.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if hosted.pane != nil {
-                    Text("Live")
-                        .font(TendType.meta)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    Text(previewText(hosted))
-                        .font(TendType.monoSmall)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .id("end")
-                }
-                .frame(height: 240)
-                .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .foregroundStyle(Color.white.opacity(0.9))
-                .onChange(of: screen) { _ in proxy.scrollTo("end", anchor: .bottom) }
-                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
-            }
-            if let captureError {
-                Text(captureError)
-                    .font(TendType.meta)
-                    .foregroundStyle(.red)
-            }
-        }
+}
+
+extension TendHostedAgent {
+    var localTerminalID: String? {
+        guard host.local, let surface = agent.surface, surface.kind == "pty" else { return nil }
+        return surface.id
     }
 
-    private func previewText(_ hosted: TendHostedAgent) -> String {
-        if hosted.pane == nil {
-            return hosted.agent.lastResponse ?? hosted.agent.recap ?? String(localized: "No output yet.")
-        }
-        return screen ?? String(localized: "Loading…")
-    }
-
-    /// Keeps the preview current while the quick look is open.
-    private func follow() async {
-        while !Task.isCancelled {
-            if let hosted, let pane = hosted.pane {
-                do {
-                    let capture = try await model.client.captureFleetPane(host: hosted.host, pane: pane)
-                    screen = capture.screenText.map { FleetQuickLookText.plain($0) } ?? ""
-                    captureError = nil
-                } catch {
-                    if Task.isCancelled || error is CancellationError { return }
-                    captureError = error.localizedDescription
-                }
-            }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-        }
-    }
+    var hasQuickLookTerminal: Bool { pane != nil || localTerminalID != nil }
 }

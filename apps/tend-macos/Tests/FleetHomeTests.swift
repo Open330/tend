@@ -99,6 +99,59 @@ private func run(aliases: [String: String]) throws -> TendPipelineRun {
     #expect(blocked.stages.map(\.state) == [.done, .needsYou])
 }
 
+@Test func finishedResultChangesUseTheLocalCheckoutAndRejectAReplacedResult() throws {
+    let local = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "control")
+    let finished = try agent(["state": "idle", "cwd": "/Users/me/src/tend"], id: "solo")
+    let solo = FleetBoard.work(for: TendHostedAgent(host: local, agent: finished, pane: nil), now: .now)
+    let result = try #require(FleetResultChanges(work: solo, groups: []))
+    #expect(result.source.path == "/Users/me/src/tend")
+    if case .checkout = result.target(groups: [], works: [solo]) {
+        // A local agent without a pane still has a readable checkout.
+    } else {
+        Issue.record("Expected a checkout without an inline review recipient")
+    }
+    var replaced = solo
+    replaced.revision += "-next"
+    #expect(result.target(groups: [], works: [replaced]) == nil)
+    replaced = solo
+    replaced.lane = .running
+    #expect(FleetResultChanges(work: replaced, groups: []) == nil)
+
+    let remote = FleetBoard.work(for: TendHostedAgent(host: host, agent: finished, pane: nil), now: .now)
+    #expect(FleetResultChanges(work: remote, groups: [])?.source.hostAlias == host.alias)
+    let observer = TendFleetHostIdentity(alias: "observer", local: false, state: "online", mode: "observe")
+    let observed = FleetBoard.work(for: TendHostedAgent(host: observer, agent: finished, pane: nil), now: .now)
+    #expect(FleetResultChanges(work: observed, groups: []) == nil)
+}
+
+@Test func finishedWorkChangesKeepTheWorkCheckoutAndRecipients() throws {
+    let local = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "control")
+    let finished = try agent(["state": "idle"], id: "impl")
+    let participant = TendHostedAgent(host: local, agent: finished, pane: try pane("%1", alias: "impl"))
+    let managedGroup = try group(["impl": "done", "review": "done"], [participant])
+    let work = FleetBoard.work(for: managedGroup, now: .now)
+    let result = try #require(FleetResultChanges(work: work, groups: [managedGroup]))
+    if case .review(.work(let selected)) = result.target(groups: [managedGroup], works: [work]) {
+        #expect(selected.identity == managedGroup.identity)
+        #expect(selected.participants == [participant])
+    } else {
+        Issue.record("Expected the Work checkout and its review recipients")
+    }
+
+    let mixed = TendWorkGroup(
+        identity: managedGroup.identity, pipelineRun: managedGroup.pipelineRun,
+        participants: [participant, TendHostedAgent(host: host, agent: finished, pane: participant.pane)]
+    )
+    #expect(FleetResultChanges(work: work, groups: [mixed]) == nil)
+}
+
+@Test func onlyTheLocalNativeSurfaceCanOpenItsPtyFromHome() throws {
+    let local = TendFleetHostIdentity(alias: "local", local: true, state: "online", mode: "control")
+    let native = try agent(["surface": ["kind": "pty", "id": "pty:test"]], id: "native")
+    #expect(TendHostedAgent(host: local, agent: native, pane: nil).localTerminalID == "pty:test")
+    #expect(TendHostedAgent(host: host, agent: native, pane: nil).localTerminalID == nil)
+}
+
 @Test func needsYouWaitsLongestFirstOthersNewestFirst() throws {
     func hosted(_ id: String, _ state: String, _ at: String) throws -> TendHostedAgent {
         TendHostedAgent(host: host, agent: try agent(["state": state, "state_entered_at": at], id: id), pane: nil)

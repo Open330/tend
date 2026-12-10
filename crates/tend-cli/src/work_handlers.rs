@@ -38,6 +38,18 @@ pub(super) async fn run_work_cmd(
 ) -> Result<()> {
     match action {
         WorkCmd::FleetAsk => orchestration::shared_ask(cfg, client).await,
+        WorkCmd::GitRead => {
+            use std::io::Read as _;
+            let mut input = String::new();
+            std::io::stdin()
+                .take((tend::work_git_read::MAX_REQUEST_BYTES + 1) as u64)
+                .read_to_string(&mut input)?;
+            let output = tend::work_git_read::read(&input)
+                .await
+                .map_err(std::io::Error::other)?;
+            println!("{}", serde_json::to_string(&output)?);
+            Ok(())
+        }
         WorkCmd::Dispatch(args) => {
             orchestration::dispatch(args, cfg, client, config_path.as_deref()).await
         }

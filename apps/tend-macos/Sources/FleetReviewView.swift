@@ -4,6 +4,7 @@ import SwiftUI
 
 struct FleetReviewView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var homeBoard: FleetHomeBoard
     /// The daemon's decision queue, shared with Home.
     @ObservedObject var feed: FleetDecisionFeed
     /// The decisions as Home filters them, and a card for one.
@@ -28,6 +29,7 @@ struct FleetReviewView: View {
     @State private var later: [String] = []
     /// The sheet shows what was already decided instead of what is left.
     @State private var showsHistory = false
+    @State private var resultChanges: FleetResultChanges?
 
     private var queue: [FleetWork] {
         let base = FleetBoard.reviewQueue(works(), marks: marks, scope: scope)
@@ -49,6 +51,9 @@ struct FleetReviewView: View {
             }
         }
         .frame(minWidth: 860, idealWidth: 960, minHeight: 620, idealHeight: 720)
+        .sheet(item: $resultChanges) { result in
+            FleetResultChangesSheet(result: result, model: model, homeBoard: homeBoard)
+        }
         .environment(\.fleetEvidence, FleetEvidenceReader { [client = model.client] session, since in
             try await client.turnEvidence(sessionID: session, since: since)
         })
@@ -60,6 +65,7 @@ struct FleetReviewView: View {
     private var review: some View {
         FleetReviewRequests(
             feed: feed,
+            client: model.client,
             decisions: decisions(),
             card: decisionCard,
             reload: { await feed.load(model.client) }
@@ -92,6 +98,11 @@ struct FleetReviewView: View {
             open: { hosted in
                 dismiss()
                 open(hosted)
+            },
+            reviewChanges: { work in
+                FleetResultChanges(work: work, groups: model.workGroups).map { result in
+                    { resultChanges = result }
+                }
             },
             draft: draft,
             submit: submit,
@@ -196,7 +207,7 @@ private struct FleetReviewKeyMonitor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        context.coordinator.install(handle: handle)
+        context.coordinator.install(view: view, handle: handle)
         return view
     }
 
@@ -215,16 +226,17 @@ private struct FleetReviewKeyMonitor: NSViewRepresentable {
         var handle: ((FleetReviewKey) -> Bool)?
         nonisolated(unsafe) private var monitor: Any?
 
-        func install(handle: @escaping (FleetReviewKey) -> Bool) {
+        func install(view: NSView, handle: @escaping (FleetReviewKey) -> Bool) {
             self.handle = handle
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
                 // Local monitors run on the main thread; say so, so the
                 // compiler lets the key window be read here.
                 let modified = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
                 let key = FleetReviewKey.from(keyCode: event.keyCode, characters: event.charactersIgnoringModifiers)
                 let used = MainActor.assumeIsolated { () -> Bool in
                     // Leave modified keys and typing in a text field alone.
-                    guard !modified, let key,
+                    guard !modified, let key, let window = view?.window, event.window === window,
+                          window.attachedSheet == nil,
                           !(NSApp.keyWindow?.firstResponder is NSTextView),
                           let handle = self?.handle else { return false }
                     return handle(key)
@@ -255,6 +267,7 @@ struct FleetReviewActions {
     let looksGood: (FleetWork) -> Void
     let later: (FleetWork) -> Void
     let open: (TendHostedAgent) -> Void
+    let reviewChanges: (FleetWork) -> (() -> Void)?
     let draft: (String) -> Binding<FleetReplyDraft>
     let submit: (String) -> Void
     let send: (String, FleetReplyTarget) async throws -> Void
@@ -339,6 +352,12 @@ private struct FleetReviewButtons: View {
             button("Send Back", systemImage: "arrow.uturn.down", hint: "R") { sendingBack.toggle() }
             if let focus = work.focus {
                 button("Open", systemImage: "arrow.up.forward.square", hint: "O") { actions.open(focus) }
+            }
+            if let reviewChanges = actions.reviewChanges(work) {
+                Button(action: reviewChanges) {
+                    Label("Review Changes", systemImage: "plusminus")
+                }
+                .buttonStyle(.tendSecondary)
             }
             Spacer(minLength: 0)
             Button {
@@ -760,6 +779,14 @@ private struct FleetReviewDigest: View {
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
                 }
+                if let reviewChanges = actions.reviewChanges(work) {
+                    Button(action: reviewChanges) {
+                        Label("Review Changes", systemImage: "plusminus")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.tendGhost)
+                    .help("Review Changes")
+                }
                 Button {
                     actions.looksGood(work)
                 } label: {
@@ -970,6 +997,7 @@ private struct FleetCombinedReplySheet: View {
 /// seconds while it is open. Hidden when there are none.
 struct FleetReviewRequests: View {
     @ObservedObject var feed: FleetDecisionFeed
+    let client: TendIPCClient
     let decisions: [FleetDecision]
     let card: (FleetDecision, @escaping (FleetRevisionTarget) -> Void) -> FleetDecisionCard
     let reload: () async -> Void
@@ -1018,7 +1046,7 @@ struct FleetReviewRequests: View {
             }
         }
         .sheet(item: $revisionTarget) { target in
-            ChangesRevisionView(repo: target.repo, revision: target.revision)
+            ChangesRevisionView(target: target, client: client)
         }
     }
 }

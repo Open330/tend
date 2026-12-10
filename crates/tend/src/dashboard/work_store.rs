@@ -59,6 +59,12 @@ pub struct WorkStore {
 }
 
 impl WorkStore {
+    pub(crate) fn team_instance_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("team-instance-id"))
+    }
+
     pub fn memory() -> Self {
         Self {
             path: None,

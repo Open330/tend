@@ -11,6 +11,7 @@ struct ContentView: View, @MainActor Equatable {
     @StateObject private var tabs = TendWorkbenchTabs()
     @State private var paletteMode: TendPaletteMode?
     @State private var pendingPaletteAction: TendPaletteAction?
+    @State private var pendingSingleAgent: (prompt: String, focus: TendAgentLaunchFocus)?
     @State private var sidebarFocusRequest = UUID()
     @FocusState private var focusedEditorGroup: UUID?
     @State private var chrome = TitleBarMetrics.fallback
@@ -116,8 +117,19 @@ struct ContentView: View, @MainActor Equatable {
         .sheet(isPresented: binding(\.isPresentingFleetDispatch, \.isPresentingFleetDispatch)) {
             FleetDispatchView(model: model)
         }
-        .sheet(isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart)) {
-            WorkStartView(model: model, isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart))
+        .sheet(isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart), onDismiss: {
+            guard let launch = pendingSingleAgent else { return }
+            pendingSingleAgent = nil
+            model.presentNewAgent(prompt: launch.prompt, focus: launch.focus)
+        }) {
+            WorkStartView(
+                model: model,
+                isPresented: binding(\.isPresentingWorkStart, \.isPresentingWorkStart),
+                startSingleAgent: { prompt, folder in
+                    pendingSingleAgent = (prompt, .directory(folder))
+                    model.isPresentingWorkStart = false
+                }
+            )
         }
         .sheet(isPresented: binding(\.isPresentingHostRegistration, \.isPresentingHostRegistration)) {
             HostRegistrationView(model: model)

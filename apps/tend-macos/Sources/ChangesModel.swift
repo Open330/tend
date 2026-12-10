@@ -114,7 +114,26 @@ struct GitChangesSnapshot: Equatable, Sendable {
 /// The git commands behind the Changes module. Every call is nonisolated and
 /// bounded (time and bytes), so none of it can stall the main actor.
 struct ChangesLoader: Sendable {
-    let git: GitRunner
+    enum Git: Sendable {
+        case local(GitRunner)
+        case remote(client: TendIPCClient, host: String)
+
+        var isLocal: Bool { if case .local = self { return true }; return false }
+
+        func run(_ args: [String], in directory: String, limit: Int, timeout: TimeInterval) async -> GitOutput {
+            switch self {
+            case .local(let runner):
+                await runner.run(args, in: directory, limit: limit, timeout: timeout)
+            case .remote(let client, let host):
+                await client.readGit(host: host, directory: directory, args: args)
+            }
+        }
+    }
+
+    let git: Git
+
+    init(git: GitRunner) { self.git = .local(git) }
+    init(client: TendIPCClient, host: String) { git = .remote(client: client, host: host) }
 
     static let statusLimit = 8 * 1024 * 1024
     static let diffLimit = 4 * 1024 * 1024
@@ -176,7 +195,7 @@ struct ChangesLoader: Sendable {
             let counts: LineCounts? = switch file.group {
             case .staged: stagedCounts[file.path]
             case .unstaged, .conflicts: unstagedCounts[file.path]
-            case .untracked: Self.untrackedCounts(root: root, path: file.path)
+            case .untracked: git.isLocal ? Self.untrackedCounts(root: root, path: file.path) : nil
             case .branch: nil
             }
             if let counts { file.apply(counts) }
@@ -294,7 +313,7 @@ struct ChangesLoader: Sendable {
             }
         }
         // `--no-index` takes one pair of paths per run.
-        for file in files.filter({ $0.group == .untracked }).prefix(200) {
+        for file in files.filter({ $0.group == .untracked }).prefix(git.isLocal ? 200 : 0) {
             guard !Task.isCancelled else { break }
             if case .success(let loaded) = await diff(root: root, file: file, base: base), !loaded.file.truncated {
                 result[file.id] = loaded.fingerprint
@@ -636,24 +655,31 @@ final class ChangesModel: ObservableObject {
     /// Set when the model shows one recorded revision instead of the
     /// working tree.
     let revision: ChangesRevision?
+    private let tracksReviewDraft: Bool
+    private let remoteClient: TendIPCClient?
 
     init(
         source: ChangesSource,
         revision: ChangesRevision? = nil,
+        initialCompare: ChangesCompare = .uncommitted,
+        tracksReviewDraft: Bool = true,
+        remoteClient: TendIPCClient? = nil,
         drafts: ReviewDraftStore = .shared,
         viewed: ViewedFilesStore = .shared
     ) {
         self.source = source
         self.revision = revision
+        self.tracksReviewDraft = tracksReviewDraft
+        self.remoteClient = remoteClient
         self.drafts = drafts
         self.viewed = viewed
-        if revision != nil { compare = .revision }
+        compare = revision != nil ? .revision : initialCompare
     }
 
     /// Review comments go back to the agent working in the tree; a recorded
     /// revision has none.
     var draftKey: ReviewDraftKey? {
-        guard revision == nil else { return nil }
+        guard revision == nil, tracksReviewDraft else { return nil }
         return snapshot.map { ReviewDraftKey(hostAlias: source.hostAlias, root: $0.root) }
     }
 
@@ -663,6 +689,7 @@ final class ChangesModel: ObservableObject {
 
     func updateSource(_ source: ChangesSource) {
         guard source != self.source else { return }
+        if source.hostAlias != self.source.hostAlias || source.isLocal != self.source.isLocal { loader = nil }
         self.source = source
         snapshot = nil
         diff = .none
@@ -810,11 +837,11 @@ final class ChangesModel: ObservableObject {
     }
 
     private func performRefresh() async {
-        guard source.isLocal else {
+        guard source.isLocal || remoteClient != nil else {
             fail(.remote(source.hostAlias))
             return
         }
-        guard let path = source.path, FileManager.default.fileExists(atPath: path) else {
+        guard let path = source.path, !source.isLocal || FileManager.default.fileExists(atPath: path) else {
             fail(.noPath)
             return
         }
@@ -823,13 +850,15 @@ final class ChangesModel: ObservableObject {
         defer { if !Task.isCancelled { isRefreshing = false } }
 
         if loader == nil {
-            // Resolving git may run `xcode-select` once: keep it off the
-            // main actor.
-            guard let git = await Task.detached(operation: { GitRunner.shared }).value else {
+            if !source.isLocal, let remoteClient {
+                loader = ChangesLoader(client: remoteClient, host: source.hostAlias)
+            // Resolving local git may run `xcode-select` once.
+            } else if let git = await Task.detached(operation: { GitRunner.shared }).value {
+                loader = ChangesLoader(git: git)
+            } else {
                 fail(.gitMissing)
                 return
             }
-            loader = ChangesLoader(git: git)
         }
         guard let loader else { return }
 
@@ -852,7 +881,7 @@ final class ChangesModel: ObservableObject {
             await loadRevision(revision, root: root, loader: loader)
             return
         }
-        drafts.register(hostAlias: source.hostAlias, path: path, root: root)
+        if tracksReviewDraft { drafts.register(hostAlias: source.hostAlias, path: path, root: root) }
 
         let status: GitStatusSnapshot
         switch await loader.status(root: root) {

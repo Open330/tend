@@ -30,6 +30,7 @@ struct FleetHomeView: View {
     @StateObject private var queueFeed = FleetQueueFeed()
     /// A commit or range from a decision's evidence, open in Changes.
     @State private var revisionTarget: FleetRevisionTarget?
+    @State private var resultChanges: FleetResultChanges?
     @AppStorage("home.review.scope") private var reviewScope: FleetReviewScope = .day
     @AppStorage(TendPreferences.homeAnimatesMovesKey) private var animatesMoves = true
     @AppStorage(TendPreferences.homeCardLayoutKey) private var cardLayout: FleetCardLayout = .emphasis
@@ -122,7 +123,7 @@ struct FleetHomeView: View {
             FleetApprovalRuleSheet(model: model, seed: seed)
         }
         .sheet(item: $revisionTarget) { target in
-            ChangesRevisionView(repo: target.repo, revision: target.revision)
+            ChangesRevisionView(target: target, client: model.client)
         }
         // Both polls pause while the window is off screen and restart, with
         // a read at once, when it is shown again.
@@ -163,6 +164,7 @@ struct FleetHomeView: View {
         .sheet(isPresented: $showsReview) {
             FleetReviewView(
                 model: model,
+                homeBoard: homeBoard,
                 feed: decisionFeed,
                 decisions: { decisions },
                 decisionCard: { decisionCard($0, openRevision: $1) },
@@ -178,6 +180,9 @@ struct FleetHomeView: View {
         }
         .sheet(isPresented: $showsLeftovers) {
             FleetLeftoversView(model: model)
+        }
+        .sheet(item: $resultChanges) { result in
+            FleetResultChangesSheet(result: result, model: model, homeBoard: homeBoard)
         }
         .sheet(item: $quickLook) { target in
             let work = allWorks.first { work in
@@ -494,13 +499,16 @@ struct FleetHomeView: View {
     }
 
     private func inspector(_ work: FleetWork) -> some View {
-        FleetWorkInspector(
+        let changes = FleetResultChanges(work: work, groups: model.workGroups)
+        return FleetWorkInspector(
             model: model,
             work: work,
             isReviewed: marks.hides(work),
             close: { selectedID = nil },
             open: peek,
+            openTerminal: { quickLook = FleetQuickLookTarget(agentID: $0.id, initialTab: .terminal) },
             openWork: { identity in model.select(.work(identity)) },
+            reviewChanges: changes.map { result in { resultChanges = result } },
             draft: draftBinding(work.id),
             submit: { submit(for: work.id) },
             approveLikeThis: {
@@ -979,7 +987,9 @@ private struct FleetWorkInspector: View {
     let isReviewed: Bool
     let close: () -> Void
     let open: (TendHostedAgent) -> Void
+    let openTerminal: (TendHostedAgent) -> Void
     let openWork: (TendWorkIdentity) -> Void
+    let reviewChanges: (() -> Void)?
     @Binding var draft: FleetReplyDraft
     let submit: () -> Void
     let approveLikeThis: () -> Void
@@ -1098,10 +1108,18 @@ private struct FleetWorkInspector: View {
                 }
                 .padding(.top, 4)
             }
+            if let reviewChanges {
+                Button(action: reviewChanges) {
+                    Label("Review Changes", systemImage: "plusminus")
+                }
+                .buttonStyle(.tendPrimary)
+            }
             HStack(spacing: 8) {
                 if let focus = work.focus {
-                    Button(paneButtonTitle) { open(focus) }
-                        .buttonStyle(FleetBoard.reply(for: work) == nil ? .tendPrimary : .tendSecondary)
+                    Button(focus.hasQuickLookTerminal ? paneButtonTitle : String(localized: "Open Agent")) {
+                        if focus.hasQuickLookTerminal { openTerminal(focus) } else { open(focus) }
+                    }
+                        .buttonStyle(FleetBoard.reply(for: work) == nil && reviewChanges == nil ? .tendPrimary : .tendSecondary)
                 }
                 if case .work(let identity) = work.source {
                     Button("Work Details") { openWork(identity) }
@@ -1149,7 +1167,7 @@ private struct FleetWorkInspector: View {
     private var paneButtonTitle: String {
         if FleetBoard.choosesInPane(work) { return String(localized: "Choose in Pane") }
         if work.lane == .needsYou && FleetBoard.reply(for: work) == nil { return String(localized: "Answer in Pane") }
-        return String(localized: "Open Pane")
+        return String(localized: "Open Terminal")
     }
 
 

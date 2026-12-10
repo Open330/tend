@@ -151,7 +151,7 @@ private func message(host: TendFleetHostIdentity, id: String, created: String, s
         #expect(decisions.map(\.isSystemAsk) == [false, false, true, true])
     }
 
-    @Test func evidenceOpensChangesOnlyForAReadableLocalCheckout() throws {
+    @Test func evidenceOpensChangesOnTheCheckoutHost() throws {
         let queue = try JSONDecoder().decode(TendPendingQueue.self, from: Data(queueJSON.utf8))
         var decisions = FleetDecisions.merge(queue: queue, reviews: [], messages: [], localHost: local)
         let human = decisions[0]
@@ -174,11 +174,10 @@ private func message(host: TendFleetHostIdentity, id: String, created: String, s
         if case .unavailable = FleetEvidenceAction.of(.diff(range: "--output=/tmp/x", repo: "/src/tend"), decision: review) {} else {
             Issue.record("an option-like range must not open")
         }
-        // Another host's checkout is not on this Mac's disk.
+        // Another host's checkout is routed to that host.
         decisions = FleetDecisions.merge(queue: nil, reviews: [], messages: [try message(host: remote, id: "r", created: "2026-11-12T00:00:00Z")], localHost: local)
-        if case .unavailable = FleetEvidenceAction.of(.commit(sha: "1a2b3c4d", repo: "/src/tend"), decision: decisions[0]) {} else {
-            Issue.record("a remote host's commit cannot open here")
-        }
+        #expect(FleetEvidenceAction.of(.commit(sha: "1a2b3c4d", repo: "/src/tend"), decision: decisions[0])
+            == .changes(FleetRevisionTarget(repo: "/src/tend", revision: try #require(ChangesRevision(commit: "1a2b3c4d")), remoteHost: remote.alias)))
         #expect(TendEvidence.pullRequestLabel("https://github.com/Open330/tend/pull/12") == "Open330/tend#12")
     }
 

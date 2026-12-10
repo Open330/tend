@@ -93,6 +93,8 @@ pub const FLEET_MAX_CAPTURE_BYTES: usize = 256 * 1024;
 /// with its own binary. A controller falls back to a one-shot OpenSSH
 /// command for a relay that does not advertise it.
 pub const FLEET_WORK_COMMAND_CAPABILITY: &str = "work_command";
+/// The remote attach endpoint can fit a pane using its host's socket inventory.
+pub const FLEET_ATTACH_FIT_CAPABILITY: &str = "attach_fit_v1";
 pub const FLEET_MAILBOX_WATCH_CAPABILITY: &str = "mailbox_watch";
 /// Relay capability: a claim changes at most [`FLEET_MAILBOX_REQUEST_LIMIT`]
 /// requests. An older relay claims the whole inbox and then truncates the
@@ -152,6 +154,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     "orchestration_v1",
     "raw_capture_base64",
     FLEET_WORK_COMMAND_CAPABILITY,
+    FLEET_ATTACH_FIT_CAPABILITY,
     FLEET_SEND_KEYS_CAPABILITY,
     FLEET_MULTISELECT_CAPABILITY,
     FLEET_WORKTREE_INVENTORY_CAPABILITY,

@@ -1,6 +1,7 @@
 [package]
 name = "tendd"
 version.workspace = true
+default-run = "tendd"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,6 +12,10 @@ description = "tend daemon"
 [[bin]]
 name = "tendd"
 path = "src/main.rs"
+
+[[bin]]
+name = "tend-teamd"
+path = "src/team_main.rs"
 
 [features]
 # The account module (`tend-aas`): `tend swap`, the `swap_account`

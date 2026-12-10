@@ -6403,6 +6403,156 @@
         }
       }
     },
+    "Detach" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결 해제"
+          }
+        }
+      }
+    },
+    "Terminal attachment exited with status %lld." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "터미널 연결이 종료되었습니다. 종료 상태 %lld."
+          }
+        }
+      }
+    },
+    "Open Terminal" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "터미널 열기"
+          }
+        }
+      }
+    },
+    "Terminal unavailable" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "터미널을 열 수 없음"
+          }
+        }
+      }
+    },
+    "The agent no longer has a live terminal." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 에이전트의 터미널이 종료되었습니다."
+          }
+        }
+      }
+    },
+    "Checkout on %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@의 체크아웃"
+          }
+        }
+      }
+    },
+    "Changes unavailable on this host" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 호스트에서는 변경사항을 열 수 없음"
+          }
+        }
+      }
+    },
+    "Changes reads a checkout on a control-mode host. %@ does not have a single controllable checkout here." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "제어 모드 호스트의 체크아웃에서 변경사항을 읽습니다. %@에서 이 결과에 해당하는 단일 체크아웃을 열 수 없습니다."
+          }
+        }
+      }
+    },
+    "%@ is observe-only" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@은(는) 관찰 전용입니다"
+          }
+        }
+      }
+    },
+    "Update Tend on both this Mac and %@ to open remote changes." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "원격 변경사항을 열려면 이 Mac과 %@의 Tend를 모두 업데이트하세요."
+          }
+        }
+      }
+    },
+    "Review Changes" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "코드 변경 검토"
+          }
+        }
+      }
+    },
+    "Current checkout" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "현재 체크아웃"
+          }
+        }
+      }
+    },
+    "The result has changed. Close this view and open Changes for the latest result." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "결과가 바뀌었습니다. 이 화면을 닫고 최신 결과에서 변경사항을 다시 여세요."
+          }
+        }
+      }
+    },
+    "Start One Agent…" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 하나 시작…"
+          }
+        }
+      }
+    },
+    "Start an agent with this task and folder without configuring a team" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "팀을 설정하지 않고 이 작업과 폴더로 에이전트를 시작합니다"
+          }
+        }
+      }
+    },
     "Current context" : {
       "localizations" : {
         "ko" : {

@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkStartView: View {
     @ObservedObject var model: AppModel
     @Binding var isPresented: Bool
+    let startSingleAgent: (_ prompt: String, _ folder: String) -> Void
 
     @State private var work = ""
     @State private var workspace = ""
@@ -375,6 +376,15 @@ struct WorkStartView: View {
     private var pipelineSection: some View {
         if let options {
             if options.pipelines.isEmpty {
+                if isLocalHost && !dryRun {
+                    Button("Start One Agent…") {
+                        let prompt = [taskBody, context].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        startSingleAgent(prompt.joined(separator: "\n\n"), folderBinding.wrappedValue)
+                    }
+                    .buttonStyle(.tendSecondary)
+                    .disabled(model.isStartingWork || submitter.isBusy)
+                    .help("Start an agent with this task and folder without configuring a team")
+                }
                 WorkPresetGallery(
                     options: options,
                     host: isLocalHost ? nil : host,
@@ -609,9 +619,7 @@ private struct FleetPaneWorkspace: View {
 
     let pane: TendWatchPane
     @ObservedObject var model: AppModel
-    @State private var attachedSessionID: String?
-    /// The in-flight panel attach, so closing the panel can cancel it.
-    @State private var attachTask: Task<Void, Never>?
+    @StateObject private var attachment = FleetPaneAttachment()
     @State private var module: PaneModule = .overview
     @ObservedObject private var reviewDrafts = ReviewDraftStore.shared // WS-D: Changes tab badge
 
@@ -627,7 +635,7 @@ private struct FleetPaneWorkspace: View {
                             pane: pane,
                             model: model,
                             compact: false,
-                            openInShell: { openInShell() }
+                            openInShell: { attachment.openInShell(pane: pane, model: model) }
                         )
                     case .collaborate:
                         TendCollaborationView(
@@ -644,15 +652,11 @@ private struct FleetPaneWorkspace: View {
                 WatchLivePanePanel(
                     pane: pane,
                     model: model,
-                    attachedSessionID: attachedSessionID,
-                    startAttach: attachInPanel,
-                    stopAttach: stopPanelAttach,
-                    sessionExited: panelSessionExited
+                    attachment: attachment
                 )
                 .frame(minHeight: 200, idealHeight: 360)
             }
         }
-        .onDisappear(perform: stopPanelAttach)
         // WS-D: ⌃⇧G Show Changes
         .onReceive(NotificationCenter.default.publisher(for: .tendShowChanges)) { note in
             if ChangesShowRequest.matches(note.object, pane: pane, watchSelection: model.watchSelection) {
@@ -710,57 +714,6 @@ private struct FleetPaneWorkspace: View {
         .font(TendType.detail)
     }
 
-    private func attachInPanel() {
-        guard attachedSessionID == nil, attachTask == nil, !model.isAttachingPane else { return }
-        let model = model
-        attachTask = Task {
-            let session = await model.attach(pane: pane, selectShell: false)
-            // The panel closed mid-attach: `stopPanelAttach` had no session
-            // id to end yet, so the one tendd just created is ours to end.
-            if Task.isCancelled {
-                if let session { Self.terminatePanelSession(session.id, model: model) }
-                return
-            }
-            attachTask = nil
-            guard let session else { return }
-            attachedSessionID = session.id
-        }
-    }
-
-    private func openInShell() {
-        if let sessionID = attachedSessionID {
-            attachedSessionID = nil
-            model.select(.shell(sessionID))
-            return
-        }
-        Task { await model.attach(pane: pane) }
-    }
-
-    private func stopPanelAttach() {
-        attachTask?.cancel()
-        attachTask = nil
-        guard let sessionID = attachedSessionID else { return }
-        attachedSessionID = nil
-        Self.terminatePanelSession(sessionID, model: model)
-    }
-
-    private static func terminatePanelSession(_ sessionID: String, model: AppModel) {
-        Task {
-            do {
-                try await model.client.terminateSession(id: sessionID)
-            } catch {
-                TendLog.app.error(
-                    "ending Live Pane session \(sessionID, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
-                )
-            }
-            await model.refresh()
-        }
-    }
-
-    private func panelSessionExited() {
-        attachedSessionID = nil
-        Task { await model.refresh() }
-    }
 }
 
 struct HostRegistrationView: View {

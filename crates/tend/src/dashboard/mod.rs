@@ -37,7 +37,7 @@ mod devices;
 #[cfg(feature = "dashboard")]
 mod home;
 #[cfg(feature = "dashboard")]
-mod oidc;
+pub(crate) mod oidc;
 #[cfg(feature = "dashboard")]
 pub mod operator;
 pub mod pane_scan;

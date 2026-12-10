@@ -48,6 +48,7 @@ mod stale_agents;
 mod start;
 mod stats;
 mod swap;
+mod team_cmd;
 mod theme;
 mod time_range;
 mod timeline;
@@ -250,6 +251,8 @@ enum Cmd {
     /// Results someone asked to have reviewed, kept visible until accepted,
     /// returned or withdrawn.
     Review(Box<review_cmd::Args>),
+    /// Preview and publish local Work to a team workspace.
+    Team(team_cmd::Args),
     /// Git worktrees tend created on this host, whether each could be
     /// cleaned up, and the cleanup: set aside, restore, delete. Lists only
     /// worktrees tend holds a receipt for; changes need --yes.
@@ -977,6 +980,8 @@ enum WindowCmd {
 enum WorkCmd {
     #[command(hide = true)]
     FleetAsk,
+    #[command(hide = true)]
+    GitRead,
     /// Place a Work using shared Fleet policy; accepts a bounded JSON request.
     Dispatch(orchestration::DispatchArgs),
     /// Read a durable dispatch, including after a lost reply.

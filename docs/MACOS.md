@@ -41,6 +41,16 @@ The native workspace follows two proven desktop navigation patterns:
   project, with an inspector (answer a waiting agent, send work back, mark it
   **Looks Good**), **Start Work**, and the Review sheet (⇧⌘R). The Work list has no rail entry of its own; Home manages Work units,
   and the list column folds while Home or a Work page is focused.
+- **Review Changes** opens the current Git checkout from a finished
+  result in Home or Review. Closing it returns to that result. It starts with
+  the branch comparison when a base is available, and supports sending inline
+  review comments when the result has a pane to receive them. A remote
+  checkout is read over Fleet on a control-mode host with an updated Tend
+  runtime. A result spanning several hosts needs a specific agent checkout.
+- From Home's agent view, **Conversation** shows the retained request and
+  response, and **Terminal** opens the agent's Tend terminal or the same Live
+  Pane used by Explore. Closing the view keeps the selected Home result and
+  releases a temporary interactive pane attachment.
 - **Your turn** also holds the daemon's decision queue (`decision_queue_v1`,
   see [REVIEW](REVIEW.md#one-queue)): questions agents asked the person
   (`tend_request_attention`) and explicit requests for review, as cards above
@@ -51,7 +61,7 @@ The native workspace follows two proven desktop navigation patterns:
   a review item, so the decision is recorded by tendd. A commit or a revision
   range opens a read-only Changes view of exactly that revision in one click,
   in the checkout the asker recorded (else the asking agent's working
-  directory), on this Mac only; a pull request opens in the browser, a path
+  directory), on this Mac or a control-mode Fleet host; a pull request opens in the browser, a path
   in Finder. Other hosts' questions come from their console mailbox. Agents
   blocked in their pane stay Work cards. The Review sheet lists the same
   decisions at its top. Against a tendd without the queue, Home shows this
@@ -126,6 +136,9 @@ level), with the routes that select the pipeline underneath and a **Start…**
 button that opens the sheet with that pipeline preselected. The config file
 stays the source of truth; the app never keeps its own copy of routes or
 pipelines.
+
+When this Mac has no configured pipeline, **Start One Agent…** opens the
+single-agent launcher with the task and project folder already entered.
 
 **Start Work** collects the stable Work id, project folder, optional
 workspace, pipeline, external issue reference, and initial task. Typing a

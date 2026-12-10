@@ -303,6 +303,9 @@ pub(super) enum RequestBody {
         /// the reply), for surfaces that show a recent slice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         newest: Option<usize>,
+        /// Return only the Work fields and instance identity for team publication.
+        #[serde(default)]
+        team_publication: bool,
     },
     /// Attach or refresh one external issue reference on a Work record
     /// (`work_external_v1`). The client fetched it; tendd only stores it.
@@ -1493,6 +1496,8 @@ pub struct Response {
     /// `work_backlog_v1`: one Work record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_record: Option<Box<crate::work::WorkRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_work: Option<Box<crate::team::share::WorkPreview>>,
     /// `work_queue_v1`: the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_queue: Option<Box<crate::work_queue::QueueSnapshot>>,
@@ -1643,6 +1648,7 @@ impl Response {
             decision_close_unanswerable: None,
             work_records: None,
             work_record: None,
+            team_work: None,
             work_queue: None,
             work_queue_item: None,
             work_queue_cleared: None,

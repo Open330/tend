@@ -522,11 +522,7 @@ struct FleetAgentDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .conversation:
-            VStack(alignment: .leading, spacing: 20) {
-                MarkdownSection(title: "Request", source: participant.agent.lastPrompt)
-                MarkdownSection(title: "Response", source: participant.agent.lastResponse)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            FleetAgentConversation(agent: participant.agent)
 
         case .shell:
             if let pane = participant.pane {
@@ -547,6 +543,18 @@ struct FleetAgentDetailView: View {
                 .frame(maxWidth: .infinity, minHeight: 220)
             }
         }
+    }
+}
+
+struct FleetAgentConversation: View {
+    let agent: TendAgent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            MarkdownSection(title: "Request", source: agent.lastPrompt)
+            MarkdownSection(title: "Response", source: agent.lastResponse)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

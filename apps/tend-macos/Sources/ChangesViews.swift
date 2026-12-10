@@ -75,10 +75,15 @@ extension ChangesSource {
     /// (or it has none bound yet and only the pipeline's cwd is known).
     init(work: TendWorkGroup) {
         let local = work.participants.first { $0.host.local }
+        let chosenHost = local?.host ?? work.participants.first?.host
+        let remoteDirectory = work.participants.lazy.compactMap { participant in
+            if let path = participant.pane?.currentPath, !path.isEmpty { return path }
+            return participant.agent.cwd
+        }.first
         self.init(
-            hostAlias: local?.host.alias ?? work.participants.first?.host.alias ?? "local",
+            hostAlias: chosenHost?.alias ?? "local",
             isLocal: work.participants.isEmpty || local != nil,
-            path: work.cwd
+            path: chosenHost?.local == false ? remoteDirectory : work.cwd
         )
     }
 }
@@ -138,6 +143,112 @@ struct WorkDetailTabBar: View {
 enum ReviewTarget {
     case pane(TendWatchPane)
     case work(TendWorkGroup)
+
+    var changesSource: ChangesSource {
+        switch self {
+        case .pane(let pane): ChangesSource(pane: pane)
+        case .work(let work): ChangesSource(work: work)
+        }
+    }
+}
+
+/// The checkout behind a finished Home result. Work-level review uses the
+/// Work's checkout only when its host is unambiguous.
+struct FleetResultChanges: Identifiable {
+    enum Target {
+        case review(ReviewTarget)
+        case checkout(ChangesSource)
+
+        var source: ChangesSource {
+            switch self {
+            case .review(let target): target.changesSource
+            case .checkout(let source): source
+            }
+        }
+    }
+
+    let work: FleetWork
+    let source: ChangesSource
+
+    var id: String { work.id }
+
+    init?(work: FleetWork, groups: [TendWorkGroup]) {
+        guard work.lane == .finished,
+              let target = Self.target(for: work, groups: groups) else { return nil }
+        let source = target.source
+        guard source.path?.hasPrefix("/") == true else { return nil }
+        self.work = work
+        self.source = source
+    }
+
+    func target(groups: [TendWorkGroup], works: [FleetWork]) -> Target? {
+        guard let current = works.first(where: { $0.id == id }),
+              current.lane == .finished, current.revision == work.revision,
+              let target = Self.target(for: current, groups: groups),
+              target.source == source else { return nil }
+        return target
+    }
+
+    private static func target(for work: FleetWork, groups: [TendWorkGroup]) -> Target? {
+        switch work.source {
+        case .work(let identity):
+            guard let group = groups.first(where: { $0.identity == identity }),
+                  Set(group.participants.map(\.host.alias)).count <= 1,
+                  group.participants.allSatisfy({ $0.host.local || $0.host.mode == "control" }) else { return nil }
+            if group.participants.isEmpty {
+                guard group.pipelineRun != nil else { return nil }
+                return .checkout(ChangesSource(work: group))
+            }
+            return .review(.work(group))
+        case .agent(let id):
+            guard let hosted = work.agents.first(where: { $0.id == id }),
+                  hosted.host.local || hosted.host.mode == "control" else { return nil }
+            if let pane = hosted.pane {
+                return .review(.pane(TendWatchPane(host: hosted.host, pane: pane, agent: hosted.agent)))
+            }
+            return .checkout(ChangesSource(hostAlias: hosted.host.alias, isLocal: hosted.host.local, path: hosted.agent.cwd))
+        }
+    }
+}
+
+struct FleetResultChangesSheet: View {
+    let result: FleetResultChanges
+    @ObservedObject var model: AppModel
+    @ObservedObject var homeBoard: FleetHomeBoard
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Review Changes")
+                    .font(TendType.cardTitle)
+                Text(result.work.title)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(result.source.isLocal ? "Current checkout" : "Checkout on \(result.source.hostAlias)")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                    .help(result.source.path ?? "")
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(12)
+            Divider()
+            switch result.target(groups: model.workGroups, works: homeBoard.works) {
+            case .review(let target):
+                ChangesWorkspaceView(target: target, model: model, initialCompare: .branch)
+            case .checkout(let source):
+                ChangesWorkspaceView(checkout: source, model: model)
+            case nil:
+                Text("The result has changed. Close this view and open Changes for the latest result.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding()
+            }
+        }
+        .frame(minWidth: 780, idealWidth: 1020, minHeight: 520, idealHeight: 690)
+    }
 }
 
 enum ReviewRecipient: Hashable {
@@ -159,7 +270,8 @@ enum ReviewSendRules {
 /// directory, its changed files, a diff for the selected one, and a review
 /// draft that goes back to the agent as one prompt.
 struct ChangesWorkspaceView: View {
-    let target: ReviewTarget
+    let target: ReviewTarget?
+    let source: ChangesSource
     let agentState: String?
     @ObservedObject var model: AppModel
     @StateObject private var changes: ChangesModel
@@ -169,27 +281,44 @@ struct ChangesWorkspaceView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     init(pane: TendWatchPane, model: AppModel) {
-        target = .pane(pane)
-        agentState = pane.agent?.state
-        self.model = model
-        _changes = StateObject(wrappedValue: ChangesModel(source: ChangesSource(pane: pane)))
+        self.init(target: .pane(pane), model: model)
     }
 
     init(work: TendWorkGroup, model: AppModel) {
-        target = .work(work)
-        // Any participant working counts as the Work working, so the list
-        // refreshes once they have all settled.
-        agentState = work.participants.contains { TendAttention.activeStates.contains($0.agent.state) }
-            ? "working" : "idle"
-        self.model = model
-        _changes = StateObject(wrappedValue: ChangesModel(source: ChangesSource(work: work)))
+        self.init(target: .work(work), model: model)
     }
 
-    private var source: ChangesSource {
+    init(target: ReviewTarget, model: AppModel, initialCompare: ChangesCompare = .uncommitted) {
+        self.target = target
+        let source = target.changesSource
+        self.source = source
+        self.model = model
+        let host: TendFleetHostIdentity?
         switch target {
-        case .pane(let pane): ChangesSource(pane: pane)
-        case .work(let work): ChangesSource(work: work)
+        case .pane(let pane):
+            agentState = pane.agent?.state
+            host = pane.host
+        case .work(let work):
+            // Refresh the Work once all participants have settled.
+            agentState = work.participants.contains { TendAttention.activeStates.contains($0.agent.state) }
+                ? "working" : "idle"
+            host = Set(work.participants.map(\.host.alias)).count <= 1
+                ? work.participants.first { $0.host.alias == source.hostAlias }?.host : nil
         }
+        _changes = StateObject(wrappedValue: ChangesModel(
+            source: source, initialCompare: initialCompare,
+            remoteClient: host?.local == false && host?.mode == "control" ? model.client : nil
+        ))
+    }
+
+    init(checkout: ChangesSource, model: AppModel) {
+        target = nil
+        source = checkout
+        agentState = nil
+        self.model = model
+        _changes = StateObject(wrappedValue: ChangesModel(
+            source: checkout, initialCompare: .branch, tracksReviewDraft: false, remoteClient: model.client
+        ))
     }
 
     private var commentCount: Int {
@@ -213,7 +342,7 @@ struct ChangesWorkspaceView: View {
             changes.agentStateChanged(from: agentState, to: newState)
         }
         .sheet(isPresented: $showingReview) {
-            if let key = changes.draftKey, let snapshot = changes.snapshot {
+            if let target, let key = changes.draftKey, let snapshot = changes.snapshot {
                 ReviewSendSheet(
                     key: key,
                     snapshot: snapshot,
@@ -267,7 +396,7 @@ struct ChangesWorkspaceView: View {
             .buttonStyle(.tendIcon)
             .keyboardShortcut("r", modifiers: .command)
             .help("Refresh changes (⌘R)")
-            reviewButton
+            if target != nil { reviewButton }
         }
         .padding(.leading, 12)
         .padding(.trailing, 8)
@@ -397,9 +526,9 @@ struct ChangesWorkspaceView: View {
             ) { EmptyView() }
         case .remote(let alias):
             ChangesEmptyState(
-                title: "Changes are read from this Mac",
+                title: "Changes unavailable on this host",
                 systemImage: "server.rack",
-                message: Text("Changes are read from this Mac's disk. \(alias) is a remote host, and tendd cannot run git there yet.")
+                message: Text("Changes reads a checkout on a control-mode host. \(alias) does not have a single controllable checkout here.")
             ) { EmptyView() }
         case .gitMissing:
             ChangesEmptyState(
@@ -447,12 +576,12 @@ struct ChangesRevisionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
-    init(repo: String, revision: ChangesRevision) {
-        self.repo = repo
-        self.revision = revision
+    init(target: FleetRevisionTarget, client: TendIPCClient) {
+        repo = target.repo
+        revision = target.revision
         _changes = StateObject(wrappedValue: ChangesModel(
-            source: ChangesSource(hostAlias: "local", isLocal: true, path: repo),
-            revision: revision
+            source: ChangesSource(hostAlias: target.remoteHost ?? "local", isLocal: target.remoteHost == nil, path: target.repo),
+            revision: target.revision, remoteClient: client
         ))
     }
 

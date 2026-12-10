@@ -577,7 +577,8 @@ extension AppModel {
 struct FleetRevisionTarget: Identifiable, Hashable, Sendable {
     let repo: String
     let revision: ChangesRevision
-    var id: String { "\(repo)\n\(revision.label)" }
+    var remoteHost: String? = nil
+    var id: String { "\(remoteHost ?? "local")\n\(repo)\n\(revision.label)" }
 }
 
 /// What one click on a piece of evidence does.
@@ -588,20 +589,22 @@ enum FleetEvidenceAction: Equatable, Sendable {
     /// Shown, not openable from here, with the reason.
     case unavailable(String)
 
-    /// Commits and ranges open in Changes on this Mac's checkout: the one
+    /// Commits and ranges open in Changes on the evidence host's checkout: the one
     /// the asker recorded, else the asking agent's working directory. A
     /// pull request opens in the browser; a path is revealed in Finder.
     static func of(_ evidence: TendEvidence, decision: FleetDecision) -> FleetEvidenceAction {
         func revision(_ revision: ChangesRevision?, repo: String?) -> FleetEvidenceAction {
             guard let revision else { return .unavailable(String(localized: "Not a revision Tend can read")) }
             guard revision.comparesCommits else { return .unavailable(ChangesRevision.workingTreeReason) }
-            guard decision.host.local else {
-                return .unavailable(String(localized: "On \(decision.host.alias); Changes reads this Mac's checkouts"))
+            guard decision.host.local || decision.host.mode == "control" else {
+                return .unavailable(String(localized: "\(decision.host.alias) is observe-only"))
             }
             guard let repo = (repo ?? decision.askerCwd)?.trimmingCharacters(in: .whitespaces), repo.hasPrefix("/") else {
                 return .unavailable(String(localized: "No checkout recorded"))
             }
-            return .changes(FleetRevisionTarget(repo: repo, revision: revision))
+            return .changes(FleetRevisionTarget(
+                repo: repo, revision: revision, remoteHost: decision.host.local ? nil : decision.host.alias
+            ))
         }
         switch evidence {
         case .commit(let sha, let repo):

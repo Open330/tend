@@ -55,6 +55,7 @@ pub const WORK_COMMAND_SUBCOMMANDS: &[&str] = &[
     "dispatch-execute",
     "dispatch-worker-status",
     "fleet-ask",
+    crate::work_git_read::SUBCOMMAND,
 ];
 /// Subcommands that only read configuration. Observe-mode hosts run these
 /// and nothing else.
@@ -573,6 +574,14 @@ pub fn validate_work_command(
             "`{flag}` is chosen by the daemon and cannot be passed"
         )));
     }
+    if subcommand == crate::work_git_read::SUBCOMMAND
+        && (!rest.is_empty()
+            || stdin.is_none_or(|input| input.len() > crate::work_git_read::MAX_REQUEST_BYTES))
+    {
+        return Err(WorkCommandError::Invalid(
+            "Git checkout read needs a bounded JSON request on stdin".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -994,6 +1003,9 @@ mod tests {
     #[test]
     fn allowlist_accepts_only_work_read_edit_subcommands() {
         for subcommand in WORK_COMMAND_SUBCOMMANDS {
+            if *subcommand == crate::work_git_read::SUBCOMMAND {
+                continue; // This subcommand takes its request on stdin.
+            }
             validate_work_command(
                 &argv(&["work", subcommand, "--json"]),
                 None,
@@ -1113,6 +1125,21 @@ mod tests {
         }
         assert!(authorize_work_up("dev", HostAccessMode::Observe).is_err());
         authorize_work_up("dev", HostAccessMode::Control).unwrap();
+    }
+
+    #[test]
+    fn git_read_is_a_bounded_control_host_operation() {
+        let git_read = argv(&["work", "git-read"]);
+        assert!(validate_work_command(&git_read, Some("{}"), WorkCommandSurface::Relay).is_ok());
+        assert!(validate_work_command(&git_read, None, WorkCommandSurface::Ipc).is_err());
+        assert!(validate_work_command(
+            &argv(&["work", "git-read", "extra"]),
+            Some("{}"),
+            WorkCommandSurface::Ipc
+        )
+        .is_err());
+        assert!(authorize_work_command("qa", HostAccessMode::Observe, &git_read).is_err());
+        assert!(authorize_work_command("qa", HostAccessMode::Control, &git_read).is_ok());
     }
 
     #[test]

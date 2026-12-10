@@ -182,7 +182,7 @@ extension TendAgent {
     /// set. Every field is passed, so a new one cannot be forgotten here.
     var shownOnHome: TendAgent {
         TendAgent(
-            kind: kind, agentSessionID: agentSessionID, pane: pane, tmuxSocket: tmuxSocket,
+            kind: kind, agentSessionID: agentSessionID, pane: pane, surface: surface, tmuxSocket: tmuxSocket,
             tmuxSession: tmuxSession, cwd: cwd, state: state, lastPrompt: lastPrompt,
             lastPromptOrigin: lastPromptOrigin, lastPromptAt: lastPromptAt, lastResponse: lastResponse,
             recap: recap, aiTitle: aiTitle, lastNotification: lastNotification, model: model,

@@ -110,6 +110,8 @@ pub mod state;
 pub mod subject_evidence;
 #[doc(hidden)]
 pub mod swap_api;
+#[doc(hidden)]
+pub mod team;
 pub mod timeline;
 pub mod tmux;
 pub mod topology;
@@ -118,6 +120,7 @@ pub mod work;
 pub mod work_compose;
 #[doc(hidden)]
 pub mod work_control;
+pub mod work_git_read;
 // WS-F: snapshot
 pub mod listener_inventory;
 pub mod mux_snapshot_control;

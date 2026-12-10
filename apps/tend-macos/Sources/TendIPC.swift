@@ -301,9 +301,15 @@ struct TendPipelineRun: Decodable, Hashable, Identifiable, Sendable {
 }
 
 struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
+    struct Surface: Decodable, Hashable, Sendable {
+        let kind: String
+        let id: String
+    }
+
     let kind: String
     let agentSessionID: String
     let pane: String?
+    let surface: Surface?
     let tmuxSocket: String?
     let tmuxSession: String?
     let cwd: String?
@@ -345,7 +351,7 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
     var id: String { agentSessionID }
 
     enum CodingKeys: String, CodingKey {
-        case kind, pane, cwd, state, recap, model
+        case kind, pane, surface, cwd, state, recap, model
         case agentSessionID = "agent_session_id"
         case tmuxSocket = "tmux_socket"
         case tmuxSession = "tmux_session"
@@ -1397,6 +1403,36 @@ actor TendIPCClient {
             throw TendIPCError.missingField("work_command")
         }
         return output
+    }
+
+    func readGit(host: String, directory: String, args: [String]) async -> GitOutput {
+        struct Request: Encodable { let cwd: String; let args: [String] }
+        struct Reply: Decodable {
+            let exit_code: Int32
+            let stdout_base64: String
+            let stderr_base64: String
+        }
+        do {
+            let input = try JSONEncoder().encode(Request(cwd: directory, args: args))
+            let output = try await workCommand(
+                host: host, arguments: ["work", "git-read"], stdin: String(decoding: input, as: UTF8.self)
+            )
+            guard output.exitCode == 0 else {
+                throw TendIPCError.server(output.stderr.isEmpty ? output.stdout : output.stderr)
+            }
+            let reply = try JSONDecoder().decode(Reply.self, from: Data(output.stdout.utf8))
+            guard let stdout = Data(base64Encoded: reply.stdout_base64),
+                  let stderr = Data(base64Encoded: reply.stderr_base64) else { throw TendIPCError.invalidBase64 }
+            return GitOutput(status: reply.exit_code, stdout: stdout, stderr: String(decoding: stderr, as: UTF8.self),
+                             truncated: false, timedOut: false, launchError: nil)
+        } catch {
+            let errorMessage = error.localizedDescription
+            let message = errorMessage.contains("`work git-read` is not allowed")
+                ? String(localized: "Update Tend on both this Mac and \(host) to open remote changes.")
+                : errorMessage
+            return GitOutput(status: -1, stdout: Data(), stderr: "", truncated: false, timedOut: false,
+                             launchError: message)
+        }
     }
 
     /// How this daemon's swap service is (`swap_health_v1`); nil from a

@@ -43,11 +43,11 @@ final class TendAgentLauncher: ObservableObject {
 extension AppModel {
     /// Opens the New Agent sheet for the focused editor. `error` carries a
     /// failed quick start over, so the operator sees why and can adjust.
-    func presentNewAgent(error: String? = nil, prompt: String? = nil) {
+    func presentNewAgent(error: String? = nil, prompt: String? = nil, focus: TendAgentLaunchFocus? = nil) {
         agentLauncher.draftPrompt = prompt
         agentLauncher.error = error
         agentLauncher.status = nil
-        agentLauncher.focus = agentLaunchFocus()
+        agentLauncher.focus = focus ?? agentLaunchFocus()
         agentLauncher.isPresenting = true
         Task { [weak self] in
             await self?.loadAgentLaunchSettings()

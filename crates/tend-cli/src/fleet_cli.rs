@@ -617,29 +617,54 @@ async fn attach(client: &Client, cfg: &Config, host: &str, pane: &str, fit: bool
         pane: key,
         agent_session_id: None,
     };
-    attach_exact(cfg, host, &target, fit)
+    attach_exact(
+        cfg,
+        host,
+        &target,
+        AttachFit::for_host(fit, &live.capabilities),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AttachFit {
+    None,
+    Controller,
+    Host,
+}
+
+impl AttachFit {
+    fn for_host(fit: bool, capabilities: &[String]) -> Self {
+        if !fit {
+            Self::None
+        } else if capabilities
+            .iter()
+            .any(|cap| cap == tend::fleet::FLEET_ATTACH_FIT_CAPABILITY)
+        {
+            Self::Host
+        } else {
+            Self::Controller
+        }
+    }
 }
 
 pub(crate) fn attach_exact(
     cfg: &Config,
     host: &str,
     target: &GlobalPaneRef,
-    fit: bool,
+    fit: AttachFit,
 ) -> Result<()> {
     let token = crate::relay::encode_attach_token(target)?;
     if host == LOCAL_HOST_ALIAS {
-        return crate::relay::remote_attach(&token, fit);
+        return crate::relay::remote_attach(&token, fit != AttachFit::None);
     }
     let configured = cfg
         .fleet
         .hosts
         .get(host)
         .with_context(|| format!("host '{host}' is not configured locally"))?;
-    // Fit from the controlling host so an app update also works with Fleet
-    // nodes that have not learned the additive hidden `--fit` endpoint yet.
-    // The guard spans the blocking SSH attach and restores remote tmux state
-    // when the client detaches or the attach command fails.
-    let _fit_guard = fit
+    // An updated host uses its own endpoint resolver, including an explicitly
+    // scoped socket. Keep controller-side fitting for older hosts.
+    let _fit_guard = (fit == AttachFit::Controller)
         .then(|| RemoteTmuxFitGuard::begin(configured, &target.pane))
         .transpose()?
         .flatten();
@@ -658,6 +683,9 @@ pub(crate) fn attach_exact(
         command.arg("--socket").arg(socket);
     }
     command.args(["fleet-remote-attach", &token]);
+    if fit == AttachFit::Host {
+        command.arg("--fit");
+    }
     // A hang-up of our own terminal is forwarded to ssh so the remote client
     // detaches, and `_fit_guard` then restores the remote window from here.
     let exit = crate::interactive_child::run_interactive(&mut command)?;
@@ -1699,6 +1727,14 @@ async fn request_reload(client: &Client) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_attach_prefers_the_holders_socket_resolver() {
+        let updated = vec![tend::fleet::FLEET_ATTACH_FIT_CAPABILITY.to_string()];
+        assert_eq!(AttachFit::for_host(true, &updated), AttachFit::Host);
+        assert_eq!(AttachFit::for_host(true, &[]), AttachFit::Controller);
+        assert_eq!(AttachFit::for_host(false, &updated), AttachFit::None);
+    }
     use tempfile::tempdir;
 
     fn local_host_for_table() -> FleetHostSnapshot {
