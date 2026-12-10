@@ -553,34 +553,6 @@ async fn follow_vanished_recipient(
 ) {
     let Some(successor) = tend::collaboration::successor_for(request, participants, agents, panes)
     else {
-        // No successor is possible for a pinned exact-session execute request
-        // with no logical slot (a device follow-up). If its target session is
-        // truly gone (no live agent carries that session id, and no live
-        // participant still speaks for it), its path reservation would
-        // otherwise block a replacement agent in the same checkout forever:
-        // expire it so the overlap check stops counting it. Slot and
-        // non-execute requests are left to their normal paths by the store
-        // method's own guards.
-        let session_gone = !agents.iter().any(|agent| {
-            agent.session_id == request.to.agent_session_id
-                && agent.state != tend::AgentState::Stopped
-        }) && !participants.iter().any(|p| p.same_session(&request.to));
-        if session_gone
-            && request.work_mode == tend::collaboration::WorkMode::Execute
-            && request.to_slot.is_none()
-        {
-            match collaboration.expire_stranded_execute(&request.id).await {
-                Ok(Some(expired)) => tracing::info!(
-                    request_id = expired.id,
-                    session = request.to.agent_session_id,
-                    "expired a stranded execute request whose target is gone",
-                ),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(request_id = request.id, %error, "failed to expire stranded execute request");
-                }
-            }
-        }
         return;
     };
     match collaboration
