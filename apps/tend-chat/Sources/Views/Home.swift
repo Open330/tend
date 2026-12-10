@@ -15,6 +15,8 @@ struct ChatHome: View {
     @Environment(ChatStore.self) private var store
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #else
+    @Environment(\.controlActiveState) private var windowState
     #endif
     /// The room on screen; nil on a phone while the list shows.
     @State private var selection: String?
@@ -65,6 +67,7 @@ struct ChatHome: View {
                 RoomScreen(
                     id: current,
                     back: compact ? { close() } : nil,
+                    open: { open($0) },
                     inspecting: $inspecting,
                     showSettings: { showSettings = true },
                     showPairing: { showPairing = true },
@@ -89,10 +92,21 @@ struct ChatHome: View {
         .onChange(of: compact) { _, now in
             if !now, selection == nil { selection = Self.tend }
         }
-        .onChange(of: store.openRequest, initial: true) { _, helper in
-            guard let helper else { return }
-            store.openRequest = nil
-            open(helper)
+        // A notification's room: links inside a window open there
+        // directly; this is only for asks from outside (notifications).
+        // The key window takes it; with none key, the first window to look.
+        .onChange(of: store.openRequest, initial: true) { _, asked in
+            guard asked != nil else { return }
+            #if os(macOS)
+            if windowState != .key {
+                Task { @MainActor in
+                    await Task.yield()
+                    if let id = store.takeOpenRequest() { open(id) }
+                }
+                return
+            }
+            #endif
+            if let id = store.takeOpenRequest() { open(id) }
         }
         .onChange(of: store.rooms) { _, rooms in
             if let selection, selection != Self.tend, !rooms.contains(selection) {
@@ -562,6 +576,11 @@ struct RoomRow: View {
 
 // MARK: A room
 
+/// Whether a room's last line is on screen.
+final class EndInView {
+    var shown = false
+}
+
 /// One room on screen: its header, the conversation, the composer, and the
 /// side panel beside it.
 struct RoomScreen: View {
@@ -570,6 +589,8 @@ struct RoomScreen: View {
     let id: String
     /// Back to the list; only on a phone, where the list is not beside it.
     let back: (() -> Void)?
+    /// Another room (or a helper in it), in this window.
+    let open: (String) -> Void
     @Binding var inspecting: Inspect?
     let showSettings: () -> Void
     let showPairing: () -> Void
@@ -586,6 +607,11 @@ struct RoomScreen: View {
     /// marks it.
     @State private var unreadFrom: String?
     @State private var opened = false
+    /// The end of the conversation is on screen: only then is what is
+    /// there read (reading older lines higher up leaves new ones unread).
+    /// Not view state: it flips while scrolling, and redrawing the room
+    /// then would pull the scroll back to the end.
+    @State private var end = EndInView()
 
     private var crew: Crew? { id == ChatHome.tend ? nil : store.crew(id) }
     /// Who a message typed here goes to.
@@ -620,16 +646,16 @@ struct RoomScreen: View {
     private func panel(_ item: Inspect) -> some View {
         InspectorPanel(item: item, go: { id in
             if back != nil { inspecting = nil }
-            store.openRequest = id
+            open(id)
         }, close: { withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspecting = nil } })
     }
 
     private var room: some View {
         Group {
             if id == ChatHome.tend {
-                TendRoom(go: { store.openRequest = $0 }, top: top, unreadFrom: unreadFrom)
+                TendRoom(go: open, top: top, unreadFrom: unreadFrom, atEnd: endChanged)
             } else {
-                CrewRoom(crewID: id, go: { store.openRequest = $0 }, top: top, unreadFrom: unreadFrom)
+                CrewRoom(crewID: id, go: open, top: top, unreadFrom: unreadFrom, atEnd: endChanged)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -650,22 +676,28 @@ struct RoomScreen: View {
             guard !opened else { return }
             opened = true
             unreadFrom = store.news[id]?.firstUnread
-            store.markRead(id)
         }
-        // What arrives while you look at it is read.
+        // Read as things arrive while the end shows (and on reaching it,
+        // in endChanged).
         .onChange(of: store.news[id]?.unread ?? 0) { _, unread in
-            if unread > 0, phase == .active { store.markRead(id) }
+            if unread > 0, end.shown, phase == .active { store.markRead(id) }
         }
-        // Back in the app: what came meanwhile gets its line and is read,
-        // unless a notification takes you to another room first (this one
-        // then goes away and the wait is cancelled).
+        // Back in the app: what came meanwhile gets its line, and is read
+        // if the end shows, unless a notification takes you to another
+        // room first (this one then goes away and the wait is cancelled).
         .task(id: phase) {
             guard phase == .active, opened, (store.news[id]?.unread ?? 0) > 0 else { return }
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled, phase == .active else { return }
             unreadFrom = store.news[id]?.firstUnread ?? unreadFrom
-            store.markRead(id)
+            if end.shown { store.markRead(id) }
         }
+    }
+
+    private func endChanged(_ shown: Bool) {
+        let reached = shown && !end.shown
+        end.shown = shown
+        if reached, phase == .active { store.markRead(id) }
     }
 
     private var top: RoomTop {

@@ -232,7 +232,7 @@ private struct RoomOnly: View {
     let id: String
     @State private var inspecting: Inspect?
     var body: some View {
-        RoomScreen(id: id, back: {}, inspecting: $inspecting, showSettings: {}, showPairing: {}, find: {})
+        RoomScreen(id: id, back: {}, open: { _ in }, inspecting: $inspecting, showSettings: {}, showPairing: {}, find: {})
     }
 }
 

@@ -13,7 +13,9 @@ struct CrewRoom: View {
     @State private var viewport: CGRect = .zero
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
-    @State private var endY: CGFloat = 0
+    @State private var endY: CGFloat = .infinity
+    /// Told whether the end of the conversation is on screen.
+    var atEnd: (Bool) -> Void = { _ in }
     @Environment(ChatStore.self) private var store
 
     var body: some View {
@@ -56,8 +58,8 @@ struct CrewRoom: View {
                             .transition(.messageArrival(mine: false))
                         }
                         Color.clear.frame(height: 1).id("end")
-                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0 }
-                            .onDisappear { endY = .infinity }
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0; checkEnd() }
+                            .onDisappear { endY = .infinity; checkEnd() }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -68,7 +70,7 @@ struct CrewRoom: View {
                 .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0; checkEnd() }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: thread.count) { _, _ in
@@ -89,6 +91,18 @@ struct CrewRoom: View {
     }
 
     private var nearEnd: Bool { endY - viewport.maxY < 160 }
+    /// The end is on screen (laid out, not just near). Worked out as the
+    /// geometry changes, never in body: reading it there would redraw the
+    /// room on every scroll step.
+    private var seesEnd: Bool { viewport.height > 0 && endY.isFinite && endY <= viewport.maxY + 8 }
+    @State private var endShown = EndInView()
+
+    private func checkEnd() {
+        let now = seesEnd
+        guard now != endShown.shown else { return }
+        endShown.shown = now
+        atEnd(now)
+    }
 }
 
 

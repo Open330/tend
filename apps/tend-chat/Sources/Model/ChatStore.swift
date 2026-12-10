@@ -65,8 +65,14 @@ final class ChatStore {
     private(set) var allComputers: [Computer] = []
     /// Every helper as the fleet reported it, before Settings styled it.
     private var rawHelpers: [Helper] = [] {
-        didSet { styledHelpers = nil; newsCache = nil }
+        didSet {
+            styledHelpers = nil; newsCache = nil
+            let live = Set(rawHelpers.map(\.roomID))
+            if live != liveRooms { liveRooms = live }
+        }
     }
+    /// Sessions with a helper in them (hidden computers' too).
+    private var liveRooms: Set<String> = []
     private(set) var messages: [ChatMessage] = [] {
         didSet {
             if !stamping { stampRooms(from: oldValue.count) }
@@ -102,6 +108,10 @@ final class ChatStore {
         messages = stamped
         stamping = false
     }
+    private var mainFilter: MainMessageFilter {
+        MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news,
+                          live: liveRooms)
+    }
     /// The newest arrival's ChatMessage.seq.
     @ObservationIgnored private var lastSeq = 0
     @ObservationIgnored private var newsCache: [String: RoomNews]?
@@ -114,6 +124,9 @@ final class ChatStore {
         let hiddenComputers: Set<String>
         let styles: [String: HelperStyle]
         let news: NewsLevel
+        /// Sessions with a helper in them: results from any other (ended)
+        /// session stay in Tend's room, the only way back to them.
+        let live: Set<String>
     }
 
     private struct HelperStyling: Equatable {
@@ -123,6 +136,12 @@ final class ChatStore {
 
     /// A helper to open, asked for from outside the chat (a notification).
     var openRequest: String?
+
+    /// The room asked for, once: the first window to take it opens it.
+    func takeOpenRequest() -> String? {
+        defer { openRequest = nil }
+        return openRequest
+    }
     /// Latest look at a helper's screen, per helper.
     private(set) var screens: [String: [Attachment]] = [:]
     /// The helper the main composer replies to. Kept in Tend's own draft,
@@ -253,7 +272,7 @@ final class ChatStore {
         // Read what it depends on even when cached, so every view that
         // asks is refreshed when any of it changes.
         _ = messages; _ = readMarks; _ = readFloor; _ = roomOf; _ = rawHelpers
-        let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
+        let filter = mainFilter
         if let newsCache, newsFilter == filter { return newsCache }
         let main = Set(mainMessages.map(\.id))
         let tendMark = readMarks[ChatHome.tend] ?? 0
@@ -460,14 +479,18 @@ final class ChatStore {
         defer { if let began { ChatPerformanceBench.measure("mainMessages", since: began) } }
         #endif
         let messages = messages
-        let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
+        let filter = mainFilter
         if let mainMessageCache, mainMessageCache.filter == filter { return mainMessageCache.messages }
         // Tend's room is the conversation with Tend: what you said, Tend's
         // answers, and helpers' questions. Their results and small news stay
         // in their rooms; the room list and the session news card point there.
         let main = messages.filter { message in
-            guard message.inMain else { return false }
-            if case .helper = message.author, !message.isQuestion { return false }
+            if case .helper = message.author, !message.isQuestion {
+                // Even one gathered into a "finished" card: its room is gone.
+                guard let room = room(of: message), !filter.live.contains(room) else { return false }
+            } else if !message.inMain {
+                return false
+            }
             if message.isFinishedRoster { return false }
             guard let thread = message.thread else { return true }
             if !filter.hiddenComputers.isEmpty, let host = thread.split(separator: "/").first,

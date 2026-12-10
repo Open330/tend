@@ -591,6 +591,29 @@ private final class Marker {}
         #expect(RoomList.namesUsedTwice(crews) == ["work"])
     }
 
+    @Test func resultsOfAnEndedSessionStayInTendsRoom() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let result = try #require(store.messages.first { message in
+            if case .helper = message.author, !message.isQuestion, message.kind != .note, store.room(of: message) != nil { return true }
+            return false
+        })
+        #expect(!store.mainMessages.contains { $0.id == result.id }, "a result stays in its room while the session lives")
+        // Every session ends: their rooms leave the list, and what they
+        // said can only be reached from Tend's room.
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(#"{"hosts":[]}"#.utf8))
+        store.applyBenchmarkFleet(fleet)
+        #expect(store.rooms.isEmpty)
+        #expect(store.mainMessages.contains { $0.id == result.id })
+    }
+
+    @Test func aRoomAskedForOpensInOneWindow() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.openRequest = "mbp#tend"
+        #expect(store.takeOpenRequest() == "mbp#tend")
+        #expect(store.takeOpenRequest() == nil, "a second window finds nothing to open")
+    }
+
     @Test func aQuestionReadInTendsRoomIsReadInItsRoom() throws {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
