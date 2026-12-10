@@ -534,6 +534,7 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
                         links,
                         withdraw_reply_wakes: withdraw,
                         recipient_slot: None,
+                        external_expires_at: None,
                         user_authorized,
                     },
                     if full {
@@ -782,6 +783,7 @@ pub(super) fn is_operator_list_origin(
 }
 
 #[allow(clippy::too_many_arguments)] // CLI scope, filters and output flags
+#[allow(clippy::too_many_lines)] // one listing path spans metadata, progress and full views
 pub(super) async fn cmd_msg_list(
     client: &Client,
     origin: &CollaborationOrigin,
@@ -866,7 +868,20 @@ pub(super) async fn cmd_msg_list(
                     println!("No new updates.");
                 }
                 for update in request.updates.iter().filter(|u| u.sequence > after) {
-                    println!("{}  {}", update.sequence, update.body);
+                    // An external participant's body is untrusted content Tend
+                    // never typed: escape terminal control characters so it
+                    // cannot rewrite the operator's screen, and flag the source.
+                    let marker = if update.author.is_external() {
+                        " [external/untrusted]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{}{}  {}",
+                        update.sequence,
+                        marker,
+                        collaboration_output::sanitize_terminal(&update.body)
+                    );
                 }
             }
             return Ok(());
@@ -1070,11 +1085,20 @@ pub(super) fn render_reply_output(
     full: bool,
 ) -> Result<String> {
     if body {
-        return request
+        let reply = request
             .reply
             .as_ref()
-            .map(|reply| reply.body.clone())
-            .ok_or_else(|| anyhow::anyhow!("no final reply received for {}", request.id));
+            .ok_or_else(|| anyhow::anyhow!("no final reply received for {}", request.id))?;
+        // A reply to an external assignment is untrusted content the external
+        // participant wrote: escape terminal controls and mark the source so it
+        // cannot rewrite the operator's screen or pass as a trusted local result.
+        if request.to.is_external() {
+            return Ok(format!(
+                "[external/untrusted] {}",
+                collaboration_output::sanitize_terminal(&reply.body)
+            ));
+        }
+        return Ok(reply.body.clone());
     }
     if full {
         return Ok(serde_json::to_string(request)?);
@@ -1283,7 +1307,18 @@ pub(super) fn print_collaboration_messages(
             // Without this the sender sees their own question and a status, and
             // the answer they were told to come here for is nowhere on screen.
             if let Some(reply) = &request.reply {
-                println!("  <- {:?}: {}", reply.status, reply.body);
+                // A reply to an external assignment is content the external
+                // participant submitted: untrusted. Sanitize control characters
+                // and flag the source so it cannot rewrite the operator's screen.
+                if request.to.is_external() {
+                    println!(
+                        "  <- {:?} [external/untrusted]: {}",
+                        reply.status,
+                        collaboration_output::sanitize_terminal(&reply.body)
+                    );
+                } else {
+                    println!("  <- {:?}: {}", reply.status, reply.body);
+                }
                 for artifact in &reply.artifacts {
                     println!("     {artifact}");
                 }
@@ -1291,4 +1326,60 @@ pub(super) fn print_collaboration_messages(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reply_output_tests {
+    use super::render_reply_output;
+    use tend::collaboration::{CollaborationReply, Participant, RequestStatus};
+    use time::OffsetDateTime;
+
+    fn external_reply(body: &str) -> tend::collaboration::CollaborationRequest {
+        let mut request = crate::collaboration_output::fixture();
+        request.to = Participant::external("dots", "eng-1");
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: body.into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        request
+    }
+
+    #[test]
+    fn wait_body_marks_and_sanitizes_an_external_reply() {
+        // Finding 5: `tend msg wait --body` wrote the reply string straight to
+        // stdout. A reply to an external assignment is untrusted: it must be
+        // escaped and prefixed so it cannot rewrite the operator's terminal or
+        // pass as a trusted local result.
+        let request = external_reply("done\u{1b}[2Jwiped");
+        let rendered = render_reply_output(&request, true, false).unwrap();
+        assert!(
+            rendered.starts_with("[external/untrusted] "),
+            "external reply is marked, got {rendered:?}"
+        );
+        assert!(!rendered.contains('\u{1b}'), "escape control is sanitized");
+        assert!(rendered.contains("\\x1b"));
+    }
+
+    #[test]
+    fn wait_body_leaves_a_local_reply_verbatim() {
+        let mut request = crate::collaboration_output::fixture();
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            status: RequestStatus::Completed,
+            body: "trusted local result".into(),
+            artifacts: vec![],
+            at: OffsetDateTime::UNIX_EPOCH,
+            report: None,
+        });
+        let rendered = render_reply_output(&request, true, false).unwrap();
+        assert_eq!(rendered, "trusted local result");
+    }
 }

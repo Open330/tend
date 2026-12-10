@@ -63,6 +63,10 @@ pub enum CollaborationAuditOperation {
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
+    /// Read-only inspection of an external participant's event feed
+    /// (`external_participant_v1`). The mutating external operations are not on
+    /// the socket, so they have no audit variant here.
+    ExternalEvents,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

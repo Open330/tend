@@ -251,6 +251,7 @@ pub(super) fn fake_collaboration_participant(
     alias: Option<&str>,
 ) -> Participant {
     Participant {
+        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -337,6 +338,7 @@ pub(super) fn fake_watch_collaboration_request(
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        external_question_wake: None,
         execution_observation: None,
         reply: None,
         withdrew_reply_wakes: Vec::new(),
@@ -921,6 +923,7 @@ pub(super) fn app_with_paneless_and_pane() -> App {
 
 pub(super) fn collab_participant(pane: &str, session: &str, window: &str) -> Participant {
     Participant {
+        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -1006,6 +1009,7 @@ pub(super) fn collab_request(to_pane: &str) -> CollaborationRequest {
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        external_question_wake: None,
         execution_observation: None,
         reply: None,
         withdrew_reply_wakes: Vec::new(),

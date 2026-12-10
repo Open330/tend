@@ -463,9 +463,8 @@ fn route<'a>(
         | RequestBody::CollaborationExpireSummary { .. }
         | RequestBody::CollaborationRetire { .. }
         | RequestBody::CollaborationCancel { .. }
-        | RequestBody::CollaborationWithdrawReplyWakes { .. }) => {
-            Box::pin(mailbox::handle(ctx, conn, turn, body))
-        }
+        | RequestBody::CollaborationWithdrawReplyWakes { .. }
+        | RequestBody::ExternalEvents { .. }) => Box::pin(mailbox::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ConfigRead { .. }
         | RequestBody::ConfigOrchestrationRead { .. }
         | RequestBody::ConfigOrchestrationWrite { .. }

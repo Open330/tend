@@ -293,6 +293,11 @@ pub(super) fn validate_supersession(
         || old.kind == RequestKind::Notice
         || old.human_action.is_some()
         || old.to.console
+        // An external assignment is never superseded over this path: it would
+        // emit a Dispatched feed event for a notice that has no contract or
+        // attempt and cannot be claimed. The dashboard cancels and re-dispatches
+        // instead.
+        || old.to.is_external()
         || old.workspace_id.as_deref()
             != input
                 .workspace_id

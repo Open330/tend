@@ -39,6 +39,12 @@ pub(super) fn reserve<'a>(
     if input.work_mode != WorkMode::Execute || input.allow_path_overlap || to.console {
         return Ok(None);
     }
+    // An external endpoint has no local checkout, so it reserves no path — even
+    // an Execute request. Its result is recorded by the authenticated submit
+    // handler, never by a local `tend_file_result` against a reserved path.
+    if to.is_external() {
+        return Ok(None);
+    }
     if !input.expects_reply {
         return Err(refused(
             "an execute request needs a reply: its reservation lasts until the reply, and a no-reply request ends when it is claimed",

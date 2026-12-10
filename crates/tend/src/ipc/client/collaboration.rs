@@ -66,6 +66,26 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    /// Read an external endpoint's event feed after `after`, oldest first. This
+    /// is the only external operation on the socket; the mutating external ops
+    /// are the in-process Store API the dashboard calls after the owner-approval
+    /// gate (`external_participant_v1`).
+    pub async fn external_events(
+        &self,
+        origin: &CollaborationOrigin,
+        endpoint: &collaboration::ExternalEndpoint,
+        after: u64,
+        limit: Option<usize>,
+    ) -> Result<collaboration::ExternalFeed, RuntimeError> {
+        let response = self
+            .call_checked(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "external_events",
+                "origin": origin, "endpoint": endpoint, "after": after, "limit": limit,
+            }))
+            .await?;
+        serde_json::from_value(response["external_events"].clone()).map_err(RuntimeError::Json)
+    }
+
     pub async fn worker_drain_plan(
         &self,
         origin: &CollaborationOrigin,

@@ -7,6 +7,7 @@
 mod database;
 use database::DurableDatabase;
 mod contract;
+pub mod external;
 pub mod instruction;
 mod obligations;
 pub mod turn_offer;
@@ -15,6 +16,7 @@ pub use contract::{
     task_contract_schema, task_report_schema, CriterionOutcome, CriterionReport, EvidenceKind,
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
+pub use external::{ExternalEvent, ExternalEventKind, ExternalFeed};
 mod execute_overlap;
 pub mod fyi;
 mod human_decisions;
@@ -72,9 +74,32 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Mutex, RwLock};
 
 pub const COLLABORATION_SCHEMA_VERSION: u32 = 1;
-const COLLABORATION_DATABASE_SCHEMA_VERSION: u32 = 2;
+/// Durable schema version. v2 added the task-contract columns. v3 added the
+/// external-participant feed tables (`collaboration_external_events`,
+/// `_cursors`, `_update_keys`); those have never shipped, so they are created
+/// at their one final shape by `external::CREATE_TABLE_SQL` with no migration.
+const COLLABORATION_DATABASE_SCHEMA_VERSION: u32 = 3;
 const DEFAULT_QUERY_LIMIT: usize = 100;
 const MAX_QUERY_LIMIT: usize = 500;
+/// Most external events kept per endpoint, both in the in-memory mirror and in
+/// the durable table. The feed is a bounded per-endpoint ring: once an endpoint
+/// has more than this many events, the oldest are trimmed from the front (a
+/// contiguous prefix) and a durable per-endpoint floor (low-water mark) is
+/// advanced past them. Trimming a prefix — never an interior request's events —
+/// is what keeps the retained range gap-free, so a cursor at or below the floor
+/// is reliably told to re-snapshot. This bound applies independently of request
+/// history retention, so an open assignment or one carrying a `dispatch_id`
+/// (whose row is never pruned) still cannot grow its feed without limit.
+const EXTERNAL_EVENT_MIRROR_CAP: usize = 4096;
+/// Update-history caps per request: at most this many updates, and at most this
+/// many total body bytes. Beyond either, the oldest non-protected update is
+/// evicted (see `evict_updates_over`); a NEW question that cannot fit under
+/// the caps without evicting a pending question is refused (`HistoryFull`).
+const UPDATE_HISTORY_MAX_COUNT: usize = 32;
+const UPDATE_HISTORY_MAX_BYTES: usize = 32768;
+/// The largest owner answer body; questions and progress leave this much room
+/// (and one entry) so a pending question can always be answered.
+const OWNER_ANSWER_MAX_BYTES: usize = 8192;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
@@ -187,6 +212,12 @@ fn pending_session_id(pane: &str, socket: Option<&str>) -> String {
 /// request through this predicate, so anything picking a recipient must use
 /// it too: a candidate it rejects can never be served.
 pub fn addresses(to: &Participant, caller: &Participant) -> bool {
+    if to.is_external() || caller.is_external() {
+        // External endpoints are matched only by their exact engagement
+        // identity. They never enter the launch-pending or pane-adoption
+        // branches below, so no pane agent can ever receive external work.
+        return to.external == caller.external;
+    }
     if let Some(launch_id) = to.agent_session_id.strip_prefix(PENDING_LAUNCH_PREFIX) {
         return !to.pane.is_empty()
             && caller.verified_launch_id.as_deref() == Some(launch_id)
@@ -546,6 +577,60 @@ pub struct RoomId {
     pub window_id: String,
 }
 
+/// The daemon supports the external-participant mailbox endpoint. On the
+/// socket this advertises only the read-only `external_events` inspection op;
+/// the mutating external operations (dispatch/claim/update/submit/cancel) are
+/// the in-process [`CollaborationStore`] API the dashboard calls after the
+/// owner-approval gate, never reachable over the socket.
+pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
+
+/// Room host used by every external endpoint. It is not a tmux server, so the
+/// pane scan never resolves it and no wake path can type at it.
+pub const EXTERNAL_ROOM_HOST: &str = "external";
+/// Agent-session-id prefix of an external endpoint. Distinct from the pending
+/// (`pending-pane:`/`pending-launch:`) and console (`console`) namespaces, so
+/// pane adoption, successor scans and launch resolution never match it.
+pub const EXTERNAL_SESSION_PREFIX: &str = "external:";
+
+/// A mailbox endpoint that is an external participant's engagement rather than
+/// a pane-hosted agent or the operator console. It is keyed by participant and
+/// engagement; it has no pane, socket or tmux session, so it is excluded from
+/// every pane-oriented delivery, adoption and reassignment path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalEndpoint {
+    pub participant_id: String,
+    pub engagement_id: String,
+}
+
+/// A durable external-update idempotency key to record in the same transaction
+/// as the update it fences: the endpoint it belongs to, the request, the kind
+/// (external update vs. owner answer — disjoint key spaces), the key string, and
+/// the full update payload (fingerprinted on write, so a reused key with a
+/// changed payload is a conflict, not a false replay).
+struct PendingUpdateKey {
+    endpoint: ExternalEndpoint,
+    request_id: String,
+    kind: external::KeyKind,
+    key: String,
+    body: String,
+    is_question: bool,
+    recipient_key: String,
+    attempt_id: String,
+    generation: u64,
+}
+
+impl PendingUpdateKey {
+    fn payload(&self) -> external::UpdatePayload<'_> {
+        external::UpdatePayload {
+            body: &self.body,
+            is_question: self.is_question,
+            recipient_key: &self.recipient_key,
+            attempt_id: &self.attempt_id,
+            generation: self.generation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Participant {
     /// Unknown and human-facing sessions are protected from inbound peer work.
@@ -580,6 +665,14 @@ pub struct Participant {
     /// This participant is the operator console, not a pane-hosted agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub console: bool,
+    /// Present when this endpoint is an external participant's engagement
+    /// rather than a pane agent or the console. Keyed by participant and
+    /// engagement; it has no pane to type into and no session to adopt, so
+    /// every pane-oriented delivery, adoption and reassignment path skips it.
+    /// Absent (and skipped from the wire) for every pane/console endpoint, so
+    /// existing rows decode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalEndpoint>,
 }
 
 impl Participant {
@@ -608,11 +701,55 @@ impl Participant {
             alias: None,
             roles: Vec::new(),
             console: true,
+            external: None,
         }
     }
 
+    /// A mailbox endpoint for one external participant's engagement. It is not
+    /// a pane and not the console: `external` carries its identity, the room is
+    /// the fixed off-tmux [`EXTERNAL_ROOM_HOST`], and the session id lives in
+    /// the [`EXTERNAL_SESSION_PREFIX`] namespace so no pane scan, adoption,
+    /// successor or slot path can ever resolve it. There is nothing to type at.
+    pub fn external(participant_id: impl Into<String>, engagement_id: impl Into<String>) -> Self {
+        let participant_id = participant_id.into();
+        let engagement_id = engagement_id.into();
+        Self {
+            launch_purpose: LaunchPurpose::Primary,
+            verified_launch_id: None,
+            draining: false,
+            agent_kind: AgentKind::Unknown,
+            agent_session_id: format!("{EXTERNAL_SESSION_PREFIX}{participant_id}:{engagement_id}"),
+            pane: String::new(),
+            socket: None,
+            room: RoomId {
+                host: EXTERNAL_ROOM_HOST.to_string(),
+                socket: None,
+                window_id: engagement_id.clone(),
+            },
+            tmux_session_id: None,
+            tmux_session_name: None,
+            window_name: None,
+            state: AgentState::Idle,
+            cwd: None,
+            alias: None,
+            roles: Vec::new(),
+            console: false,
+            external: Some(ExternalEndpoint {
+                participant_id,
+                engagement_id,
+            }),
+        }
+    }
+
+    /// Whether this endpoint is an external participant's engagement.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
+    }
+
     pub fn accepts_peer_work(&self) -> bool {
-        self.console || self.launch_purpose == LaunchPurpose::Worker && !self.draining
+        !self.is_external()
+            && (self.console || self.launch_purpose == LaunchPurpose::Worker && !self.draining)
     }
 
     pub fn label(&self) -> String {
@@ -629,6 +766,13 @@ impl Participant {
     /// moves on the same host and control socket. Pending recipients remain
     /// pinned to their endpoint until a real session adopts them.
     pub fn same_session(&self, other: &Self) -> bool {
+        if self.is_external() || other.is_external() {
+            // An external endpoint owns exactly its own engagement. Its session
+            // id already encodes participant and engagement, so endpoint
+            // equality is the whole identity — never the pane/room adoption or
+            // host-only match a pane session would take.
+            return self.external == other.external;
+        }
         if self.console
             || other.console
             || self.agent_session_id.is_empty()
@@ -712,17 +856,25 @@ pub enum WakeDeliveryState {
     PromptWritten,
 }
 
-/// The sender's claim on being woken for a request's terminal reply.
+/// The sender's claim on being woken for a request's terminal reply, or on a
+/// bodyless nudge that an external participant asked a question.
 ///
-/// Absent means the wake is still owed once the request carries a terminal
-/// reply. `Reserved` is one delivery attempt that the store handed to the
-/// daemon's waker; only that attempt's token may complete it, so a read or
-/// withdrawal that lands mid-attempt is never undone by the attempt's
-/// outcome. `Released` is final: the sender read the reply, said it no longer
-/// wants the wake, or was told.
+/// For a reply wake, absent means the wake is still owed once the request
+/// carries a terminal reply. For the external-question nudge the states are
+/// *explicit* and absent means **nothing is pending** (see
+/// [`CollaborationRequest::external_question_wake`]): the nudge is owed only in
+/// the `Armed` state, set when a question is actually posted. `Reserved` is one
+/// delivery attempt that the store handed to the daemon's waker; only that
+/// attempt's token may complete it, so a read or withdrawal that lands
+/// mid-attempt is never undone by the attempt's outcome. `Released` is final:
+/// the sender read the reply, said it no longer wants the wake, or was told.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum ReplyWake {
+    /// A nudge is owed because an external participant posted a question. Used
+    /// only by `external_question_wake`; a reply wake never takes this state
+    /// (its owed state is the absent field).
+    Armed,
     Reserved {
         token: u64,
     },
@@ -876,6 +1028,24 @@ pub struct CollaborationUpdate {
     pub body: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+    /// An explicit per-update idempotency key supplied by the caller (the
+    /// dashboard, forwarding an external endpoint's mutation key). A retry
+    /// carries the same key and returns the recorded update unchanged; two
+    /// deliberate updates with identical text carry *different* keys and are
+    /// both recorded. `None` for internal updates that have no external key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Whether this update was declared a *question* by its author (the
+    /// dashboard's `is_question` flag). Persisted so a later owner answer can be
+    /// bound to a specific existing question update. Absent/`false` for progress
+    /// updates and answers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub question: bool,
+    /// For an owner answer, the sequence of the question update it answers. The
+    /// read projection surfaces this so a reader can tell which question an
+    /// answer addresses. `None` for questions and plain progress updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<u64>,
 }
 
 /// Cross-node causal link. Metadata only; it grants no participant authority.
@@ -1046,6 +1216,19 @@ pub struct CollaborationRequest {
     /// above on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_wake: Option<ReplyWake>,
+    /// A metadata-only nudge owed to the pane sender because an external
+    /// participant posted a *question* on this still-open request. Unlike a
+    /// reply wake it never injects a body — it only wakes the idle sender so it
+    /// reads the thread, where the question (an untrusted external body) waits.
+    /// Reuses [`ReplyWake`]'s reserve/release state machine, but with an
+    /// **explicit** owed state: a nudge is owed only in [`ReplyWake::Armed`],
+    /// set when a question is actually posted. Absent (`None`) means nothing is
+    /// pending — the initial state at dispatch, the state of a row written
+    /// before this field existed, and the state for progress updates,
+    /// non-question external text, and console/external senders. Delivered
+    /// nudges are `Released`; each new question re-arms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_question_wake: Option<ReplyWake>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<CollaborationReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1151,6 +1334,44 @@ impl CollaborationRequest {
     }
 
     fn append_update(&mut self, author: Participant, body: String, at: OffsetDateTime) {
+        self.append_update_keyed(author, body, at, None);
+    }
+
+    /// `append_update` with an explicit idempotency `key` (see
+    /// [`CollaborationUpdate::key`]). The external path passes the endpoint's
+    /// mutation key so a retry is recognised by key, never by matching text.
+    fn append_update_keyed(
+        &mut self,
+        author: Participant,
+        body: String,
+        at: OffsetDateTime,
+        key: Option<String>,
+    ) {
+        // Internal (non-external) appends never grow pending questions past the
+        // cap, so the overflow refusal cannot fire for them; ignore the Result.
+        let _ = self.append_update_full(author, body, at, key, false, None);
+    }
+
+    /// The full update append: additionally records whether the update is a
+    /// `question` and, for an owner answer, the `answers` question sequence it
+    /// addresses. Both are persisted so a later answer can be bound to a
+    /// specific question and the read projection can show the linkage.
+    ///
+    /// Returns [`CollaborationError::HistoryFull`] when appending a NEW question
+    /// would push the pending (unanswered) questions alone past the history cap:
+    /// the append is rolled back and nothing is written, rather than the history
+    /// growing without bound. An answer (or any non-question update) is always
+    /// appended: it can be bound to its question and must never be lost before it
+    /// commits.
+    fn append_update_full(
+        &mut self,
+        author: Participant,
+        body: String,
+        at: OffsetDateTime,
+        key: Option<String>,
+        question: bool,
+        answers: Option<u64>,
+    ) -> Result<(), CollaborationError> {
         self.waiting_on_you = None;
         if !author.console {
             self.source_wait_since = None;
@@ -1161,16 +1382,85 @@ impl CollaborationRequest {
             author,
             body,
             at,
+            key,
+            question,
+            answers,
         });
-        while self.updates.len() > 32
-            || self
+        // Pending questions are never evicted, so together they must leave room
+        // for one answer (at most OWNER_ANSWER_MAX_BYTES, one entry): then a
+        // pending question can always be answered without the history going
+        // over a cap. Everything else is evictable and makes room by itself.
+        if question {
+            let answered: std::collections::HashSet<u64> =
+                self.updates.iter().filter_map(|u| u.answers).collect();
+            let pending: Vec<&CollaborationUpdate> = self
                 .updates
                 .iter()
-                .map(|update| update.body.len())
-                .sum::<usize>()
-                > 32768
+                .filter(|u| u.question && !answered.contains(&u.sequence))
+                .collect();
+            let pending_bytes: usize = pending.iter().map(|u| u.body.len()).sum();
+            if pending.len() > UPDATE_HISTORY_MAX_COUNT - 1
+                || pending_bytes > UPDATE_HISTORY_MAX_BYTES - OWNER_ANSWER_MAX_BYTES
+            {
+                self.updates.retain(|u| u.sequence != sequence);
+                return Err(CollaborationError::HistoryFull);
+            }
+        }
+        let (max_count, max_bytes) = (UPDATE_HISTORY_MAX_COUNT, UPDATE_HISTORY_MAX_BYTES);
+        self.evict_updates_over(max_count, max_bytes);
+        // After evicting every evictable entry (everything that is neither a
+        // pending question nor this just-appended update), the history must fit
+        // under both caps. If it still does not, this append cannot be accepted
+        // without the persisted history exceeding a cap — so roll it back and
+        // refuse. This covers a progress update as well as a new question: an
+        // 8 KiB progress update behind a wall of pending questions is refused,
+        // not silently committed over the byte cap. An owner answer rarely hits
+        // this: appending it makes its question evictable, so eviction frees that
+        // question's bytes first.
+        // An owner answer is never refused here: pending questions always leave
+        // room for one, and answering makes its question evictable.
+        if answers.is_none()
+            && self.updates.last().is_some_and(|u| u.sequence == sequence)
+            && Self::updates_over(&self.updates, max_count, max_bytes)
         {
-            self.updates.remove(0);
+            self.updates.retain(|u| u.sequence != sequence);
+            return Err(CollaborationError::HistoryFull);
+        }
+        Ok(())
+    }
+
+    /// Whether `updates` exceeds `max_count` entries or `max_bytes` of bodies.
+    fn updates_over(updates: &[CollaborationUpdate], max_count: usize, max_bytes: usize) -> bool {
+        updates.len() > max_count || updates.iter().map(|u| u.body.len()).sum::<usize>() > max_bytes
+    }
+
+    /// Trim the update history to the count/byte cap, evicting the **oldest
+    /// non-pending** update rather than blindly the oldest. A *pending* question
+    /// — a question update with no later answer (`answers == Some(its sequence)`)
+    /// — is never evicted, so an unanswered question stays readable (the wake
+    /// cursor still points to it, and the owner-answer path can still bind to it).
+    /// The update appended by the current write (always the last one) is also
+    /// never evicted: an answer must never be dropped before it commits. If only
+    /// protected updates remain, they are kept even above the cap — the caller
+    /// then refuses the just-appended update that overflowed (see
+    /// [`Self::append_update_full`]).
+    fn evict_updates_over(&mut self, max_count: usize, max_bytes: usize) {
+        // The last update is the one this write just appended; it is never a
+        // victim, so an answer is never dropped before it commits.
+        let just_appended = self.updates.last().map(|u| u.sequence);
+        while Self::updates_over(&self.updates, max_count, max_bytes) {
+            let answered: std::collections::HashSet<u64> =
+                self.updates.iter().filter_map(|u| u.answers).collect();
+            let is_protected = |u: &CollaborationUpdate| {
+                (u.question && !answered.contains(&u.sequence)) || Some(u.sequence) == just_appended
+            };
+            // The oldest update that is neither a pending question nor the
+            // just-appended update.
+            let Some(victim) = self.updates.iter().position(|u| !is_protected(u)) else {
+                // Only protected updates remain: keep them even over the cap.
+                break;
+            };
+            self.updates.remove(victim);
         }
     }
 }
@@ -1187,12 +1477,31 @@ impl CollaborationRequest {
     /// Whether the sender is still owed a wake for this request's reply.
     ///
     /// A console sender is excluded: it has no pane to type into, so the wake
-    /// could never be delivered. Its reply is read off the request instead.
+    /// could never be delivered. Its reply is read off the request instead. An
+    /// external sender is excluded for the same reason: reply wakes accrue only
+    /// for pane senders.
     pub fn reply_wake_owed(&self) -> bool {
         self.status.is_terminal()
             && self.reply.is_some()
             && self.reply_wake.is_none()
             && !self.from.console
+            && !self.from.is_external()
+    }
+
+    /// Whether a pane sender is owed a metadata-only nudge because an external
+    /// participant posted a question on this still-open request. The owed state
+    /// is **explicit**: only [`ReplyWake::Armed`] (set when a question is
+    /// actually posted) counts. `None` — the state at dispatch and for a row
+    /// written before this field existed — is *not* owed, so an idle sender is
+    /// never woken for a question that was never asked. Only a pane sender
+    /// qualifies (console/external have no pane to wake), and only while the
+    /// request is open (a question on a terminal request is moot).
+    pub fn external_question_wake_owed(&self) -> bool {
+        matches!(self.external_question_wake, Some(ReplyWake::Armed))
+            && !self.status.is_terminal()
+            && self.to.is_external()
+            && !self.from.console
+            && !self.from.is_external()
     }
 
     /// Fill `reply_wake` for a row loaded from disk. A reservation names an
@@ -1202,7 +1511,9 @@ impl CollaborationRequest {
     fn normalize_loaded_reply_wake(&mut self) {
         match self.reply_wake {
             Some(ReplyWake::Released { .. }) => {}
-            Some(ReplyWake::Reserved { .. }) | None => {
+            // `Armed` is the question-wake owed state and is never written to a
+            // reply wake; treat it (defensively) like any other owed state.
+            Some(ReplyWake::Reserved { .. } | ReplyWake::Armed) | None => {
                 self.reply_wake = if let Some(at) = self.reply_read_at {
                     Some(ReplyWake::Released {
                         reason: ReplyWakeRelease::Read,
@@ -1215,6 +1526,17 @@ impl CollaborationRequest {
                     })
                 };
             }
+        }
+        // A question nudge reserved by a previous daemon whose outcome is
+        // unknown is owed again (a repeated bodyless wake is harmless), so it
+        // returns to the explicit owed state `Armed` — never to `None`, which
+        // would mean "no question pending". A delivered one stays delivered,
+        // and an absent one stays absent (nothing was ever asked).
+        if matches!(
+            self.external_question_wake,
+            Some(ReplyWake::Reserved { .. })
+        ) {
+            self.external_question_wake = Some(ReplyWake::Armed);
         }
     }
 
@@ -1340,6 +1662,13 @@ pub struct NewRequest {
     /// from a client.
     #[serde(skip)]
     pub recipient_slot: Option<RecipientSlot>,
+    /// The engagement expiry an external dispatch must not outlive, threaded by
+    /// [`CollaborationStore::external_dispatch`] so the deadline is rechecked
+    /// under the store transaction lock in `create` (a dispatch that waited on
+    /// the lock past the deadline is refused there). Daemon-internal; never from
+    /// a client.
+    #[serde(skip)]
+    pub external_expires_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "contract::deserialize_contract_input")]
     pub task_contract: Option<TaskContract>,
@@ -1395,6 +1724,7 @@ impl Default for NewRequest {
             links: Vec::new(),
             withdraw_reply_wakes: Vec::new(),
             recipient_slot: None,
+            external_expires_at: None,
             task_contract: None,
             supersedes_request_id: None,
             user_authorized: false,
@@ -1451,6 +1781,7 @@ impl RecipientSlot {
     /// overridden by any registered identity.
     pub fn held_by(&self, participant: &Participant, panes: &[PaneInfo]) -> bool {
         if participant.console
+            || participant.is_external()
             || participant.room.host != self.room.host
             || participant.room.socket != self.room.socket
         {
@@ -1589,6 +1920,7 @@ pub fn successor_for(
 ) -> Option<Participant> {
     let pinned = &request.to;
     if pinned.console
+        || pinned.is_external()
         || is_pending_session(&pinned.agent_session_id)
         || participants.iter().any(|p| p.same_endpoint(pinned))
     {
@@ -1876,6 +2208,15 @@ pub enum CollaborationError {
     InvalidReplyStatus,
     #[error("request {0} is already terminal")]
     AlreadyTerminal(String),
+    #[error("external endpoint {0} is closed (its engagement was revoked or expired)")]
+    EndpointClosed(String),
+    #[error("external endpoint {0} engagement has expired")]
+    EndpointExpired(String),
+    /// A NEW question would push this request's pending (unanswered) questions
+    /// alone past the update-history cap. The question was not recorded; the
+    /// endpoint must wait for an answer before asking again.
+    #[error("request update history is full of unanswered questions")]
+    HistoryFull,
     /// The person answered an older generation of an open request: the
     /// asker added to it since. Nothing was recorded.
     #[error("request {request} changed since it was read (now generation {generation})")]
@@ -1910,6 +2251,8 @@ pub enum CollaborationError {
     Database(#[from] rusqlite::Error),
     #[error("unsupported collaboration schema: {0}")]
     UnsupportedSchema(u32),
+    #[error("update key {key:?} on request {request} was already used for a different update")]
+    UpdateKeyConflict { request: String, key: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2102,6 +2445,12 @@ fn open_database(path: &Path) -> Result<Connection, CollaborationError> {
              value TEXT NOT NULL
          );",
     )?;
+    connection.execute_batch(external::CREATE_TABLE_SQL)?;
+    // The external feed/key/cursor tables have never shipped in a release, so
+    // there is no earlier on-disk revision of them to migrate: `CREATE_TABLE_SQL`
+    // is their one and only schema. (Earlier branch builds had an
+    // `oldest_retained` cursor column and no update-key table; those were never
+    // released, so no migration carries them forward.)
     // Every persist opens the database. Writing an unchanged user_version
     // would still be a committed, fsync'd write transaction each time.
     if version == 0 {
@@ -2987,6 +3336,25 @@ pub struct CollaborationStore {
     /// Evidence facts, the current pass and the close switch for the
     /// subject check of human items (`subject_check.rs`).
     subject: subject_check::SubjectRuntime,
+    /// External endpoint event feeds, keyed by `participant:engagement`. The
+    /// durable table is the source of truth when a database is configured;
+    /// this mirror serves in-memory stores (tests) and is bounded. A plain
+    /// `std::sync::Mutex` so the sync persist path can append under the same
+    /// write lock as the rows.
+    external_events: std::sync::Mutex<HashMap<String, external::MirrorFeed>>,
+    /// External-update idempotency keys for a no-database store, keyed by
+    /// `(endpoint_key, request_id, kind, update_key)` → body hash. Mirrors the
+    /// durable `collaboration_external_update_keys` table so an in-memory (test)
+    /// store gets the same same-key-same-body → duplicate,
+    /// same-key-different-body → conflict behaviour, and the same disjoint key
+    /// spaces for external updates vs. owner answers.
+    external_update_keys: std::sync::Mutex<HashMap<(String, String, String, String), String>>,
+    /// Closed external endpoints (`endpoint_key` → reason), for a no-database
+    /// store. Mirrors the durable `collaboration_external_closed_endpoints`
+    /// table. A closed endpoint refuses every write (dispatch, update, answer,
+    /// reply) under the transaction lock, so a revoked/expired engagement cannot
+    /// be written to even by a call that raced the close.
+    external_closed_endpoints: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl CollaborationStore {
@@ -3023,6 +3391,9 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
+            external_events: std::sync::Mutex::new(HashMap::new()),
+            external_update_keys: std::sync::Mutex::new(HashMap::new()),
+            external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
             changes,
         })
     }
@@ -3127,6 +3498,9 @@ impl CollaborationStore {
             hook_transport: std::sync::atomic::AtomicBool::new(false),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
+            external_events: std::sync::Mutex::new(HashMap::new()),
+            external_update_keys: std::sync::Mutex::new(HashMap::new()),
+            external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
             changes,
         });
         store.apply_retention().await?;
@@ -3509,6 +3883,25 @@ impl CollaborationStore {
         reject_blank_withdrawals(&input.withdraw_reply_wakes)?;
         let review_route = self.protected_review_route(&from, &to, &input).await;
         let _transaction = self.transaction_lock.lock().await;
+        // A closed or expired external endpoint accepts no new dispatch: a
+        // previously admitted dispatch cannot create a fresh open row after its
+        // engagement was revoked, nor after its window has passed. Both are
+        // checked here, under the same lock the close takes, so a dispatch that
+        // waited on the lock past the deadline is refused rather than committed.
+        if let Some(external) = to.external.as_ref() {
+            self.ensure_endpoint_live(external, input.external_expires_at)?;
+            // An external dispatch commits alone: no side effects on other
+            // requests, so a dispatch that reaches its commit after the
+            // deadline can be stored cancelled without touching anything else.
+            if !input.withdraw_reply_wakes.is_empty() || input.supersedes_request_id.is_some() {
+                return Err(CollaborationError::InvalidDispatch(
+                    "an external dispatch cannot withdraw reply wakes or supersede a request"
+                        .into(),
+                ));
+            }
+        }
+        // Rechecked at the write boundary too: staging awaits after this.
+        let external_deadline = input.external_expires_at;
         let now = OffsetDateTime::now_utc();
         let id = dispatch_request_id(&input, now)?;
         {
@@ -3679,6 +4072,7 @@ impl CollaborationStore {
                 reason: ReplyWakeRelease::Withdrawn,
                 at: OffsetDateTime::now_utc(),
             }),
+            external_question_wake: None,
             reply: None,
         };
         request.protected_review = review_route;
@@ -3728,8 +4122,17 @@ impl CollaborationStore {
             changed.push(request.clone());
             changed
         };
-        self.commit_request_rows(&changed).await?;
+        self.commit_request_rows_keyed(&changed, &[], external_deadline)
+            .await?;
         self.publish_change();
+        // The commit may have stored it already cancelled (past the deadline).
+        let request = self
+            .requests
+            .read()
+            .await
+            .get(&request.id)
+            .cloned()
+            .unwrap_or(request);
         Ok(request)
     }
 
@@ -4045,6 +4448,7 @@ impl CollaborationStore {
         if !addresses(&updated.from, caller) && !addresses(&updated.to, caller) {
             return Err(CollaborationError::NotParticipant(request_id.into()));
         }
+        Self::reject_foreign_external_write(&updated, caller)?;
         if updated.status.is_terminal() {
             return Err(CollaborationError::AlreadyTerminal(request_id.into()));
         }
@@ -4057,11 +4461,11 @@ impl CollaborationStore {
             return Ok(updated);
         }
         updated.append_update(caller.clone(), body, OffsetDateTime::now_utc());
-        self.persist_requests(std::slice::from_ref(&updated))?;
-        self.requests
-            .write()
-            .await
-            .insert(request_id.into(), updated.clone());
+        // Through `commit_request_rows` so an external recipient's feed gets the
+        // Updated event in the same transaction (the prior row is still in the
+        // map when it diffs, since the insert happens inside that call).
+        self.commit_request_rows(std::slice::from_ref(&updated))
+            .await?;
         self.publish_change();
         Ok(updated)
     }
@@ -4097,6 +4501,7 @@ impl CollaborationStore {
             report,
             None,
             OperatorGuard::default(),
+            None,
         ))
         .await
     }
@@ -4121,6 +4526,7 @@ impl CollaborationStore {
                 seen: Some(seen),
                 ..OperatorGuard::default()
             },
+            None,
         ))
         .await
     }
@@ -4146,6 +4552,7 @@ impl CollaborationStore {
             None,
             Some(approval),
             OperatorGuard::default(),
+            None,
         ))
         .await
     }
@@ -4192,6 +4599,7 @@ impl CollaborationStore {
                 submission,
                 ..OperatorGuard::default()
             },
+            None,
         ))
         .await
     }
@@ -4223,6 +4631,7 @@ impl CollaborationStore {
                 submission: Some(recovery.submission),
                 ..OperatorGuard::default()
             },
+            None,
         ))
         .await
     }
@@ -4238,6 +4647,7 @@ impl CollaborationStore {
         report: Option<TaskReport>,
         operator_approval: Option<OperatorApproval>,
         guard: OperatorGuard,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         let OperatorGuard {
             generation: expected_generation,
@@ -4299,6 +4709,14 @@ impl CollaborationStore {
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
             if !addresses(&request.to, caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            Self::reject_foreign_external_write(request, caller)?;
+            // A reply/submit onto a closed or expired external endpoint is
+            // refused under the transaction lock, so a report that raced the
+            // engagement close (or ran past the engagement window) is refused
+            // once the close committed.
+            if let Some(external) = request.to.external.as_ref() {
+                self.ensure_endpoint_live(external, expires_at)?;
             }
             if operator_approval.is_some()
                 && (!caller.console
@@ -4363,18 +4781,32 @@ impl CollaborationStore {
             if request.reply.as_ref().is_some_and(identical) {
                 return Ok(request.clone());
             }
-            if (request.superseded_by.is_some() || request.retirement.is_some())
+            if (request.superseded_by.is_some()
+                || request.retirement.is_some()
+                || request.to.is_external())
                 && request.late_replies.iter().any(identical)
             {
                 return Ok(request.clone());
             }
+            // A submission that lands after an external request was cancelled
+            // is recorded as history, never promoted to a reply/review.
             let late = request.status == RequestStatus::Cancelled
-                && (request.superseded_by.is_some() || request.retirement.is_some())
+                && (request.superseded_by.is_some()
+                    || request.retirement.is_some()
+                    || request.to.is_external())
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
-            if let Some(expected) = expected_generation {
+            // The generation fence is a concurrency guard for a *live* request:
+            // it rejects a write racing another change to the open thread. A
+            // late submission has no live generation to match — the request is
+            // already cancelled/superseded/retired, and the report is being
+            // filed only as history. Deciding `late` and the fence under this
+            // one `transaction_lock` closes the cancel-vs-submit race: a submit
+            // whose generation was read before a cancel landed is still
+            // recorded late here, never rejected as `Changed`.
+            if let Some(expected) = expected_generation.filter(|_| !late) {
                 if request.generation() != expected {
                     return Err(CollaborationError::Changed {
                         request: request_id.to_string(),
@@ -4719,6 +5151,12 @@ impl CollaborationStore {
     /// is retained even when another row in the thread is old.
     pub async fn prune_history(&self, cutoff: OffsetDateTime) -> Result<usize, CollaborationError> {
         let _transaction = self.transaction_lock.lock().await;
+        // Age out external feed events older than the cutoff first, advancing
+        // each endpoint's floor so a reader that fell behind re-snapshots. This
+        // is independent of which whole threads are pruned below: a quiet feed
+        // under the count cap would otherwise retain its events indefinitely
+        // even with retention enabled.
+        self.expire_external_feeds(cutoff)?;
         let request_ids = {
             let requests = self.requests.read().await;
             let mut threads: HashMap<String, Vec<&CollaborationRequest>> = HashMap::new();
@@ -4841,6 +5279,7 @@ impl CollaborationStore {
             if !request.from.same_session(caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
+            Self::reject_foreign_external_write(request, caller)?;
             match request.status {
                 RequestStatus::Queued => request.status = RequestStatus::Cancelled,
                 RequestStatus::Claimed => {
@@ -4856,10 +5295,801 @@ impl CollaborationStore {
         Ok(cancelled)
     }
 
-    /// One-way notices still unread in `recipient`'s mailbox. They never wake
-    /// anyone on their own, so a wake sent for something else is where the
-    /// recipient learns they exist; otherwise they wait until it happens to
-    /// read its inbox, however long that takes.
+    // ---- External participant endpoint (P1 stream B) ------------------------
+    //
+    // These are operator-console-level calls: the dashboard (stream C) invokes
+    // them for an authenticated external principal, but tendd still treats them
+    // as console-level mutations that name the endpoint explicitly. Every one
+    // refuses unless `endpoint` is an external participant. The feed event for
+    // each change is derived and written inside the same SQLite transaction as
+    // the row (`commit_request_rows` → `persist_requests_with_events`), so a
+    // crash can never split a row from its event, and an idempotent no-op emits
+    // nothing. See `external.rs`.
+
+    fn require_external(endpoint: &Participant) -> Result<&ExternalEndpoint, CollaborationError> {
+        let external = endpoint.external.as_ref().ok_or_else(|| {
+            CollaborationError::NotParticipant(
+                "external mailbox operations require an external endpoint".into(),
+            )
+        })?;
+        external
+            .validate()
+            .map_err(CollaborationError::InvalidDispatch)?;
+        Ok(external)
+    }
+
+    /// Reject a shared-mutator write (`update_request`, `reply_with_provenance`,
+    /// `cancel_for`, `rebind_recipient`, supersession) that targets an external
+    /// request from a non-endpoint caller.
+    ///
+    /// An external request may be written only by the external endpoint itself.
+    /// The in-process external_* Store methods pass the endpoint as `caller`
+    /// (the dashboard calls them *after* the owner's outbound-approval gate);
+    /// a pane or console caller reaching the shared mutator over the socket is
+    /// not that endpoint, so its write — an answer, a cancel, a rebind — would
+    /// slip into the external thread or state without the owner ever approving
+    /// it. Refuse it. Non-external requests are unaffected.
+    fn reject_foreign_external_write(
+        request: &CollaborationRequest,
+        caller: &Participant,
+    ) -> Result<(), CollaborationError> {
+        if request.to.is_external() && !caller.is_external() {
+            return Err(CollaborationError::NotParticipant(format!(
+                "request {} is an external assignment; only the dashboard's approved external API may write to it",
+                request.id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Dispatch a contracted subtask to an external endpoint on behalf of
+    /// `from` — the local pane agent that owns the work, or the operator
+    /// console when the owner dispatches directly. `endpoint` must be external,
+    /// the request must carry a [`TaskContract`], and its `execute_scope` is
+    /// always empty. The created attempt is the one `external_claim` accepts.
+    /// A pane `from` keeps its reply-wake and sees the endpoint's updates on
+    /// the request thread (external updates never wake; the metadata is read).
+    pub async fn external_dispatch(
+        &self,
+        from: Participant,
+        endpoint: Participant,
+        mut input: NewRequest,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        // Validate the endpoint is external; the engagement key itself is not
+        // needed here (the under-lock check in `create` derives it).
+        Self::require_external(&endpoint)?;
+        if from.is_external() {
+            return Err(CollaborationError::NotParticipant(
+                "external dispatch sender must be a pane agent or the operator console".into(),
+            ));
+        }
+        // Thread the engagement deadline onto the request so `create` rechecks it
+        // UNDER the transaction lock: a dispatch that waited on the lock past the
+        // deadline is refused there with `EndpointExpired`, not admitted by a
+        // stale pre-lock read. The non-monotonic fence — a revocation, which can
+        // land at any time — is the durable closed marker, also checked under the
+        // lock in `create`. Stream C MUST close the endpoint before committing a
+        // revoke (see `external_owner_answer` for the full ordering contract).
+        input.external_expires_at = expires_at;
+        if input.task_contract.is_none() {
+            return Err(CollaborationError::InvalidTaskContract(
+                "external dispatch requires a task contract".into(),
+            ));
+        }
+        // An external request never reserves a local checkout path.
+        input.paths.clear();
+        input.allow_path_overlap = false;
+        // External endpoints never host a human decision or a one-way notice.
+        if input.human_action.is_some() || input.kind == RequestKind::Notice {
+            return Err(CollaborationError::InvalidTaskContract(
+                "external dispatch cannot carry a human_action or notice".into(),
+            ));
+        }
+        // `create` writes the row through `commit_request_rows`, which derives
+        // and commits the Dispatched event in the same transaction. A retried
+        // dispatch with the same dispatch_id returns the stored row unchanged,
+        // so no duplicate event is written.
+        let request = self.create(from, endpoint, input).await?;
+        debug_assert!(request.execute_scope.as_ref().is_none_or(Vec::is_empty));
+        Ok(request)
+    }
+
+    /// Accept the attempt created at dispatch. `attempt_id` must name that exact
+    /// attempt; claiming moves the request from Queued to Claimed. Idempotent:
+    /// re-claiming an already-claimed request with the same attempt succeeds and
+    /// writes no second event.
+    pub async fn external_claim(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        self.ensure_endpoint_live(&external, expires_at)?;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        let (claimed, newly) = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            Self::check_attempt(request, attempt_id)?;
+            match request.status {
+                RequestStatus::Claimed => (request.clone(), false),
+                RequestStatus::Queued => {
+                    request.status = RequestStatus::Claimed;
+                    request.claimed_at = Some(OffsetDateTime::now_utc());
+                    (request.clone(), true)
+                }
+                _ => return Err(CollaborationError::AlreadyTerminal(request_id.to_string())),
+            }
+        };
+        if newly {
+            self.commit_request_rows(std::slice::from_ref(&claimed))
+                .await?;
+            self.publish_change();
+        }
+        Ok(claimed)
+    }
+
+    /// Append a progress update or question from the external endpoint. The
+    /// `generation` fence and the dispatched `attempt_id` are both required: an
+    /// update written against stale context is refused. Idempotency is by the
+    /// caller-supplied `key` (the dashboard forwards the endpoint's mutation
+    /// key), checked against the *durable* key table by comparing the **full
+    /// payload** fingerprint — body, question flag, recipient, attempt and
+    /// generation. A true retry matches every field; the generation fence is
+    /// then re-checked against the live row *before* the stored result is
+    /// returned, so a replay that arrives after the request moved on is reported
+    /// stale ([`CollaborationError::Changed`]) rather than returning an
+    /// out-of-date row. The same key with any *different* field (a changed body,
+    /// a flipped question flag, a new attempt or generation) is a
+    /// [`CollaborationError::UpdateKeyConflict`]. Identical text under a *new*
+    /// key is a new update. With `key = None` the update is always recorded (no
+    /// idempotency).
+    ///
+    /// `is_question` is declared by the dashboard (never inferred from prose):
+    /// when the update is a question on a still-open request whose sender is a
+    /// pane, the sender is armed for a **targeted metadata nudge** — a bodyless
+    /// wake so an idle sender waiting only for a terminal result does not miss a
+    /// question that blocks progress. A progress update still never wakes anyone.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // attempt + generation fence, body, idempotency key and the question flag are all required; fence/payload/idempotency form one write boundary
+    pub async fn external_update(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        body: String,
+        key: Option<String>,
+        is_question: bool,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Self::require_external(endpoint)?;
+        self.ensure_enabled()?;
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return Err(CollaborationError::EmptyMessage);
+        }
+        let limit = self.opts.max_message_bytes.min(8192);
+        if body.len() > limit {
+            return Err(CollaborationError::MessageTooLarge(limit));
+        }
+        if let Some(key) = &key {
+            if key.trim().is_empty() || key.len() > external::MAX_ID_LEN {
+                return Err(CollaborationError::InvalidTaskContract(format!(
+                    "update key must be nonblank and at most {} bytes",
+                    external::MAX_ID_LEN
+                )));
+            }
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        if let Some(external) = endpoint.external.as_ref() {
+            self.ensure_endpoint_live(external, expires_at)?;
+        }
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        // Resolve recipient, attempt and terminal state up front: they are part
+        // of the update's identity for idempotency and must be checked before we
+        // decide a key is a replay. `addresses` also establishes that this
+        // endpoint owns the request (recipient check).
+        {
+            let request = staged
+                .get(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            Self::check_attempt(request, attempt_id)?;
+            if request.status.is_terminal() {
+                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            }
+        }
+        let recipient_key = endpoint
+            .external
+            .as_ref()
+            .map(external::endpoint_key)
+            .unwrap_or_default();
+        let payload = external::UpdatePayload {
+            body: &body,
+            is_question,
+            recipient_key: &recipient_key,
+            attempt_id,
+            generation,
+        };
+        // Idempotency by explicit key against the DURABLE key table, comparing
+        // the FULL payload fingerprint (body, question flag, recipient, attempt,
+        // generation) — not the bounded in-memory history, and not the body
+        // alone. The recipient, attempt and terminal-state fence were already
+        // checked above, BEFORE this idempotency decision, so a reused key whose
+        // payload differs in any of those fields never reaches the Duplicate
+        // branch: a changed attempt or flipped question flag changes the
+        // fingerprint and is a Conflict. A true replay carries the identical
+        // original payload — including the generation it was first sent at — so
+        // returning the stored row is correct even though the live row may have
+        // advanced since (the retry is of that specific earlier update).
+        if let Some(external) = endpoint.external.as_ref() {
+            if let Some(key) = key.as_deref() {
+                match self.check_update_key(
+                    external,
+                    request_id,
+                    external::KeyKind::Update,
+                    key,
+                    payload,
+                )? {
+                    external::UpdateKeyCheck::Duplicate => {
+                        return staged
+                            .get(request_id)
+                            .cloned()
+                            .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()));
+                    }
+                    external::UpdateKeyCheck::Conflict => {
+                        return Err(CollaborationError::UpdateKeyConflict {
+                            request: request_id.to_string(),
+                            key: key.to_string(),
+                        });
+                    }
+                    external::UpdateKeyCheck::Fresh => {}
+                }
+            }
+        }
+        let updated = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if request.generation() != generation {
+                return Err(CollaborationError::Changed {
+                    request: request_id.to_string(),
+                    generation: request.generation(),
+                });
+            }
+            request.append_update_full(
+                endpoint.clone(),
+                body.clone(),
+                OffsetDateTime::now_utc(),
+                key.clone(),
+                is_question,
+                None,
+            )?;
+            // Arm the targeted metadata nudge for a question to a pane sender:
+            // a bodyless wake the daemon delivers so an idle sender does not
+            // miss a blocking question. Progress updates never arm it. A pane
+            // sender (not console/external) is the only one with a pane to wake.
+            // Set the explicit `Armed` owed state (never `None`, which means
+            // nothing pending); re-arm over any prior delivered nudge so each
+            // NEW question wakes.
+            if is_question && !request.from.console && !request.from.is_external() {
+                request.external_question_wake = Some(ReplyWake::Armed);
+            }
+            request.clone()
+        };
+        // The durable key row (if any) commits in the SAME transaction as the
+        // update, so a retry after a restart sees the key iff it sees the update.
+        let pending_key = match (endpoint.external.as_ref(), key.as_ref()) {
+            (Some(external), Some(key)) => vec![PendingUpdateKey {
+                endpoint: external.clone(),
+                request_id: request_id.to_string(),
+                kind: external::KeyKind::Update,
+                key: key.clone(),
+                body: body.clone(),
+                is_question,
+                recipient_key: recipient_key.clone(),
+                attempt_id: attempt_id.to_string(),
+                generation,
+            }],
+            _ => Vec::new(),
+        };
+        self.commit_request_rows_keyed(std::slice::from_ref(&updated), &pending_key, expires_at)
+            .await?;
+        self.publish_change();
+        Ok(updated)
+    }
+
+    /// Append an **owner-approved answer authored by the console relay** into an
+    /// external request's thread — the dashboard's in-process seam for replying
+    /// to an external participant's question.
+    ///
+    /// The ordinary [`Self::update_request`] path refuses any non-endpoint
+    /// writer of an external request (`reject_foreign_external_write`), and
+    /// [`Self::external_update`] always records the *external recipient* as the
+    /// author. Neither can post an answer attributed to the local side. This
+    /// method is that missing path: the dashboard calls it *after* the owner's
+    /// approval gate.
+    ///
+    /// Its identity is simply **(request, question sequence)**: there is at most
+    /// one owner answer per question, so no caller-supplied idempotency key is
+    /// needed. The flow:
+    ///
+    /// - `author` must be the **console** relay identity (never a pane agent and
+    ///   never the external endpoint).
+    /// - `expected_endpoint` is the external engagement the owner approved for;
+    ///   it must still be the live recipient under the write lock (a rebind
+    ///   invalidates a stale approval), and the request must be open.
+    /// - A durable owner-answer marker for `answers_seq` is looked up **first**:
+    ///   if present this is an exact retry and the stored row is returned — even
+    ///   after a newer question arrived or history trimming dropped the original
+    ///   question update (the marker is durable and non-forgeable: a reserved
+    ///   `owner-answer` kind keyed by the sequence, not a caller string).
+    /// - Otherwise `answers_seq` must name a question update that is **still
+    ///   pending** (exists, flagged a question, no later question posted, no
+    ///   earlier answer); the answer is appended with `answers = answers_seq`,
+    ///   the durable marker recorded in the same transaction, and the nudge
+    ///   released.
+    ///
+    /// Engagement revocation and expiry are fenced under the transaction lock,
+    /// the same lock [`Self::close_external_endpoint`] takes:
+    /// - `expires_at` is the engagement's own expiry, passed through by the
+    ///   caller (stream C). The answer is refused when `now >= expires_at`, so an
+    ///   approval that raced past the engagement window is refused once it reaches
+    ///   the write. The mailbox never invents a deadline; `None` means no window.
+    /// - The durable closed marker is the revocation fence. Stream C MUST call
+    ///   [`Self::close_external_endpoint`] *before* committing an engagement
+    ///   revoke, so an answer that committed before the close was necessarily
+    ///   approved while the engagement was still live. The close is the ordering
+    ///   fence; the mailbox cannot observe the engagement transition otherwise.
+    ///
+    /// This path also already refuses a non-open request, so a terminally closed
+    /// request's answer is refused regardless.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // author/endpoint binding, liveness, durable at-most-one check and the append form one write boundary
+    pub async fn external_owner_answer(
+        &self,
+        author: &Participant,
+        expected_endpoint: &Participant,
+        request_id: &str,
+        body: String,
+        answers_seq: u64,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        self.ensure_enabled()?;
+        // Only the console relay may author an owner answer — not a pane agent,
+        // and never the external endpoint writing its own thread.
+        if !author.console || author.is_external() {
+            return Err(CollaborationError::NotParticipant(
+                "an owner answer must be authored by the console relay identity".into(),
+            ));
+        }
+        let Some(expected) = expected_endpoint.external.as_ref() else {
+            return Err(CollaborationError::NotParticipant(
+                "an owner answer must name the approved external endpoint".into(),
+            ));
+        };
+        let body = body.trim().to_string();
+        if body.is_empty() {
+            return Err(CollaborationError::EmptyMessage);
+        }
+        let limit = self.opts.max_message_bytes.min(OWNER_ANSWER_MAX_BYTES);
+        if body.len() > limit {
+            return Err(CollaborationError::MessageTooLarge(limit));
+        }
+        if answers_seq == 0 {
+            return Err(CollaborationError::Changed {
+                request: request_id.to_string(),
+                generation: 0,
+            });
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        // A closed or expired engagement refuses the answer under the same lock
+        // the close takes, so an approval that raced the close is refused once it
+        // committed, and an answer past the engagement window is refused too.
+        self.ensure_endpoint_live(expected, expires_at)?;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        // Binding and liveness under the write lock.
+        let recipient_key = {
+            let request = staged
+                .get(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            let Some(live) = request.to.external.as_ref() else {
+                return Err(CollaborationError::NotParticipant(format!(
+                    "request {request_id} is not an external assignment"
+                )));
+            };
+            // The approved endpoint must still be the live recipient: a rebind to
+            // a different engagement invalidates the approval.
+            if external::endpoint_key(live) != external::endpoint_key(expected) {
+                return Err(CollaborationError::NotParticipant(format!(
+                    "request {request_id} is no longer assigned to the approved endpoint"
+                )));
+            }
+            if request.status.is_terminal() {
+                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            }
+            external::endpoint_key(live)
+        };
+        // Durable at-most-one-answer-per-question check FIRST, comparing the
+        // stored payload fingerprint: an owner answer for this sequence with the
+        // SAME body is an exact retry (return the current row, even after a newer
+        // question arrived or the original question aged out); the same sequence
+        // with a DIFFERENT body is a conflict — never a false success that
+        // acknowledges a second approved payload as sent while only the first was
+        // stored.
+        let payload = external::UpdatePayload {
+            body: &body,
+            is_question: false,
+            recipient_key: &recipient_key,
+            attempt_id: "",
+            generation: answers_seq,
+        };
+        match self.check_update_key(
+            expected,
+            request_id,
+            external::KeyKind::OwnerAnswer,
+            &answers_seq.to_string(),
+            payload,
+        )? {
+            external::UpdateKeyCheck::Duplicate => {
+                return staged
+                    .get(request_id)
+                    .cloned()
+                    .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()));
+            }
+            external::UpdateKeyCheck::Conflict => {
+                return Err(CollaborationError::UpdateKeyConflict {
+                    request: request_id.to_string(),
+                    key: format!("owner-answer:{answers_seq}"),
+                });
+            }
+            external::UpdateKeyCheck::Fresh => {}
+        }
+        // No prior answer: `answers_seq` must name a question update that is
+        // still the latest one pending — it exists, is a question, and no later
+        // question has since been posted.
+        {
+            let request = staged
+                .get(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            let names_a_question = request
+                .updates
+                .iter()
+                .any(|u| u.sequence == answers_seq && u.question);
+            let later_question = request
+                .updates
+                .iter()
+                .any(|u| u.sequence > answers_seq && u.question);
+            if !names_a_question || later_question {
+                return Err(CollaborationError::Changed {
+                    request: request_id.to_string(),
+                    generation: request.generation(),
+                });
+            }
+        }
+        let updated = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            // An owner answer is never a question, so this append never
+            // overflows the pending-question cap; propagate the Result anyway
+            // so the contract stays honest if that ever changes.
+            request.append_update_full(
+                author.clone(),
+                body.clone(),
+                OffsetDateTime::now_utc(),
+                None,
+                false,
+                Some(answers_seq),
+            )?;
+            // The latest pending question is now answered: release the nudge.
+            request.external_question_wake = Some(ReplyWake::Released {
+                reason: ReplyWakeRelease::Read,
+                at: OffsetDateTime::now_utc(),
+            });
+            request.clone()
+        };
+        // The durable owner-answer marker commits in the SAME transaction as the
+        // answer, keyed by the question sequence under the reserved owner-answer
+        // kind (never a caller string), so a retry sees it iff it sees the answer.
+        let pending_key = match updated.to.external.as_ref() {
+            Some(external) => vec![PendingUpdateKey {
+                endpoint: external.clone(),
+                request_id: request_id.to_string(),
+                kind: external::KeyKind::OwnerAnswer,
+                key: answers_seq.to_string(),
+                body: payload.body.to_string(),
+                is_question: false,
+                recipient_key: recipient_key.clone(),
+                attempt_id: String::new(),
+                generation: answers_seq,
+            }],
+            None => Vec::new(),
+        };
+        self.commit_request_rows_keyed(std::slice::from_ref(&updated), &pending_key, expires_at)
+            .await?;
+        self.publish_change();
+        Ok(updated)
+    }
+
+    /// Close an external endpoint: record a **durable closed marker** and
+    /// terminally `Cancelled` every open request assigned to it, in the same
+    /// store transaction. Stream C (#848) calls this when an engagement is
+    /// revoked or expires. After it commits, every external write path
+    /// (dispatch, claim, update, owner answer, reply/submit) refuses the endpoint
+    /// under the transaction lock — so a write that races the close either
+    /// committed before it (and is closed by the row sweep) or is refused after.
+    /// Idempotent and safe with no open rows (it still records the marker, so a
+    /// previously admitted dispatch cannot open a fresh row later). Returns the
+    /// ids closed.
+    pub async fn close_external_endpoint(
+        &self,
+        endpoint: &Participant,
+        reason: &str,
+    ) -> Result<Vec<String>, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let key = external::endpoint_key(&external);
+        let now = OffsetDateTime::now_utc();
+        let closed: Vec<CollaborationRequest> = {
+            let requests = self.requests.read().await;
+            requests
+                .values()
+                .filter(|r| {
+                    !r.status.is_terminal()
+                        && r.to
+                            .external
+                            .as_ref()
+                            .is_some_and(|e| external::endpoint_key(e) == key)
+                })
+                .map(|r| {
+                    let mut row = r.clone();
+                    row.status = RequestStatus::Cancelled;
+                    row.retirement = Some(RequestRetirement {
+                        reason: reason.to_string(),
+                        evidence: "engagement revoked".into(),
+                        at: now,
+                    });
+                    row
+                })
+                .collect()
+        };
+        let ids: Vec<String> = closed.iter().map(|r| r.id.clone()).collect();
+        // Persist the closed marker AND the cancelled rows in one transaction,
+        // then publish — the marker is durable so the fence survives restart, and
+        // atomic with the sweep so there is never a window where rows are closed
+        // but the marker is missing (or vice versa).
+        self.persist_endpoint_close(&external, reason, &closed, now)
+            .await?;
+        self.publish_change();
+        Ok(ids)
+    }
+
+    /// Record the closed marker for `endpoint` and upsert the `cancelled` rows in
+    /// one database transaction (and the in-memory mirrors). The caller holds the
+    /// transaction lock.
+    async fn persist_endpoint_close(
+        &self,
+        endpoint: &ExternalEndpoint,
+        reason: &str,
+        cancelled: &[CollaborationRequest],
+        now: OffsetDateTime,
+    ) -> Result<(), CollaborationError> {
+        // Memory first, under the write lock, so a reader never sees the marker
+        // absent after a row is already cancelled in memory.
+        {
+            let mut requests = self.requests.write().await;
+            let events = Self::derive_external_events(&requests, cancelled);
+            if let Some(database) = &self.database {
+                database.with_connection(|connection| {
+                    let transaction = connection.transaction()?;
+                    external::record_closed_endpoint(&transaction, endpoint, reason, now)
+                        .map_err(CollaborationError::Database)?;
+                    for row in cancelled {
+                        write_request(&transaction, row, false)?;
+                    }
+                    for (endpoint, kind, request_id) in &events {
+                        external::append(
+                            &transaction,
+                            endpoint,
+                            *kind,
+                            request_id,
+                            now,
+                            EXTERNAL_EVENT_MIRROR_CAP,
+                        )
+                        .map_err(CollaborationError::Database)?;
+                    }
+                    transaction.commit()?;
+                    Ok::<_, CollaborationError>(())
+                })?;
+            } else {
+                // No database: push the cancellation events into the in-memory
+                // mirror, exactly as `persist_requests_with_events` does, so an
+                // in-memory store's `external_events` feed reflects the close
+                // instead of serving a stale feed after the rows are Cancelled.
+                let mut mirror = self.external_events.lock().expect("mailbox event mirror");
+                for (endpoint, kind, request_id) in &events {
+                    let feed = mirror.entry(external::endpoint_key(endpoint)).or_default();
+                    feed.push(*kind, request_id, now, EXTERNAL_EVENT_MIRROR_CAP);
+                }
+            }
+            self.external_closed_endpoints
+                .lock()
+                .expect("mailbox closed-endpoint mirror")
+                .entry(external::endpoint_key(endpoint))
+                .or_insert_with(|| reason.to_string());
+            for row in cancelled {
+                requests.insert(row.id.clone(), row.clone());
+            }
+        }
+        if !cancelled.is_empty() {
+            self.read_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Submit a [`TaskReport`] from the external endpoint. The attempt and
+    /// generation are both required and the generation is fenced *at the write*
+    /// (passed into `reply_with_provenance`, checked under the same lock), so a
+    /// concurrent local update between a pre-check and the write cannot let a
+    /// stale report win. After a cancellation the submission is recorded as a
+    /// late reply and not promoted to review.
+    #[allow(clippy::too_many_arguments)] // attempt + generation fence, status, body and report are all required
+    pub async fn external_submit(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        attempt_id: &str,
+        generation: u64,
+        status: RequestStatus,
+        body: String,
+        report: TaskReport,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Self::require_external(endpoint)?;
+        // Attempt match is a stable property of the request, safe to pre-check.
+        // The generation is fenced inside the write, not here.
+        {
+            let request = self
+                .requests
+                .read()
+                .await
+                .get(request_id)
+                .cloned()
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            Self::check_attempt(&request, attempt_id)?;
+        }
+        // A terminal (e.g. cancelled) request records a late reply through the
+        // same path; the generation fence applies only while non-terminal, so
+        // pass it only then — a late report has no live generation to match.
+        let is_terminal = self
+            .requests
+            .read()
+            .await
+            .get(request_id)
+            .is_some_and(|r| r.status.is_terminal());
+        let guard = OperatorGuard {
+            generation: (!is_terminal).then_some(generation),
+            ..OperatorGuard::default()
+        };
+        // `reply_with_provenance` writes through `commit_request_rows`, so the
+        // Replied (or Submitted, for a late report) event is derived and
+        // committed in the same transaction as the row.
+        let updated = Box::pin(self.reply_with_provenance(
+            endpoint,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            Some(report),
+            None,
+            guard,
+            expires_at,
+        ))
+        .await?;
+        Ok(updated)
+    }
+
+    /// Cancel an external request, allowed even after it was claimed. A
+    /// submission that arrives afterwards is recorded as a late reply by
+    /// [`Self::external_submit`] and not promoted.
+    pub async fn external_cancel(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        // A cancel onto a closed or expired endpoint is refused under the same
+        // lock the close takes, matching every other external write.
+        self.ensure_endpoint_live(&external, expires_at)?;
+        let mut staged = self.stage_request_rows(&[request_id]).await;
+        let cancelled = {
+            let request = staged
+                .get_mut(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            if !addresses(&request.to, endpoint) {
+                return Err(CollaborationError::NotParticipant(request_id.to_string()));
+            }
+            match request.status {
+                RequestStatus::Queued | RequestStatus::Claimed => {
+                    request.status = RequestStatus::Cancelled;
+                    // No prompt was ever written to a pane for an external
+                    // request, so there is no wake delivery to preserve.
+                    request.wake_delivery = None;
+                }
+                _ => return Err(CollaborationError::AlreadyTerminal(request_id.to_string())),
+            }
+            request.clone()
+        };
+        self.commit_request_rows(std::slice::from_ref(&cancelled))
+            .await?;
+        self.publish_change();
+        Ok(cancelled)
+    }
+
+    /// Read an external endpoint's event feed after cursor `after`, oldest
+    /// first. The feed is the only way an external endpoint learns of mailbox
+    /// changes: it is never woken. A cursor is valid while its request rows are
+    /// retained (`retention_days`); past that, a reader restarts from `0`.
+    // async for API symmetry with the other external ops; callers await it.
+    #[allow(clippy::unused_async_trait_impl)]
+    #[allow(clippy::unused_async)]
+    pub async fn external_events(
+        &self,
+        endpoint: &Participant,
+        after: u64,
+        limit: usize,
+    ) -> Result<external::ExternalFeed, CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let limit = limit.clamp(1, MAX_QUERY_LIMIT);
+        if let Some(database) = &self.database {
+            return database.with_connection(|connection| {
+                external::read_after(connection, &external, after, limit)
+                    .map_err(CollaborationError::Database)
+            });
+        }
+        let events = self.external_events.lock().expect("mailbox event mirror");
+        Ok(events
+            .get(&external::endpoint_key(&external))
+            .map(|feed| feed.feed_after(after, limit))
+            .unwrap_or_default())
+    }
+
+    /// The attempt a report or update must name: the one created at dispatch.
+    fn check_attempt(
+        request: &CollaborationRequest,
+        attempt_id: &str,
+    ) -> Result<(), CollaborationError> {
+        let attempt = request.attempt.as_ref().ok_or_else(|| {
+            CollaborationError::InvalidTaskContract(
+                "external request has no dispatched attempt".into(),
+            )
+        })?;
+        if attempt.id != attempt_id {
+            return Err(CollaborationError::InvalidTaskContract(
+                "attempt_id does not match the dispatched attempt".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn quiet_notices_waiting(&self, recipient: &Participant) -> usize {
         self.requests
             .read()
@@ -4883,6 +6113,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 !request.to.console
+                    && !request.to.is_external()
                     && !request.review_held()
                     && ((request.notified_at.is_none()
                     // Finish an already reserved delivery even after an upgrade.
@@ -4944,6 +6175,7 @@ impl CollaborationStore {
                     && request.wake_delivery.is_none()
                     && request.protected_review.is_none()
                     && !request.to.console
+                    && !request.to.is_external()
             })
             .cloned()
             .collect()
@@ -4971,6 +6203,12 @@ impl CollaborationStore {
             let Some(request) = requests.get_mut(request_id) else {
                 return Ok(None);
             };
+            // An external request is never rebound to a pane: the successor scan
+            // already skips it, and a direct rebind would move the row off the
+            // endpoint while the endpoint's feed heard nothing. Leave it put.
+            if request.to.is_external() {
+                return Ok(None);
+            }
             if request.status != RequestStatus::Queued
                 || request.claimed_at.is_some()
                 || request.notified_at.is_some()
@@ -5170,6 +6408,132 @@ impl CollaborationStore {
         result
     }
 
+    /// Requests owing a pane sender a bodyless external-question nudge, oldest
+    /// first. The daemon's waker scans these alongside reply wakes.
+    pub async fn pending_external_question_unnotified(&self) -> Vec<CollaborationRequest> {
+        let _transaction = self.transaction_lock.lock().await;
+        let mut requests: Vec<_> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| request.external_question_wake_owed())
+            .cloned()
+            .collect();
+        requests.sort_by_key(|request| request.created_at);
+        requests
+    }
+
+    /// Reserve the external-question nudges owed to `sender` for one bodyless
+    /// wake. Mirrors [`Self::reserve_reply_wakes`]: a nudge already reserved or
+    /// no longer owed is not re-offered, and `None` means nothing is owed or a
+    /// reservation is already in flight for this sender.
+    pub async fn reserve_external_question_wakes(
+        &self,
+        sender: &Participant,
+    ) -> Result<Option<ReplyWakeBatch>, CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let mut staged: HashMap<_, _> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|r| {
+                r.from.same_session(sender)
+                    && (r.external_question_wake_owed()
+                        || matches!(r.external_question_wake, Some(ReplyWake::Reserved { .. })))
+            })
+            .map(|r| (r.id.clone(), r.clone()))
+            .collect();
+        let batch = {
+            let requests = &mut staged;
+            let mine = |request: &CollaborationRequest| request.from.same_session(sender);
+            if requests.values().any(|request| {
+                mine(request)
+                    && matches!(
+                        request.external_question_wake,
+                        Some(ReplyWake::Reserved { .. })
+                    )
+            }) {
+                return Ok(None);
+            }
+            let mut owed: Vec<_> = requests
+                .values()
+                .filter(|request| mine(request) && request.external_question_wake_owed())
+                .map(|request| (request.created_at, request.id.clone()))
+                .collect();
+            if owed.is_empty() {
+                return Ok(None);
+            }
+            owed.sort();
+            let remaining = owed.len().saturating_sub(REPLY_WAKE_BATCH_LIMIT);
+            let token = self.reply_wake_tokens.fetch_add(1, Ordering::Relaxed);
+            let reserved: Vec<_> = owed
+                .into_iter()
+                .take(REPLY_WAKE_BATCH_LIMIT)
+                .filter_map(|(_, id)| {
+                    let request = requests.get_mut(&id)?;
+                    request.external_question_wake = Some(ReplyWake::Reserved { token });
+                    Some(request.clone())
+                })
+                .collect();
+            ReplyWakeBatch {
+                token,
+                requests: reserved,
+                remaining,
+            }
+        };
+        self.commit_request_rows(&batch.requests).await?;
+        // Unpublished for the same reason as reply-wake reservations.
+        Ok(Some(batch))
+    }
+
+    /// Settle a reserved external-question nudge batch. `sent` releases the
+    /// members as delivered (so the same question does not nudge again);
+    /// otherwise they are owed again. Mirrors [`Self::complete_reply_wakes`].
+    pub async fn complete_external_question_wakes(
+        &self,
+        batch: &ReplyWakeBatch,
+        sent: bool,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let changed: Vec<_> = {
+            let mut requests = self.requests.write().await;
+            let now = OffsetDateTime::now_utc();
+            batch
+                .requests
+                .iter()
+                .filter_map(|member| {
+                    let request = requests.get_mut(&member.id)?;
+                    if request.external_question_wake
+                        != Some(ReplyWake::Reserved { token: batch.token })
+                    {
+                        return None;
+                    }
+                    if sent {
+                        request.external_question_wake = Some(ReplyWake::Released {
+                            reason: ReplyWakeRelease::Delivered,
+                            at: now,
+                        });
+                    } else {
+                        // Not sent: owed again, in the explicit `Armed` state
+                        // (never `None`, which would drop the pending question).
+                        request.external_question_wake = Some(ReplyWake::Armed);
+                    }
+                    Some(request.clone())
+                })
+                .collect()
+        };
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let result = self.persist_requests(&changed);
+        if sent {
+            self.publish_change();
+        }
+        result
+    }
+
     pub async fn mark_notified(&self, request_id: &str) -> Result<(), CollaborationError> {
         let _transaction = self.transaction_lock.lock().await;
         let changed = {
@@ -5271,22 +6635,308 @@ impl CollaborationStore {
         self.requests.read().await.get(id).cloned()
     }
 
+    /// Total stored rows, for tests that assert a refused write created none.
+    #[cfg(test)]
+    pub(crate) async fn open_count_for_test(&self) -> usize {
+        self.requests.read().await.len()
+    }
+
     /// Publish durable rows to memory only after their transaction commits.
     /// Notification methods with irreversible terminal side effects keep their
     /// separate install-on-failure semantics. This helper deliberately does not
     /// publish a revision: wake reservations must remain quiet.
+    ///
+    /// Every external request whose row actually changed also gets its feed
+    /// event appended in the *same* database transaction (`external.rs`), so a
+    /// crash can never leave a row without its event, and an unchanged row (an
+    /// idempotent re-write) produces none. The event is derived by diffing each
+    /// row against its prior in-memory state, held under the write lock taken
+    /// here, so this covers every path that routes through `commit_request_rows`
+    /// — dispatch, claim, update, submit, cancel, expire, retire, supersede and
+    /// reply — without each mutator having to emit the event itself.
     async fn commit_request_rows(
         &self,
         rows: &[CollaborationRequest],
     ) -> Result<(), CollaborationError> {
+        self.commit_request_rows_keyed(rows, &[], None).await
+    }
+
+    /// Check an external update's idempotency key against the durable key table
+    /// (or the in-memory mirror for a no-database store), under the caller's
+    /// transaction lock: same key + same full payload is a `Duplicate` retry,
+    /// same key + different payload is a `Conflict`, an unseen key is `Fresh`.
+    /// `kind` keeps external-update keys and owner-answer keys in disjoint spaces.
+    fn check_update_key(
+        &self,
+        endpoint: &ExternalEndpoint,
+        request_id: &str,
+        kind: external::KeyKind,
+        key: &str,
+        payload: external::UpdatePayload<'_>,
+    ) -> Result<external::UpdateKeyCheck, CollaborationError> {
+        if let Some(database) = &self.database {
+            return database.with_connection(|connection| {
+                external::check_update_key(connection, endpoint, request_id, kind, key, payload)
+                    .map_err(CollaborationError::Database)
+            });
+        }
+        let keys = self
+            .external_update_keys
+            .lock()
+            .expect("mailbox update-key mirror");
+        let composite = (
+            external::endpoint_key(endpoint),
+            request_id.to_string(),
+            external::key_kind_str(kind).to_string(),
+            key.to_string(),
+        );
+        Ok(match keys.get(&composite) {
+            None => external::UpdateKeyCheck::Fresh,
+            Some(fingerprint) if *fingerprint == external::payload_fingerprint(payload) => {
+                external::UpdateKeyCheck::Duplicate
+            }
+            Some(_) => external::UpdateKeyCheck::Conflict,
+        })
+    }
+
+    /// Whether `endpoint` has a durable closed marker (its engagement was revoked
+    /// or expired). The durable table is authoritative when a database is
+    /// configured; otherwise the in-memory mirror. Every external write path
+    /// calls this under the transaction lock and refuses a closed endpoint, so a
+    /// write that races [`Self::close_external_endpoint`] either commits before
+    /// the close (and is then closed by it) or is refused after.
+    fn endpoint_is_closed(&self, endpoint: &ExternalEndpoint) -> Result<bool, CollaborationError> {
+        if let Some(database) = &self.database {
+            return database.with_connection(|connection| {
+                external::endpoint_is_closed(connection, endpoint)
+                    .map_err(CollaborationError::Database)
+            });
+        }
+        Ok(self
+            .external_closed_endpoints
+            .lock()
+            .expect("mailbox closed-endpoint mirror")
+            .contains_key(&external::endpoint_key(endpoint)))
+    }
+
+    /// Refuse the write if `endpoint` is closed or its engagement has expired.
+    /// The caller must already hold the transaction lock, so the check and the
+    /// subsequent write are atomic against a concurrent
+    /// [`Self::close_external_endpoint`].
+    ///
+    /// `expires_at` is the engagement's expiry the caller (stream C's approval
+    /// gate) passes through on every external write. When `now >= expires_at` the
+    /// write is refused ([`CollaborationError::EndpointExpired`]) — a time fence
+    /// that holds even before the revocation sweep runs. The durable closed
+    /// marker is the revocation fence: stream C MUST call
+    /// [`Self::close_external_endpoint`] *before* committing an engagement revoke,
+    /// so anything that committed before the close was approved while the
+    /// engagement was live.
+    fn ensure_endpoint_live(
+        &self,
+        endpoint: &ExternalEndpoint,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<(), CollaborationError> {
+        if self.endpoint_is_closed(endpoint)? {
+            return Err(CollaborationError::EndpointClosed(external::endpoint_key(
+                endpoint,
+            )));
+        }
+        if let Some(expires_at) = expires_at {
+            if OffsetDateTime::now_utc() >= expires_at {
+                return Err(CollaborationError::EndpointExpired(external::endpoint_key(
+                    endpoint,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `commit_request_rows`, additionally recording durable external-update
+    /// idempotency keys in the *same* transaction as the rows they fence. The
+    /// key row and the update row therefore commit atomically: a retry after a
+    /// restart sees the key iff it sees the update, so idempotency never diverges
+    /// from the recorded history.
+    ///
+    /// `expires_at` is the engagement deadline for an external write: it is
+    /// rechecked HERE, after the memory write lock is acquired and immediately
+    /// before the durable write, so a write that waited on the write lock past
+    /// the deadline is refused (`EndpointExpired`) rather than committed. This is
+    /// the true persistence boundary — the last point where `now` can cross the
+    /// deadline before anything is written.
+    async fn commit_request_rows_keyed(
+        &self,
+        rows: &[CollaborationRequest],
+        update_keys: &[PendingUpdateKey],
+        expires_at: Option<OffsetDateTime>,
+    ) -> Result<(), CollaborationError> {
         // The memory lock first: once the rows are durable nothing awaits,
         // so a cancelled caller cannot leave memory behind the database.
         let mut requests = self.requests.write().await;
-        self.persist_requests(rows)?;
+        // Recheck the engagement deadline at the write boundary: acquiring the
+        // write lock may have awaited past it. Only external rows carry a
+        // deadline; a `None` deadline (every non-external write) never refuses.
+        let mut expired_rows: Option<Vec<CollaborationRequest>> = None;
+        if let Some(expires_at) = expires_at {
+            let now = OffsetDateTime::now_utc();
+            if now >= expires_at {
+                // A write to an existing external row is refused, naming that
+                // row's own endpoint. A NEW external row (a dispatch that waited
+                // past the deadline) is not refused — the caller already did
+                // work it cannot undo, such as admitting the sender — but is
+                // committed already cancelled, so no open row outlives the
+                // engagement.
+                if let Some(external) = rows
+                    .iter()
+                    .filter(|row| requests.contains_key(&row.id))
+                    .find_map(|row| row.to.external.as_ref())
+                {
+                    return Err(CollaborationError::EndpointExpired(external::endpoint_key(
+                        external,
+                    )));
+                }
+                let cancelled = rows
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        if row.to.external.is_some()
+                            && !requests.contains_key(&row.id)
+                            && !row.status.is_terminal()
+                        {
+                            row.status = RequestStatus::Cancelled;
+                            row.retirement = Some(RequestRetirement {
+                                reason: "engagement expired".into(),
+                                evidence: "dispatch committed after the engagement deadline".into(),
+                                at: now,
+                            });
+                        }
+                        row
+                    })
+                    .collect();
+                expired_rows = Some(cancelled);
+            }
+        }
+        let rows: &[CollaborationRequest] = expired_rows.as_deref().unwrap_or(rows);
+        let events = Self::derive_external_events(&requests, rows);
+        self.persist_requests_with_events(rows, &events, update_keys)?;
         for row in rows {
             requests.insert(row.id.clone(), row.clone());
         }
         Ok(())
+    }
+
+    /// For each external request in `rows` that changed versus `prior`, the
+    /// endpoint and the event kind its change implies. Non-external rows and
+    /// unchanged rows yield nothing.
+    fn derive_external_events(
+        prior: &HashMap<String, CollaborationRequest>,
+        rows: &[CollaborationRequest],
+    ) -> Vec<(ExternalEndpoint, external::ExternalEventKind, String)> {
+        rows.iter()
+            .filter_map(|row| {
+                let endpoint = row.to.external.as_ref()?;
+                let kind = external::event_for_change(prior.get(&row.id), row)?;
+                Some((endpoint.clone(), kind, row.id.clone()))
+            })
+            .collect()
+    }
+
+    /// Upsert only requests changed by the current transaction, appending any
+    /// derived external events in the same transaction. Returns nothing; the
+    /// in-memory mirror is updated here too so a no-database (test) store
+    /// reports a dense per-endpoint feed.
+    fn persist_requests_with_events(
+        &self,
+        requests: &[CollaborationRequest],
+        events: &[(ExternalEndpoint, external::ExternalEventKind, String)],
+        update_keys: &[PendingUpdateKey],
+    ) -> Result<(), CollaborationError> {
+        if !requests.is_empty() {
+            self.read_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        let now = OffsetDateTime::now_utc();
+        let committed = if let Some(database) = &self.database {
+            database.with_connection(|connection| {
+                let transaction = connection.transaction()?;
+                for request in requests {
+                    write_request(&transaction, request, false)?;
+                }
+                // Durable idempotency keys land in the same transaction as the
+                // update they fence, so key and update are atomic.
+                for key in update_keys {
+                    external::record_update_key(
+                        &transaction,
+                        &key.endpoint,
+                        &key.request_id,
+                        key.kind,
+                        &key.key,
+                        key.payload(),
+                        now,
+                    )
+                    .map_err(CollaborationError::Database)?;
+                }
+                let mut committed = Vec::with_capacity(events.len());
+                for (endpoint, kind, request_id) in events {
+                    let event = external::append(
+                        &transaction,
+                        endpoint,
+                        *kind,
+                        request_id,
+                        now,
+                        EXTERNAL_EVENT_MIRROR_CAP,
+                    )
+                    .map_err(CollaborationError::Database)?;
+                    committed.push((endpoint.clone(), event));
+                }
+                transaction.commit()?;
+                Ok(committed)
+            })?
+        } else {
+            // No database: synthesize per-endpoint sequences from the mirror's
+            // own high-water mark, which survives trimming so a seq is never
+            // reused. `record_events_in_mirror` must not re-push these.
+            {
+                let mut keys = self
+                    .external_update_keys
+                    .lock()
+                    .expect("mailbox update-key mirror");
+                for key in update_keys {
+                    keys.entry((
+                        external::endpoint_key(&key.endpoint),
+                        key.request_id.clone(),
+                        external::key_kind_str(key.kind).to_string(),
+                        key.key.clone(),
+                    ))
+                    .or_insert_with(|| external::payload_fingerprint(key.payload()));
+                }
+            }
+            let mut mirror = self.external_events.lock().expect("mailbox event mirror");
+            let mut committed = Vec::with_capacity(events.len());
+            for (endpoint, kind, request_id) in events {
+                let feed = mirror.entry(external::endpoint_key(endpoint)).or_default();
+                let event = feed.push(*kind, request_id, now, EXTERNAL_EVENT_MIRROR_CAP);
+                committed.push((endpoint.clone(), event));
+            }
+            return Ok(());
+        };
+        self.record_events_in_mirror(committed);
+        Ok(())
+    }
+
+    /// Push already-committed events into the in-memory mirror and bound each
+    /// endpoint feed so a long-lived endpoint cannot grow it without limit. A
+    /// no-database store has already pushed in `persist_requests_with_events`;
+    /// re-pushing the same event is avoided by only recording events whose seq
+    /// is newer than the mirror's last.
+    fn record_events_in_mirror(&self, events: Vec<(ExternalEndpoint, external::ExternalEvent)>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut mirror = self.external_events.lock().expect("mailbox event mirror");
+        for (endpoint, event) in events {
+            let feed = mirror.entry(external::endpoint_key(&endpoint)).or_default();
+            feed.record(event, EXTERNAL_EVENT_MIRROR_CAP);
+        }
     }
 
     /// Upsert only requests changed by the current transaction. History
@@ -5335,6 +6985,32 @@ impl CollaborationStore {
         })
     }
 
+    /// Age out external feed events older than `cutoff`, advancing each
+    /// endpoint's durable floor so a reader that fell behind re-snapshots. Runs
+    /// in the periodic prune so a quiet feed under the count cap does not retain
+    /// events indefinitely when `retention_days` is set. Mirrors the same age
+    /// bound into the in-memory feed (the no-database store and the live
+    /// mirror). The caller already holds the transaction lock.
+    fn expire_external_feeds(&self, cutoff: OffsetDateTime) -> Result<(), CollaborationError> {
+        if let Some(database) = &self.database {
+            database.with_connection(|connection| {
+                let transaction = connection.transaction()?;
+                external::expire_feed_before(&transaction, cutoff)
+                    .map_err(CollaborationError::Database)?;
+                transaction.commit()?;
+                Ok::<_, CollaborationError>(())
+            })?;
+        }
+        // Keep the in-memory mirror in step with the durable floor so a reader
+        // served from the mirror (no-database store, or the live mirror cache)
+        // sees the same staleness signal.
+        let mut mirror = self.external_events.lock().expect("mailbox event mirror");
+        for feed in mirror.values_mut() {
+            feed.expire_before(cutoff, EXTERNAL_EVENT_MIRROR_CAP);
+        }
+        Ok(())
+    }
+
     fn delete_requests(&self, request_ids: &[String]) -> Result<(), CollaborationError> {
         if !request_ids.is_empty() {
             self.read_revision.fetch_add(1, Ordering::SeqCst);
@@ -5351,6 +7027,15 @@ impl CollaborationStore {
                     statement.execute([request_id])?;
                 }
             }
+            // Feed events are NOT deleted with the request row: deleting an
+            // interior request's events would punch a hole the contiguous floor
+            // could not describe, so a reader could skip a pruned event without
+            // being told to re-snapshot. The feed ages out on its own bounded
+            // ring (`external::append` trims the oldest prefix). The durable
+            // idempotency-key rows, keyed by request, are cleaned up with the
+            // request so the key table does not outlive the history it fenced.
+            external::delete_keys_for_requests(&transaction, request_ids)
+                .map_err(CollaborationError::Database)?;
             transaction.commit()?;
             Ok(())
         })
@@ -5448,6 +7133,7 @@ pub fn participants_from(agents: &[Agent], panes: &[PaneInfo]) -> Vec<Participan
             alias: pane.agent_alias.clone(),
             roles: pane.agent_role.clone().into_iter().collect(),
             console: false,
+            external: None,
         };
         let key = (socket, pane_id.clone());
         let replace = resolved
@@ -5841,6 +7527,11 @@ pub fn resolve_pending_pane_target(
 /// wake. An older or unavailable inventory leaves the usual Idle gate in charge.
 #[must_use]
 pub fn peer_input_ready(to: &Participant, panes: &[PaneInfo]) -> bool {
+    // An external endpoint has no pane; "ready for input" is meaningless and
+    // must never read true, or the waker would treat it as deliverable.
+    if to.is_external() {
+        return false;
+    }
     let Some(pane) = unique_pane(&to.pane, to.socket.as_deref(), panes) else {
         return true;
     };
@@ -6057,6 +7748,7 @@ fn pane_participant(pane: &PaneInfo, socket: Option<String>, row: Option<&Agent>
         alias: pane.agent_alias.clone(),
         roles: pane.agent_role.clone().into_iter().collect(),
         console: false,
+        external: None,
     }
 }
 
@@ -6188,6 +7880,7 @@ pub(crate) mod test_support {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 }
@@ -7418,6 +9111,7 @@ mod tests {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 
@@ -11352,6 +13046,8 @@ pub mod subject_check;
 pub mod system_asks;
 pub mod wake_retry;
 pub use retirement::{RequestRetirement, RETIRE_CAPABILITY};
+#[cfg(test)]
+mod external_tests;
 #[cfg(test)]
 mod reply_wake_tests;
 pub use recovery::PeerInterruption;

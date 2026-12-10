@@ -91,6 +91,9 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationWithdrawReplyWakes { .. } => {
             collaboration_withdraw_reply_wakes(ctx, conn, turn, body).await
         }
+        body @ RequestBody::ExternalEvents { .. } => {
+            external_events_op(ctx, conn, turn, body).await
+        }
         other => unreachable!("dispatch routed {other:?} to mailbox"),
     }
 }
@@ -1557,5 +1560,56 @@ async fn collaboration_withdraw_reply_wakes(
         ));
         response
     };
+    Ok(Flow::Respond(response))
+}
+
+/// Read-only inspection of an external participant's event feed over the socket
+/// (`external_participant_v1`). This is the *only* external operation on the
+/// socket: it never mutates. The mutating external operations live solely as
+/// the in-process [`crate::collaboration::CollaborationStore`] API the dashboard
+/// calls after the owner-approval gate — exposing them on the socket would let
+/// any local process that merely declares a console origin bypass that gate.
+/// Like other operator-console-level reads, it requires an explicit, un-pinned
+/// console origin and a valid external endpoint.
+async fn external_events_op(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    use crate::collaboration::Participant;
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    let kind = &mut turn.kind;
+    let pending_audit = &mut turn.pending_audit;
+    let RequestBody::ExternalEvents {
+        origin,
+        endpoint,
+        after,
+        limit,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to external_events_op")
+    };
+    *kind = "external_events";
+    let audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::ExternalEvents, origin.clone());
+    let response = if !origin.console || origin.agent_session_id.is_some() || origin.exact_session {
+        Response::err("external endpoint inspection requires an explicit operator console origin")
+    } else {
+        let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
+        match collaboration
+            .external_events(&to, after, limit.unwrap_or(256))
+            .await
+        {
+            Ok(events) => Response::with_external_events(events),
+            Err(error) => Response::err(error.to_string()),
+        }
+    };
+    *pending_audit = Some(collaboration_audit_entry(
+        collaboration_actor,
+        audit_context,
+        &response,
+    ));
     Ok(Flow::Respond(response))
 }

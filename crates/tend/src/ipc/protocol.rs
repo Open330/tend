@@ -1206,6 +1206,21 @@ pub(super) enum RequestBody {
     },
     /// Body-free diagnostics over the daemon's cached projections.
     CollaborationHealth,
+    /// Read-only inspection of an external participant's event feed
+    /// (`external_participant_v1`). Owner tooling reads an endpoint's feed over
+    /// the socket. The *mutating* external operations (dispatch/claim/update/
+    /// submit/cancel) are deliberately NOT on the socket: a local process that
+    /// merely declares a console origin could otherwise bypass the owner's
+    /// outbound-approval gate. They live only as the in-process Store API the
+    /// dashboard (stream C) calls after that gate, in the same tendd process.
+    ExternalEvents {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Explicit exact-ID operator retirement; no completion or process stop.
     CollaborationRetire {
         origin: CollaborationOrigin,
@@ -1446,6 +1461,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
     collaboration::fyi::FYI_CAPABILITY,
+    collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1675,6 +1691,11 @@ pub struct Response {
     pub worker_inventory: Option<collaboration::WorkerInventory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_request: Option<CollaborationRequest>,
+    /// External endpoint event feed, returned by `external_events`. Carries the
+    /// events after the cursor plus the retention/staleness signal, so a reader
+    /// whose cursor fell behind pruning learns it must re-snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_events: Option<collaboration::ExternalFeed>,
     /// Set on the answer to a long poll that tendd cut short to restart:
     /// nothing changed, and the same request may be asked again.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1888,6 +1909,7 @@ impl Response {
             swap_accounts: None,
             worker_inventory: None,
             collaboration_request: None,
+            external_events: None,
             restarting: None,
             ask_entries: None,
             ask_entry: None,
@@ -2151,6 +2173,11 @@ impl Response {
     pub(super) fn with_collaboration_request(request: CollaborationRequest) -> Self {
         let mut r = Self::ok();
         r.collaboration_request = Some(request);
+        r
+    }
+    pub(super) fn with_external_events(feed: collaboration::ExternalFeed) -> Self {
+        let mut r = Self::ok();
+        r.external_events = Some(feed);
         r
     }
     pub(super) fn with_ask_entries(entries: Vec<AskEntry>) -> Self {

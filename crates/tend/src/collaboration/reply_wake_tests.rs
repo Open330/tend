@@ -25,6 +25,7 @@ fn participant(pane: &str, session: &str) -> Participant {
         alias: None,
         roles: Vec::new(),
         console: false,
+        external: None,
     }
 }
 
@@ -546,6 +547,7 @@ fn legacy_request(pair: &Pair) -> CollaborationRequest {
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        external_question_wake: None,
         execution_observation: None,
         reply: None,
         rebound_from: Vec::new(),

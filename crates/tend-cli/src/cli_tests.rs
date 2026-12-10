@@ -863,6 +863,7 @@ fn started(kind: AgentKind, pane: Option<&str>) -> tend::event::AgentEvent {
 
 fn collaboration_participant(pane: &str, window: &str) -> Participant {
     Participant {
+        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -951,6 +952,7 @@ fn collaboration_request(
         reply_notified_at: None,
         reply_read_at: None,
         reply_wake: None,
+        external_question_wake: None,
         execution_observation: None,
         reply: None,
         withdrew_reply_wakes: Vec::new(),

@@ -784,6 +784,124 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
 }
 
 #[tokio::test]
+async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
+    // Stream C calls the mutating external_* ops in-process after the owner
+    // approval gate. They must NOT exist on the socket: a local process that
+    // merely declares a console origin could otherwise bypass that gate. The
+    // socket keeps only the read-only external_events inspection.
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("external.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    let backend: SharedBackend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![collaboration_test_pane("%1", "0")]);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+
+    let endpoint = collaboration::ExternalEndpoint {
+        participant_id: "dots".into(),
+        engagement_id: "eng-1".into(),
+    };
+    let operator = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+        exact_session: false,
+    };
+
+    // Each removed mutating op's kind is an unknown request variant now: the
+    // server refuses it at deserialization, before any store mutation.
+    for kind in [
+        "external_dispatch",
+        "external_claim",
+        "external_update",
+        "external_submit",
+        "external_cancel",
+    ] {
+        let result = client
+            .call(&serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": kind,
+                "origin": operator, "endpoint": endpoint,
+                "request_id": "r-1", "attempt_id": "a-1",
+                "generation": 0, "body": "x", "status": "completed",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], false, "{kind} must be refused: {result}");
+        let error = result["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("unknown variant") && error.contains(kind),
+            "{kind} must be an unknown socket variant, got: {error}"
+        );
+    }
+    // Nothing was created: the store has no request for this endpoint.
+    let to = collaboration::Participant::external("dots", "eng-1");
+    assert!(
+        mailbox
+            .external_events(&to, 0, 256)
+            .await
+            .unwrap()
+            .events
+            .is_empty(),
+        "a refused op must not have mutated the mailbox"
+    );
+
+    // The read-only inspection op is still served, and the in-process API is
+    // what actually dispatches (as stream C would, after its approval gate).
+    let contract = serde_json::json!({
+        "version": 1, "task_id": "T-1", "objective": "do the thing",
+        "acceptance_criteria": ["it works"],
+    });
+    let dispatched = mailbox
+        .external_dispatch(
+            collaboration::Participant::console(collaboration::RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            }),
+            to.clone(),
+            collaboration::NewRequest {
+                kind: collaboration::RequestKind::Task,
+                body: "subtask body".into(),
+                expects_reply: true,
+                task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dispatched.status, collaboration::RequestStatus::Queued);
+    // external_events over the socket reads that feed back.
+    let feed = client.external_events(&operator, &endpoint, 0, None).await;
+    let events = feed.unwrap().events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, collaboration::ExternalEventKind::Dispatched);
+    // A pane-agent origin cannot even inspect.
+    let agent = CollaborationOrigin {
+        console: false,
+        ..operator.clone()
+    };
+    assert!(
+        client
+            .external_events(&agent, &endpoint, 0, None)
+            .await
+            .is_err(),
+        "a pane-agent origin must not inspect an external feed"
+    );
+
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[tokio::test]
 async fn collaboration_context_and_list_scan_panes_once_per_request() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("single-scan.sock");
@@ -1722,6 +1840,7 @@ async fn widening_a_listing_over_ipc_is_console_only() {
                         links: Vec::new(),
                         withdraw_reply_wakes: Vec::new(),
                         recipient_slot: None,
+                        external_expires_at: None,
                     },
                 )
                 .await
@@ -1879,6 +1998,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1915,6 +2035,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -2045,6 +2166,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -2207,6 +2329,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await

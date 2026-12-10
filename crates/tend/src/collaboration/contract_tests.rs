@@ -570,7 +570,7 @@ async fn legacy_only_storage_remains_v1_and_contract_upgrade_is_transactional() 
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        2
+        3
     );
     drop(store);
     let loaded = CollaborationStore::load(options).await.unwrap();
