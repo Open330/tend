@@ -529,6 +529,54 @@ fn a_reserved_mutation_is_in_flight_until_its_result_is_recorded() {
 }
 
 #[test]
+fn an_abandoned_reservation_is_re_reserved_after_its_ttl() {
+    // The crash-safety trade-off: a reservation whose result is never
+    // recorded (the op crashed between reserve and record) blocks retries
+    // only until RESERVATION_TTL. The clock is injected, so this is
+    // deterministic — no sleeping. Still exactly one Fresh per live
+    // reservation: the stale one is taken over in place, not duplicated.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let ttl = super::RESERVATION_TTL;
+    let t0 = 1_000_000;
+    // Reserve at t0 and never record a result (the op "crashed").
+    assert_eq!(
+        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-a", t0),
+        super::Mutation::Fresh
+    );
+    // Just before the TTL the reservation still blocks: InFlight.
+    assert_eq!(
+        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-a", t0 + ttl - 1),
+        super::Mutation::InFlight,
+        "a reservation blocks retries until its TTL"
+    );
+    // At the TTL the reservation is abandoned; the next caller re-reserves it
+    // and gets Fresh — even with a different payload (the earlier op recorded
+    // nothing, so there is nothing to conflict with).
+    assert_eq!(
+        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl),
+        super::Mutation::Fresh,
+        "an expired reservation is re-reserved, not wedged forever"
+    );
+    // The re-reservation is now the live one: a concurrent retry sees it in
+    // flight (and it holds the new payload, so the same payload replays once
+    // recorded while the old payload would not).
+    assert_eq!(
+        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl + 1),
+        super::Mutation::InFlight
+    );
+    // Exactly one row for the key: the stale reservation was taken over in
+    // place, not duplicated.
+    ext.record_mutation(&eid, Action::TextResult, "k1", "receipt")
+        .unwrap();
+    assert_eq!(
+        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl + 2),
+        super::Mutation::Replay("receipt".into())
+    );
+}
+
+#[test]
 fn concurrent_reservations_hand_fresh_to_exactly_one_caller() {
     // #2: eight threads race the same key. The transition lock lets exactly
     // one win Fresh; the rest see InFlight (or a Replay, had one raced in

@@ -72,6 +72,12 @@ pub(in crate::dashboard) const MAX_MUTATION_RESULT_BYTES: usize = 64 * 1024;
 /// At most this many mutation keys per engagement, so a participant cannot
 /// grow the table without bound; keys are purged when the engagement closes.
 const MAX_MUTATIONS_PER_ENGAGEMENT: usize = 10_000;
+/// How long a mutation reservation (a key reserved but whose result was never
+/// recorded) blocks a retry before it is treated as abandoned. The op that
+/// reserved it crashed between reserve and record; past this the next caller
+/// re-reserves atomically (one fresh reservation replaces the stale one), so a
+/// crash never wedges a key forever. Longer than any single op should run.
+const RESERVATION_TTL: i64 = 10 * 60;
 
 fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -550,15 +556,37 @@ impl External {
     /// comes back with a different payload. The whole check-then-reserve runs
     /// under the transition lock, so two callers in this one daemon can never
     /// both get `Fresh` for one key. On a store error the op is refused
-    /// (`Conflict`) so nothing runs without a durable reservation. Works the
-    /// same in memory (the mirror dedupes) and on disk (the mirror is
-    /// persisted).
+    /// (`Conflict`) so nothing runs without a durable reservation. A pending
+    /// reservation whose result is never recorded (the op crashed between
+    /// reserve and record) blocks retries only until [`RESERVATION_TTL`];
+    /// after that the next caller re-reserves it (`Fresh`), so a crash never
+    /// wedges a key forever. Works the same in memory (the mirror dedupes) and
+    /// on disk (the mirror is persisted).
     pub(in crate::dashboard) fn remember_mutation(
         &self,
         engagement_id: &str,
         op: Action,
         key: &str,
         payload: &[u8],
+    ) -> Mutation {
+        self.remember_mutation_at(engagement_id, op, key, payload, now_unix())
+    }
+
+    /// [`Self::remember_mutation`] with the clock passed in, so a test can
+    /// place a reservation in the past and prove the TTL re-reserve without
+    /// sleeping. A pending reservation (`result` still `None`) older than
+    /// [`RESERVATION_TTL`] is abandoned: the op that reserved it crashed
+    /// between reserve and record, so the next caller re-reserves it
+    /// atomically and gets `Fresh` — still exactly one `Fresh` per *live*
+    /// reservation, since the whole check-then-reserve holds the transition
+    /// lock.
+    fn remember_mutation_at(
+        &self,
+        engagement_id: &str,
+        op: Action,
+        key: &str,
+        payload: &[u8],
+        at: i64,
     ) -> Mutation {
         if key.len() > MAX_MUTATION_KEY_LEN {
             return Mutation::Rejected;
@@ -573,15 +601,31 @@ impl External {
                 .iter()
                 .find(|m| m.engagement == engagement_id && m.op == op.as_str() && m.key == key)
             {
-                if !tokens::same(&row.payload_sha256, &payload_sha256) {
-                    return Mutation::Conflict;
+                match &row.result {
+                    // A recorded result replays (same payload) or conflicts.
+                    Some(result) => {
+                        if tokens::same(&row.payload_sha256, &payload_sha256) {
+                            return Mutation::Replay(result.clone());
+                        }
+                        return Mutation::Conflict;
+                    }
+                    // A pending reservation. While it is live (within the
+                    // TTL) a different payload is a real conflict — two
+                    // operations are claiming one idempotency key at once —
+                    // and the same payload is in flight. Past the TTL it is
+                    // abandoned (the op that reserved it crashed before
+                    // recording), and this caller re-reserves it below,
+                    // whatever the payload.
+                    None => {
+                        if at - row.created_at < RESERVATION_TTL {
+                            if tokens::same(&row.payload_sha256, &payload_sha256) {
+                                return Mutation::InFlight;
+                            }
+                            return Mutation::Conflict;
+                        }
+                    }
                 }
-                return match &row.result {
-                    Some(result) => Mutation::Replay(result.clone()),
-                    None => Mutation::InFlight,
-                };
-            }
-            if registry
+            } else if registry
                 .mutations
                 .iter()
                 .filter(|m| m.engagement == engagement_id)
@@ -592,8 +636,8 @@ impl External {
             }
         }
         // Reserve durably, then mirror: the reservation exists before Fresh
-        // is returned, so the next caller sees InFlight or the result.
-        let at = now_unix();
+        // is returned, so the next caller sees InFlight or the result. A
+        // re-reserve of an abandoned key overwrites it (same primary key).
         let storage = match self.storage() {
             Ok(storage) => storage,
             Err(error) => {
@@ -609,14 +653,28 @@ impl External {
                 return Mutation::Conflict;
             }
         }
-        self.registry().mutations.push(MutationRow {
-            engagement: engagement_id.to_owned(),
-            op: op.as_str().to_owned(),
-            key: key.to_owned(),
-            payload_sha256,
-            result: None,
-            created_at: at,
-        });
+        {
+            let mut registry = self.registry();
+            if let Some(row) = registry
+                .mutations
+                .iter_mut()
+                .find(|m| m.engagement == engagement_id && m.op == op.as_str() && m.key == key)
+            {
+                // Take over the abandoned reservation in place.
+                row.payload_sha256 = payload_sha256;
+                row.result = None;
+                row.created_at = at;
+            } else {
+                registry.mutations.push(MutationRow {
+                    engagement: engagement_id.to_owned(),
+                    op: op.as_str().to_owned(),
+                    key: key.to_owned(),
+                    payload_sha256,
+                    result: None,
+                    created_at: at,
+                });
+            }
+        }
         Mutation::Fresh
     }
 
@@ -1003,5 +1061,19 @@ impl External {
         if let Some(e) = self.registry().engagements.iter_mut().find(|e| e.id == id) {
             e.expires_at -= seconds;
         }
+    }
+
+    /// [`Self::remember_mutation`] at an explicit clock, for a deterministic
+    /// TTL test (reserve in the past, prove the re-reserve) without sleeping.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn remember_mutation_at_test(
+        &self,
+        engagement_id: &str,
+        op: Action,
+        key: &str,
+        payload: &[u8],
+        at: i64,
+    ) -> Mutation {
+        self.remember_mutation_at(engagement_id, op, key, payload, at)
     }
 }

@@ -403,10 +403,12 @@ impl Storage {
         Ok(out)
     }
 
-    /// Reserve a mutation key with a `NULL` result before its op runs, so a
-    /// concurrent same-key call sees the reservation and does not run twice.
-    /// Fails if the key is already there (the caller checks the mirror first
-    /// under the lock, so a conflict here is a lost race it treats as such).
+    /// Reserve a mutation key (result NULL) before its op runs. If a row for
+    /// this (engagement, op, key) already exists — a stale reservation the
+    /// caller decided to take over, or a re-reserve after the TTL — it is
+    /// overwritten with the new payload hash and timestamp and its result is
+    /// cleared. The caller gates this on the TTL under the transition lock, so
+    /// a live reservation is never clobbered here.
     pub(super) fn reserve_mutation(
         &self,
         engagement: &str,
@@ -418,7 +420,10 @@ impl Storage {
         self.connection()?
             .execute(
                 "INSERT INTO mutation_keys (engagement_id, op, key, payload_sha256, result, \
-                 created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                 created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5) \
+                 ON CONFLICT(engagement_id, op, key) DO UPDATE SET \
+                 payload_sha256 = excluded.payload_sha256, result = NULL, \
+                 created_at = excluded.created_at",
                 params![engagement, op, key, payload_sha256.as_slice(), at],
             )
             .map(drop)
