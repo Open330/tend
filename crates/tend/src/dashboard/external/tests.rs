@@ -98,20 +98,88 @@ fn engagement_for_checks_participant_liveness_and_action() {
 
     // An allowed action resolves.
     assert!(ext
-        .engagement_for(&principal, &engagement.id, Action::Converse)
+        .engagement_for(
+            &principal,
+            &engagement.id,
+            Action::Converse,
+            "local",
+            "ws",
+            "work-1"
+        )
         .is_ok());
     // An action the engagement does not allow is refused (403).
     assert_eq!(
-        ext.engagement_for(&principal, &engagement.id, Action::Patch)
-            .unwrap_err(),
+        ext.engagement_for(
+            &principal,
+            &engagement.id,
+            Action::Patch,
+            "local",
+            "ws",
+            "work-1"
+        )
+        .unwrap_err(),
         super::EngagementError::ActionNotAllowed
     );
     // An unknown engagement is Unknown.
     assert_eq!(
-        ext.engagement_for(&principal, "engagement_missing", Action::Converse)
-            .unwrap_err(),
+        ext.engagement_for(
+            &principal,
+            "engagement_missing",
+            Action::Converse,
+            "local",
+            "ws",
+            "work-1"
+        )
+        .unwrap_err(),
         super::EngagementError::Unknown
     );
+}
+
+#[test]
+fn an_engagement_is_bound_to_its_host_and_work() {
+    // An engagement opened for one Work on one host does not resolve for any
+    // other target: the mismatch is Unknown (it leaks nothing), so a
+    // participant cannot reuse an engagement opened for Work A to act on B.
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let principal = ext.authenticate(Some(&bearer(&access))).unwrap();
+    let engagement = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // The right target resolves.
+    assert!(ext
+        .engagement_for(
+            &principal,
+            &engagement.id,
+            Action::Converse,
+            "local",
+            "ws",
+            "work-1"
+        )
+        .is_ok());
+    // A wrong host, workspace or work each looks like a missing engagement.
+    for (host, ws, work) in [
+        ("other-host", "ws", "work-1"),
+        ("local", "other-ws", "work-1"),
+        ("local", "ws", "work-2"),
+    ] {
+        assert_eq!(
+            ext.engagement_for(&principal, &engagement.id, Action::Converse, host, ws, work)
+                .unwrap_err(),
+            super::EngagementError::Unknown,
+            "a {host}/{ws}/{work} mismatch must be Unknown"
+        );
+    }
 }
 
 #[test]
@@ -136,10 +204,13 @@ fn another_participants_engagement_is_indistinguishable_from_missing() {
         .unwrap();
     // B cannot reach A's engagement; it looks like it does not exist.
     assert_eq!(
-        ext.engagement_for(&b, &e.id, Action::Converse).unwrap_err(),
+        ext.engagement_for(&b, &e.id, Action::Converse, "local", "ws", "work-1")
+            .unwrap_err(),
         super::EngagementError::Unknown
     );
-    assert!(ext.engagement_for(&a, &e.id, Action::Converse).is_ok());
+    assert!(ext
+        .engagement_for(&a, &e.id, Action::Converse, "local", "ws", "work-1")
+        .is_ok());
 }
 
 #[test]
@@ -161,11 +232,11 @@ fn a_revoked_engagement_refuses_the_next_call() {
         .unwrap()
         .unwrap();
     assert!(ext
-        .engagement_for(&principal, &e.id, Action::Converse)
+        .engagement_for(&principal, &e.id, Action::Converse, "local", "ws", "work-1")
         .is_ok());
     assert!(ext.revoke_engagement(&e.id).unwrap());
     assert_eq!(
-        ext.engagement_for(&principal, &e.id, Action::Converse)
+        ext.engagement_for(&principal, &e.id, Action::Converse, "local", "ws", "work-1")
             .unwrap_err(),
         super::EngagementError::Closed,
         "a revoked engagement is closed on the next call"
@@ -195,7 +266,7 @@ fn an_expired_engagement_is_closed() {
     // Move its expiry into the past.
     ext.expire_engagement(&e.id, i64::MAX);
     assert_eq!(
-        ext.engagement_for(&principal, &e.id, Action::Converse)
+        ext.engagement_for(&principal, &e.id, Action::Converse, "local", "ws", "work-1")
             .unwrap_err(),
         super::EngagementError::Closed
     );
@@ -390,7 +461,7 @@ fn mutation_keys_replay_same_payload_and_conflict_on_change() {
         ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a"),
         super::Mutation::Fresh
     );
-    ext.record_mutation(&e.id, Action::TextResult, "k1", b"payload-a", "receipt-1")
+    ext.record_mutation(&e.id, Action::TextResult, "k1", "receipt-1")
         .unwrap();
     // Same key, same payload: replay the earlier result, do not rerun.
     assert_eq!(
@@ -407,6 +478,198 @@ fn mutation_keys_replay_same_payload_and_conflict_on_change() {
         ext.remember_mutation(&e.id, Action::TextResult, "k2", b"payload-a"),
         super::Mutation::Fresh
     );
+}
+
+fn engage(ext: &External, participant_id: &str) -> String {
+    ext.open_engagement(
+        participant_id,
+        "local",
+        "ws",
+        "work-1",
+        i64::MAX,
+        vec![Action::TextResult],
+        InputLevel::Excerpts,
+        "owner",
+    )
+    .unwrap()
+    .unwrap()
+    .id
+}
+
+#[test]
+fn a_reserved_mutation_is_in_flight_until_its_result_is_recorded() {
+    // #2: remember_mutation reserves the key atomically. A concurrent retry
+    // with the same key and payload sees it in flight — the first call is
+    // still running — rather than running the op a second time; once the
+    // result is recorded, the retry replays it.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
+        super::Mutation::Fresh
+    );
+    // Before the result is recorded, the same key is in flight, not Fresh.
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
+        super::Mutation::InFlight,
+        "a second caller must not get Fresh while the op is in flight"
+    );
+    // A different payload under a reserved key still conflicts.
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-b"),
+        super::Mutation::Conflict
+    );
+    ext.record_mutation(&eid, Action::TextResult, "k1", "receipt-1")
+        .unwrap();
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
+        super::Mutation::Replay("receipt-1".into())
+    );
+}
+
+#[test]
+fn concurrent_reservations_hand_fresh_to_exactly_one_caller() {
+    // #2: eight threads race the same key. The transition lock lets exactly
+    // one win Fresh; the rest see InFlight (or a Replay, had one raced in
+    // after a record). Two Fresh would mean the op ran twice.
+    use std::sync::Arc;
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let ext = Arc::clone(&ext);
+            let eid = eid.clone();
+            std::thread::spawn(move || {
+                ext.remember_mutation(&eid, Action::TextResult, "race", b"payload")
+            })
+        })
+        .collect();
+    let fresh = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|m| *m == super::Mutation::Fresh)
+        .count();
+    assert_eq!(fresh, 1, "exactly one caller may win Fresh for one key");
+}
+
+#[test]
+fn oversized_mutation_keys_and_results_are_refused() {
+    // #9: a key longer than the cap is rejected outright, and a result over
+    // the size cap is refused by record_mutation.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let long_key = "k".repeat(super::MAX_MUTATION_KEY_LEN + 1);
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, &long_key, b"p"),
+        super::Mutation::Rejected
+    );
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Fresh
+    );
+    let big = "x".repeat(super::MAX_MUTATION_RESULT_BYTES + 1);
+    assert!(
+        ext.record_mutation(&eid, Action::TextResult, "k1", &big)
+            .is_err(),
+        "an oversized result is refused"
+    );
+}
+
+#[test]
+fn closing_an_engagement_purges_its_mutation_keys() {
+    // #9: a closed engagement's keys are purged, so the table does not grow
+    // without bound as engagements come and go.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Fresh
+    );
+    ext.record_mutation(&eid, Action::TextResult, "k1", "r1")
+        .unwrap();
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Replay("r1".into())
+    );
+    assert!(ext.revoke_engagement(&eid).unwrap());
+    // The key is gone from the mirror (the engagement itself stays closed —
+    // engagement_for refuses it — this only shows the keys were purged).
+    assert_eq!(
+        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Fresh
+    );
+}
+
+// ---- Participant resolution: an ambiguous name is refused ----
+
+#[test]
+fn an_ambiguous_participant_name_is_refused_not_the_oldest() {
+    // #8: two live participants share a name. Resolving by that name is
+    // Ambiguous (never silently the oldest); resolving by id still works.
+    let ext = store();
+    let (id1, _, _) = approve(&ext, "dup");
+    let (id2, _, _) = approve(&ext, "dup");
+    assert!(matches!(
+        ext.resolve_participant("dup"),
+        super::ParticipantResolve::Ambiguous
+    ));
+    assert!(matches!(
+        ext.resolve_participant(&id1),
+        super::ParticipantResolve::One(p) if p.id == id1
+    ));
+    assert!(matches!(
+        ext.resolve_participant(&id2),
+        super::ParticipantResolve::One(p) if p.id == id2
+    ));
+    assert!(matches!(
+        ext.resolve_participant("nobody"),
+        super::ParticipantResolve::None
+    ));
+    // Revoking one disambiguates: the remaining live one resolves by name.
+    assert!(ext.revoke_participant(&id1).unwrap());
+    assert!(matches!(
+        ext.resolve_participant("dup"),
+        super::ParticipantResolve::One(p) if p.id == id2
+    ));
+}
+
+// ---- Refresh family lifetime and idle caps ----
+
+#[test]
+fn a_family_past_its_lifetime_stops_refreshing_and_authenticating() {
+    // #5: even refreshed the whole time, a family stops at the max lifetime —
+    // a leaked token cannot outlive the cap.
+    let ext = store();
+    let (id, access0, refresh0) = approve(&ext, "dots");
+    assert!(ext.authenticate(Some(&bearer(&access0))).is_some());
+    ext.age_created(&id, super::MAX_LIFETIME + 1);
+    assert!(
+        ext.authenticate(Some(&bearer(&access0))).is_none(),
+        "a family past its lifetime no longer authenticates, even mid-token"
+    );
+    assert!(
+        matches!(
+            ext.refresh(&refresh0, CLIENT, &KEY),
+            super::Refresh::Invalid
+        ),
+        "and no longer refreshes"
+    );
+}
+
+#[test]
+fn a_family_idle_too_long_stops_refreshing() {
+    // #5: a family that has not refreshed within the idle window stops.
+    let ext = store();
+    let (id, _, refresh0) = approve(&ext, "dots");
+    ext.age_tokens(&id, super::IDLE_EXPIRY + 1);
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Invalid
+    ));
 }
 
 // ---- Durability ----
@@ -441,7 +704,14 @@ fn participants_engagements_and_credentials_survive_reopen() {
         .expect("credential persisted");
     assert_eq!(principal.participant_id, id);
     let e = ext
-        .engagement_for(&principal, &engagement_id, Action::Converse)
+        .engagement_for(
+            &principal,
+            &engagement_id,
+            Action::Converse,
+            "local",
+            "ws",
+            "work-1",
+        )
         .expect("engagement persisted");
     assert_eq!(e.input_level, InputLevel::PrivateRepo);
 }

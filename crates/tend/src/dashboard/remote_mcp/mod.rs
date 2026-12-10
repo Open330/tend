@@ -163,6 +163,14 @@ struct Inner {
     calls: HashMap<String, VecDeque<Instant>>,
 }
 
+/// What an expiry sweep turned up behind codes no client exchanged: devices
+/// to remove and external participants to revoke.
+#[derive(Default)]
+struct Pruned {
+    devices: Vec<String>,
+    external_participants: Vec<String>,
+}
+
 /// The OAuth flow's short-lived state. Nothing here outlives a restart: a
 /// request or code in flight then simply starts again.
 #[derive(Default)]
@@ -179,23 +187,29 @@ impl RemoteMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drop expired requests and codes: the devices behind expired codes,
-    /// which no client ever received, for the caller to remove.
-    fn prune(&self) -> Vec<String> {
+    /// Drop expired requests and codes: the devices and external
+    /// participants behind expired codes, which no client ever received, for
+    /// the caller to remove — neither should linger unexchanged.
+    fn prune(&self) -> Pruned {
         let now = Instant::now();
         let mut inner = self.inner();
         inner.pending.retain(|pending| pending.expires > now);
-        let mut gone = Vec::new();
+        let mut pruned = Pruned::default();
         inner.codes.retain(|code| {
             let keep = code.expires > now;
-            // An external code holds no device: only a device code's
-            // unexchanged device is removed by the caller.
-            if !keep && code.external.is_none() {
-                gone.push(code.device_id.clone());
+            if !keep {
+                match &code.external {
+                    // An external code holds no device: its participant, never
+                    // handed to a client, is revoked instead.
+                    Some(external) => pruned
+                        .external_participants
+                        .push(external.participant_id.clone()),
+                    None => pruned.devices.push(code.device_id.clone()),
+                }
             }
             keep
         });
-        gone
+        pruned
     }
 
     /// Count one registration; `false` past [`MAX_REGISTRATIONS`].

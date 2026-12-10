@@ -76,7 +76,23 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             "/api/external/engagements",
             post(open_engagement).layer(DefaultBodyLimit::max(4 * 1024)),
         )
+        .route(
+            "/api/external/engagements/{id}/revoke",
+            post(revoke_engagement),
+        )
         .layer(middleware::map_response(no_store))
+}
+
+/// This host's node id, the only host an engagement may run on in P1 (a
+/// single local host; remote hosts are P4). `None` when it cannot be read.
+fn local_node(state: &AppState) -> Option<String> {
+    if let Some(node) = state.proof_node.clone() {
+        return Some(node);
+    }
+    crate::paths::default_node_id_file()
+        .map(|path| crate::fleet::load_or_create_node_id(&path))
+        .and_then(Result::ok)
+        .map(|node| node.to_string())
 }
 
 async fn list_participants(State(state): State<AppState>) -> Response {
@@ -138,6 +154,92 @@ struct OpenBody {
     input_level: Option<String>,
 }
 
+/// The validated pieces of an open request.
+struct ValidatedOpen {
+    participant: super::Participant,
+    actions: Vec<Action>,
+    /// The host the engagement is pinned to (this node in P1).
+    node: String,
+    input_level: InputLevel,
+}
+
+/// Resolve the participant, parse the actions, check the expiry window and
+/// the host, and settle the input level — or the status and message to
+/// refuse with (kept small so the handler just builds the Response).
+fn validate_open(
+    state: &AppState,
+    body: &OpenBody,
+) -> Result<ValidatedOpen, (StatusCode, &'static str)> {
+    let participant = match state.external.resolve_participant(&body.participant) {
+        super::ParticipantResolve::One(p) => p,
+        super::ParticipantResolve::Ambiguous => {
+            return Err((
+                StatusCode::CONFLICT,
+                "more than one live external participant has that name; name it by id (tend external list)",
+            ))
+        }
+        super::ParticipantResolve::None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "no such live external participant; list them with `tend external list`",
+            ))
+        }
+    };
+    let mut actions = Vec::new();
+    for name in &body.actions {
+        match Action::parse_public(name) {
+            Some(action) => actions.push(action),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "actions must be any of converse, text_result, patch",
+                ))
+            }
+        }
+    }
+    if actions.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "name at least one action: converse, text_result or patch",
+        ));
+    }
+    // The expiry must be in the future and no further out than the cap.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    if body.expires_at <= now {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expires_at must be in the future (unix seconds)",
+        ));
+    }
+    if body.expires_at > now.saturating_add(super::MAX_ENGAGEMENT_SECONDS) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expires_at is too far out; an engagement may last at most 90 days",
+        ));
+    }
+    // P1 runs on one local host; a remote host is P4. The engagement is
+    // pinned to this node, and a request naming another host is refused.
+    let Some(node) = local_node(state) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this host's node id is unavailable",
+        ));
+    };
+    if body.host_node.as_deref().is_some_and(|h| h != node) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "external engagements run only on this host in P1; omit host_node or pass this node's id",
+        ));
+    }
+    let input_level = InputLevel::from_stored(body.input_level.as_deref().unwrap_or("excerpts"));
+    Ok(ValidatedOpen {
+        participant,
+        actions,
+        node,
+        input_level,
+    })
+}
+
 async fn open_engagement(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -149,42 +251,19 @@ async fn open_engagement(
             "expected {\"participant\":..., \"workspace\":..., \"work\":..., \"expires_at\":..., \"actions\":[...], \"input_level\":...}",
         );
     };
-    let Some(participant) = state.external.find_participant(&body.participant) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "no such external participant; list them with `tend external list`",
-        );
+    let ValidatedOpen {
+        participant,
+        actions,
+        node,
+        input_level,
+    } = match validate_open(&state, &body) {
+        Ok(validated) => validated,
+        Err((status, message)) => return error(status, message),
     };
-    if participant.revoked_at.is_some() {
-        return error(
-            StatusCode::CONFLICT,
-            "that external participant is revoked; approve a new one",
-        );
-    }
-    let mut actions = Vec::new();
-    for name in &body.actions {
-        match Action::parse_public(name) {
-            Some(action) => actions.push(action),
-            None => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "actions must be any of converse, text_result, patch",
-                )
-            }
-        }
-    }
-    if actions.is_empty() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "name at least one action: converse, text_result or patch",
-        );
-    }
-    let input_level = InputLevel::from_stored(body.input_level.as_deref().unwrap_or("excerpts"));
-    let host_node = body.host_node.unwrap_or_else(|| "local".to_owned());
     let by = created_by(&state, &headers);
     match state.external.open_engagement(
         &participant.id,
-        &host_node,
+        &node,
         &body.workspace,
         &body.work,
         body.expires_at,
@@ -214,6 +293,40 @@ async fn open_engagement(
         Ok(None) => error(
             StatusCode::CONFLICT,
             "that external participant is revoked; approve a new one",
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "external engagement store failed");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the external participant store is unavailable",
+            )
+        }
+    }
+}
+
+/// Revoke one engagement, leaving the participant and its other engagements
+/// intact: its next call is 401, without a whole new OAuth round.
+async fn revoke_engagement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    match state.external.revoke_engagement(&id) {
+        Ok(true) => {
+            tracing::info!(engagement = %id, "external engagement revoked");
+            audit(
+                &state,
+                json!({
+                    "by": created_by(&state, &headers),
+                    "action": "external_engagement_revoked", "id": id, "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({ "revoked": id })).into_response()
+        }
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "no such open engagement (already closed, or unknown)",
         ),
         Err(e) => {
             tracing::warn!(error = %e, "external engagement store failed");

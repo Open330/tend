@@ -75,6 +75,12 @@ enum ExternalCmd {
     },
     /// List engagements, closed and expired ones included.
     Engagements,
+    /// Revoke one engagement by id: its next call is 401, while the
+    /// participant and its other engagements stay.
+    Disengage {
+        /// The engagement id (from `tend external engagements`).
+        engagement: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -231,6 +237,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             .await
         }
         ExternalCmd::Engagements => engagements(cfg).await,
+        ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
     }
 }
 
@@ -308,15 +315,25 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let id = participants
-        .iter()
-        .find(|p| {
-            p["revoked_at"].is_null()
-                && (p["id"].as_str() == Some(who) || p["name"].as_str() == Some(who))
-        })
-        .or_else(|| participants.iter().find(|p| p["id"].as_str() == Some(who)))
-        .and_then(|p| p["id"].as_str())
-        .map(str::to_owned);
+    // An exact id wins outright (ids are unique). Otherwise match live
+    // participants by name, and refuse when more than one shares it rather
+    // than silently revoking the oldest.
+    let id = if let Some(p) = participants.iter().find(|p| p["id"].as_str() == Some(who)) {
+        p["id"].as_str().map(str::to_owned)
+    } else {
+        let live: Vec<&Value> = participants
+            .iter()
+            .filter(|p| p["revoked_at"].is_null() && p["name"].as_str() == Some(who))
+            .collect();
+        if live.len() > 1 {
+            bail!(
+                "more than one live external participant is named {who:?}; name it by id (tend external list)"
+            );
+        }
+        live.first()
+            .and_then(|p| p["id"].as_str())
+            .map(str::to_owned)
+    };
     let Some(id) = id else {
         bail!(
             "no external participant with id or name {who:?}; list them with `tend external list`"
@@ -384,6 +401,13 @@ async fn engage(
         work_id,
         when(engagement["expires_at"].as_i64().unwrap_or(expires_at))
     );
+    Ok(())
+}
+
+async fn disengage(cfg: &Config, engagement: &str) -> Result<()> {
+    let path = format!("/api/external/engagements/{engagement}/revoke");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("revoked engagement {engagement}");
     Ok(())
 }
 

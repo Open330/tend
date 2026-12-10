@@ -2552,6 +2552,56 @@ async fn a_read_client_survives_a_restart_and_marks_the_store_v3() {
         .any(|d| d.platform == "ios" && d.client.is_none()));
 }
 
+#[test]
+fn external_approval_is_refused_for_a_non_eligible_request() {
+    // #1: external is only for a remote MCP authorization (one that carries a
+    // client). Asked for a plain phone pairing it is refused outright, never
+    // silently approved as a decide-capable device.
+    let devices = Devices::memory();
+    let (phone_code, phone_user, _, _) = devices.request("phone", "ios", Scope::Decide).unwrap();
+    assert!(
+        matches!(
+            devices.approve_as(
+                &phone_user,
+                token_by(),
+                Scope::Decide,
+                Principal::External {
+                    name: "intruder".into(),
+                    kind: "agent".into(),
+                },
+            ),
+            Approval::NotExternalEligible
+        ),
+        "a phone pairing is not external-eligible"
+    );
+    // Nothing was approved as a side effect: the phone still polls pending.
+    assert!(matches!(devices.poll(&phone_code), Poll::Pending));
+    // An eligible request (a remote MCP authorization) does approve as
+    // external, and then polls as an external principal — never a device
+    // token.
+    let (mcp_code, mcp_user, _, _) = devices
+        .request_for_client(
+            "Agent · client.example",
+            "mcp",
+            Scope::Read,
+            Some("abc".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        devices.approve_as(
+            &mcp_user,
+            token_by(),
+            Scope::Read,
+            Principal::External {
+                name: "dots".into(),
+                kind: "agent".into(),
+            },
+        ),
+        Approval::Approved(_)
+    ));
+    assert!(matches!(devices.poll(&mcp_code), Poll::External { .. }));
+}
+
 fn state_with_config(edit: impl FnOnce(&mut DashboardConfig)) -> AppState {
     let mut cfg = DashboardConfig::loopback_default();
     cfg.token = Some(TOKEN.to_owned());
