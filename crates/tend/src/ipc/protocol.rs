@@ -1206,45 +1206,13 @@ pub(super) enum RequestBody {
     },
     /// Body-free diagnostics over the daemon's cached projections.
     CollaborationHealth,
-    /// External participant endpoint operations (`external_participant_v1`).
-    /// The dashboard (stream C) issues these for an authenticated external
-    /// principal, but the daemon treats them as operator-console-level calls
-    /// that name the endpoint explicitly and refuses any non-external endpoint.
-    ExternalDispatch {
-        origin: CollaborationOrigin,
-        endpoint: collaboration::ExternalEndpoint,
-        request: Box<NewRequest>,
-    },
-    ExternalClaim {
-        origin: CollaborationOrigin,
-        endpoint: collaboration::ExternalEndpoint,
-        request_id: String,
-        attempt_id: String,
-    },
-    ExternalUpdate {
-        origin: CollaborationOrigin,
-        endpoint: collaboration::ExternalEndpoint,
-        request_id: String,
-        attempt_id: String,
-        generation: u64,
-        body: String,
-    },
-    ExternalSubmit {
-        origin: CollaborationOrigin,
-        endpoint: collaboration::ExternalEndpoint,
-        request_id: String,
-        attempt_id: String,
-        generation: u64,
-        status: collaboration::RequestStatus,
-        body: String,
-        #[serde(deserialize_with = "collaboration::deserialize_report_input")]
-        report: Option<collaboration::TaskReport>,
-    },
-    ExternalCancel {
-        origin: CollaborationOrigin,
-        endpoint: collaboration::ExternalEndpoint,
-        request_id: String,
-    },
+    /// Read-only inspection of an external participant's event feed
+    /// (`external_participant_v1`). Owner tooling reads an endpoint's feed over
+    /// the socket. The *mutating* external operations (dispatch/claim/update/
+    /// submit/cancel) are deliberately NOT on the socket: a local process that
+    /// merely declares a console origin could otherwise bypass the owner's
+    /// outbound-approval gate. They live only as the in-process Store API the
+    /// dashboard (stream C) calls after that gate, in the same tendd process.
     ExternalEvents {
         origin: CollaborationOrigin,
         endpoint: collaboration::ExternalEndpoint,

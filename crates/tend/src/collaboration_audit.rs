@@ -63,12 +63,9 @@ pub enum CollaborationAuditOperation {
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
-    /// External participant endpoint operations (`external_participant_v1`).
-    ExternalDispatch,
-    ExternalClaim,
-    ExternalUpdate,
-    ExternalSubmit,
-    ExternalCancel,
+    /// Read-only inspection of an external participant's event feed
+    /// (`external_participant_v1`). The mutating external operations are not on
+    /// the socket, so they have no audit variant here.
     ExternalEvents,
     /// A local agent's outbound proposal to an external participant.
     ExternalPropose,

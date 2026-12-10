@@ -417,6 +417,286 @@ async fn legacy_pane_and_console_rows_decode_without_the_external_field() {
     assert_eq!(decoded.body, "legacy question");
 }
 
+// ---- Regression tests for review findings -------------------------------
+
+#[tokio::test]
+async fn a_claimed_external_request_is_never_a_recovery_item() {
+    // Finding #1: reconcile keyed on agents/sessions would see an external
+    // endpoint (no agent row) as a broken binding and open a false human
+    // recovery item. A claimed external request must stay quiet forever.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // No live agents at all: the recovery window would otherwise fire.
+    store.reconcile_peer_interruptions(&[]).await.unwrap();
+    let row = store.row_for_test(&request.id).await.unwrap();
+    assert!(
+        !row.peer_interrupted(),
+        "external claim must not be interrupted"
+    );
+    assert!(
+        store.pending_human_notifications().await.is_empty(),
+        "no false recovery item for an external request"
+    );
+}
+
+#[tokio::test]
+async fn submit_generation_fence_is_checked_at_the_write() {
+    // Finding #2: the fence must hold against a concurrent local update between
+    // a pre-check and the write. Submit against gen 0 must fail once the sender
+    // has advanced the generation to 1.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let sender = pane("%1", "owner");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The local sender leaves an update, advancing generation to 1.
+    store
+        .update_request(&sender, &request.id, "please also cover X".into())
+        .await
+        .unwrap();
+    // A report built against the stale generation 0 is refused at the write.
+    assert!(matches!(
+        store
+            .external_submit(
+                &endpoint,
+                &request.id,
+                &attempt,
+                0,
+                RequestStatus::Completed,
+                "done".into(),
+                passing_report(&attempt),
+            )
+            .await,
+        Err(CollaborationError::Changed { .. })
+    ));
+    let row = store.row_for_test(&request.id).await.unwrap();
+    assert!(row.reply.is_none(), "stale report must not be promoted");
+}
+
+#[tokio::test]
+async fn dispatch_retry_with_same_dispatch_id_adds_no_second_event() {
+    // Finding #3: an idempotent re-create returns the stored row unchanged, so
+    // no duplicate Dispatched event is written.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let mut input = dispatch_input();
+    input.dispatch_id = Some(uuid::Uuid::new_v4().to_string());
+    let first = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone())
+        .await
+        .unwrap();
+    let again = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input)
+        .await
+        .unwrap();
+    assert_eq!(first.id, again.id);
+    let events = store.external_events(&endpoint, 0, 256).await.unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![ExternalEventKind::Dispatched],
+        "a retried dispatch adds no second event"
+    );
+}
+
+#[tokio::test]
+async fn generic_paths_emit_events_the_endpoint_can_see() {
+    // Finding #4: changes through the ordinary mutators (a console answer via
+    // update_request, a generic cancel_for, a terminal reply) must appear in
+    // the feed — they are the only way the endpoint learns of them.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let sender = pane("%1", "owner");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The local sender answers the endpoint's thread with update_request.
+    store
+        .update_request(&sender, &request.id, "here is the answer".into())
+        .await
+        .unwrap();
+    // A generic cancel_for (not external_cancel) still feeds the endpoint.
+    // cancel_for only cancels Queued, so use a fresh queued request.
+    let queued = store
+        .external_dispatch(sender.clone(), endpoint.clone(), {
+            let mut i = dispatch_input();
+            i.task_contract.as_mut().unwrap().task_id = "T-2".into();
+            i
+        })
+        .await
+        .unwrap();
+    store.cancel_for(&sender, &queued.id).await.unwrap();
+
+    let events = store.external_events(&endpoint, 0, 256).await.unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.contains(&ExternalEventKind::Updated),
+        "a console answer via update_request feeds the endpoint: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&ExternalEventKind::Cancelled),
+        "a generic cancel_for feeds the endpoint: {kinds:?}"
+    );
+}
+
+#[tokio::test]
+async fn submit_emits_replied_on_promotion() {
+    // Finding #4: a promoted terminal reply emits Replied.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    store
+        .external_submit(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            RequestStatus::Completed,
+            "done".into(),
+            passing_report(&attempt),
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<_> = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ExternalEventKind::Dispatched,
+            ExternalEventKind::Claimed,
+            ExternalEventKind::Replied,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn update_retry_is_idempotent_before_the_generation_check() {
+    // Finding #6: a network retry of a successful update arrives with the old
+    // generation. It must return the prior result, not a Changed error.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    let first = store
+        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into())
+        .await
+        .unwrap();
+    assert_eq!(first.generation(), 1);
+    // Retry with the SAME (stale) generation 0 and body: idempotent, no error.
+    let retry = store
+        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into())
+        .await
+        .unwrap();
+    assert_eq!(retry.generation(), 1, "retry returns the prior result");
+    // Only one update event.
+    let updated = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == ExternalEventKind::Updated)
+        .count();
+    assert_eq!(updated, 1);
+}
+
+#[tokio::test]
+async fn endpoint_ids_are_validated_and_keys_are_unambiguous() {
+    // Finding #7: ids with ':' or whitespace are refused, so the composite feed
+    // key cannot collide between two distinct endpoints.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    for (pid, eng) in [("a:b", "c"), ("a", "b:c"), ("", "x"), ("with space", "y")] {
+        let bad = Participant::external(pid, eng);
+        assert!(
+            store
+                .external_dispatch(pane("%1", "owner"), bad, dispatch_input())
+                .await
+                .is_err(),
+            "id ({pid:?},{eng:?}) must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pruning_history_drops_the_feed() {
+    // Finding #8: events are pruned with their request history, not left behind.
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    let dispatched = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .external_events(&endpoint, 0, 256)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Make the request terminal so prune_history is eligible to remove it.
+    store
+        .external_cancel(&endpoint, &dispatched.id)
+        .await
+        .unwrap();
+    // Prune everything older than the far future: removes the request and feed.
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
+    store.prune_history(cutoff).await.unwrap();
+    assert!(
+        store
+            .external_events(&endpoint, 0, 256)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the feed is pruned with its request history"
+    );
+}
+
 /// A minimal request with pane endpoints, for predicate-only tests.
 fn skeleton() -> CollaborationRequest {
     CollaborationRequest {

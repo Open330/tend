@@ -464,11 +464,6 @@ fn route<'a>(
         | RequestBody::CollaborationRetire { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }
-        | RequestBody::ExternalDispatch { .. }
-        | RequestBody::ExternalClaim { .. }
-        | RequestBody::ExternalUpdate { .. }
-        | RequestBody::ExternalSubmit { .. }
-        | RequestBody::ExternalCancel { .. }
         | RequestBody::ExternalEvents { .. }
         | RequestBody::ExternalPropose { .. }) => Box::pin(mailbox::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ConfigRead { .. }

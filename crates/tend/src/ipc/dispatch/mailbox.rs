@@ -91,12 +91,9 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationWithdrawReplyWakes { .. } => {
             collaboration_withdraw_reply_wakes(ctx, conn, turn, body).await
         }
-        body @ (RequestBody::ExternalDispatch { .. }
-        | RequestBody::ExternalClaim { .. }
-        | RequestBody::ExternalUpdate { .. }
-        | RequestBody::ExternalSubmit { .. }
-        | RequestBody::ExternalCancel { .. }
-        | RequestBody::ExternalEvents { .. }) => external_op(ctx, conn, turn, body).await,
+        body @ RequestBody::ExternalEvents { .. } => {
+            external_events_op(ctx, conn, turn, body).await
+        }
         body @ RequestBody::ExternalPropose { .. } => external_propose(ctx, conn, turn, body).await,
         other => unreachable!("dispatch routed {other:?} to mailbox"),
     }
@@ -1589,85 +1586,46 @@ async fn collaboration_withdraw_reply_wakes(
     Ok(Flow::Respond(response))
 }
 
-/// External participant endpoint operations (`external_participant_v1`). These
-/// are operator-console-level calls: the dashboard (stream C) issues them for an
-/// authenticated external principal, but the daemon treats them as console
-/// mutations that name the endpoint explicitly. Every op refuses a non-console
-/// origin and a non-external endpoint, so a pane agent can never reach them and
-/// they can never target a pane recipient.
-async fn external_op(
+/// Read-only inspection of an external participant's event feed over the socket
+/// (`external_participant_v1`). This is the *only* external operation on the
+/// socket: it never mutates. The mutating external operations live solely as
+/// the in-process [`crate::collaboration::CollaborationStore`] API the dashboard
+/// calls after the owner-approval gate — exposing them on the socket would let
+/// any local process that merely declares a console origin bypass that gate.
+/// Like other operator-console-level reads, it requires an explicit, un-pinned
+/// console origin and a valid external endpoint.
+async fn external_events_op(
     ctx: &ServerCtx,
     conn: &mut Conn,
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
-    let store = &ctx.store;
-    let backends = &ctx.backends;
+    use crate::collaboration::Participant;
     let collaboration = &ctx.collaboration;
     let collaboration_actor = &mut conn.collaboration_actor;
     let kind = &mut turn.kind;
     let pending_audit = &mut turn.pending_audit;
-    let (origin, operation, request_id) = match &body {
-        RequestBody::ExternalDispatch { origin, .. } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalDispatch,
-            None,
-        ),
-        RequestBody::ExternalClaim {
-            origin, request_id, ..
-        } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalClaim,
-            Some(request_id.clone()),
-        ),
-        RequestBody::ExternalUpdate {
-            origin, request_id, ..
-        } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalUpdate,
-            Some(request_id.clone()),
-        ),
-        RequestBody::ExternalSubmit {
-            origin, request_id, ..
-        } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalSubmit,
-            Some(request_id.clone()),
-        ),
-        RequestBody::ExternalCancel {
-            origin, request_id, ..
-        } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalCancel,
-            Some(request_id.clone()),
-        ),
-        RequestBody::ExternalEvents { origin, .. } => (
-            origin.clone(),
-            CollaborationAuditOperation::ExternalEvents,
-            None,
-        ),
-        other => unreachable!("dispatch routed {other:?} to external_op"),
+    let RequestBody::ExternalEvents {
+        origin,
+        endpoint,
+        after,
+        limit,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to external_events_op")
     };
-    *kind = "external_op";
-    collaboration_actor.observe_pane(backends).await;
-    let mut audit_context = CollaborationAuditContext::new(operation, origin.clone());
-    audit_context.request_id = request_id;
-    // External ops are operator-console-level, exactly like retirement: they
-    // require an explicit, un-pinned console origin. No pane-agent origin, and
-    // no exact-session impersonation, may reach them.
+    *kind = "external_events";
+    let audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::ExternalEvents, origin.clone());
     let response = if !origin.console || origin.agent_session_id.is_some() || origin.exact_session {
-        Response::err("external endpoint operations require an explicit operator console origin")
+        Response::err("external endpoint inspection requires an explicit operator console origin")
     } else {
-        let topology = collaboration_participants(
-            store,
-            backends,
-            collaboration,
-            origin.agent_session_id.as_deref(),
-            collaboration_actor.take_request_panes(),
-        )
-        .await;
-        match topology.resolve_origin(&origin) {
-            Ok(console) => external_dispatch_to_store(collaboration, console, body).await,
+        let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
+        match collaboration
+            .external_events(&to, after, limit.unwrap_or(256))
+            .await
+        {
+            Ok(events) => Response::with_external_events(events),
             Err(error) => Response::err(error.to_string()),
         }
     };
@@ -1677,115 +1635,6 @@ async fn external_op(
         &response,
     ));
     Ok(Flow::Respond(response))
-}
-
-#[allow(clippy::too_many_lines)] // one arm per external op; splitting hides the shared console/endpoint shape
-async fn external_dispatch_to_store(
-    collaboration: &crate::collaboration::CollaborationStore,
-    console: crate::collaboration::Participant,
-    body: RequestBody,
-) -> Response {
-    use crate::collaboration::Participant;
-    match body {
-        RequestBody::ExternalDispatch {
-            endpoint, request, ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration.external_dispatch(console, to, *request).await {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        RequestBody::ExternalClaim {
-            endpoint,
-            request_id,
-            attempt_id,
-            ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration
-                .external_claim(&to, &request_id, &attempt_id)
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        RequestBody::ExternalUpdate {
-            endpoint,
-            request_id,
-            attempt_id,
-            generation,
-            body,
-            ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration
-                .external_update(&to, &request_id, &attempt_id, generation, body)
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        RequestBody::ExternalSubmit {
-            endpoint,
-            request_id,
-            attempt_id,
-            generation,
-            status,
-            body,
-            report,
-            ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            let Some(report) = report else {
-                return Response::err("external submit requires a task report");
-            };
-            match collaboration
-                .external_submit(
-                    &to,
-                    &request_id,
-                    &attempt_id,
-                    generation,
-                    status,
-                    body,
-                    report,
-                )
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        RequestBody::ExternalCancel {
-            endpoint,
-            request_id,
-            ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration.external_cancel(&to, &request_id).await {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        RequestBody::ExternalEvents {
-            endpoint,
-            after,
-            limit,
-            ..
-        } => {
-            let to = Participant::external(endpoint.participant_id, endpoint.engagement_id);
-            match collaboration
-                .external_events(&to, after, limit.unwrap_or(256))
-                .await
-            {
-                Ok(events) => Response::with_external_events(events),
-                Err(error) => Response::err(error.to_string()),
-            }
-        }
-        other => unreachable!("external_dispatch_to_store got {other:?}"),
-    }
 }
 
 /// A pane agent's answer on an external request: hand it to the outbound
