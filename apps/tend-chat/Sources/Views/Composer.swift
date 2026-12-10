@@ -2,14 +2,26 @@
 // (Tend, a replied-to helper, @mentions, @everyone) before it is sent;
 // in a thread it always goes to that helper.
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct Composer: View {
     /// The helper whose thread this is; nil in the main chat.
     let thread: String?
 
     @Environment(ChatStore.self) private var store
-    @State private var text = ""
+    @Environment(\.roomLook) private var roomLook
     @FocusState private var focused: Bool
+    @State private var importing = false
+    @State private var fileProblem: String?
+
+    /// Each room keeps its own unsent text and files.
+    private var key: String { thread ?? ChatPager.tend }
+    private var text: String {
+        get { store.drafts[key]?.text ?? "" }
+        nonmutating set { store.drafts[key, default: Draft()].text = newValue }
+    }
+    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    private var files: [AttachedFile] { store.drafts[key]?.files ?? [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -40,30 +52,11 @@ struct Composer: View {
                     }
                 }
             }
+            if !files.isEmpty || fileProblem != nil { fileChips }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(placeholder, text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.rounded(.body))
-                    .lineLimit(1...6)
-                    .focused($focused)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 20))
-                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.hairline))
-                    .onSubmit(send)
-                Button(action: send) {
-                    Image(systemName: canSend ? "arrow.up" : "sparkle")
-                        .font(.system(size: 16, weight: .bold))
-                        .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(canSend ? AnyShapeStyle(Theme.mine) : AnyShapeStyle(Color.secondary.opacity(0.28)), in: Circle())
-                        .scaleEffect(canSend ? 1 : 0.88)
-                        .animation(.spring(response: 0.3, dampingFraction: 0.55), value: canSend)
-                }
-                .buttonStyle(Squishy())
-                .disabled(!canSend)
-                .keyboardShortcut(.return, modifiers: .command)
-                .accessibilityLabel("Send")
+                plusMenu
+                field
+                sendButton
             }
         }
         .padding(.horizontal, 12)
@@ -73,8 +66,46 @@ struct Composer: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: text.isEmpty)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: store.replyTarget)
         .tendFeedback(.impact(weight: .light), trigger: store.sendPulse)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .sourceCode, .json, .commaSeparatedText, .yaml, .xml, .text], allowsMultipleSelection: true) { result in
+            attach(result)
+        }
         .onChange(of: store.replyTarget) { _, target in if target != nil { focused = true } }
         .onChange(of: focused) { _, now in if thread == nil { store.composing = now } }
+    }
+
+    private var field: some View {
+        TextField(placeholder, text: textBinding, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(.rounded(.body))
+            .lineLimit(1...6)
+            .focused($focused)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.hairline))
+            .onSubmit(send)
+    }
+
+    private var sendStyle: AnyShapeStyle {
+        guard canSend else { return AnyShapeStyle(Color.secondary.opacity(0.28)) }
+        if let roomLook { return AnyShapeStyle(Theme.mine(roomLook)) }
+        return AnyShapeStyle(Theme.mine)
+    }
+
+    private var sendButton: some View {
+        Button(action: send) {
+            Image(systemName: canSend ? "arrow.up" : "sparkle")
+                .font(.system(size: 16, weight: .bold))
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(.white)
+                .frame(width: 38, height: 38)
+                .background(sendStyle, in: Circle())
+                .scaleEffect(canSend ? 1 : 0.88)
+                .animation(.spring(response: 0.3, dampingFraction: 0.55), value: canSend)
+        }
+        .buttonStyle(Squishy())
+        .disabled(!canSend)
+        .keyboardShortcut(.return, modifiers: .command)
+        .accessibilityLabel("Send")
     }
 
     /// Things to try, when the field is empty: a status question, a bulk
@@ -110,7 +141,7 @@ struct Composer: View {
         return list
     }
 
-    private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty }
 
     private var placeholder: String {
         if let thread, let helper = store.helper(thread) { return String(localized: "Tell @\(helper.handle)…") }
@@ -125,7 +156,7 @@ struct Composer: View {
         HStack(spacing: 6) {
             switch addressee {
             case .tend:
-                TendBlob(look: .tend, mood: .calm, size: 18, live: false)
+                TendMark(size: 17)
                 Text(text.isEmpty ? String(localized: "Tend hands new tasks to a computer") : String(localized: "New task for Tend"))
             case .everyone:
                 Image(systemName: "person.3.fill").font(.caption)
@@ -167,7 +198,95 @@ struct Composer: View {
 
     private func send() {
         guard canSend else { return }
-        store.send(text, thread: thread)
-        text = ""
+        store.send(AttachedFile.compose(text, files: files), thread: thread)
+        store.drafts[key] = nil
+        fileProblem = nil
+    }
+
+    // MARK: + menu
+
+    /// Things to put in the message or do in this room: saved messages
+    /// (Settings → Quick Actions), a text file, and per-room actions.
+    private var plusMenu: some View {
+        Menu {
+            Section("Quick Actions") {
+                ForEach(store.prefs.quickActions) { action in
+                    Button(action.title) { insert(action.text) }
+                }
+            }
+            Section {
+                Button { importing = true } label: { Label("Attach a Text File…", systemImage: "doc.text") }
+                if thread == nil {
+                    Button { insert("@everyone ") } label: { Label("Message Everyone Who's Free", systemImage: "person.3") }
+                    Button { store.send(String(localized: "What's everyone doing?")) } label: { Label("Ask What Everyone Is Doing", systemImage: "list.bullet.rectangle") }
+                } else if let thread {
+                    Button { Task { await store.look(at: thread) } } label: { Label("Look at Its Screen Again", systemImage: "arrow.clockwise") }
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(roomLook.map(Theme.tint) ?? Theme.accent)
+                .frame(width: 38, height: 38)
+                .background(Theme.bubble, in: Circle())
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("More")
+    }
+
+    private func insert(_ snippet: String) {
+        let current = text
+        text = current.isEmpty || current.hasSuffix(" ") || current.hasSuffix("\n") ? current + snippet : current + " " + snippet
+        focused = true
+    }
+
+    private var fileChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(files) { file in
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text").font(.caption)
+                        Text(file.name).font(.rounded(.caption, weight: .semibold)).lineLimit(1)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(file.text.utf8.count), countStyle: .file)).font(.caption2).foregroundStyle(.secondary)
+                        Button {
+                            store.drafts[key]?.files.removeAll { $0.id == file.id }
+                        } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Remove \(file.name)")
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(Theme.bubble, in: Capsule())
+                }
+                if let fileProblem {
+                    Label(fileProblem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    /// Reads the picked files as text (helpers take text), up to a size
+    /// that still reads well in a message.
+    private func attach(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result else { return }
+        fileProblem = nil
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url), let content = String(data: data, encoding: .utf8) else {
+                fileProblem = String(localized: "\(url.lastPathComponent) is not text")
+                continue
+            }
+            guard content.utf8.count <= AttachedFile.limit else {
+                fileProblem = String(localized: "\(url.lastPathComponent) is too long to send as a message")
+                continue
+            }
+            store.drafts[key, default: Draft()].files.append(AttachedFile(name: url.lastPathComponent, text: content))
+        }
+        focused = true
     }
 }

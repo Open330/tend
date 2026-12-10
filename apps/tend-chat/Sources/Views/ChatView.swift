@@ -1,293 +1,6 @@
-// The chat as rooms side by side: Tend's room first, then one room per
-// helper, in the order they showed up. Swipe (or tap a face in the header)
-// to move between them. A message you send a helper from Tend's room
-// leaves for that helper's room once it is on its way; a receipt stays.
-// Each helper's room is tinted with its colour.
+// Tend's room: what you ask Tend, Tend's answers, and the helpers' news
+// as short cards that lead to their rooms.
 import SwiftUI
-
-struct ChatPager: View {
-    static let tend = "tend"
-
-    @Environment(ChatStore.self) private var store
-    @State private var page: String?
-    @State private var showPairing = false
-    @State private var showSettings = false
-    @State private var customizing: String?
-
-    init(initial: String = ChatPager.tend) {
-        _page = State(initialValue: initial)
-    }
-
-    private var pages: [String] { [Self.tend] + store.rooms }
-    private var current: String { page.flatMap { pages.contains($0) ? $0 : nil } ?? Self.tend }
-    private var currentHelper: Helper? { current == Self.tend ? nil : store.helper(current) }
-
-    var body: some View {
-        ScrollView(.horizontal) {
-            LazyHStack(spacing: 0) {
-                ForEach(pages, id: \.self) { id in
-                    Group {
-                        if id == Self.tend {
-                            TendRoom(go: go)
-                        } else {
-                            HelperRoom(helperID: id, go: go)
-                        }
-                    }
-                    .containerRelativeFrame(.horizontal)
-                    // Rooms ease back as they slide away.
-                    .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-                        content
-                            .scaleEffect(1 - abs(phase.value) * 0.06)
-                            .opacity(1 - abs(phase.value) * 0.4)
-                    }
-                    .id(id)
-                }
-            }
-            .scrollTargetLayout()
-        }
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $page)
-        .scrollIndicators(.hidden)
-        .background(Theme.paper.ignoresSafeArea())
-        .safeAreaInset(edge: .top, spacing: 0) { header }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Composer(thread: currentHelper?.id)
-                .environment(\.roomLook, currentHelper?.look)
-                .id(currentHelper?.id ?? Self.tend)
-        }
-        #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
-        #endif
-        .sheet(isPresented: $showPairing) { PairingView() }
-        .sheet(item: Binding(get: { customizing.map(SheetID.init) }, set: { customizing = $0?.id })) { HelperStyleSheet(helperID: $0.id) }
-        .tendFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: store.arrivalPulse)
-        .tendFeedback(.selection, trigger: current)
-        .onChange(of: store.openRequest, initial: true) { _, helper in
-            guard let helper else { return }
-            store.openRequest = nil
-            go(helper)
-        }
-        .onChange(of: store.rooms) { _, rooms in
-            // A room that closed (its helper left) hands you back to Tend.
-            if page != Self.tend, let page, !rooms.contains(page) { go(Self.tend) }
-        }
-        .onChange(of: current) { _, _ in store.replyTarget = nil }
-    }
-
-    private func go(_ id: String) {
-        withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { page = id }
-    }
-
-    private func step(_ by: Int) {
-        guard let index = pages.firstIndex(of: current) else { return }
-        go(pages[max(0, min(pages.count - 1, index + by))])
-    }
-
-    // MARK: Header
-
-    /// Floats over the room: no bar, only a fade, so the room shows through.
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                InteractiveBlob(
-                    look: currentHelper?.look ?? .tend,
-                    mood: currentHelper?.state.mood ?? (store.tendTyping || store.helpers.contains { $0.state == .working } ? .working : .calm),
-                    size: 40,
-                    phase: currentHelper?.look.hue ?? 0,
-                    gaze: store.composing ? CGSize(width: 0.2, height: 0.9) : .zero,
-                    draggable: true,
-                    hop: store.sendPulse + (currentHelper.map { store.receivedPulse[$0.id] ?? 0 } ?? store.arrivalPulse)
-                )
-                .id("face-\(current)")
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(currentHelper.map { "@\($0.handle)" } ?? "Tend")
-                        .font(.rounded(.title3, weight: .bold))
-                        .foregroundStyle(currentHelper.map { Theme.tint($0.look) } ?? .primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .contentTransition(.numericText())
-                }
-                .id("title-\(current)")
-                .transition(.opacity.combined(with: .offset(y: 4)))
-                Spacer(minLength: 8)
-                menu
-            }
-            .animation(.spring(response: 0.4, dampingFraction: 0.82), value: current)
-            RoomTabs(pages: pages, current: current, go: go)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 20)
-        .background { TopFade(tint: currentHelper.map { Theme.tint($0.look) }) }
-        .background {
-            // ⌘[ and ⌘] move between rooms.
-            HStack {
-                Button("Previous Room") { step(-1) }.keyboardShortcut("[", modifiers: .command)
-                Button("Next Room") { step(1) }.keyboardShortcut("]", modifiers: .command)
-            }
-            .opacity(0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private var menu: some View {
-        Menu {
-            #if os(macOS)
-            SettingsLink { Label("Settings…", systemImage: "gearshape") }
-            #else
-            Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-            #endif
-            if let helper = currentHelper {
-                Button { customizing = helper.id } label: { Label("Customize…", systemImage: "paintbrush") }
-            }
-            Divider()
-            if store.isDemo {
-                Button { showPairing = true } label: { Label("Connect to Your Dashboard…", systemImage: "link") }
-                Button { store.startDemo(intro: true, fresh: true); go(Self.tend) } label: { Label("Restart Demo", systemImage: "arrow.counterclockwise") }
-            } else {
-                Button(role: .destructive) { store.signOut() } label: { Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") }
-            }
-        } label: {
-            Image(systemName: store.isDemo ? "sparkles" : "ellipsis")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(currentHelper.map { Theme.tint($0.look) } ?? Theme.accent)
-                .frame(width: 34, height: 34)
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Theme.hairline))
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-    }
-
-    private var subtitle: String {
-        if let helper = currentHelper {
-            return [helper.host, helper.project, helper.state.label].compactMap { $0 }.joined(separator: " · ")
-        }
-        let computers = store.computers.filter(\.online).count
-        let waiting = store.helpers.filter { $0.state == .needsYou }.count
-        var parts: [String] = []
-        if store.isDemo { parts.append(String(localized: "Demo")) }
-        parts.append(String(localized: "\(computers) computers"))
-        if waiting > 0 { parts.append(String(localized: "\(waiting) need you")) }
-        return parts.joined(separator: " · ")
-    }
-}
-
-/// The faces of every room: Tend, then each helper. The one you are in
-/// stands out with its name; one that just got a message from you hops.
-private struct RoomTabs: View {
-    @Environment(ChatStore.self) private var store
-    let pages: [String]
-    let current: String
-    let go: (String) -> Void
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(pages, id: \.self) { id in
-                        tab(id).id(id)
-                    }
-                }
-                .padding(2)
-            }
-            .onChange(of: current) { _, id in
-                withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo(id, anchor: .center) }
-            }
-        }
-        .animation(.spring(response: 0.4, dampingFraction: 0.78), value: current)
-        .animation(.spring(response: 0.45, dampingFraction: 0.8), value: pages)
-    }
-
-    private func tab(_ id: String) -> some View {
-        let helper = id == ChatPager.tend ? nil : store.helper(id)
-        let look = helper?.look ?? .tend
-        let selected = id == current
-        let tint = helper.map { Theme.tint($0.look) } ?? Theme.accent
-        return Button { go(id) } label: {
-            HStack(spacing: 5) {
-                InteractiveBlob(look: look, mood: helper?.state.mood ?? .calm, size: 24, phase: look.hue, hop: store.receivedPulse[id] ?? 0, live: false) { go(id) }
-                    .overlay(alignment: .topTrailing) {
-                        if helper?.state == .needsYou {
-                            Circle().fill(Color.orange).frame(width: 7, height: 7)
-                                .overlay(Circle().stroke(Theme.paper, lineWidth: 1.5))
-                        }
-                    }
-                if selected {
-                    Text(helper.map { "@\($0.handle)" } ?? "Tend")
-                        .font(.rounded(.caption, weight: .bold))
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .leading)))
-                }
-            }
-            .padding(.leading, 4)
-            .padding(.trailing, selected ? 10 : 4)
-            .padding(.vertical, 3)
-            .background {
-                if selected {
-                    Capsule().fill(tint.opacity(0.13))
-                        .overlay(Capsule().stroke(tint.opacity(0.28), lineWidth: 1))
-                }
-            }
-            .opacity(selected ? 1 : 0.85)
-        }
-        .buttonStyle(Squishy())
-        .accessibilityLabel(helper.map { "@\($0.handle), \($0.state.label)" } ?? "Tend")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-/// The top of the screen, see-through: the room shows under it and fades
-/// out behind the title, with a blur that thins to nothing.
-struct TopFade: View {
-    var tint: Color?
-
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-                .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.7), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-            // Solid enough behind the title and faces to read them; the
-            // last stretch melts into the room.
-            LinearGradient(stops: [
-                .init(color: Theme.paper.opacity(0.94), location: 0),
-                .init(color: Theme.paper.opacity(0.86), location: 0.72),
-                .init(color: Theme.paper.opacity(0), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-            if let tint {
-                LinearGradient(colors: [tint.opacity(0.10), tint.opacity(0)], startPoint: .top, endPoint: .bottom)
-            }
-        }
-        .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-    }
-}
-
-/// The same at the bottom, under the composer.
-struct BottomFade: View {
-    var body: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-                .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.45)], startPoint: .top, endPoint: .bottom))
-            LinearGradient(stops: [
-                .init(color: Theme.paper.opacity(0), location: 0),
-                .init(color: Theme.paper.opacity(0.8), location: 0.4),
-                .init(color: Theme.paper.opacity(0.94), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-        }
-        .ignoresSafeArea(edges: .bottom)
-        .allowsHitTesting(false)
-    }
-}
 
 // MARK: Tend's room
 
@@ -297,28 +10,44 @@ struct BottomFade: View {
 struct TendRoom: View {
     @Environment(ChatStore.self) private var store
     let go: (String) -> Void
+    var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
+    @State private var viewport: CGFloat = 0
 
     var body: some View {
         let main = store.mainMessages
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(main) { message in
-                        TendRoomRow(message: message, go: go)
-                            .id(message.id)
-                            .transition(.messageArrival(mine: message.author == .me))
+                VStack(spacing: 0) {
+                    FleetOverview(go: go)
+                        .tucks(top)
+                        .id("top")
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(main) { message in
+                            TendRoomRow(message: message, go: go)
+                                .id(message.id)
+                                .transition(.messageArrival(mine: message.author == .me))
+                        }
+                        typing.id("typing")
                     }
-                    typing.id("typing")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: main.count)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.tendTyping)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: main.count)
-                .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.tendTyping)
+                // Short conversations start at the top, not the bottom.
+                .frame(minHeight: max(0, viewport - top.inset - 1), alignment: .top)
             }
+            .contentMargins(.top, top.inset, for: .scrollContent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
             .onChange(of: main.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: store.tendTyping) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: top.reveal) { _, _ in
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
+            }
         }
     }
 
@@ -330,7 +59,7 @@ struct TendRoom: View {
     private var typing: some View {
         if store.tendTyping {
             HStack(alignment: .bottom, spacing: 10) {
-                TendBlob(look: .tend, mood: .working, size: 34)
+                TendMark(size: 30)
                 TypingBubble(look: .tend)
             }
             .transition(.messageArrival(mine: false))
@@ -572,5 +301,70 @@ enum HelperOrder {
     static func sorted(_ helpers: [Helper]) -> [Helper] {
         let rank: [HelperState: Int] = [.needsYou: 0, .working: 1, .finished: 2, .idle: 3, .offline: 4]
         return helpers.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) }
+    }
+}
+
+/// The top of Tend's room: who needs you, who is working, what finished,
+/// how many computers answer. Helpers that need you are listed with what
+/// they ask; tap one to go to its room.
+struct FleetOverview: View {
+    @Environment(ChatStore.self) private var store
+    let go: (String) -> Void
+
+    var body: some View {
+        let helpers = store.helpers
+        let waiting = HelperOrder.sorted(helpers.filter { $0.state == .needsYou })
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), .orange)
+                count(helpers.filter { $0.state == .working }.count, String(localized: "working"), Theme.accent)
+                count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"), .green)
+                Spacer(minLength: 4)
+                Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
+                    .font(.rounded(.caption, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .help("Computers online")
+            }
+            ForEach(waiting.prefix(3)) { helper in
+                Button { go(helper.id) } label: {
+                    HStack(spacing: 8) {
+                        TendBlob(look: helper.look, mood: helper.state.mood, size: 24, live: false)
+                        Text("@\(helper.handle)").font(.rounded(.caption, weight: .bold)).foregroundStyle(Theme.tint(helper.look))
+                        Text(helper.question?.firstLine ?? helper.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(Squishy())
+            }
+        }
+        .padding(12)
+        .background(Theme.note, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.hairline))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func count(_ value: Int, _ label: String, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text("\(value)").font(.rounded(.subheadline, weight: .bold)).foregroundStyle(value > 0 ? color : .secondary)
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 9).padding(.vertical, 5)
+        .background((value > 0 ? color : Color.secondary).opacity(0.1), in: Capsule())
+    }
+
+    /// The same in one line, for the header.
+    @MainActor
+    static func line(_ store: ChatStore) -> String {
+        let helpers = store.helpers
+        let waiting = helpers.filter { $0.state == .needsYou }.count
+        let working = helpers.filter { $0.state == .working }.count
+        let online = store.computers.filter(\.online).count
+        var parts: [String] = []
+        if waiting > 0 { parts.append(String(localized: "\(waiting) need you")) }
+        parts.append(String(localized: "\(working) working"))
+        parts.append(String(localized: "\(online) computers"))
+        return parts.joined(separator: " · ")
     }
 }

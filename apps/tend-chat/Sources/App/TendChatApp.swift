@@ -20,6 +20,7 @@ struct TendChatApp: App {
                     if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
                 }
         }
+        .commands { RoomCommands() }
         #if os(macOS)
         .defaultSize(width: 460, height: 760)
         #endif

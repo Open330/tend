@@ -152,8 +152,8 @@ struct BlobLook: Sendable, Hashable, Codable {
         }
         func shifted(_ by: Double) -> Double { (hue + by + 1).truncatingRemainder(dividingBy: 1) }
         return Palette(
-            top: Color(hue: shifted(-0.025), saturation: 0.34, brightness: 1.0),
-            bottom: Color(hue: shifted(0.03), saturation: 0.72, brightness: 0.88),
+            top: Color(hue: shifted(-0.02), saturation: 0.40, brightness: 1.0),
+            bottom: Color(hue: shifted(0.025), saturation: 0.62, brightness: 0.92),
             glow: Color(hue: shifted(-0.08), saturation: 0.22, brightness: 1.0),
             shade: Color(hue: shifted(0.05), saturation: 0.85, brightness: 0.55),
             ink: Color(hue: shifted(0.02), saturation: 0.5, brightness: 0.2),
@@ -263,9 +263,6 @@ struct BlobPainter {
     func paint(_ gc: inout GraphicsContext, _ canvas: CGSize) {
         Self.paints &+= 1
         let side = min(canvas.width, canvas.height)
-        // Blurs are the expensive part: big ones and still pictures (drawn
-        // once) get them; small moving ones use gradients.
-        let detail = rich ?? (side >= 56)
         let shape = look.shape
         // needsYou: a hop every 1.6 s, squashing on the way down.
         let hopPhase = (time * 1.25).truncatingRemainder(dividingBy: 2)
@@ -283,21 +280,15 @@ struct BlobPainter {
         let ground = canvas.height / 2 + side * 0.40
         let center = CGPoint(x: canvas.width / 2, y: ground - radius * squashY * 1.06 - hop)
 
-        // A soft shadow tinted by the body's own colour: grey reads as dirt,
-        // a coloured one as light passing through something soft.
-        let lift = hop / (side * 0.07 + 0.0001)
-        let shadowWidth = side * 0.6 * (1 - lift * 0.25) * squashX
-        let shadowRect = CGRect(x: canvas.width / 2 - shadowWidth / 2, y: ground - side * 0.04, width: shadowWidth, height: side * 0.085)
-        let shadowColor = mood == .offline ? Color.black : look.palette(mood).shade
-        if detail {
-            gc.drawLayer { layer in
-                layer.addFilter(.blur(radius: side * 0.035))
-                layer.fill(Ellipse().path(in: shadowRect), with: .color(shadowColor.opacity(0.30 - lift * 0.1)))
-            }
-        } else {
-            gc.fill(Ellipse().path(in: shadowRect.insetBy(dx: -side * 0.04, dy: -side * 0.015)), with: .radialGradient(
-                Gradient(colors: [shadowColor.opacity(0.30 - lift * 0.1), shadowColor.opacity(0)]),
-                center: CGPoint(x: shadowRect.midX, y: shadowRect.midY), startRadius: 0, endRadius: shadowWidth * 0.6
+        // A quiet contact shadow, only where there is room to see it: on
+        // small avatars in lists it reads as smudge.
+        if side >= 30 {
+            let lift = hop / (side * 0.07 + 0.0001)
+            let shadowWidth = side * 0.52 * (1 - lift * 0.25) * squashX
+            let shadowRect = CGRect(x: canvas.width / 2 - shadowWidth / 2, y: ground - side * 0.035, width: shadowWidth, height: side * 0.07)
+            gc.fill(Ellipse().path(in: shadowRect.insetBy(dx: -side * 0.03, dy: -side * 0.012)), with: .radialGradient(
+                Gradient(colors: [Color.black.opacity(0.13 - lift * 0.05), Color.black.opacity(0)]),
+                center: CGPoint(x: shadowRect.midX, y: shadowRect.midY), startRadius: 0, endRadius: shadowWidth * 0.58
             ))
         }
 
@@ -319,88 +310,38 @@ struct BlobPainter {
         let colors = look.palette(mood)
         let box = body.boundingRect
 
-        if detail {
-            // Edges blend instead of cutting: the whole body is drawn a
-            // hair out of focus; the face, drawn after, stays crisp.
-            gc.drawLayer { soft in
-                soft.addFilter(.blur(radius: max(0.35, side * 0.006)))
-                shade(&soft, body: body, box: box, center: center, radius: radius, colors: colors, detail: true)
-            }
-        } else {
-            shade(&gc, body: body, box: box, center: center, radius: radius, colors: colors, detail: false)
-        }
+        shade(&gc, body: body, box: box, center: center, radius: radius, colors: colors)
 
         paintFace(&gc, center: face, radius: faceRadius, colors: colors, squash: squashY)
     }
 
-    /// The body's surface. Clay: matte, lit broadly from the upper left,
-    /// with light glowing up through the base and a soft fresnel edge.
-    /// Jelly: the same, translucent and glossy, with a bright core and a
-    /// crisp highlight. Without `detail` (small, moving), gradients only.
-    private func shade(_ gc: inout GraphicsContext, body: Path, box: CGRect, center: CGPoint, radius: Double, colors: BlobLook.Palette, detail: Bool) {
+    /// The body's surface, kept simple: a two-tone gradient, one broad
+    /// light from the upper left and a gentle darkening underneath. More
+    /// layers (rims, glows, glints) made it look over-lit and plastic.
+    /// Jelly adds one soft sheen.
+    private func shade(_ gc: inout GraphicsContext, body: Path, box: CGRect, center: CGPoint, radius: Double, colors: BlobLook.Palette) {
         let jelly = finish == .jelly && mood != .offline
         gc.fill(body, with: .linearGradient(
             Gradient(colors: [colors.top, colors.bottom]),
-            startPoint: CGPoint(x: box.midX - box.width * 0.15, y: box.minY),
-            endPoint: CGPoint(x: box.midX + box.width * 0.15, y: box.maxY)
+            startPoint: CGPoint(x: box.midX - box.width * 0.12, y: box.minY),
+            endPoint: CGPoint(x: box.midX + box.width * 0.12, y: box.maxY)
         ))
         gc.drawLayer { layer in
             layer.clip(to: body)
-            // Key light: broad and soft, from the upper left.
             layer.fill(body, with: .radialGradient(
-                Gradient(colors: [colors.glow.opacity(jelly ? 0.55 : 0.75), colors.glow.opacity(0)]),
-                center: CGPoint(x: box.minX + box.width * 0.3, y: box.minY + box.height * 0.22),
-                startRadius: 0, endRadius: box.width * 0.7
+                Gradient(colors: [colors.glow.opacity(jelly ? 0.42 : 0.3), colors.glow.opacity(0)]),
+                center: CGPoint(x: box.minX + box.width * 0.32, y: box.minY + box.height * 0.24),
+                startRadius: 0, endRadius: box.width * 0.75
             ))
-            // Light through the base (subsurface): warmer, from below.
-            layer.fill(body, with: .radialGradient(
-                Gradient(colors: [colors.core.opacity(jelly ? 0.75 : 0.5), colors.core.opacity(0)]),
-                center: CGPoint(x: box.midX, y: box.maxY - box.height * 0.08),
-                startRadius: 0, endRadius: box.width * (jelly ? 0.55 : 0.5)
+            layer.fill(body, with: .linearGradient(
+                Gradient(stops: [.init(color: colors.shade.opacity(0), location: 0.6), .init(color: colors.shade.opacity(mood == .offline ? 0.1 : 0.14), location: 1)]),
+                startPoint: CGPoint(x: box.midX, y: box.minY), endPoint: CGPoint(x: box.midX, y: box.maxY)
             ))
             if jelly {
-                // A clear core, as if you could see into it.
-                layer.fill(body, with: .radialGradient(
-                    Gradient(colors: [.white.opacity(0.22), .white.opacity(0)]),
-                    center: CGPoint(x: box.midX, y: box.midY + box.height * 0.05),
-                    startRadius: 0, endRadius: box.width * 0.38
-                ))
-            }
-            if detail {
-                // Ambient occlusion on the underside.
-                layer.drawLayer { occlusion in
-                    occlusion.addFilter(.blur(radius: radius * 0.2))
-                    occlusion.translateBy(x: 0, y: -radius * 0.16)
-                    occlusion.stroke(body, with: .color(colors.shade.opacity(mood == .offline ? 0.2 : 0.26)), lineWidth: radius * 0.36)
-                }
-                // Fresnel: a soft bright edge, strongest on top.
-                layer.drawLayer { fresnel in
-                    fresnel.addFilter(.blur(radius: radius * 0.07))
-                    fresnel.translateBy(x: 0, y: radius * 0.05)
-                    fresnel.stroke(body, with: .linearGradient(
-                        Gradient(colors: [.white.opacity(jelly ? 0.85 : 0.6), .white.opacity(0.05)]),
-                        startPoint: CGPoint(x: box.midX, y: box.minY), endPoint: CGPoint(x: box.midX, y: box.midY + box.height * 0.2)
-                    ), lineWidth: radius * 0.16)
-                }
-            } else {
-                layer.fill(body, with: .linearGradient(
-                    Gradient(stops: [.init(color: colors.shade.opacity(0), location: 0.55), .init(color: colors.shade.opacity(0.24), location: 1)]),
-                    startPoint: CGPoint(x: box.midX, y: box.minY), endPoint: CGPoint(x: box.midX, y: box.maxY)
-                ))
-            }
-            // Highlight: a soft sheen on clay, a crisp glint on jelly.
-            let sheen = CGRect(x: center.x - radius * 0.6, y: box.minY + radius * 0.16, width: radius * 0.58, height: radius * 0.3)
-            if jelly {
-                layer.fill(Ellipse().path(in: sheen.insetBy(dx: radius * 0.04, dy: radius * 0.05)), with: .linearGradient(
-                    Gradient(colors: [.white.opacity(0.9), .white.opacity(0.15)]),
-                    startPoint: CGPoint(x: sheen.midX, y: sheen.minY), endPoint: CGPoint(x: sheen.midX, y: sheen.maxY)
-                ))
-                let dot = radius * 0.09
-                layer.fill(Circle().path(in: CGRect(x: sheen.maxX + radius * 0.02, y: sheen.minY + radius * 0.02, width: dot, height: dot)), with: .color(.white.opacity(0.85)))
-            } else {
-                layer.fill(Ellipse().path(in: sheen.insetBy(dx: -radius * 0.1, dy: -radius * 0.08)), with: .radialGradient(
-                    Gradient(colors: [.white.opacity(mood == .offline ? 0.25 : 0.42), .white.opacity(0)]),
-                    center: CGPoint(x: sheen.midX, y: sheen.midY), startRadius: 0, endRadius: sheen.width * 0.7
+                let sheen = CGRect(x: center.x - radius * 0.56, y: box.minY + radius * 0.2, width: radius * 0.5, height: radius * 0.24)
+                layer.fill(Ellipse().path(in: sheen), with: .radialGradient(
+                    Gradient(colors: [.white.opacity(0.5), .white.opacity(0)]),
+                    center: CGPoint(x: sheen.midX, y: sheen.midY), startRadius: 0, endRadius: sheen.width * 0.6
                 ))
             }
         }
@@ -501,12 +442,10 @@ struct BlobPainter {
             for side in [-1.0, 1.0] {
                 let rect = CGRect(x: center.x + side * gap - eyeWidth / 2 + glance, y: eyeY - height / 2, width: eyeWidth, height: max(height, radius * 0.04))
                 gc.fill(Capsule().path(in: rect), with: .color(ink))
-                if open > 0.5, radius > 8 {
-                    // Glass eyes: two catchlights.
-                    let dot = eyeWidth * 0.46
-                    gc.fill(Circle().path(in: CGRect(x: rect.minX + eyeWidth * 0.14, y: rect.minY + height * 0.1, width: dot, height: dot)), with: .color(.white.opacity(0.95)))
-                    let small = eyeWidth * 0.22
-                    gc.fill(Circle().path(in: CGRect(x: rect.maxX - eyeWidth * 0.38, y: rect.maxY - height * 0.3, width: small, height: small)), with: .color(.white.opacity(0.6)))
+                if open > 0.5, radius > 14 {
+                    // One small catchlight, only where it can be seen.
+                    let dot = eyeWidth * 0.4
+                    gc.fill(Circle().path(in: CGRect(x: rect.minX + eyeWidth * 0.16, y: rect.minY + height * 0.12, width: dot, height: dot)), with: .color(.white.opacity(0.9)))
                 }
             }
         }

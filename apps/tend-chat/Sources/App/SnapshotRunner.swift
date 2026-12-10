@@ -14,7 +14,10 @@ enum SnapshotRunner {
             let file = URL(fileURLWithPath: arguments[index + 1])
             NSApplication.shared.setActivationPolicy(.accessory)
             Task { @MainActor in
-                await capture(AppIconArt(), size: CGSize(width: 1024, height: 1024), name: file.lastPathComponent, folder: file.deletingLastPathComponent(), scale: 1)
+                // `--mac`: the Mac's own icon shape (a rounded tile with a
+                // margin and a shadow) instead of a full-bleed square.
+                let art: AnyView = arguments.contains("--mac") ? AnyView(MacIconArt()) : AnyView(AppIconArt())
+                await capture(art, size: CGSize(width: 1024, height: 1024), name: file.lastPathComponent, folder: file.deletingLastPathComponent(), scale: 1)
                 exit(0)
             }
             NSApplication.shared.run()
@@ -88,7 +91,8 @@ enum SnapshotRunner {
             await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5a-sending.png", folder: folder)
             try? await Task.sleep(for: .seconds(2))
             await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5b-settled.png", folder: folder)
-            await capture(RootLike(store: store) { ChatPager(initial: helper.id) }, size: phone, name: "5c-in-its-room.png", folder: folder)
+            await capture(RootLike(store: store) { ChatPager(initial: helper.id, history: [ChatPager.tend]) }, size: phone, name: "5c-in-its-room.png", folder: folder)
+            await capture(RootLike(store: store) { ChatPager(initial: helper.id, roomsOpen: true) }, size: phone, name: "5d-rooms-open.png", folder: folder)
         }
         store.prefs.avatars = .letters
         await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "6-main-letters.png", folder: folder)
@@ -185,16 +189,23 @@ private struct RootLike<Content: View>: View {
 }
 
 /// The app icon: Tend's blob with two little helpers, on a soft sky.
-private struct AppIconArt: View {
+/// The app icon: Tend's mark, full bleed (the system rounds it).
+struct AppIconArt: View {
     var body: some View {
-        ZStack {
-            LinearGradient(colors: [Color(hue: 0.60, saturation: 0.22, brightness: 1), Color(hue: 0.74, saturation: 0.26, brightness: 0.98)], startPoint: .top, endPoint: .bottom)
-            TendBlob(look: .tend, mood: .calm, size: 640).offset(x: -40, y: -10)
-            TendBlob(look: BlobLook(hue: 0.08, shape: .tri), mood: .done, size: 260).offset(x: 290, y: 290)
-            TendBlob(look: BlobLook(hue: 0.33, shape: .clover), mood: .calm, size: 200).offset(x: -320, y: 320)
-        }
-        .frame(width: 1024, height: 1024)
-        .clipped()
+        Canvas { gc, size in TendMark.paint(&gc, size) }
+            .frame(width: 1024, height: 1024)
+    }
+}
+
+/// The Mac icon grid: an 824-point tile, 100 points in, continuous
+/// corners, a soft shadow under it.
+struct MacIconArt: View {
+    var body: some View {
+        Canvas { gc, size in TendMark.paint(&gc, size) }
+            .frame(width: 824, height: 824)
+            .clipShape(RoundedRectangle(cornerRadius: 185, style: .continuous))
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 10)
+            .frame(width: 1024, height: 1024)
     }
 }
 

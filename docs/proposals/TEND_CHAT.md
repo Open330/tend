@@ -151,3 +151,39 @@ Texture: soft matte (default, clay-like) and glossy jelly.
 
 `--bench-chat` after the change: 20 avatar frames/s, 5.9 % CPU (only
 the header face and the current room's tab move).
+
+## One glass bar, Back, + menu (0.5.0)
+
+Reviewed with a Codex peer (Tend) before building; a second opinion from
+Gemini (cxweb) stalled and is not reflected.
+
+- **Header**: one floating glass bar (thin material, a bright top edge, a
+  soft shadow) with the room's face, name and one line. The row of room
+  faces opens under it only when asked (the faces button, ⌘⇧R), or
+  always (Settings → Chat). Liquid Glass (`glassEffect`) blanks off-screen
+  renders, so it waits until it can be checked on a device.
+- **Top cards tuck in**: Tend's overview (who needs you, working,
+  finished, computers) and a helper's summary are the first thing in
+  their room; once one scrolls up under the bar, the bar shows it in one
+  line; tap the line to scroll back to the card.
+- **Tend is not a blob**: Tend speaks with its mark (the four rooms, the
+  white one a speech bubble with eyes), helpers with blobs. The same mark
+  is the new app icon (a Mac-shaped tile on the Mac).
+- **Back**: jumps (a face, a news card, a receipt, a notification, ⌘K)
+  are remembered; swipes are not. A back button with the previous room's
+  face sits at the start of the bar; ⌘[ does the same.
+- **Shortcuts** (Go menu; iPad ⌘ overlay): ⌘[ back, ⌘⌥←/→ previous/next
+  room, ⌘1 Tend, ⌘2–⌘9 helpers, ⌘K find a room, ⌘⇧R rooms row, ⌘R look
+  at the screen again, ⌘↩ send.
+- **+ menu**: quick actions (saved messages, editable in Settings), attach
+  a text file (sent inline in a fenced block, up to 48 KB, since helpers
+  take text), message everyone, ask for status, look at the screen
+  again. Pictures and binary files wait for an upload path in the device
+  API.
+- **Drafts**: each room keeps its unsent text and files.
+- **Avatars**: shading cut to a two-tone gradient, one broad light and a
+  gentle underside; no rim, glow, glint or body blur; one catchlight on
+  big eyes; a neutral contact shadow only from 30 pt.
+
+`--bench-chat`: 0 avatar frames/s and ~0 % CPU when idle in Tend's room
+(the bar's face is Tend's still mark).

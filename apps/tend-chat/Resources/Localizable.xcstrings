@@ -22,6 +22,26 @@
         }
       }
     },
+    "%@ is not text": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@은(는) 텍스트 파일이 아니에요"
+          }
+        }
+      }
+    },
+    "%@ is too long to send as a message": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@은(는) 메시지로 보내기에 너무 길어요"
+          }
+        }
+      }
+    },
     "%@ on %@": {
       "localizations": {
         "en": {
@@ -50,6 +70,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ · %2$@"
+          }
+        }
+      }
+    },
+    "%lld": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld"
           }
         }
       }
@@ -116,6 +146,22 @@
         }
       }
     },
+    "%lld helpers, %lld need you": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "%1$lld helpers, %2$lld need you"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 %1$lld명, %2$lld명이 기다려요"
+          }
+        }
+      }
+    },
     "%lld need you": {
       "localizations": {
         "ko": {
@@ -162,6 +208,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld명이 작업 중이에요."
+          }
+        }
+      }
+    },
+    "%lld/%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "%1$lld/%2$lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld/%2$lld"
           }
         }
       }
@@ -300,6 +362,16 @@
         }
       }
     },
+    "A helper's room, in order": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미의 방 (순서대로)"
+          }
+        }
+      }
+    },
     "A hidden computer's helpers leave the chat; their work goes on.": {
       "localizations": {
         "ko": {
@@ -330,6 +402,16 @@
         }
       }
     },
+    "Add": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "추가"
+          }
+        }
+      }
+    },
     "Add idempotency keys to the refund endpoint": {
       "localizations": {
         "ko": {
@@ -356,6 +438,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "POST /refunds에 Idempotency-Key 헤더를 넣는 중이에요. 같은 요청을 다시 보내면 저장된 결과를 돌려주고, 본문이 바뀌면 거절해요. 핸들러는 끝났고 지금 마이그레이션을 쓰고 있어요."
+          }
+        }
+      }
+    },
+    "Always show the row of rooms": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 줄 항상 보이기"
           }
         }
       }
@@ -410,6 +502,16 @@
         }
       }
     },
+    "Ask What Everyone Is Doing": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다들 뭐 하는지 묻기"
+          }
+        }
+      }
+    },
     "Ask me each time": {
       "localizations": {
         "ko": {
@@ -426,6 +528,56 @@
           "stringUnit": {
             "state": "translated",
             "value": "질문"
+          }
+        }
+      }
+    },
+    "Attach a Text File…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "텍스트 파일 첨부…"
+          }
+        }
+      }
+    },
+    "Back": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "뒤로"
+          }
+        }
+      }
+    },
+    "Back (⌘[)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "뒤로 (⌘[)"
+          }
+        }
+      }
+    },
+    "Back to %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@(으)로 돌아가기"
+          }
+        }
+      }
+    },
+    "Back to the room you jumped from": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "건너오기 전 방으로 돌아가기"
           }
         }
       }
@@ -560,12 +712,32 @@
         }
       }
     },
+    "Commit what you have and open a pull request.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지금까지 한 것을 커밋하고 풀 리퀘스트를 열어 줘."
+          }
+        }
+      }
+    },
     "Computers": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "컴퓨터"
+          }
+        }
+      }
+    },
+    "Computers online": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결된 컴퓨터"
           }
         }
       }
@@ -802,6 +974,26 @@
         }
       }
     },
+    "Find a Room…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 찾기…"
+          }
+        }
+      }
+    },
+    "Find a room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 찾기"
+          }
+        }
+      }
+    },
     "Finished lately:": {
       "localizations": {
         "ko": {
@@ -874,6 +1066,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "말랑한 젤리"
+          }
+        }
+      }
+    },
+    "Go": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이동"
+          }
+        }
+      }
+    },
+    "Go to": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이동"
           }
         }
       }
@@ -968,12 +1180,32 @@
         }
       }
     },
+    "Keep Its News in This Room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "소식을 이 방에만 두기"
+          }
+        }
+      }
+    },
     "Keep its news in its thread": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "소식은 대화방에만"
+          }
+        }
+      }
+    },
+    "Keyboard Shortcuts": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키보드 단축키"
           }
         }
       }
@@ -1078,6 +1310,26 @@
         }
       }
     },
+    "Look at Its Screen Again": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "화면 다시 보기"
+          }
+        }
+      }
+    },
+    "Look at the helper's screen again": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 화면 다시 보기"
+          }
+        }
+      }
+    },
     "Lost touch with %@; @%@ will catch up when it's back.": {
       "localizations": {
         "en": {
@@ -1114,6 +1366,36 @@
         }
       }
     },
+    "Message": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메시지"
+          }
+        }
+      }
+    },
+    "Message Everyone Who's Free": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "쉬고 있는 모두에게 보내기"
+          }
+        }
+      }
+    },
+    "More": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 보기"
+          }
+        }
+      }
+    },
     "Motion": {
       "localizations": {
         "ko": {
@@ -1130,6 +1412,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "읽기와 쓰기를 storage_v2 플래그 뒤의 새 저장소로 옮겼고 테스트는 모두 통과해요. 어떻게 내보낼지 골라 주시길 기다리고 있어요."
+          }
+        }
+      }
+    },
+    "Name": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이름"
+          }
+        }
+      }
+    },
+    "New": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새로 만들기"
           }
         }
       }
@@ -1274,12 +1576,32 @@
         }
       }
     },
+    "On iPad, hold ⌘ to see them. Swiping between rooms is not remembered by Back; jumps (a face, a card, a notification, ⌘K) are.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPad에서는 ⌘를 누르고 있으면 보여요. 방을 넘겨 이동한 것은 뒤로 가기에 남지 않고, 얼굴·카드·알림·⌘K로 건너간 것만 남아요."
+          }
+        }
+      }
+    },
     "Open Thread": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "대화방 열기"
+          }
+        }
+      }
+    },
+    "Open a PR": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PR 열기"
           }
         }
       }
@@ -1374,12 +1696,32 @@
         }
       }
     },
+    "Previous or next room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 방 또는 다음 방"
+          }
+        }
+      }
+    },
     "Pull request #%lld": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "풀 리퀘스트 #%lld"
+          }
+        }
+      }
+    },
+    "Put Back the Starting Ones": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "처음 것으로 되돌리기"
           }
         }
       }
@@ -1404,6 +1746,16 @@
         }
       }
     },
+    "Quick Actions": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "빠른 동작"
+          }
+        }
+      }
+    },
     "Refresh the landing page hero with the new blob mascot": {
       "localizations": {
         "ko": {
@@ -1420,6 +1772,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "환불 멱등성 키"
+          }
+        }
+      }
+    },
+    "Remove %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 빼기"
           }
         }
       }
@@ -1574,6 +1936,46 @@
         }
       }
     },
+    "Room %lld": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld번째 방"
+          }
+        }
+      }
+    },
+    "Rooms (⌘K to find one)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 (⌘K로 찾기)"
+          }
+        }
+      }
+    },
+    "Run the tests": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "테스트 돌리기"
+          }
+        }
+      }
+    },
+    "Run the tests and tell me what fails.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "테스트를 돌리고 무엇이 실패하는지 알려 줘."
+          }
+        }
+      }
+    },
     "Screens": {
       "localizations": {
         "ko": {
@@ -1654,12 +2056,52 @@
         }
       }
     },
+    "Show Its News in Tend's Room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "소식을 Tend 방에도 보이기"
+          }
+        }
+      }
+    },
     "Show more": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "더 보기"
+          }
+        }
+      }
+    },
+    "Show or Hide Rooms": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 줄 보이기/숨기기"
+          }
+        }
+      }
+    },
+    "Show or hide the row of rooms": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "방 줄 보이기 또는 숨기기"
+          }
+        }
+      }
+    },
+    "Shows the summary": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "요약을 보여 줘요"
           }
         }
       }
@@ -1780,6 +2222,26 @@
         }
       }
     },
+    "Sum up progress": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "진행 요약"
+          }
+        }
+      }
+    },
+    "Sum up where you are in three lines.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지금 어디까지 했는지 세 줄로 요약해 줘."
+          }
+        }
+      }
+    },
     "Summary": {
       "localizations": {
         "ko": {
@@ -1840,6 +2302,16 @@
         }
       }
     },
+    "Tend's room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tend의 방"
+          }
+        }
+      }
+    },
     "Terminal": {
       "localizations": {
         "ko": {
@@ -1876,6 +2348,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "질감"
+          }
+        }
+      }
+    },
+    "The + next to the message field puts one of these in the field; you can change it before sending.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "입력창 옆 +를 누르면 이 중 하나를 입력창에 넣어요. 보내기 전에 고칠 수 있어요."
           }
         }
       }
@@ -2030,6 +2512,16 @@
         }
       }
     },
+    "What do you plan to do next?": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음에 무엇을 할 계획이야?"
+          }
+        }
+      }
+    },
     "What you write goes only to that helper. Its whole conversation is in its thread.": {
       "localizations": {
         "ko": {
@@ -2046,6 +2538,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "다들 뭐 해?"
+          }
+        }
+      }
+    },
+    "What's next?": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음 할 일"
           }
         }
       }
@@ -2170,6 +2672,16 @@
         }
       }
     },
+    "Your helpers' news, new tasks": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 소식과 새 작업"
+          }
+        }
+      }
+    },
     "a helper": {
       "localizations": {
         "ko": {
@@ -2196,6 +2708,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "https://tend.example.com"
+          }
+        }
+      }
+    },
+    "need you": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기다림"
           }
         }
       }
@@ -2336,6 +2858,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "· 한가해지면 받아요"
+          }
+        }
+      }
+    },
+    "⌘%lld": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "⌘%lld"
           }
         }
       }

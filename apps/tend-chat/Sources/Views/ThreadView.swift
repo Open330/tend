@@ -7,6 +7,8 @@ import SwiftUI
 struct HelperRoom: View {
     let helperID: String
     var go: (String) -> Void = { _ in }
+    var top = RoomTop(headerHeight: 0, inset: 0, reveal: 0, tucked: { _ in })
+    @State private var viewport: CGFloat = 0
     @Environment(ChatStore.self) private var store
     @State private var looking = false
 
@@ -16,38 +18,51 @@ struct HelperRoom: View {
         let thread = store.thread(helperID)
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(thread) { message in
-                        MessageRow(message: message, inThread: true, onOpen: go)
-                            .id(message.id)
-                            .transition(.messageArrival(mine: message.author == .me))
-                    }
-                    if let helper, helper.state == .working {
-                        HStack(alignment: .bottom, spacing: 10) {
-                            TendBlob(look: helper.look, mood: .working, size: 34, phase: helper.look.hue)
-                            TypingBubble(look: helper.look)
+                VStack(spacing: 0) {
+                    Group {
+                        if let helper {
+                            SummaryCard(helper: helper)
+                        } else {
+                            Text("This helper has left.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
                         }
-                        .transition(.messageArrival(mine: false))
                     }
-                    // What it shows now, last: the newest thing in the room.
-                    screens(look).id("end")
+                    .tucks(top)
+                    .id("top")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        ForEach(thread) { message in
+                            MessageRow(message: message, inThread: true, onOpen: go)
+                                .id(message.id)
+                                .transition(.messageArrival(mine: message.author == .me))
+                        }
+                        if let helper, helper.state == .working {
+                            HStack(alignment: .bottom, spacing: 10) {
+                                TendBlob(look: helper.look, mood: .working, size: 34, phase: helper.look.hue)
+                                TypingBubble(look: helper.look)
+                            }
+                            .transition(.messageArrival(mine: false))
+                        }
+                        // What it shows now, last: the newest thing in the room.
+                        screens(look).id("end")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: thread.count)
+                    .animation(.spring(response: 0.42, dampingFraction: 0.78), value: helper?.state)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: thread.count)
-                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: helper?.state)
+                // Short conversations start at the top, not the bottom.
+                .frame(minHeight: max(0, viewport - top.inset - 1), alignment: .top)
             }
+            .contentMargins(.top, top.inset, for: .scrollContent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: thread.count) { _, _ in
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("end", anchor: .bottom) }
             }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if let helper {
-                SummaryCard(helper: helper).padding(.horizontal, 16).padding(.bottom, 6)
-            } else {
-                Text("This helper has left.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
+            .onChange(of: top.reveal) { _, _ in
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
         }
         // The room's colour: a wash from the top that fades into white.
@@ -136,11 +151,8 @@ struct SummaryCard: View {
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
-            .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .background(Theme.card.opacity(0.94), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.22)))
-            .shadow(color: tint.opacity(0.12), radius: 10, y: 4)
+            .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(tint.opacity(0.2)))
             .contentShape(RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
@@ -155,8 +167,10 @@ struct SummaryCard: View {
         return parts.joined(separator: " · ")
     }
 
+    private var summary: String { Self.summary(of: helper) }
+
     /// tend's recap, or the best stand-in: what it was last asked.
-    private var summary: String {
+    static func summary(of helper: Helper) -> String {
         if let recap = helper.recap, !recap.isEmpty { return recap }
         if let question = helper.question, helper.state == .needsYou { return question }
         if let response = helper.lastResponse { return response.firstLine ?? response }

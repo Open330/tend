@@ -44,6 +44,8 @@ struct SettingsView: View {
                 switch page {
                 case .helper(let id): HelperStyleEditor(helperID: id)
                 case .guide: GuidePage()
+                case .quickActions: QuickActionsPage()
+                case .shortcuts: ShortcutsPage()
                 }
             }
         }
@@ -162,6 +164,17 @@ struct SettingsView: View {
             Toggle(isOn: Bindable(store.prefs).suggestions) {
                 Label("Suggestions over the keyboard", systemImage: "sparkles")
             }
+            Toggle(isOn: Bindable(store.prefs).roomsAlwaysShown) {
+                Label("Always show the row of rooms", systemImage: "rectangle.split.3x1")
+            }
+            NavigationLink(value: SettingsPage.quickActions) {
+                LabeledContent {
+                    Text("\(store.prefs.quickActions.count)")
+                } label: {
+                    Label("Quick Actions", systemImage: "plus.bubble")
+                }
+            }
+            NavigationLink(value: SettingsPage.shortcuts) { Label("Keyboard Shortcuts", systemImage: "command") }
         }
     }
 
@@ -286,6 +299,8 @@ struct SettingsView: View {
 enum SettingsPage: Hashable {
     case helper(String)
     case guide
+    case quickActions
+    case shortcuts
 }
 
 /// Every shape in the chosen style, side by side, so the choice is visible.
@@ -442,6 +457,80 @@ struct HelperStyleSheet: View {
 }
 
 /// The mental model in five lines.
+/// The messages the + menu offers: add, change, reorder, remove.
+private struct QuickActionsPage: View {
+    @Environment(ChatStore.self) private var store
+    @State private var title = ""
+    @State private var text = ""
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(Bindable(store.prefs).quickActions) { $action in
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("Name", text: $action.title).font(.rounded(.body, weight: .semibold))
+                        TextField("Message", text: $action.text, axis: .vertical).font(.callout).foregroundStyle(.secondary).lineLimit(1...4)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .onDelete { store.prefs.quickActions.remove(atOffsets: $0) }
+                .onMove { store.prefs.quickActions.move(fromOffsets: $0, toOffset: $1) }
+            } footer: {
+                Text("The + next to the message field puts one of these in the field; you can change it before sending.")
+            }
+            Section("New") {
+                TextField("Name", text: $title)
+                TextField("Message", text: $text, axis: .vertical).lineLimit(1...4)
+                Button {
+                    store.prefs.quickActions.append(QuickAction(title: title.trimmingCharacters(in: .whitespaces), text: text))
+                    title = ""
+                    text = ""
+                } label: { Label("Add", systemImage: "plus") }
+                .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || text.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            Section {
+                Button("Put Back the Starting Ones") { store.prefs.quickActions = QuickAction.defaults }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Quick Actions")
+        #if os(iOS)
+        .toolbar { EditButton() }
+        #endif
+    }
+}
+
+/// What the keyboard does, on the Mac and on iPad with a keyboard.
+private struct ShortcutsPage: View {
+    private let rows: [(String, String)] = [
+        ("⌘[", String(localized: "Back to the room you jumped from")),
+        ("⌘⌥← / ⌘⌥→", String(localized: "Previous or next room")),
+        ("⌘1", String(localized: "Tend's room")),
+        ("⌘2 … ⌘9", String(localized: "A helper's room, in order")),
+        ("⌘K", String(localized: "Find a room")),
+        ("⌘⇧R", String(localized: "Show or hide the row of rooms")),
+        ("⌘R", String(localized: "Look at the helper's screen again")),
+        ("⌘↩", String(localized: "Send")),
+        ("⌘,", String(localized: "Settings")),
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(rows, id: \.0) { keys, what in
+                    LabeledContent(what) {
+                        Text(keys).font(.system(.body, design: .rounded, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("On iPad, hold ⌘ to see them. Swiping between rooms is not remembered by Back; jumps (a face, a card, a notification, ⌘K) are.")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Keyboard Shortcuts")
+    }
+}
+
 private struct GuidePage: View {
     var body: some View {
         Form {

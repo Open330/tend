@@ -293,4 +293,21 @@ private final class Marker {}
         let firstWorking = rooms.firstIndex { store.helper($0)?.state != .needsYou } ?? rooms.count
         #expect(rooms[..<firstWorking].allSatisfy { store.helper($0)?.state == .needsYou })
     }
+
+    @Test func attachedFilesGoOutAsFencedBlocks() {
+        let file = AttachedFile(name: "notes.md", text: "line one")
+        #expect(AttachedFile.compose("look at this", files: [file]) == "look at this\n\nnotes.md:\n```\nline one\n```")
+        #expect(AttachedFile.compose("", files: [file]) == "notes.md:\n```\nline one\n```")
+        #expect(AttachedFile.compose("plain", files: []) == "plain")
+    }
+
+    @Test func quickActionsAreKeptAndReset() {
+        let prefs = Preferences.ephemeral()
+        #expect(prefs.quickActions.count == QuickAction.defaults.count)
+        prefs.quickActions.append(QuickAction(title: "Deploy", text: "Deploy to staging."))
+        #expect(prefs.quickActions.last?.title == "Deploy")
+        prefs.resetAll()
+        #expect(prefs.quickActions.count == QuickAction.defaults.count)
+        #expect(!prefs.roomsAlwaysShown)
+    }
 }

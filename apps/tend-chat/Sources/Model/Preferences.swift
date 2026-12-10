@@ -86,6 +86,22 @@ enum Appearance: String, CaseIterable, Sendable {
     }
 }
 
+/// A message saved for the + menu: a name and what it puts in the field.
+struct QuickAction: Codable, Hashable, Identifiable, Sendable {
+    var id = UUID()
+    var title: String
+    var text: String
+
+    static var defaults: [QuickAction] {
+        [
+            QuickAction(title: String(localized: "Sum up progress"), text: String(localized: "Sum up where you are in three lines.")),
+            QuickAction(title: String(localized: "What's next?"), text: String(localized: "What do you plan to do next?")),
+            QuickAction(title: String(localized: "Run the tests"), text: String(localized: "Run the tests and tell me what fails.")),
+            QuickAction(title: String(localized: "Open a PR"), text: String(localized: "Commit what you have and open a pull request.")),
+        ]
+    }
+}
+
 /// What the person changed about one helper.
 struct HelperStyle: Codable, Hashable, Sendable {
     /// Its handle in the chat instead of the one made from its title.
@@ -105,6 +121,10 @@ final class Preferences {
 
     var avatars: AvatarStyle { didSet { defaults.set(avatars.rawValue, forKey: Key.avatars) } }
     var finish: BlobFinish { didSet { defaults.set(finish.rawValue, forKey: Key.finish) } }
+    /// The row of room faces under the header: always, or only when opened.
+    var roomsAlwaysShown: Bool { didSet { defaults.set(roomsAlwaysShown, forKey: Key.roomsAlwaysShown) } }
+    /// What the + menu offers to put in the field.
+    var quickActions: [QuickAction] { didSet { if let data = try? JSONEncoder().encode(quickActions) { defaults.set(data, forKey: Key.quickActions) } } }
     var news: NewsLevel { didSet { defaults.set(news.rawValue, forKey: Key.news) } }
     var suggestions: Bool { didSet { defaults.set(suggestions, forKey: Key.suggestions) } }
     var haptics: Bool { didSet { defaults.set(haptics, forKey: Key.haptics) } }
@@ -127,6 +147,8 @@ final class Preferences {
         avatars = defaults.string(forKey: Key.avatars).flatMap(AvatarStyle.init) ?? .shapes
         finish = defaults.string(forKey: Key.finish).flatMap(BlobFinish.init) ?? .clay
         news = defaults.string(forKey: Key.news).flatMap(NewsLevel.init) ?? .everything
+        roomsAlwaysShown = defaults.bool(forKey: Key.roomsAlwaysShown)
+        quickActions = defaults.data(forKey: Key.quickActions).flatMap { try? JSONDecoder().decode([QuickAction].self, from: $0) } ?? QuickAction.defaults
         suggestions = defaults.object(forKey: Key.suggestions) as? Bool ?? true
         haptics = defaults.object(forKey: Key.haptics) as? Bool ?? true
         motion = defaults.string(forKey: Key.motion).flatMap(MotionLevel.init) ?? .lively
@@ -171,6 +193,8 @@ final class Preferences {
         avatars = .shapes
         finish = .clay
         news = .everything
+        roomsAlwaysShown = false
+        quickActions = QuickAction.defaults
         suggestions = true
         haptics = true
         motion = .lively
@@ -191,6 +215,8 @@ final class Preferences {
         static let avatars = "avatars"
         static let finish = "finish"
         static let news = "news"
+        static let roomsAlwaysShown = "roomsAlwaysShown"
+        static let quickActions = "quickActions"
         static let suggestions = "suggestions"
         static let haptics = "haptics"
         static let motion = "motion"

@@ -14,6 +14,30 @@ enum Addressee: Equatable, Sendable {
     case everyone
 }
 
+/// An unsent message: its text and attached text files.
+struct Draft: Hashable, Sendable {
+    var text = ""
+    var files: [AttachedFile] = []
+    var isEmpty: Bool { text.isEmpty && files.isEmpty }
+}
+
+/// A small text file attached to a message; it goes out inline, in a
+/// fenced block, since helpers take text.
+struct AttachedFile: Hashable, Identifiable, Sendable {
+    var id = UUID()
+    var name: String
+    var text: String
+
+    static let limit = 48_000
+
+    /// The message with its files after it.
+    static func compose(_ text: String, files: [AttachedFile]) -> String {
+        guard !files.isEmpty else { return text }
+        let blocks = files.map { "\($0.name):\n```\n\($0.text)\n```" }
+        return ([text].filter { !$0.isEmpty } + blocks).joined(separator: "\n\n")
+    }
+}
+
 @MainActor
 @Observable
 final class ChatStore {
@@ -39,6 +63,9 @@ final class ChatStore {
     private(set) var screens: [String: [Attachment]] = [:]
     /// The helper the main composer replies to.
     var replyTarget: String?
+    /// What was typed (and attached) in each room's field and not sent:
+    /// kept when you move to another room and back.
+    var drafts: [String: Draft] = [:]
     /// The person is typing in the main composer: Tend looks down at it.
     var composing = false
     /// One line about something that went wrong, shown over the composer.

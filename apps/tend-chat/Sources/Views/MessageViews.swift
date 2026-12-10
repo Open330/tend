@@ -95,13 +95,15 @@ struct MessageRow: View {
 
     private func theirs(look: BlobLook, mood: BlobMood, name: String, helperID: String?) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            InteractiveBlob(look: look, mood: mood, size: 34, phase: look.hue, live: false) {
-                if let helperID { onOpen(helperID) }
+            if let helperID {
+                InteractiveBlob(look: look, mood: mood, size: 34, phase: look.hue, live: false) { onOpen(helperID) }
+            } else {
+                TendMark(size: 32).padding(1)
             }
             VStack(alignment: .leading, spacing: 6) {
                 if !inThread || helperID == nil {
                     HStack(spacing: 6) {
-                        Text(name).font(.rounded(.caption, weight: .bold)).foregroundStyle(helperID == nil ? Theme.accent : Theme.tint(look))
+                        Text(name).font(.rounded(.caption, weight: .bold)).foregroundStyle(helperID == nil ? Color.primary : Theme.tint(look))
                         if let helperID, let helper = store.helper(helperID) {
                             Text("\(helper.host) · \(helper.state.label)").font(.caption2).foregroundStyle(.secondary)
                         }
