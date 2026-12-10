@@ -145,9 +145,20 @@ impl CollaborationStore {
         // Idempotency FIRST, against the DURABLE key table (not the bounded
         // in-memory history): a retry with the same key and body returns the
         // prior answer's sequence; the same key with a different body is a
-        // conflict (the relay must not quietly replace an approved answer).
+        // conflict (the relay must not quietly replace an approved answer). An
+        // answer is never a question and is not tied to an attempt, so those
+        // payload fields are fixed.
+        let recipient_key = external::endpoint_key(&endpoint);
+        let answer_payload = |generation: u64| external::UpdatePayload {
+            body: &body,
+            is_question: false,
+            recipient_key: &recipient_key,
+            attempt_id: "",
+            generation,
+        };
         if let Some(key) = key.as_deref() {
-            match self.check_update_key(&endpoint, request_id, key, &body)? {
+            let generation = staged.get(request_id).map_or(0, CollaborationRequest::generation);
+            match self.check_update_key(&endpoint, request_id, key, answer_payload(generation))? {
                 external::UpdateKeyCheck::Duplicate => {
                     let request = staged
                         .get(request_id)
@@ -170,13 +181,14 @@ impl CollaborationStore {
                 external::UpdateKeyCheck::Fresh => {}
             }
         }
-        let (updated, seq) = {
+        let (updated, seq, generation) = {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
             if request.status.is_terminal() {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
             }
+            let generation = request.generation();
             request.append_update_keyed(
                 relay.clone(),
                 body.clone(),
@@ -184,7 +196,7 @@ impl CollaborationStore {
                 key.clone(),
             );
             let seq = request.updates.last().map_or(0, |u| u.sequence);
-            (request.clone(), seq)
+            (request.clone(), seq, generation)
         };
         // The durable key row commits in the SAME transaction as the update, so
         // a retry after a restart sees the key iff it sees the update — the row
@@ -195,6 +207,10 @@ impl CollaborationStore {
                 request_id: request_id.to_string(),
                 key,
                 body,
+                is_question: false,
+                recipient_key,
+                attempt_id: String::new(),
+                generation,
             }],
             None => Vec::new(),
         };
