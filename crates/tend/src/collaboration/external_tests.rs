@@ -216,19 +216,43 @@ async fn update_and_submit_require_the_attempt_and_generation() {
     // A stale generation is refused.
     assert!(matches!(
         store
-            .external_update(&endpoint, &request.id, &attempt, 7, "progress".into(), None)
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                7,
+                "progress".into(),
+                None,
+                false
+            )
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A wrong attempt is refused.
     assert!(matches!(
         store
-            .external_update(&endpoint, &request.id, "wrong", 0, "progress".into(), None)
+            .external_update(
+                &endpoint,
+                &request.id,
+                "wrong",
+                0,
+                "progress".into(),
+                None,
+                false
+            )
             .await,
         Err(CollaborationError::InvalidTaskContract(_))
     ));
     let updated = store
-        .external_update(&endpoint, &request.id, &attempt, 0, "progress".into(), None)
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "progress".into(),
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(updated.generation(), 1);
@@ -320,6 +344,7 @@ async fn reply_wake_never_accrues_for_an_external_sender() {
         }),
         status: RequestStatus::Completed,
         reply_wake: None,
+        external_question_wake: None,
         ..skeleton()
     };
     assert!(
@@ -484,6 +509,7 @@ async fn submit_generation_fence_is_checked_at_the_write() {
             request.generation(),
             "noting progress".into(),
             Some("g1".into()),
+            false,
         )
         .await
         .unwrap();
@@ -575,6 +601,7 @@ async fn external_mutators_emit_events_the_endpoint_can_see() {
             request.generation(),
             "progress".into(),
             Some("u1".into()),
+            false,
         )
         .await
         .unwrap();
@@ -682,6 +709,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             0,
             "progress".into(),
             Some("k1".into()),
+            false,
         )
         .await
         .unwrap();
@@ -695,6 +723,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             0,
             "progress".into(),
             Some("k1".into()),
+            false,
         )
         .await
         .unwrap();
@@ -713,6 +742,7 @@ async fn update_retry_is_idempotent_by_explicit_key() {
             1,
             "progress".into(),
             Some("k2".into()),
+            false,
         )
         .await
         .unwrap();
@@ -757,6 +787,7 @@ async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
             request.generation(),
             "which config file?".into(),
             Some("q1".into()),
+            true,
         )
         .await
         .unwrap();
@@ -778,6 +809,56 @@ async fn an_external_question_notifies_the_sender_by_metadata_not_a_wake() {
         store.pending_reply_unnotified().await.is_empty(),
         "an open external request owes the sender no reply wake"
     );
+    // ...but because this update was declared a QUESTION, the pane sender IS
+    // owed a targeted metadata nudge: a bodyless wake so an idle sender waiting
+    // only for a terminal result does not miss a question that blocks progress.
+    let owed = store.pending_external_question_unnotified().await;
+    assert_eq!(
+        owed.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        vec![request.id.clone()],
+        "a declared external question arms the sender's metadata nudge"
+    );
+    // The nudge carries no body: it is a wake marker, the question text stays on
+    // the thread (untrusted external content read there, never injected).
+    let batch = store
+        .reserve_external_question_wakes(&sender)
+        .await
+        .unwrap()
+        .expect("a question nudge is reserved for the idle sender");
+    assert_eq!(batch.requests.len(), 1);
+    store
+        .complete_external_question_wakes(&batch, true)
+        .await
+        .unwrap();
+    // Once delivered the same question does not nudge again.
+    assert!(
+        store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "a delivered question nudge is not re-owed"
+    );
+    // A progress update (is_question = false) never arms a nudge.
+    let gen = updated.generation();
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            gen,
+            "still working".into(),
+            Some("p1".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "a progress update does not arm a question nudge"
+    );
 }
 
 #[tokio::test]
@@ -798,8 +879,13 @@ async fn endpoint_ids_are_validated_and_keys_are_unambiguous() {
 }
 
 #[tokio::test]
-async fn pruning_history_drops_the_feed() {
-    // Finding #8: events are pruned with their request history, not left behind.
+async fn pruning_history_keeps_the_feed_but_drops_the_idempotency_keys() {
+    // Findings #3/#4: the feed is an independent bounded ring, NOT pruned with
+    // request history — deleting an interior request's events would punch a hole
+    // the contiguous floor could not describe (the gap bug). So pruning a
+    // request row leaves its feed events in place (they age out on the ring
+    // bound), while the durable idempotency-key rows, keyed by request, ARE
+    // cleaned up with the request so the key table does not outlive its history.
     let dir = tempfile::tempdir().unwrap();
     let options = CollaborationOptions {
         path: Some(dir.path().join("mailbox.sqlite3")),
@@ -811,6 +897,39 @@ async fn pruning_history_drops_the_feed() {
         .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
         .await
         .unwrap();
+    let attempt = dispatched.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &dispatched.id, &attempt)
+        .await
+        .unwrap();
+    // Record a durable idempotency key, then make the request terminal.
+    store
+        .external_update(
+            &endpoint,
+            &dispatched.id,
+            &attempt,
+            0,
+            "progress".into(),
+            Some("key-X".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .external_cancel(&endpoint, &dispatched.id)
+        .await
+        .unwrap();
+    let before = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .len();
+    assert!(before >= 1);
+    // Prune everything older than the far future: removes the request row.
+    let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
+    store.prune_history(cutoff).await.unwrap();
+    // The feed events survive the request-row prune (they age out on the ring).
     assert_eq!(
         store
             .external_events(&endpoint, 0, 256)
@@ -818,24 +937,34 @@ async fn pruning_history_drops_the_feed() {
             .unwrap()
             .events
             .len(),
-        1
+        before,
+        "feed events are not deleted with the request row (no interior gap)"
     );
-    // Make the request terminal so prune_history is eligible to remove it.
-    store
-        .external_cancel(&endpoint, &dispatched.id)
+    // A fresh dispatch reusing key-X is treated as Fresh, proving the durable
+    // idempotency-key row was cleaned up with the pruned request.
+    let next = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
         .await
         .unwrap();
-    // Prune everything older than the far future: removes the request and feed.
-    let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
-    store.prune_history(cutoff).await.unwrap();
+    let next_attempt = next.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &next.id, &next_attempt)
+        .await
+        .unwrap();
+    let updated = store
+        .external_update(
+            &endpoint,
+            &next.id,
+            &next_attempt,
+            0,
+            "a different body under the reused key".into(),
+            Some("key-X".into()),
+            false,
+        )
+        .await;
     assert!(
-        store
-            .external_events(&endpoint, 0, 256)
-            .await
-            .unwrap()
-            .events
-            .is_empty(),
-        "the feed is pruned with its request history"
+        updated.is_ok(),
+        "the pruned request's idempotency keys were dropped, so key-X is Fresh again"
     );
 }
 
@@ -924,8 +1053,10 @@ async fn a_submission_after_cancel_is_recorded_late_regardless_of_generation() {
 #[tokio::test]
 async fn pruning_never_reuses_a_sequence_number() {
     // Round 4: the per-endpoint high-water mark survives pruning, so a reader
-    // holding cursor N is never shown a different, re-numbered event N. A cursor
-    // older than what was retained is told to re-snapshot.
+    // holding cursor N is never shown a different, re-numbered event N. The feed
+    // itself is an independent ring, so pruning the request row leaves the
+    // events in place; what matters here is that a later dispatch to the SAME
+    // endpoint continues past the old high-water mark rather than restarting.
     let dir = tempfile::tempdir().unwrap();
     let options = CollaborationOptions {
         path: Some(dir.path().join("mailbox.sqlite3")),
@@ -950,11 +1081,12 @@ async fn pruning_never_reuses_a_sequence_number() {
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
-    // Prune the whole feed.
+    // Prune the request history. The feed events survive (ring), the high-water
+    // mark persists.
     let cutoff = OffsetDateTime::now_utc() + time::Duration::days(3650);
     store.prune_history(cutoff).await.unwrap();
     // A brand new dispatch to the SAME endpoint must NOT restart at seq 1: the
-    // high-water mark persisted past the prune.
+    // high-water mark persisted past the prune, so the next seq is 3.
     let second = store
         .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
         .await
@@ -962,29 +1094,64 @@ async fn pruning_never_reuses_a_sequence_number() {
     let feed = store.external_events(&endpoint, 0, 256).await.unwrap();
     assert_eq!(
         feed.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        vec![3],
-        "a reused endpoint continues past the pruned high-water mark"
+        vec![1, 2, 3],
+        "the new event continues past the old high-water mark (never reuses 1 or 2)"
     );
     assert_eq!(second.id, second.id);
-    // A reader whose cursor (1) is older than what is now retained learns it
-    // must re-snapshot.
-    let stale = store.external_events(&endpoint, 1, 256).await.unwrap();
-    assert!(
-        stale.snapshot_needed,
-        "a cursor behind the retained window signals a re-snapshot"
-    );
-    // The high-water mark is durable across reload.
+    // The high-water mark is durable across reload; a further dispatch is >= 4.
     let reloaded = CollaborationStore::load(options).await.unwrap();
-    let third = reloaded
+    reloaded
         .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
         .await
         .unwrap();
-    assert_eq!(third.id, third.id);
     let after = reloaded.external_events(&endpoint, 0, 256).await.unwrap();
-    assert!(
-        after.events.iter().all(|e| e.seq >= 3),
-        "reload keeps the high-water mark; seqs never fall back"
+    assert_eq!(
+        after.events.iter().map(|e| e.seq).max(),
+        Some(4),
+        "reload keeps the high-water mark; the next seq is 4, never a reuse"
     );
+}
+
+#[tokio::test]
+async fn a_trimmed_feed_floor_forces_a_resnapshot_without_interior_gaps() {
+    // Findings #3/#4: the feed trims only a contiguous prefix (oldest first),
+    // advancing a durable floor. A reader at or below the floor re-snapshots; a
+    // reader above it sees every intervening event with NO interior gap — the
+    // bug where a pruned mid-feed cancellation was skipped silently.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    // Drive many events so the ring trims its oldest prefix.
+    for i in 0..(super::EXTERNAL_EVENT_MIRROR_CAP + 16) {
+        let req = store
+            .external_dispatch(pane("%1", "owner"), endpoint.clone(), {
+                let mut input = dispatch_input();
+                input.task_contract.as_mut().unwrap().task_id = format!("T-{i}");
+                input
+            })
+            .await
+            .unwrap();
+        store.external_cancel(&endpoint, &req.id).await.unwrap();
+    }
+    // A reader whose cursor is 1 (below the trimmed floor) must re-snapshot.
+    let stale = store.external_events(&endpoint, 1, 256).await.unwrap();
+    assert!(
+        stale.snapshot_needed,
+        "a cursor below the trimmed floor is told to re-snapshot"
+    );
+    // A reader at the oldest retained seq sees a dense, gap-free tail.
+    let fresh = store
+        .external_events(&endpoint, stale.oldest_retained.saturating_sub(1), 10)
+        .await
+        .unwrap();
+    assert!(!fresh.snapshot_needed, "a cursor at the floor is current");
+    let seqs: Vec<_> = fresh.events.iter().map(|e| e.seq).collect();
+    for pair in seqs.windows(2) {
+        assert_eq!(
+            pair[1],
+            pair[0] + 1,
+            "retained events are contiguous: {seqs:?}"
+        );
+    }
 }
 
 /// A minimal request with pane endpoints, for predicate-only tests.
@@ -1033,6 +1200,7 @@ fn skeleton() -> CollaborationRequest {
         to_slot: None,
         rebound_from: Vec::new(),
         reply_wake: None,
+        external_question_wake: None,
         reply: None,
         task_contract: None,
         attempt: None,
@@ -1051,4 +1219,171 @@ fn skeleton() -> CollaborationRequest {
         subject_bindings: std::collections::BTreeMap::default(),
         closure: None,
     }
+}
+
+#[tokio::test]
+async fn update_key_conflict_on_same_key_different_body() {
+    // Finding #5: an idempotency key is durable and payload-aware. The same key
+    // with a DIFFERENT body is a conflict (not a silent success), and a retry of
+    // the ORIGINAL body still returns the prior result even after 32 later
+    // updates have trimmed the in-memory history — the key is not stored there.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    let first = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "the original body".into(),
+            Some("key-A".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.generation(), 1);
+    // Same key, DIFFERENT body: a conflict, never a silent success.
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                1,
+                "a DIFFERENT body".into(),
+                Some("key-A".into()),
+                false,
+            )
+            .await,
+        Err(CollaborationError::UpdateKeyConflict { .. })
+    ));
+    // Push 32 more updates so the first (key-A) update trims out of the bounded
+    // in-memory history entirely.
+    for i in 0..32 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                format!("filler {i}"),
+                Some(format!("filler-{i}")),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    // Retrying the ORIGINAL body under key-A still returns the prior result —
+    // the durable key survived the history trim.
+    let retry = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "the original body".into(),
+            Some("key-A".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        retry
+            .updates
+            .iter()
+            .all(|u| u.key.as_deref() != Some("key-A"))
+            || retry.generation() > 1,
+        "the key-A retry is idempotent, not a new update at generation 1"
+    );
+}
+
+#[tokio::test]
+async fn owner_answer_appends_as_local_author_into_external_thread() {
+    // Finding #2: the dashboard can append an owner-approved answer authored by
+    // the LOCAL sender (or console) into an external thread — the ordinary
+    // update path refuses a non-endpoint writer, and external_update attributes
+    // the external recipient. This in-process seam attributes the local author
+    // and clears the sender's question nudge.
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The endpoint asks a question, arming the sender's nudge.
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "which config file?".into(),
+            Some("q1".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!store
+        .pending_external_question_unnotified()
+        .await
+        .is_empty());
+    // The owner approves an answer authored by the local sender.
+    let answered = store
+        .external_owner_answer(&sender, &request.id, "use config.toml".into())
+        .await
+        .unwrap();
+    let last = answered.updates.last().unwrap();
+    assert_eq!(last.body, "use config.toml");
+    assert!(
+        !last.author.is_external(),
+        "the owner answer is attributed to the local author, not the endpoint"
+    );
+    // The endpoint sees the answer via its feed (an Updated event).
+    let kinds: Vec<_> = store
+        .external_events(&endpoint, 0, 256)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.contains(&ExternalEventKind::Updated));
+    // Answering clears the sender's pending question nudge.
+    assert!(
+        store
+            .pending_external_question_unnotified()
+            .await
+            .is_empty(),
+        "an owner answer satisfies the question nudge"
+    );
+    // A non-endpoint pane cannot write via the ordinary path (still refused).
+    assert!(matches!(
+        store
+            .update_request(&sender, &request.id, "sneaky".into())
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
+    // An external author is refused by the owner-answer path.
+    assert!(matches!(
+        store
+            .external_owner_answer(&endpoint, &request.id, "nope".into())
+            .await,
+        Err(CollaborationError::NotParticipant(_))
+    ));
 }

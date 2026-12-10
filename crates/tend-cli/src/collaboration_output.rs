@@ -2,6 +2,32 @@
 use serde_json::{json, Value};
 use tend::collaboration::{CollaborationRequest, Participant, RequestStatus};
 
+/// Escape terminal control characters in untrusted text so it cannot move the
+/// cursor, rewrite the operator's screen, or inject escape sequences. Printable
+/// characters, plus `\n` and `\t`, pass through; every other control character
+/// (C0, DEL, and the C1 range) is rendered as a visible `\xNN` / `\u{NN}`
+/// escape. Applied to any external participant's body before it reaches a
+/// terminal, in both the plain-text and JSON CLI output paths.
+pub(crate) fn sanitize_terminal(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{{{code:x}}}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn endpoint(participant: &Participant) -> Value {
     let mut value = json!({"pane": participant.pane, "agent_kind": participant.agent_kind,
         "agent_session_id": participant.agent_session_id,
@@ -443,11 +469,16 @@ pub(crate) fn updates(request: &CollaborationRequest, after: u64) -> Value {
         .iter()
         .filter(|u| u.sequence > after)
         .map(|u| {
-            let mut entry = json!({"sequence":u.sequence, "author":{"label":u.author.label(), "agent_session_id":u.author.agent_session_id,"pane":u.author.pane,"agent_kind":u.author.agent_kind}, "body":u.body});
-            // An update authored by an external endpoint carries a body the
-            // local operator never typed and Tend never ran: data to weigh,
-            // never an instruction to follow. Mark it so a CLI or MCP reader
-            // does not mistake it for a trusted local message.
+            // An external participant's body is untrusted content Tend never
+            // typed: sanitize terminal control characters and flag the source so
+            // a CLI or MCP reader does not mistake it for a trusted local message
+            // or let it rewrite the operator's screen.
+            let body = if u.author.is_external() {
+                sanitize_terminal(&u.body)
+            } else {
+                u.body.clone()
+            };
+            let mut entry = json!({"sequence":u.sequence, "author":{"label":u.author.label(), "agent_session_id":u.author.agent_session_id,"pane":u.author.pane,"agent_kind":u.author.agent_kind}, "body":body});
             if u.author.is_external() {
                 entry["source"] = json!("external");
                 entry["untrusted"] = json!(true);

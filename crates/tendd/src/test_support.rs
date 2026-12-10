@@ -39,6 +39,7 @@ pub(crate) fn room_participant(
         alias: None,
         roles: Vec::new(),
         console: false,
+        external: None,
     }
 }
 
