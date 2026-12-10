@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Clean up… refuses at once again when another agent holds the task's worktree; it only waits (briefly) when the sole holder is the task's own agent that Clean up is about to close.
+
 ## [0.10.71] - 2026-12-10
 
 ### Fixed
