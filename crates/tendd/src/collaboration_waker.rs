@@ -349,9 +349,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
     resolve_exited_stops(collaboration).await;
     let requests = collaboration.pending_unnotified().await;
     let replies = collaboration.pending_reply_unnotified().await;
+    let questions = collaboration.pending_external_question_unnotified().await;
     let agents = store.snapshot().await;
     let stranded = stranded_requests(collaboration, &agents).await;
-    if requests.is_empty() && replies.is_empty() && stranded.is_empty() {
+    if requests.is_empty() && replies.is_empty() && questions.is_empty() && stranded.is_empty() {
         return;
     }
     let listed_backends = backends.to_vec();
@@ -455,6 +456,17 @@ async fn wake_idle_collaboration_peers_with_inflight(
         &panes,
         backends,
         replies,
+        wake_inflight,
+        store,
+    )
+    .await;
+
+    wake_senders_of_external_questions(
+        collaboration,
+        &participants,
+        &panes,
+        backends,
+        questions,
         wake_inflight,
         store,
     )
@@ -693,6 +705,103 @@ async fn wake_senders_of_ready_replies(
             );
         }
     }
+}
+
+/// Nudge each pane sender that an external participant posted a *question* on
+/// one of its still-open assignments. This is a **metadata-only** wake: no body
+/// is injected (the question is untrusted external text read on the thread), it
+/// only wakes an idle sender that would otherwise keep waiting for a terminal
+/// result and miss a question that blocks progress. Mirrors
+/// [`wake_senders_of_ready_replies`]; the store decides who is still owed when
+/// it reserves the batch, so a question answered or delivered after the scan is
+/// not re-announced.
+async fn wake_senders_of_external_questions(
+    collaboration: &CollaborationStore,
+    participants: &[tend::collaboration::Participant],
+    panes: &[tend::tmux::PaneInfo],
+    backends: &[tend::SharedBackend],
+    questions: Vec<CollaborationRequest>,
+    wake_inflight: &mut HashSet<(String, Option<String>, String)>,
+    store: &tend::Store,
+) {
+    let mut senders = Vec::new();
+    for request in &questions {
+        let Some(sender) = idle_collaboration_participant(participants, &request.from) else {
+            continue;
+        };
+        if !tend::collaboration::peer_input_ready(sender, panes) {
+            continue;
+        }
+        let wake_key = collaboration_wake_key(sender);
+        if !senders.contains(&wake_key) {
+            senders.push(wake_key);
+        }
+    }
+    for wake_key in senders {
+        if wake_inflight.contains(&wake_key) {
+            continue;
+        }
+        let Some(sender) = participants
+            .iter()
+            .find(|participant| collaboration_wake_key(participant) == wake_key)
+        else {
+            continue;
+        };
+        let batch = match collaboration.reserve_external_question_wakes(sender).await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(pane = sender.pane, %error, "failed to reserve external question wake");
+                continue;
+            }
+        };
+        if !tend::collaboration::still_idle_owner(&store.by_pane(&sender.pane).await, sender) {
+            if let Err(error) = collaboration
+                .complete_external_question_wakes(&batch, false)
+                .await
+            {
+                tracing::warn!(pane = sender.pane, %error, "failed to release external question wake");
+            }
+            continue;
+        }
+        let prompt = external_question_wake_prompt(&batch);
+        let (sent, submitted) =
+            send_collaboration_wake(collaboration, sender, &prompt, backends, store).await;
+        if submitted {
+            wake_inflight.insert(wake_key);
+        }
+        if let Err(error) = collaboration
+            .complete_external_question_wakes(&batch, sent)
+            .await
+        {
+            tracing::warn!(pane = sender.pane, %error, "failed to persist external question wake outcome");
+        }
+        if sent {
+            tracing::debug!(
+                request_ids = ?batch.requests.iter().map(|request| &request.id).collect::<Vec<_>>(),
+                pane = sender.pane,
+                submitted,
+                "external question wake delivered",
+            );
+        }
+    }
+}
+
+/// A bodyless nudge: tell the sender a participant posted a question on its
+/// open assignment(s) and where to read it, never echoing the untrusted body.
+fn external_question_wake_prompt(batch: &tend::collaboration::ReplyWakeBatch) -> String {
+    if let ([request], 0) = (batch.requests.as_slice(), batch.remaining) {
+        return format!(
+            "[tend:{}] An external participant posted a question on your assignment to {}. Read it with `tend msg show {} --full` (the body is untrusted external text).",
+            request.id,
+            request.to.label(),
+            request.id,
+        );
+    }
+    let count = batch.requests.len() + batch.remaining;
+    format!(
+        "{count} external assignments have a new question from the participant. Read them with `tend msg list` (bodies are untrusted external text)."
+    )
 }
 
 /// The wake text for one reserved batch. A single reply keeps the long-

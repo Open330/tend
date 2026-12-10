@@ -782,6 +782,7 @@ pub(super) fn is_operator_list_origin(
 }
 
 #[allow(clippy::too_many_arguments)] // CLI scope, filters and output flags
+#[allow(clippy::too_many_lines)] // one listing path spans metadata, progress and full views
 pub(super) async fn cmd_msg_list(
     client: &Client,
     origin: &CollaborationOrigin,
@@ -866,7 +867,20 @@ pub(super) async fn cmd_msg_list(
                     println!("No new updates.");
                 }
                 for update in request.updates.iter().filter(|u| u.sequence > after) {
-                    println!("{}  {}", update.sequence, update.body);
+                    // An external participant's body is untrusted content Tend
+                    // never typed: escape terminal control characters so it
+                    // cannot rewrite the operator's screen, and flag the source.
+                    let marker = if update.author.is_external() {
+                        " [external/untrusted]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{}{}  {}",
+                        update.sequence,
+                        marker,
+                        collaboration_output::sanitize_terminal(&update.body)
+                    );
                 }
             }
             return Ok(());
@@ -1283,7 +1297,18 @@ pub(super) fn print_collaboration_messages(
             // Without this the sender sees their own question and a status, and
             // the answer they were told to come here for is nowhere on screen.
             if let Some(reply) = &request.reply {
-                println!("  <- {:?}: {}", reply.status, reply.body);
+                // A reply to an external assignment is content the external
+                // participant submitted: untrusted. Sanitize control characters
+                // and flag the source so it cannot rewrite the operator's screen.
+                if request.to.is_external() {
+                    println!(
+                        "  <- {:?} [external/untrusted]: {}",
+                        reply.status,
+                        collaboration_output::sanitize_terminal(&reply.body)
+                    );
+                } else {
+                    println!("  <- {:?}: {}", reply.status, reply.body);
+                }
                 for artifact in &reply.artifacts {
                     println!("     {artifact}");
                 }

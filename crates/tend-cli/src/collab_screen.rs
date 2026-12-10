@@ -669,6 +669,7 @@ mod tests {
             reply_notified_at: None,
             reply_read_at: None,
             reply_wake: None,
+            external_question_wake: None,
             execution_observation: None,
             reply: None,
             withdrew_reply_wakes: Vec::new(),
