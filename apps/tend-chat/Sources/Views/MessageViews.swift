@@ -120,7 +120,10 @@ struct MessageRow: View, Equatable {
                         if let helperID, let helper = store.helper(helperID) {
                             Text("\(helper.host) · \(helper.state.label)").font(.caption2).foregroundStyle(.secondary)
                         }
-                        Text(shortAge(message.at)).font(.caption2).foregroundStyle(.tertiary)
+                        // Ticks on its own: the row redraws only when its message changes.
+                        TimelineView(.everyMinute) { context in
+                            Text(shortAge(message.at, now: context.date)).font(.caption2).foregroundStyle(.tertiary)
+                        }
                     }
                 }
                 bubble(look: look, helperID: helperID)

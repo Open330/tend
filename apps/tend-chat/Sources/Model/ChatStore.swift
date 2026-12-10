@@ -250,9 +250,13 @@ final class ChatStore {
     /// Every room's news (Tend's room under ChatHome.tend), worked out once
     /// per change.
     var news: [String: RoomNews] {
+        // Read what it depends on even when cached, so every view that
+        // asks is refreshed when any of it changes.
+        _ = messages; _ = readMarks; _ = readFloor; _ = roomOf; _ = rawHelpers
         let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
         if let newsCache, newsFilter == filter { return newsCache }
         let main = Set(mainMessages.map(\.id))
+        let tendMark = readMarks[ChatHome.tend] ?? 0
         var out: [String: RoomNews] = [:]
         for message in messages where message.kind != .divider {
             var rooms: [String] = []
@@ -261,13 +265,18 @@ final class ChatStore {
             } else {
                 rooms += Set(message.recipients.compactMap(home))
             }
-            if main.contains(message.id) { rooms.append(ChatHome.tend) }
+            let inMain = main.contains(message.id)
+            // A question shows in its room and in Tend's: read in either
+            // is read in both.
+            let seenIn = rooms.map { readMarks[$0] ?? 0 }.max() ?? 0
+            if inMain { rooms.append(ChatHome.tend) }
             for room in rooms {
                 var entry = out[room, default: RoomNews()]
                 entry.last = message
                 if message.author != .me {
                     entry.latest = message
-                    if message.kind != .note, (message.seq ?? 0) > max(readFloor, readMarks[room] ?? 0) {
+                    let read = max(readFloor, readMarks[room] ?? 0, inMain ? max(tendMark, seenIn) : 0)
+                    if message.kind != .note, (message.seq ?? 0) > read {
                         entry.unread += 1
                         if entry.firstUnread == nil { entry.firstUnread = message.id }
                     }
@@ -639,7 +648,8 @@ final class ChatStore {
             fresh.append(message)
         }
         fresh = Self.condense(fresh, now: now)
-        if resumedNow, fresh.contains(where: \.inMain) {
+        // Only when something will show under it in Tend's room.
+        if resumedNow, fresh.contains(where: { $0.inMain && !($0.author != .me && $0.author != .tend && !$0.isQuestion) }) {
             fresh.insert(ChatMessage(id: "new-\(now.timeIntervalSince1970)", line: .whileAway, at: now, kind: .divider), at: 0)
         }
         if fresh.isEmpty {

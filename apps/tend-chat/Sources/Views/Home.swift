@@ -96,8 +96,12 @@ struct ChatHome: View {
         }
         .onChange(of: store.rooms) { _, rooms in
             if let selection, selection != Self.tend, !rooms.contains(selection) {
-                self.selection = compact ? nil : Self.tend
+                if compact { close() } else { self.selection = Self.tend }
             }
+        }
+        .onChange(of: compactColumn) { _, column in
+            // Back by swiping on a phone: the room is closed, not hidden.
+            if compact, column == .sidebar, selection != nil { selection = nil }
         }
         .onChange(of: selection) { _, now in
             if now != nil { query = ""; searching = false }
@@ -652,8 +656,15 @@ struct RoomScreen: View {
         .onChange(of: store.news[id]?.unread ?? 0) { _, unread in
             if unread > 0, phase == .active { store.markRead(id) }
         }
-        .onChange(of: phase) { _, now in
-            if now == .active { store.markRead(id) }
+        // Back in the app: what came meanwhile gets its line and is read,
+        // unless a notification takes you to another room first (this one
+        // then goes away and the wait is cancelled).
+        .task(id: phase) {
+            guard phase == .active, opened, (store.news[id]?.unread ?? 0) > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled, phase == .active else { return }
+            unreadFrom = store.news[id]?.firstUnread ?? unreadFrom
+            store.markRead(id)
         }
     }
 
@@ -676,7 +687,10 @@ struct RoomScreen: View {
                 Button(action: back) {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.backward").font(.system(size: 14, weight: .bold))
-                        let others = store.news.filter { $0.key != id }.values.reduce(0) { $0 + $1.unread }
+                        // Rooms (not messages) with something unread: a
+                        // question counts once, and only rooms that can open.
+                        let news = store.news
+                        let others = ([ChatHome.tend] + store.rooms).filter { $0 != id && (news[$0]?.unread ?? 0) > 0 }.count
                         if others > 0 {
                             Text("\(others)").font(.rounded(.caption, weight: .bold))
                         }

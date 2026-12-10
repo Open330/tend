@@ -591,4 +591,18 @@ private final class Marker {}
         #expect(RoomList.namesUsedTwice(crews) == ["work"])
     }
 
+    @Test func aQuestionReadInTendsRoomIsReadInItsRoom() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let question = try #require(store.mainMessages.first { $0.isQuestion })
+        let room = try #require(store.room(of: question))
+        let before = try #require(store.news[room]?.unread)
+        try #require(before > 0)
+        store.markRead(ChatHome.tend)
+        #expect(store.news[ChatHome.tend]?.unread == 0)
+        let after = store.news[room]?.unread ?? 0
+        #expect(after < before, "the question no longer counts in its room")
+        #expect(store.news[room]?.firstUnread != question.id)
+    }
+
 }

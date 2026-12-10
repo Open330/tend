@@ -112,8 +112,25 @@ struct TypingBubble: View {
     static let steps = 3.0
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1 / Self.steps)) { context in
-            let lit = reduceMotion || !visible ? -1 : Int(context.date.timeIntervalSinceReferenceDate * Self.steps) % 3
+        Group {
+            if reduceMotion || !visible {
+                dots(lit: -1)
+            } else {
+                TimelineView(.periodic(from: .now, by: 1 / Self.steps)) { context in
+                    dots(lit: Int(context.date.timeIntervalSinceReferenceDate * Self.steps) % 3)
+                }
+            }
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            // Still while scrolled out of view.
+            let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+            guard let bounds = proxy.bounds(of: space) else { return true }
+            return proxy.frame(in: space).intersects(CGRect(origin: .zero, size: bounds.size))
+        } action: { visible = $0 }
+        .accessibilityLabel("Working on it")
+    }
+
+    private func dots(lit: Int) -> some View {
             HStack(spacing: 5) {
                 ForEach(0..<3, id: \.self) { index in
                     Circle()
@@ -126,13 +143,5 @@ struct TypingBubble: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .background(Theme.bubble, in: BubbleShape(mine: false))
-        }
-        .onGeometryChange(for: Bool.self) { proxy in
-            // Still while scrolled out of view.
-            let space = NamedCoordinateSpace.scrollView(axis: .vertical)
-            guard let bounds = proxy.bounds(of: space) else { return true }
-            return proxy.frame(in: space).intersects(CGRect(origin: .zero, size: bounds.size))
-        } action: { visible = $0 }
-        .accessibilityLabel("Working on it")
     }
 }
