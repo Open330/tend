@@ -260,6 +260,7 @@ mod tests {
             author: r.from.clone(),
             body: "new instruction".into(),
             at: OffsetDateTime::now_utc(),
+            key: None,
         });
         assert!(short_inline_prompt(&r).is_none());
         r = request("check");

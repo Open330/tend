@@ -466,6 +466,7 @@ mod tests {
                 author: changed.to.clone(),
                 body: "tests passed".into(),
                 at: time::OffsetDateTime::now_utc(),
+                key: None,
             });
         update
             .reply

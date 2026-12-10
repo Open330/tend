@@ -677,6 +677,7 @@ async fn watch_previews_keep_full_search_and_fetch_details_only_on_change() {
             author: full.from.clone(),
             body: "new progress".into(),
             at: full.created_at,
+            key: None,
         });
     let server = crate::collaboration_output::mock_collaboration_responses(
         &socket,
@@ -761,6 +762,7 @@ async fn full_body_search_refreshes_only_changed_requests() {
             author: first.from.clone(),
             body: "new update".into(),
             at: first.created_at,
+            key: None,
         });
     let mut previews = vec![changed.clone(), second.clone()];
     for request in &mut previews {

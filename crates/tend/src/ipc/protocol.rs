@@ -1691,9 +1691,11 @@ pub struct Response {
     pub worker_inventory: Option<collaboration::WorkerInventory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_request: Option<CollaborationRequest>,
-    /// External endpoint event feed, returned by `external_events`.
+    /// External endpoint event feed, returned by `external_events`. Carries the
+    /// events after the cursor plus the retention/staleness signal, so a reader
+    /// whose cursor fell behind pruning learns it must re-snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub external_events: Option<Vec<collaboration::ExternalEvent>>,
+    pub external_events: Option<collaboration::ExternalFeed>,
     /// Set on the answer to a long poll that tendd cut short to restart:
     /// nothing changed, and the same request may be asked again.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2173,9 +2175,9 @@ impl Response {
         r.collaboration_request = Some(request);
         r
     }
-    pub(super) fn with_external_events(events: Vec<collaboration::ExternalEvent>) -> Self {
+    pub(super) fn with_external_events(feed: collaboration::ExternalFeed) -> Self {
         let mut r = Self::ok();
-        r.external_events = Some(events);
+        r.external_events = Some(feed);
         r
     }
     pub(super) fn with_ask_entries(entries: Vec<AskEntry>) -> Self {

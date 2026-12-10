@@ -848,6 +848,7 @@ async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
             .external_events(&to, 0, 256)
             .await
             .unwrap()
+            .events
             .is_empty(),
         "a refused op must not have mutated the mailbox"
     );
@@ -878,10 +879,8 @@ async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
         .unwrap();
     assert_eq!(dispatched.status, collaboration::RequestStatus::Queued);
     // external_events over the socket reads that feed back.
-    let events = client
-        .external_events(&operator, &endpoint, 0, None)
-        .await
-        .unwrap();
+    let feed = client.external_events(&operator, &endpoint, 0, None).await;
+    let events = feed.unwrap().events;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, collaboration::ExternalEventKind::Dispatched);
     // A pane-agent origin cannot even inspect.

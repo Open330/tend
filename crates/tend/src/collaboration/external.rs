@@ -166,17 +166,26 @@ pub(super) fn event_for_change(
             _ => None,
         };
     }
-    // A new conversation update (either direction).
-    if next.updates.len() > prev.updates.len() {
+    // A new conversation update (either direction). `generation()` is the last
+    // update's monotonic sequence, which keeps climbing as `append_update`
+    // trims the bounded history — so this fires on the 33rd update too, where a
+    // length comparison would miss it (the vec is capped at 32).
+    if next.generation() > prev.generation() {
         return Some(ExternalEventKind::Updated);
     }
     None
 }
 
 /// The table backing every endpoint feed. The composite primary key makes
-/// `(endpoint, seq)` unique, so two events can never share a sequence number,
-/// and the per-endpoint `MAX(seq)` read + insert happen inside the caller's
-/// transaction, which serializes allocation.
+/// `(endpoint, seq)` unique, so two events can never share a sequence number.
+///
+/// The `_cursors` table holds a per-endpoint **high-water mark** (`next_seq`,
+/// the next sequence to hand out) that survives pruning, so a sequence number
+/// is never reused even after every event of an endpoint is deleted — a reader
+/// holding cursor `N` can never be shown a *different* event re-numbered `N`.
+/// It also records `oldest_retained`, the lowest seq still in the events table,
+/// so a reader whose cursor is older than what we kept is told to re-snapshot
+/// instead of silently missing the gap.
 pub(super) const CREATE_TABLE_SQL: &str =
     "CREATE TABLE IF NOT EXISTS collaboration_external_events (
     endpoint_key TEXT NOT NULL,
@@ -187,11 +196,129 @@ pub(super) const CREATE_TABLE_SQL: &str =
     PRIMARY KEY (endpoint_key, seq)
 );
 CREATE INDEX IF NOT EXISTS collab_external_events_request_idx
-    ON collaboration_external_events(request_id);";
+    ON collaboration_external_events(request_id);
+CREATE TABLE IF NOT EXISTS collaboration_external_cursors (
+    endpoint_key TEXT PRIMARY KEY,
+    next_seq INTEGER NOT NULL,
+    oldest_retained INTEGER NOT NULL DEFAULT 0
+);";
+
+/// What a feed read returns: the events after the cursor, plus whether the
+/// cursor fell behind retention so the reader must re-snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalFeed {
+    pub events: Vec<ExternalEvent>,
+    /// The reader's cursor is older than the oldest retained event: events
+    /// between the cursor and `oldest_retained - 1` were pruned. The reader
+    /// should reconcile against the surviving assignment rows (a snapshot)
+    /// rather than assume it saw everything.
+    pub snapshot_needed: bool,
+    /// The lowest sequence still retained for this endpoint (0 when empty).
+    pub oldest_retained: u64,
+    /// The highest sequence ever assigned to this endpoint (its high-water
+    /// mark minus one; 0 when none assigned). A reader can poll from here.
+    pub latest_seq: u64,
+}
+
+/// A no-database endpoint feed held in memory (tests). Tracks its own
+/// high-water mark so a sequence is never reused across trimming/pruning,
+/// mirroring the durable `_cursors` row.
+#[derive(Debug, Clone, Default)]
+pub(super) struct MirrorFeed {
+    /// Next sequence to hand out (monotonic; survives trimming).
+    pub(super) high_water: u64,
+    /// Lowest sequence still retained (0 when empty).
+    pub(super) oldest_retained: u64,
+    pub(super) events: Vec<ExternalEvent>,
+}
+
+impl MirrorFeed {
+    /// Append an event with the next monotonic sequence, bounding the retained
+    /// window. Returns the event written.
+    pub(super) fn push(
+        &mut self,
+        kind: ExternalEventKind,
+        request_id: &str,
+        at: OffsetDateTime,
+        cap: usize,
+    ) -> ExternalEvent {
+        let seq = self.high_water.max(1);
+        self.high_water = seq + 1;
+        let event = ExternalEvent {
+            seq,
+            kind,
+            request_id: request_id.to_string(),
+            at,
+        };
+        if self.oldest_retained == 0 {
+            self.oldest_retained = seq;
+        }
+        self.events.push(event.clone());
+        if self.events.len() > cap {
+            let overflow = self.events.len() - cap;
+            self.events.drain(0..overflow);
+            self.oldest_retained = self.events.first().map_or(self.high_water, |e| e.seq);
+        }
+        event
+    }
+
+    /// Record a database-assigned event (its `seq` already allocated by
+    /// [`append`]) into the mirror, advancing the high-water mark past it and
+    /// bounding the retained window. Idempotent: an event whose seq the mirror
+    /// has already recorded is ignored.
+    pub(super) fn record(&mut self, event: ExternalEvent, cap: usize) {
+        if self.events.iter().any(|e| e.seq == event.seq) {
+            return;
+        }
+        self.high_water = self.high_water.max(event.seq + 1);
+        if self.oldest_retained == 0 {
+            self.oldest_retained = event.seq;
+        }
+        self.events.push(event);
+        if self.events.len() > cap {
+            let overflow = self.events.len() - cap;
+            self.events.drain(0..overflow);
+            self.oldest_retained = self.events.first().map_or(self.high_water, |e| e.seq);
+        }
+    }
+
+    /// Drop events of pruned requests and refresh `oldest_retained`. The
+    /// high-water mark is never lowered.
+    pub(super) fn drop_requests(&mut self, dropped: &std::collections::HashSet<&String>) {
+        let before = self.events.len();
+        self.events.retain(|e| !dropped.contains(&e.request_id));
+        if self.events.len() != before {
+            self.oldest_retained = self.events.first().map_or(self.high_water, |e| e.seq);
+        }
+    }
+
+    /// Read events after `after`, with the staleness signal, mirroring
+    /// [`read_after`].
+    pub(super) fn feed_after(&self, after: u64, limit: usize) -> ExternalFeed {
+        let latest_seq = self.high_water.saturating_sub(1);
+        let snapshot_needed =
+            after > 0 && self.oldest_retained > 1 && after < self.oldest_retained - 1;
+        let events = self
+            .events
+            .iter()
+            .filter(|e| e.seq > after)
+            .take(limit)
+            .cloned()
+            .collect();
+        ExternalFeed {
+            events,
+            snapshot_needed,
+            oldest_retained: self.oldest_retained,
+            latest_seq,
+        }
+    }
+}
 
 /// Append one event to `endpoint`'s feed inside the open `transaction`,
-/// returning the row written. The next sequence is `MAX(seq)+1` for this
-/// endpoint, read under the same transaction the request mutation holds.
+/// returning the row written. The sequence is the endpoint's monotonic
+/// high-water mark, which is bumped and persisted in the `_cursors` table so a
+/// sequence is never reused even across pruning. Read + bump + insert all run
+/// inside the caller's transaction, which serializes allocation.
 pub(super) fn append(
     transaction: &Connection,
     endpoint: &ExternalEndpoint,
@@ -200,9 +327,11 @@ pub(super) fn append(
     at: OffsetDateTime,
 ) -> rusqlite::Result<ExternalEvent> {
     let key = endpoint_key(endpoint);
+    // The next sequence is the persisted high-water mark, never derived from
+    // MAX(seq) over the (prunable) events table.
     let next: i64 = transaction
         .query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM collaboration_external_events WHERE endpoint_key = ?1",
+            "SELECT next_seq FROM collaboration_external_cursors WHERE endpoint_key = ?1",
             params![key],
             |row| row.get(0),
         )
@@ -214,6 +343,16 @@ pub(super) fn append(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![key, next, kind.as_str(), request_id, at_ns],
     )?;
+    // Persist the bumped high-water mark and, for a first event, seed
+    // oldest_retained with the seq just used. The high-water mark
+    // (`next_seq`) always lands at `next + 1`, whether the row is new or
+    // updated, so the next event never reuses this sequence.
+    transaction.execute(
+        "INSERT INTO collaboration_external_cursors (endpoint_key, next_seq, oldest_retained)
+         VALUES (?1, ?3, ?2)
+         ON CONFLICT(endpoint_key) DO UPDATE SET next_seq = ?3",
+        params![key, next, next + 1],
+    )?;
     Ok(ExternalEvent {
         seq: u64::try_from(next).unwrap_or(0),
         kind,
@@ -222,42 +361,87 @@ pub(super) fn append(
     })
 }
 
-/// The next per-endpoint sequence, for an in-memory mirror with no database.
-pub(super) fn next_seq(feed: &[ExternalEvent]) -> u64 {
-    feed.last().map_or(1, |last| last.seq + 1)
-}
-
 /// Delete every event of the named requests inside the open `transaction`,
 /// called when their rows are pruned so the feed does not outlive its history.
+/// The high-water mark is untouched (never reused); `oldest_retained` is
+/// recomputed per affected endpoint so a stale cursor can be detected.
 pub(super) fn delete_for_requests(
     transaction: &Connection,
     request_ids: &[String],
 ) -> rusqlite::Result<()> {
+    if request_ids.is_empty() {
+        return Ok(());
+    }
+    // Endpoints touched by this prune, so we can refresh their oldest_retained.
+    let mut touched: std::collections::HashSet<String> = std::collections::HashSet::new();
     for id in request_ids {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT endpoint_key FROM collaboration_external_events WHERE request_id = ?1",
+        )?;
+        let keys = statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+        for key in keys {
+            touched.insert(key?);
+        }
         transaction.execute(
             "DELETE FROM collaboration_external_events WHERE request_id = ?1",
             params![id],
+        )?;
+    }
+    for key in touched {
+        // The lowest seq still present, or the high-water mark when the feed is
+        // now empty (so oldest_retained == next_seq means "nothing retained").
+        let oldest: i64 = transaction
+            .query_row(
+                "SELECT COALESCE(
+                     (SELECT MIN(seq) FROM collaboration_external_events WHERE endpoint_key = ?1),
+                     (SELECT next_seq FROM collaboration_external_cursors WHERE endpoint_key = ?1),
+                     0)",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        transaction.execute(
+            "UPDATE collaboration_external_cursors SET oldest_retained = ?2 WHERE endpoint_key = ?1",
+            params![key, oldest],
         )?;
     }
     Ok(())
 }
 
 /// Read `endpoint`'s events after cursor `after`, oldest first, capped at
-/// `limit`. A fresh reader passes `after = 0`.
+/// `limit`. A fresh reader passes `after = 0`. The result flags whether the
+/// cursor fell behind retention.
 pub(super) fn read_after(
     connection: &Connection,
     endpoint: &ExternalEndpoint,
     after: u64,
     limit: usize,
-) -> rusqlite::Result<Vec<ExternalEvent>> {
+) -> rusqlite::Result<ExternalFeed> {
     let key = endpoint_key(endpoint);
-    let after = i64::try_from(after).unwrap_or(i64::MAX);
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let after_i = i64::try_from(after).unwrap_or(i64::MAX);
+    let limit_i = i64::try_from(limit).unwrap_or(i64::MAX);
+    // Cursor bookkeeping: high-water mark and oldest retained seq.
+    let (next_seq, oldest_retained): (i64, i64) = connection
+        .query_row(
+            "SELECT next_seq, oldest_retained FROM collaboration_external_cursors WHERE endpoint_key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((1, 0));
+    let latest_seq = (next_seq - 1).max(0);
+    // A non-fresh cursor that is older than the oldest retained event (and
+    // something was pruned above it) missed a gap: signal a re-snapshot.
+    let snapshot_needed = after > 0
+        && oldest_retained > 0
+        && after_i < oldest_retained - 1
+        && oldest_retained - 1 > 0;
     let mut statement = connection.prepare(
         "SELECT seq, kind, request_id, at_ns FROM collaboration_external_events
          WHERE endpoint_key = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
     )?;
-    let rows = statement.query_map(params![key, after, limit], |row| {
+    let rows = statement.query_map(params![key, after_i, limit_i], |row| {
         let seq: i64 = row.get(0)?;
         let kind: String = row.get(1)?;
         let request_id: String = row.get(2)?;
@@ -280,5 +464,10 @@ pub(super) fn read_after(
                 .unwrap_or(OffsetDateTime::UNIX_EPOCH),
         });
     }
-    Ok(events)
+    Ok(ExternalFeed {
+        events,
+        snapshot_needed,
+        oldest_retained: u64::try_from(oldest_retained).unwrap_or(0),
+        latest_seq: u64::try_from(latest_seq).unwrap_or(0),
+    })
 }
