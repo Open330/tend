@@ -137,7 +137,17 @@ fn parse_duration_secs(s: &str) -> Result<i64> {
 
 /// The local admin origin, from `[dashboard] bind`. A wildcard or unspecified
 /// host becomes loopback, since the CLI talks to the dashboard on this host.
+/// Test-only: the live path builds the origin inside [`call`] after the
+/// loopback check.
+#[cfg(test)]
 fn origin(cfg: &Config) -> String {
+    let (host, port) = host_port(cfg);
+    format!("http://{host}:{port}")
+}
+
+/// The resolved host and port for the admin API: a wildcard or unspecified
+/// host folds to loopback (the CLI reaches the dashboard on this host).
+fn host_port(cfg: &Config) -> (String, String) {
     let bind = cfg
         .dashboard
         .bind
@@ -151,7 +161,21 @@ fn origin(cfg: &Config) -> String {
         "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
         other => other,
     };
-    format!("http://{host}:{port}")
+    (host.to_owned(), port.to_owned())
+}
+
+/// Whether `host` is a loopback literal. The admin API carries the owner's
+/// dashboard bearer token in plaintext `http`, so it may only be sent to this
+/// host — never out over the network (and never through a proxy).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
 }
 
 /// The configured dashboard token, or a clear error telling the owner where
@@ -173,9 +197,25 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let origin = origin(cfg);
+    let (host, port) = host_port(cfg);
+    // The dashboard bearer token travels in plaintext `http`. Refuse to send
+    // it anywhere but loopback, so the owner credential never leaves this
+    // host over the network.
+    anyhow::ensure!(
+        is_loopback_host(&host),
+        "refusing to send the dashboard token over http to a non-loopback host ({host}); \
+         the admin API is loopback-only"
+    );
+    let origin = format!("http://{host}:{port}");
     let token = token(cfg)?;
-    let client = reqwest::Client::builder().timeout(DEADLINE).build()?;
+    // Never route the admin API through an HTTP(S) proxy: a configured proxy
+    // without a loopback exemption would otherwise receive the owner token,
+    // even for a 127.0.0.1 target. `no_proxy()` drops all proxy settings,
+    // including ones inherited from the environment.
+    let client = reqwest::Client::builder()
+        .timeout(DEADLINE)
+        .no_proxy()
+        .build()?;
     let url = format!("{origin}{path}");
     let mut request = client
         .request(method, &url)
@@ -481,5 +521,51 @@ mod tests {
         assert_eq!(origin_for(None), "http://127.0.0.1:7878");
         assert_eq!(origin_for(Some("0.0.0.0:8080")), "http://127.0.0.1:8080");
         assert_eq!(origin_for(Some("127.0.0.1:9000")), "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for host in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+            "127.5.5.5",
+        ] {
+            assert!(is_loopback_host(host), "{host} is loopback");
+        }
+        for host in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "192.168.1.2",
+            "example.com",
+            "8.8.8.8",
+            "::",
+        ] {
+            assert!(!is_loopback_host(host), "{host} is not loopback");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_refuses_a_non_loopback_dashboard() {
+        // A bind on a routable address must never see the bearer token over
+        // http: the call fails before any request is built.
+        let mut cfg = Config::default();
+        cfg.dashboard.bind = Some("10.0.0.1:7878".into());
+        cfg.dashboard.token = Some("s3cret".into());
+        let err = call(
+            &cfg,
+            reqwest::Method::GET,
+            "/api/external/participants",
+            None,
+        )
+        .await
+        .expect_err("a non-loopback host must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("loopback"),
+            "the refusal names the loopback rule, got: {msg}"
+        );
     }
 }

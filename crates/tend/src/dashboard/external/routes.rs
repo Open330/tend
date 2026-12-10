@@ -231,7 +231,13 @@ fn validate_open(
             "external engagements run only on this host in P1; omit host_node or pass this node's id",
         ));
     }
-    let input_level = InputLevel::from_stored(body.input_level.as_deref().unwrap_or("excerpts"));
+    let input_level = match body.input_level.as_deref() {
+        None => InputLevel::Excerpts,
+        Some(level) => InputLevel::parse_public(level).ok_or((
+            StatusCode::BAD_REQUEST,
+            "input_level must be one of repo, excerpts, private_repo",
+        ))?,
+    };
     Ok(ValidatedOpen {
         participant,
         actions,
