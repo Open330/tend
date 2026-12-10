@@ -690,21 +690,25 @@ checks is not a promise the launch works.
 
 Through `aas`, the account the target moves to is also checked, as the last
 preflight check right before the stop: the relaunch's own words up to the
-agent's (`aas e <account> [frontend] [aas options before --]`), then `--
---version`, run by the `aas` binary the pane's wrapper process runs (else the
+agent's (`aas e <account> [frontend] [aas options before --]`; `aas`
+options with no `--` after them cannot be told from the agent's and are
+left out), then `-- --version`, run by the `aas` binary the pane's wrapper process runs (else the
 word the relaunch types, found on that environment's `PATH`; else `[swap]
-aas`) in the environment and directory the relaunch starts in (the pane
-shell's environment, else the wrapper's: its `CODEX_HOME`,
-`CLAUDE_CONFIG_DIR` or `AAS_*` picks the stores `aas` checks), refreshes the credential only if it has expired, as the
+aas`) in the environment the agent was started in (its wrapper's: the
+shell's exports at that launch; its `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or
+`AAS_*` picks the stores `aas` checks) and the pane shell's directory, refreshes the credential only if it has expired, as the
 relaunch's own `aas e` would, and runs the provider's `--version`. Targets
 moving onto the same account share one run for two minutes; a run that
 outlasts 90 seconds counts as a failure and is left to finish. An account
 `aas` cannot start (an expired token it cannot renew, an unknown account)
 fails the target with `preflight_failed: account …: it cannot start here
-(<what aas said>); nothing was done to the agent`. A dry run skips it. Once
+(<what aas said>); nothing was done to the agent`. A start is recorded as
+`pass` only in the typed relaunch's own context; for a respawn, or with an
+environment or directory that could not be read, it is `unknown`: only a
+refusal is taken as proof. A dry run skips it. Once
 the check passes, without `--force`, an agent whose screen shows a turn
 running or a question, or cannot be read, is left alone with
-`turn_started`.
+`turn_started`; so is one whose screen shows no agent prompt.
 
 A respawned pane stays open (`remain-on-exit`) until the relaunched agent's
 conversation is ready: one that exits before that leaves the pane, and what

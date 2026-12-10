@@ -30,9 +30,9 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tend::agent_tui::{
-    claude_prompt_empty, claude_switch, composer_draft, open_question, pending_dialog, screen_tail,
-    turn_running, type_keys, wait_for_resume_answering, Consent, Resume, BYPASS_SWITCH,
-    CLAUDE_VALUE_OPTIONS, DIALOG_TAIL_LINES, EXIT_DIALOGS, READY_QUIET,
+    agent_prompt_visible, claude_prompt_empty, claude_switch, composer_draft, open_question,
+    pending_dialog, screen_tail, turn_running, type_keys, wait_for_resume_answering, Consent,
+    Resume, BYPASS_SWITCH, CLAUDE_VALUE_OPTIONS, DIALOG_TAIL_LINES, EXIT_DIALOGS, READY_QUIET,
 };
 use tend::backend::SharedBackend;
 use tend::event::{AgentKind, AgentState};
@@ -1424,7 +1424,7 @@ pub(crate) struct AccountCheck {
     /// The environment the agent was started in (empty: unreadable, the
     /// daemon's own is used).
     pub(crate) env: Vec<(String, String)>,
-    /// Where the relaunch starts.
+    /// Where the relaunch starts: set by the preflight, which reads it.
     pub(crate) cwd: Option<String>,
 }
 
@@ -1433,22 +1433,13 @@ impl AccountCheck {
     /// launch line). The binary is the one the wrapper process `pid` runs,
     /// else what the line names by absolute path, else `fallback` (the
     /// configured `aas`, for an agent started bare).
-    fn new(
-        line: &LaunchLine,
-        account: &str,
-        pid: Option<u32>,
-        env_pid: Option<u32>,
-        cwd: Option<String>,
-        fallback: &str,
-    ) -> Self {
-        // The environment the relaunch starts in: the pane's shell, else
-        // (a pane that runs its agent directly) the wrapper's. Its PATH
-        // finds `aas`; its CODEX_HOME, CLAUDE_CONFIG_DIR or AAS_* picks the
-        // stores `aas` checks.
-        let env = env_pid
-            .or(pid)
-            .map(tend::accounts::process_environ)
-            .unwrap_or_default();
+    fn new(line: &LaunchLine, account: &str, pid: Option<u32>, fallback: &str) -> Self {
+        // The environment the agent was started in, as its wrapper (or a
+        // bare agent) was given it: the shell's exports at that launch, which
+        // the shell's own `/proc` environ (its exec-time one) lacks. Its
+        // PATH finds `aas`; its CODEX_HOME, CLAUDE_CONFIG_DIR or AAS_* picks
+        // the stores `aas` checks.
+        let env = pid.map(tend::accounts::process_environ).unwrap_or_default();
         let named = line
             .account_at
             .and_then(|_| line.tokens.first())
@@ -1500,7 +1491,7 @@ impl AccountCheck {
             program,
             args,
             env,
-            cwd,
+            cwd: None,
         }
     }
 
@@ -3355,11 +3346,6 @@ fn swap_one(
     // Through `aas`: the account is asked whether it can start, right
     // before the stop, by the `aas` this pane's own wrapper runs.
     if profiles.is_none() {
-        let cwd = agent
-            .cwd
-            .clone()
-            .filter(|cwd| !cwd.is_empty())
-            .unwrap_or_else(|| pane.current_path.clone());
         prerequisites.account = Some(AccountCheck::new(
             &launch.line,
             &account,
@@ -3369,8 +3355,6 @@ fn swap_one(
                     .as_ref()
                     .map_or(launch.top_pid, |bound| bound.line_pid),
             ),
-            (planned.shell == Some(true)).then_some(pane.pane_pid),
-            Some(cwd),
             &request.aas,
         ));
     }
@@ -4441,13 +4425,16 @@ fn execute(
     // the plan would have left it without `--force`.
     if target.prerequisites.account.is_some()
         && !target.force
-        && !io
-            .capture()
-            .is_some_and(|screen| !turn_on_screen(&screen) && open_question(&screen).is_none())
+        && !io.capture().is_some_and(|screen| {
+            agent_prompt_visible(&screen)
+                && !turn_on_screen(&screen)
+                && open_question(&screen).is_none()
+        })
     {
         return Err(Refusal::Kept(
-            "turn_started: the agent's screen shows a turn or a question (or cannot be read) \
-             once its account was checked; left alone, swap it again"
+            "turn_started: once its account was checked, the agent's screen no longer shows it \
+             at rest at its prompt (a turn, a question, or nothing readable); left alone, swap \
+             it again"
                 .into(),
         ));
     }
@@ -7989,19 +7976,19 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
     fn the_account_check_asks_the_relaunch_s_own_aas() {
         // Bare `aas`, no readable wrapper process: the configured one.
         let line = LaunchLine::from_aas("aas e e-ed@codex --yolo").unwrap();
-        let check = AccountCheck::new(&line, "e-effie@codex", None, None, None, "/opt/bin/aas");
+        let check = AccountCheck::new(&line, "e-effie@codex", None, "/opt/bin/aas");
         assert_eq!(check.args, ["e", "e-effie@codex", "--", "--version"]);
         assert!(check.env.is_empty());
         // A wrapper named by path is the one asked; a frontend word is kept,
         // as the relaunch keeps it.
         let line = LaunchLine::from_aas("/tmp/x/aas e a@zai claude --verbose").unwrap();
-        let check = AccountCheck::new(&line, "b@zai", None, None, None, "/opt/bin/aas");
+        let check = AccountCheck::new(&line, "b@zai", None, "/opt/bin/aas");
         assert_eq!(check.program, "/tmp/x/aas");
         assert_eq!(check.args, ["e", "b@zai", "claude", "--", "--version"]);
         // `aas`'s own options are asked about too (a fallback, a store), the
         // agent's arguments are not.
         let line = LaunchLine::from_aas("aas e old --fallback=spare -- resume 01a2").unwrap();
-        let check = AccountCheck::new(&line, "spare", None, None, None, "/opt/bin/aas");
+        let check = AccountCheck::new(&line, "spare", None, "/opt/bin/aas");
         assert_eq!(
             check.args,
             ["e", "spare", "--fallback=spare", "--", "--version"]

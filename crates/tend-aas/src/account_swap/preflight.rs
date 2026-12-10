@@ -95,6 +95,7 @@ pub(super) fn run(
     let mut checks = Vec::new();
     // Where the line runs: a respawn's directory is the one it is given; a
     // typed line runs wherever the pane's shell is now.
+    let mut runs_in = direct.then(|| cwd.to_owned());
     checks.push(if direct {
         directory("cwd", io, cwd)
     } else {
@@ -102,7 +103,10 @@ pub(super) fn run(
         match io.process_cwd(pane_pid) {
             Some(cwd) if cwd.removed => Check::new("cwd", Some(&cwd.path), Verdict::Fail)
                 .because("the pane's shell is in a directory that was removed"),
-            Some(cwd) => Check::new("cwd", Some(&cwd.path), Verdict::Pass),
+            Some(cwd) => {
+                runs_in = Some(cwd.path.clone());
+                Check::new("cwd", Some(&cwd.path), Verdict::Pass)
+            }
             None => Check::new("cwd", None, Verdict::Unknown)
                 .because("the pane shell's directory could not be read"),
         }
@@ -127,8 +131,21 @@ pub(super) fn run(
         .as_ref()
         .filter(|_| checks.iter().all(|check| check.verdict != Verdict::Fail))
     {
-        checks.push(match io.account_starts(check) {
-            Ok(()) => Check::new("account", Some(&check.account), Verdict::Pass),
+        let check = super::AccountCheck {
+            cwd: runs_in.clone(),
+            ..check.clone()
+        };
+        // Asked in the context the typed relaunch gets: the agent's
+        // start environment and the shell's directory. A respawn starts in
+        // a fresh login shell, and an unread environment or directory is
+        // the daemon's: there a start is no proof, only a refusal is.
+        let certain = !direct && !check.env.is_empty() && runs_in.is_some();
+        checks.push(match io.account_starts(&check) {
+            Ok(()) if certain => Check::new("account", Some(&check.account), Verdict::Pass),
+            Ok(()) => Check::new("account", Some(&check.account), Verdict::Unknown).because(
+                "aas starts it, in a context that may not be the relaunch's (a respawn, or an \
+                 environment or directory that could not be read)",
+            ),
             Err(why) => Check::new("account", Some(&check.account), Verdict::Fail)
                 .because(format!("it cannot start here ({why})")),
         });

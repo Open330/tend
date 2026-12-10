@@ -2813,7 +2813,7 @@ fn a_turn_started_during_the_account_check_is_left_alone() {
     assert_eq!(io.sent(), ["account e-effie@codex"]);
     // A screen it cannot read, or a question on it, is no evidence of rest.
     let question = "Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed\n  2. No\n\n  Press enter to confirm or esc to cancel\n";
-    for (screen, blind) in [(CODEX_IDLE, 1), (question, 0)] {
+    for (screen, blind) in [(CODEX_IDLE, 1), (question, 0), ("", 0), ("~ $ \n", 0)] {
         let io = FakeIo::new(screen, codex_agent());
         io.blind.set(blind);
         let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
@@ -2856,4 +2856,38 @@ fn a_pane_that_cannot_be_released_is_reported() {
     let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
     assert!(result.is_ok(), "{result:?}");
     assert!(target.pane_pinned.get(), "{:?}", io.sent());
+}
+
+/// The account check is proof only in the typed relaunch's own context
+/// (the agent's start environment, the shell's directory); elsewhere a
+/// start is recorded as unknown, and only a refusal counts.
+#[test]
+fn an_account_start_is_proof_only_in_the_relaunch_s_context() {
+    use super::preflight::{run as preflight, Prerequisites, Verdict};
+    let io = FakeIo::new(CODEX_IDLE, codex_agent());
+    let verdict = |io: &FakeIo, env: bool, direct: bool| {
+        let mut check = account_check("spare@codex");
+        if env {
+            check.env = vec![("PATH".into(), "/usr/bin".into())];
+        }
+        let prerequisites = Prerequisites {
+            respawn_shell: Some("/bin/sh".into()),
+            account: Some(check),
+            ..Prerequisites::default()
+        };
+        let checks = preflight(io, &prerequisites, direct, "/work", 100);
+        let account = checks.iter().find(|check| check.name == "account").unwrap();
+        account.verdict
+    };
+    *io.shell_cwd.borrow_mut() = Some(super::io::ShellCwd {
+        path: "/work".into(),
+        removed: false,
+    });
+    assert_eq!(verdict(&io, true, false), Verdict::Pass);
+    assert_eq!(verdict(&io, false, false), Verdict::Unknown);
+    assert_eq!(verdict(&io, true, true), Verdict::Unknown);
+    *io.shell_cwd.borrow_mut() = None;
+    assert_eq!(verdict(&io, true, false), Verdict::Unknown);
+    *io.account_refusal.borrow_mut() = Some("expired".into());
+    assert_eq!(verdict(&io, true, true), Verdict::Fail);
 }
