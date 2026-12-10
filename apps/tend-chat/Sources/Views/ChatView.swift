@@ -15,10 +15,11 @@ struct ChatView: View {
     private var stripShown: Bool { store.prefs.helperRow == .always || rosterOpen }
 
     var body: some View {
+        let main = store.mainMessages
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(store.mainMessages) { message in
+                    ForEach(main) { message in
                         MessageRow(message: message, onReply: reply, onOpen: open)
                             .id(message.id)
                             .transition(.messageArrival(mine: message.author == .me))
@@ -27,13 +28,13 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: store.mainMessages.count)
+                .animation(.spring(response: 0.42, dampingFraction: 0.78), value: main.count)
                 .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.tendTyping)
                 .animation(.spring(response: 0.35, dampingFraction: 0.8), value: store.pendingReplies.map(\.id))
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
-            .onChange(of: store.mainMessages.count) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: main.count) { _, _ in scrollToEnd(proxy) }
             .onChange(of: store.tendTyping) { _, _ in scrollToEnd(proxy) }
         }
         .background { AuroraBackground() }
@@ -123,7 +124,7 @@ struct ChatView: View {
                 Divider()
                 if store.isDemo {
                     Button { showPairing = true } label: { Label("Connect to Your Dashboard…", systemImage: "link") }
-                    Button { store.startDemo(intro: true) } label: { Label("Restart Demo", systemImage: "arrow.counterclockwise") }
+                    Button { store.startDemo(intro: true, fresh: true) } label: { Label("Restart Demo", systemImage: "arrow.counterclockwise") }
                 } else {
                     Button(role: .destructive) { store.signOut() } label: { Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right") }
                 }

@@ -19,7 +19,8 @@ import Testing
     @Test func handlesComeFromTheTitle() {
         #expect(FleetFeed.handle(from: "Cut the cache warm-up time in half", fallback: "claude_code") == "cache-warm")
         #expect(FleetFeed.handle(from: "Add idempotency keys to the refund endpoint", fallback: "claude_code") == "idempotency-keys")
-        #expect(FleetFeed.handle(from: "스토리지 이전", fallback: "codex") == "codex")
+        #expect(FleetFeed.handle(from: "스토리지 이전 준비", fallback: "codex") == "스토리지-이전")
+        #expect(FleetFeed.handle(from: "…", fallback: "codex") == "codex")
         var taken: Set<String> = ["docs"]
         #expect(FleetFeed.uniqueHandle("docs", taken: &taken) == "docs-2")
     }
@@ -60,7 +61,7 @@ import Testing
 @MainActor
 @Suite struct AddressingTests {
     @Test func repliesMentionsAndEveryone() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let cache = try! #require(store.helpers.first { $0.sessionID == "demo-cache" })
         #expect(store.addressee(of: "make it faster", replyingTo: nil) == .tend)
@@ -71,7 +72,7 @@ import Testing
     }
 
     @Test func everyoneSkipsAHelperThatIsAsking() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         store.send("@everyone pull main")
         let sent = store.messages.last!
@@ -92,14 +93,14 @@ import Testing
         #expect(ChatStore.asksForStatus("What's everyone doing?"))
         #expect(ChatStore.asksForStatus("다들 뭐해?"))
         #expect(!ChatStore.asksForStatus("Fix the flaky login test"))
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         store.send("What's everyone doing?")
         #expect(!store.messages.contains { if case .chooseWhere = $0.kind { true } else { false } })
     }
 
     @Test func aNewTaskAsksWhere() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         store.send("Add a dark mode toggle")
         guard case .chooseWhere(let request, let computers) = store.messages.last?.kind else {
@@ -110,7 +111,7 @@ import Testing
     }
 
     @Test func aReplyGoesToThatHelpersThread() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
         store.replyTarget = cache.id
@@ -128,7 +129,7 @@ private final class Marker {}
 @MainActor
 @Suite struct SettingsTests {
     @Test func aNicknameIsTheHandleAndCanBeMentioned() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
         store.prefs.setStyle(cache.id) { $0.nickname = "speedy" }
@@ -139,7 +140,7 @@ private final class Marker {}
     }
 
     @Test func aHiddenComputerLeavesTheChat() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         store.prefs.hiddenComputers = ["mini"]
         #expect(!store.helpers.contains { $0.host == "mini" })
@@ -151,7 +152,7 @@ private final class Marker {}
     }
 
     @Test func aQuietHelperStaysInItsThread() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let migrate = store.helpers.first { $0.sessionID == "demo-migrate" }!
         #expect(store.mainMessages.contains { $0.thread == migrate.id && $0.author != .me })
@@ -161,7 +162,7 @@ private final class Marker {}
     }
 
     @Test func aDefaultComputerIsPickedForANewTask() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         store.prefs.defaultComputer = "mbp"
         store.send("Add a dark mode toggle")
@@ -170,7 +171,7 @@ private final class Marker {}
     }
 
     @Test func lettersAndShapes() {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let helper = store.helpers[0]
         #expect(helper.look.shape != .letter && helper.look.shape != .orb)
@@ -181,5 +182,82 @@ private final class Marker {}
         store.prefs.setStyle(helper.id) { $0.shape = .bloom }
         #expect(store.helper(helper.id)?.look.shape == .bloom)
         #expect(BlobLook.seeded("x") == BlobLook.seeded("x"))
+        #expect(BlobLook.initial(of: "캐시-워밍업") == "ㅋ")
+        #expect(BlobLook.initial(of: "환불") == "ㅎ")
+        #expect(BlobLook.initial(of: "-cache") == "C")
+    }
+}
+
+@MainActor
+@Suite struct ConversationTests {
+    private func temporaryArchive() -> ChatArchive {
+        ChatArchive(folder: FileManager.default.temporaryDirectory.appending(path: "tend-chat-tests-\(UUID().uuidString)"))
+    }
+
+    @Test func theConversationSurvivesARelaunch() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        first.send("What's everyone doing?")
+        let cache = try #require(first.helpers.first { $0.sessionID == "demo-cache" })
+        first.replyTarget = cache.id
+        first.send("also add tests")
+        await first.saveNow()
+        let sentID = try #require(first.messages.last { $0.author == .me }?.id)
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        #expect(second.messages.contains { $0.id == sentID })
+        // No second greeting: it picks up, it does not start over.
+        #expect(second.messages.filter { $0.id.hasPrefix("hello-") }.count == 1)
+        #expect(second.helpers.count == first.helpers.count)
+
+        let fresh = ChatStore(prefs: .ephemeral(), archive: archive)
+        fresh.startDemo(fresh: true)
+        #expect(!fresh.messages.contains { $0.id == sentID })
+    }
+
+    @Test func theFirstLookListsResultsInOneCard() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let main = store.mainMessages
+        #expect(!main.contains { $0.id.hasPrefix("re-") }, "results stay in threads")
+        #expect(main.contains { if case .roster = $0.kind { $0.id.hasPrefix("recent-") } else { false } })
+        #expect(main.contains { if case .question = $0.kind { true } else { false } }, "questions still come one by one")
+    }
+
+    @Test func manyResultsAtOnceBecomeOneCard() {
+        let now = Date()
+        let results = (0..<4).map { ChatMessage(id: "re-h\($0)-x", author: .helper("h\($0)"), text: "done", at: now, thread: "h\($0)") }
+        let ask = ChatMessage(id: "ask-q", author: .helper("q"), text: "?", at: now, kind: .question(options: []), thread: "q")
+        let out = ChatStore.condense(results + [ask], now: now)
+        #expect(out.filter(\.inMain).count == 2)
+        #expect(out.contains { $0.id == "ask-q" && $0.inMain })
+        let two = ChatStore.condense(Array(results.prefix(2)), now: now)
+        #expect(two.allSatisfy { $0.inMain })
+    }
+
+    @Test func aNewTaskAsksForTheProjectWhenThereAreSeveral() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("Add a dark mode toggle")
+        let whereID = store.messages.last!.id
+        store.choose("mini", for: whereID)
+        guard case .chooseProject(_, let computer, let projects) = store.messages.last?.kind else { Issue.record("no project card"); return }
+        #expect(computer == "mini" && projects == ["billing-api", "tend"])
+        let before = store.allHelpers.count
+        store.chooseProject("tend", for: store.messages.last!.id)
+        #expect(store.allHelpers.count == before + 1)
+        #expect(store.allHelpers.contains { $0.project == "tend" && $0.lastPrompt == "Add a dark mode toggle" })
+    }
+
+    @Test func koreanHandlesCanBeMentioned() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.prefs.setStyle(cache.id) { $0.nickname = Preferences.cleanHandle("캐시 담당") }
+        #expect(store.helper(cache.id)?.handle == "캐시-담당")
+        #expect(store.addressee(of: "@캐시-담당 테스트 추가해줘", replyingTo: nil) == .helpers([cache.id]))
     }
 }

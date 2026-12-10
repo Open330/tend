@@ -28,7 +28,12 @@ final class ChatStore {
     private(set) var allComputers: [Computer] = []
     /// Every helper as the fleet reported it, before Settings styled it.
     private var rawHelpers: [Helper] = []
-    private(set) var messages: [ChatMessage] = []
+    private(set) var messages: [ChatMessage] = [] {
+        didSet { messageIDs = Set(messages.map(\.id)); scheduleSave() }
+    }
+    @ObservationIgnored private var messageIDs: Set<String> = []
+    /// A helper to open, asked for from outside the chat (a notification).
+    var openRequest: String?
     /// Latest look at a helper's screen, per helper.
     private(set) var screens: [String: [Attachment]] = [:]
     /// The helper the main composer replies to.
@@ -55,8 +60,69 @@ final class ChatStore {
     private(set) var arrivalPulse = 0
     private var arrivals: Task<Void, Never>?
 
-    init(prefs: Preferences = Preferences()) {
+    /// Where the conversation is kept between launches; nil keeps nothing
+    /// (tests, snapshots).
+    @ObservationIgnored private let archive: ChatArchive?
+    @ObservationIgnored private var saver: Task<Void, Never>?
+    /// The chat was picked up from the archive: the next look at the fleet
+    /// reports what changed while the app was closed.
+    @ObservationIgnored private var resumed = false
+
+    init(prefs: Preferences = Preferences(), archive: ChatArchive? = .standard) {
         self.prefs = prefs
+        self.archive = archive
+    }
+
+    private var archiveKey: String {
+        switch source {
+        case .demo: "demo"
+        case .dashboard(let pairing): "dashboard-\(pairing.origin.host() ?? "unknown")"
+        }
+    }
+
+    // MARK: Keeping the conversation
+
+    private func scheduleSave() {
+        guard archive != nil, loaded else { return }
+        saver?.cancel()
+        saver = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            await self?.saveNow()
+        }
+    }
+
+    func saveNow() async {
+        guard let archive, loaded else { return }
+        let saved = ChatArchive.Saved(
+            savedAt: Date(),
+            messages: Array(messages.suffix(ChatArchive.limit)),
+            helpers: rawHelpers,
+            computers: allComputers,
+            sentTexts: sentTexts.mapValues { Array($0) },
+            demo: demo?.archive()
+        )
+        await archive.save(saved, archiveKey)
+    }
+
+    /// Picks up the saved conversation for the current source, if any.
+    private func restore() -> Bool {
+        guard let saved = archive?.load(archiveKey), !saved.messages.isEmpty else { return false }
+        messages = saved.messages
+        rawHelpers = saved.helpers
+        byID = Dictionary(saved.helpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        allComputers = saved.computers
+        sentTexts = saved.sentTexts.mapValues { Set($0) }
+        // Deliveries still in flight when the app closed will never settle.
+        for index in messages.indices where messages[index].author == .me {
+            for (helper, delivery) in messages[index].delivery where delivery == .sending {
+                messages[index].delivery[helper] = .failed(String(localized: "the app closed before it went out"))
+            }
+        }
+        if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
+        resumed = true
+        loaded = true
+        return true
     }
 
     /// The computers the chat shows (not hidden in Settings).
@@ -122,13 +188,19 @@ final class ChatStore {
 
     /// `intro`: Tend says hello and the first messages arrive one by one,
     /// as in the app; off for tests and snapshots that need them at once.
-    func startDemo(intro: Bool = false) {
+    /// `fresh`: forget the saved demo conversation and start over.
+    func startDemo(intro: Bool = false, fresh: Bool = false) {
         stop()
         source = .demo
         demo = DemoFleet()
         client = nil
         canReply = true
         reset()
+        if fresh { archive?.remove(archiveKey) }
+        if !fresh, restore(), let demo {
+            apply(demo.snapshot(), first: false, stagger: true, resumedNow: true)
+            return
+        }
         apply(demo!.snapshot(), first: true, stagger: intro, intro: intro)
     }
 
@@ -138,6 +210,7 @@ final class ChatStore {
         demo = nil
         client = ChatClient(origin: pairing.origin, token: pairing.token)
         reset()
+        _ = restore()
         poller = Task { [weak self] in
             await self?.loadFeatures()
             var first = true
@@ -151,6 +224,7 @@ final class ChatStore {
 
     func signOut() {
         if let client { Task { try? await client.forget() } }
+        archive?.remove(archiveKey)
         Pairing.clear()
         startDemo()
     }
@@ -173,6 +247,7 @@ final class ChatStore {
         replyTarget = nil
         problem = nil
         loaded = false
+        resumed = false
     }
 
     private func loadFeatures() async {
@@ -186,7 +261,11 @@ final class ChatStore {
         guard let client else { return }
         do {
             let fleet = try await client.fleet()
-            apply(fleet, first: first || !loaded, stagger: !loaded)
+            if resumed {
+                apply(fleet, first: false, stagger: true, resumedNow: true)
+            } else {
+                apply(fleet, first: first || !loaded, stagger: !loaded)
+            }
             if problem != nil, problem == lastPollProblem { problem = nil }
             lastPollProblem = nil
         } catch is CancellationError {
@@ -201,20 +280,35 @@ final class ChatStore {
 
     private var lastPollProblem: String?
 
-    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false) {
+    /// `resumedNow`: the first look after picking the chat up from the
+    /// archive; what changed meanwhile goes under a "New" line.
+    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false, resumedNow: Bool = false) {
         let now = Date()
         let newComputers = FleetFeed.computers(fleet)
         let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
         let incoming = FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
-        allComputers = newComputers
-        rawHelpers = newHelpers
-        byID = Dictionary(uniqueKeysWithValues: newHelpers.map { ($0.id, $0) })
+        // Only touch what changed: every view reading helpers redraws otherwise.
+        if newComputers != allComputers { allComputers = newComputers }
+        if newHelpers != rawHelpers {
+            rawHelpers = newHelpers
+            byID = Dictionary(newHelpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        resumed = false
         var fresh: [ChatMessage] = []
-        for message in incoming where !messages.contains(where: { $0.id == message.id }) {
+        for message in incoming where !messageIDs.contains(message.id) {
             if message.id.hasPrefix("prompt-"), let helperID = message.thread, sentByMe(helperID, prompt: byID[helperID]?.lastPrompt) {
                 continue
             }
             fresh.append(message)
+        }
+        fresh = Self.condense(fresh, now: now)
+        if resumedNow, fresh.contains(where: \.inMain) {
+            fresh.insert(ChatMessage(id: "new-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "While you were away"), at: now, kind: .divider), at: 0)
+        }
+        if fresh.isEmpty {
+            settleDeliveries()
+            loaded = true
+            return
         }
         if stagger {
             arrive(one: fresh, intro: intro ? Self.intro(now) : [])
@@ -227,15 +321,40 @@ final class ChatStore {
         loaded = true
     }
 
+    /// Many results at once read as a wall: past two, finished helpers are
+    /// gathered into one card from Tend (each result stays in its thread).
+    /// Questions always come one by one.
+    static func condense(_ fresh: [ChatMessage], now: Date) -> [ChatMessage] {
+        let results = fresh.filter { message in
+            guard message.inMain, case .helper = message.author, message.id.hasPrefix("re-") else { return false }
+            return true
+        }
+        guard results.count > 2 else { return fresh }
+        var out = fresh.map { message in
+            var message = message
+            if results.contains(where: { $0.id == message.id }) { message.inMain = false }
+            return message
+        }
+        let ids = results.compactMap(\.thread)
+        out.append(ChatMessage(
+            id: "finished-\(ids.joined().stableHash)",
+            author: .tend,
+            text: String(localized: "\(ids.count) helpers finished. Tap one to see what it did."),
+            at: now,
+            kind: .roster(helperIDs: ids)
+        ))
+        return out
+    }
+
     /// Tells the person, when Tend Chat is in the background, that a helper
     /// asks something or finished (Settings → Notifications).
     private func notify(_ fresh: [ChatMessage]) {
         for message in fresh {
             guard case .helper(let id) = message.author, let helper = helper(id), !prefs.hiddenComputers.contains(helper.host) else { continue }
             if case .question = message.kind, prefs.notifyNeedsYou {
-                Notifier.post(id: message.id, title: String(localized: "@\(helper.handle) needs you"), body: message.text)
+                Notifier.post(id: message.id, helperID: id, title: String(localized: "@\(helper.handle) needs you"), body: message.text)
             } else if message.id.hasPrefix("re-"), prefs.notifyFinished {
-                Notifier.post(id: message.id, title: String(localized: "@\(helper.handle) finished"), body: message.text)
+                Notifier.post(id: message.id, helperID: id, title: String(localized: "@\(helper.handle) finished"), body: message.text)
             }
         }
     }
@@ -251,9 +370,9 @@ final class ChatStore {
         arrivals = Task { [weak self] in
             for (index, message) in queue.enumerated() {
                 guard let self, !Task.isCancelled else { return }
-                let isTend = message.author == .tend
+                let isTend = message.author == .tend && message.kind != .divider
                 if isTend { self.tendTyping = true }
-                try? await Task.sleep(for: .milliseconds(isTend ? 650 : (index < 6 ? 320 : 120)))
+                try? await Task.sleep(for: .milliseconds(isTend ? 600 : (index < 6 ? 280 : 100)))
                 guard !Task.isCancelled else { return }
                 self.tendTyping = false
                 self.messages.append(message)
@@ -294,7 +413,7 @@ final class ChatStore {
     func addressee(of text: String, replyingTo target: String?) -> Addressee {
         if let target { return .helpers([target]) }
         var named: [String] = []
-        for match in text.matches(of: /@([A-Za-z0-9][A-Za-z0-9-]*)/) {
+        for match in text.matches(of: /@([\p{L}\p{N}][\p{L}\p{N}-]*)/) {
             let handle = String(match.1)
             if ["everyone", "all", "모두"].contains(handle.lowercased()) { return .everyone }
             if let helper = helper(handle: handle), !named.contains(helper.id) { named.append(helper.id) }
@@ -457,11 +576,51 @@ final class ChatStore {
         messages[index].answered = computer
         let now = Date()
         if let demo {
-            let session = demo.start(on: computer, request: request)
+            askProject(request: request, computer: computer, projects: demo.projects(on: computer), now: now)
+            return
+        }
+        guard let client else { return }
+        Task {
+            do {
+                let options = try await client.workOptions(host: computer)
+                guard options.allowed else { throw ChatError.off(String(localized: "Starting work is off on this dashboard (allow_work_start).")) }
+                guard !options.projects.isEmpty else { throw ChatError.off(String(localized: "\(computer) has no approved project folder.")) }
+                self.askProject(request: request, computer: computer, projects: options.projects, now: now)
+            } catch {
+                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Couldn't start it on \(computer): \(error.localizedDescription)"), at: Date(), kind: .note))
+            }
+        }
+    }
+
+    /// One project: start there. Several: Tend asks which.
+    private func askProject(request: String, computer: String, projects: [String], now: Date) {
+        if projects.count == 1 {
+            start(request: request, computer: computer, project: projects[0])
+            return
+        }
+        messages.append(ChatMessage(
+            id: "project-\(UUID().uuidString)", author: .tend,
+            text: String(localized: "Which project on \(computer)?"), at: now,
+            kind: .chooseProject(request: request, computer: computer, projects: projects)
+        ))
+    }
+
+    /// The person picked a project for a new task.
+    func chooseProject(_ project: String, for messageID: String) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }),
+              case .chooseProject(let request, let computer, _) = messages[index].kind, messages[index].answered == nil else { return }
+        messages[index].answered = project
+        start(request: request, computer: computer, project: project)
+    }
+
+    private func start(request: String, computer: String, project: String) {
+        let now = Date()
+        if let demo {
+            let session = demo.start(on: computer, project: project, request: request)
             apply(demo.snapshot(), first: false)
             Task {
                 try? await Task.sleep(for: .seconds(4))
-                demo.finish(session, reply: "Finished: \(request.firstLine ?? request). Preview: https://github.com/Open330/tend/pull/\(Int.random(in: 850...899))")
+                demo.finish(session, reply: String(localized: "Finished: \(request.firstLine ?? request). Preview: https://github.com/Open330/tend/pull/\(Int.random(in: 850...899))"))
                 self.apply(demo.snapshot(), first: false)
             }
             return
@@ -470,13 +629,30 @@ final class ChatStore {
         Task {
             do {
                 let options = try await client.workOptions(host: computer)
-                guard options.allowed else { throw ChatError.off(String(localized: "Starting work is off on this dashboard (allow_work_start).")) }
-                guard let project = options.projects.first else { throw ChatError.off(String(localized: "\(computer) has no approved project folder.")) }
                 let work = try await client.startWork(host: computer, project: project, pipeline: options.pipelines.first ?? "solo", request: request, key: UUID().uuidString)
                 self.messages.append(ChatMessage(id: "started-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Started \(work) on \(computer) in \(project). A helper will show up here in a moment."), at: Date(), kind: .note))
             } catch {
                 self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Couldn't start it on \(computer): \(error.localizedDescription)"), at: Date(), kind: .note))
             }
+        }
+    }
+
+    /// Sends a message again to the helpers it did not reach.
+    func retry(_ messageID: String) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let message = messages[index]
+        let failed = message.delivery.compactMap { id, delivery -> String? in
+            if case .failed = delivery { return id } else { return nil }
+        }
+        let sent = Self.stripAddress(message.text, handles: message.recipients.compactMap { helper($0)?.handle })
+        for helperID in failed {
+            guard let helper = byID[helperID] else {
+                messages[index].delivery[helperID] = .failed(String(localized: "this helper has left"))
+                continue
+            }
+            messages[index].delivery[helperID] = .sending
+            sendPulse += 1
+            Task { await self.followup(sent, to: helper, messageID: messageID) }
         }
     }
 

@@ -10,8 +10,18 @@ struct MessageRow: View {
 
     @Environment(ChatStore.self) private var store
     @State private var hovering = false
+    @State private var expanded = false
 
     var body: some View {
+        if message.kind == .divider {
+            NewLine(text: message.text)
+        } else {
+            row
+        }
+    }
+
+    @ViewBuilder
+    private var row: some View {
         switch message.author {
         case .me: mine
         case .tend: theirs(look: .tend, mood: .calm, name: "Tend", helperID: nil)
@@ -33,7 +43,7 @@ struct MessageRow: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             }
-            Text(markdown(message.text))
+            Text(Self.markdown(message.text))
                 .font(.rounded(.body))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14).padding(.vertical, 9)
@@ -48,6 +58,12 @@ struct MessageRow: View {
                 .font(.caption2)
                 .foregroundStyle(deliveryFailed ? Color.red : deliveredAll ? Theme.accent : Color.secondary)
                 .animation(.snappy, value: deliveryLine)
+                if deliveryFailed {
+                    Button { store.retry(message.id) } label: { Label("Try Again", systemImage: "arrow.clockwise") }
+                        .font(.rounded(.caption, weight: .semibold))
+                        .buttonStyle(Squishy())
+                        .foregroundStyle(Theme.accent)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -78,7 +94,7 @@ struct MessageRow: View {
 
     private func theirs(look: BlobLook, mood: BlobMood, name: String, helperID: String?) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            InteractiveBlob(look: look, mood: mood, size: 34, phase: look.hue) {
+            InteractiveBlob(look: look, mood: mood, size: 34, phase: look.hue, live: false) {
                 if let helperID { onOpen(helperID) }
             }
             VStack(alignment: .leading, spacing: 6) {
@@ -126,7 +142,21 @@ struct MessageRow: View {
     @ViewBuilder
     private func bubble(look: BlobLook, helperID: String?) -> some View {
         let isNote = message.kind == .note
-        Text(markdown(message.text))
+        // In the main chat a long report shows its start; the rest unfolds
+        // in place (or reads in full in the thread).
+        let folds = !inThread && !expanded && Self.isLong(message.text)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(Self.markdown(message.text))
+                .lineLimit(folds ? 6 : nil)
+            if folds {
+                Button {
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { expanded = true }
+                } label: {
+                    Text("Show more").font(.rounded(.caption, weight: .semibold)).foregroundStyle(Theme.tint(look))
+                }
+                .buttonStyle(.plain)
+            }
+        }
             .font(isNote ? .rounded(.subheadline) : .rounded(.body))
             .foregroundStyle(isNote ? .secondary : .primary)
             .padding(.horizontal, 14).padding(.vertical, 9)
@@ -159,13 +189,26 @@ struct MessageRow: View {
             ChoiceChips(options: options, chosen: message.answered) { store.answer($0, to: message.id) }
         case .chooseWhere(_, let computers):
             ChoiceChips(options: computers, chosen: message.answered, symbol: "desktopcomputer") { store.choose($0, for: message.id) }
+        case .chooseProject(_, _, let projects):
+            ChoiceChips(options: projects, chosen: message.answered, symbol: "folder") { store.chooseProject($0, for: message.id) }
         default:
             EmptyView()
         }
     }
 
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    /// Parsed once per text: parsing on every redraw made scrolling stutter.
+    private static var parsed: [String: AttributedString] = [:]
+
+    static func markdown(_ text: String) -> AttributedString {
+        if let hit = parsed[text] { return hit }
+        let value = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        if parsed.count > 600 { parsed.removeAll(keepingCapacity: true) }
+        parsed[text] = value
+        return value
+    }
+
+    static func isLong(_ text: String) -> Bool {
+        text.count > 420 || text.reduce(0) { $1 == "\n" ? $0 + 1 : $0 } > 7
     }
 
     private func copy(_ text: String) {
@@ -299,7 +342,7 @@ struct RosterCard: View {
             ForEach(Array(helperIDs.compactMap { store.helper($0) }.enumerated()), id: \.element.id) { index, helper in
                 Button { open(helper.id) } label: {
                     HStack(spacing: 10) {
-                        TendBlob(look: helper.look, mood: helper.state.mood, size: 30, phase: helper.look.hue)
+                        TendBlob(look: helper.look, mood: helper.state.mood, size: 30, phase: helper.look.hue, live: false)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(helper.handle)").font(.rounded(.subheadline, weight: .semibold)).foregroundStyle(Theme.tint(helper.look))
                             Text(helper.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -320,5 +363,23 @@ struct RosterCard: View {
         }
         .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 16))
         .frame(maxWidth: 360)
+    }
+}
+
+/// "While you were away": where the news since your last visit starts.
+struct NewLine: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(Theme.accent.opacity(0.35)).frame(height: 1)
+            Text(text)
+                .font(.rounded(.caption, weight: .bold))
+                .foregroundStyle(Theme.accent)
+                .fixedSize()
+            Rectangle().fill(Theme.accent.opacity(0.35)).frame(height: 1)
+        }
+        .padding(.vertical, 6)
+        .accessibilityAddTraits(.isHeader)
     }
 }

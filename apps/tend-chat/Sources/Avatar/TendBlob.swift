@@ -76,7 +76,7 @@ enum BlobShape: String, CaseIterable, Codable, Sendable, Hashable {
     /// Where the face sits, as a share of the radius (the triangle's is lower).
     var faceDrop: Double { self == .tri ? 0.14 : self == .pebble ? 0.06 : self == .letter ? 0 : 0.02 }
     /// Whether the outline turns while it works.
-    var spins: Bool { self == .clover || self == .bloom || self == .tri }
+    var spins: Bool { self == .clover || self == .bloom }
 
     /// Each shape's mean radius, so every shape covers about the same area.
     static let meanRadius: [BlobShape: Double] = Dictionary(uniqueKeysWithValues: allCases.map { shape in
@@ -95,7 +95,7 @@ enum BlobShape: String, CaseIterable, Codable, Sendable, Hashable {
 /// The colours and shape of one avatar. Helpers get theirs from a stable
 /// hash of their id, so a helper keeps its look across launches and
 /// devices; Settings can change both.
-struct BlobLook: Sendable, Hashable {
+struct BlobLook: Sendable, Hashable, Codable {
     var hue: Double
     var shape: BlobShape = .orb
     /// The character a `.letter` avatar is made of.
@@ -121,9 +121,16 @@ struct BlobLook: Sendable, Hashable {
         return BlobLook(hue: hue, shape: shape, letter: letter)
     }
 
-    /// "cache-warmup" → "C"; anything without a letter or digit → "T".
+    /// "cache-warmup" → "C"; nothing usable → "T". A Hangul syllable gives
+    /// its first consonant ("캐시-워밍업" → "ㅋ"): one simple stroke shape,
+    /// where a whole syllable breaks into pieces.
     static func initial(of text: String) -> String {
-        text.first { $0.isASCII && ($0.isLetter || $0.isNumber) }.map { String($0).uppercased() } ?? "T"
+        guard let first = text.first(where: { $0.isLetter || $0.isNumber }) else { return "T" }
+        if let scalar = first.unicodeScalars.first, (0xAC00...0xD7A3).contains(scalar.value) {
+            let leads = Array("ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ")
+            return String(leads[Int(scalar.value - 0xAC00) / 588])
+        }
+        return String(first).uppercased()
     }
 
     struct Palette {
@@ -160,21 +167,35 @@ struct TendBlob: View {
     var phase: Double = 0
     /// Where it looks, each axis -1…1 (0 = straight ahead).
     var gaze: CGSize = .zero
+    /// Moves on its own. Off for avatars that repeat down a list (every
+    /// message has one): a still picture costs nothing while you scroll.
+    var live = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.calmMotion) private var calm
 
     var body: some View {
-        let still = reduceMotion || mood == .offline
-        TimelineView(.animation(minimumInterval: calm ? 1 / 15 : 1 / 30, paused: still)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate + phase * 7.3
-            Canvas { gc, canvas in
-                BlobPainter(look: look, mood: mood, time: still ? 0 : time, gaze: gaze, calm: calm).paint(&gc, canvas)
+        Group {
+            if live && !reduceMotion && mood != .offline {
+                // Small ones move less and need fewer frames.
+                TimelineView(.animation(minimumInterval: calm ? 1 / 12 : size < 56 ? 1 / 20 : 1 / 30)) { context in
+                    let time = context.date.timeIntervalSinceReferenceDate + phase * 7.3
+                    Canvas { gc, canvas in
+                        BlobPainter(look: look, mood: mood, time: time, gaze: gaze, calm: calm).paint(&gc, canvas)
+                    }
+                }
+            } else {
+                // A held pose: eyes open, mid-breath.
+                Canvas { gc, canvas in
+                    BlobPainter(look: look, mood: mood, time: 0.7 + phase, gaze: gaze, calm: true, still: true).paint(&gc, canvas)
+                }
             }
         }
         .frame(width: size, height: size)
         .overlay(alignment: .topTrailing) {
-            if mood == .needsYou { NeedsYouBadge(size: size) }
+            // The pulse only on big, live avatars: a forever-running ring
+            // makes everything drawn around it redraw too.
+            if mood == .needsYou { NeedsYouBadge(size: size, pulses: live && size >= 44) }
         }
         .accessibilityHidden(true)
     }
@@ -184,6 +205,7 @@ struct TendBlob: View {
 /// that keeps pulsing out of it.
 private struct NeedsYouBadge: View {
     let size: CGFloat
+    var pulses = true
     @State private var pulse = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -201,7 +223,7 @@ private struct NeedsYouBadge: View {
         .frame(width: side, height: side)
         .offset(x: size * 0.02, y: -size * 0.01)
         .onAppear {
-            guard !reduceMotion else { return }
+            guard pulses, !reduceMotion else { return }
             withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { pulse = true }
         }
     }
@@ -214,6 +236,8 @@ struct BlobPainter {
     let time: Double
     var gaze: CGSize = .zero
     var calm = false
+    /// A held pose: upright, not mid-hop or mid-turn.
+    var still = false
 
     private var energy: Double {
         let base: Double = switch mood {
@@ -223,37 +247,48 @@ struct BlobPainter {
         case .sleeping: 0.25
         case .offline: 0
         }
-        return calm ? base * 0.4 : base
+        return still ? 0 : calm ? base * 0.4 : base
     }
 
+    /// Frames painted, for the benchmark (`--bench-chat`).
+    nonisolated(unsafe) static var paints = 0
+
     func paint(_ gc: inout GraphicsContext, _ canvas: CGSize) {
+        Self.paints &+= 1
         let side = min(canvas.width, canvas.height)
+        // Blurs are the expensive part; under 56 pt gradients look the same.
+        let detail = side >= 56
         let shape = look.shape
         // needsYou: a hop every 1.6 s, squashing on the way down.
         let hopPhase = (time * 1.25).truncatingRemainder(dividingBy: 2)
-        let hopping = mood == .needsYou && !calm && hopPhase < 1
+        let hopping = mood == .needsYou && !calm && !still && hopPhase < 1
         let hop = hopping ? sin(hopPhase * .pi) * side * 0.07 : 0
-        let land = hopping ? 0 : (mood == .needsYou && !calm ? max(0, 1 - (hopPhase - 1) * 5) : 0)
+        let land = hopping || still ? 0 : (mood == .needsYou && !calm ? max(0, 1 - (hopPhase - 1) * 5) : 0)
         // Breathing: taller as it breathes in, a touch narrower.
         let breath = sin(time * (mood == .sleeping ? 0.9 : 1.6)) * 0.022 * max(energy, 0.35)
         let squashY = 1 + breath - land * 0.08 + (hopping ? 0.04 : 0)
         let squashX = 1 - breath * 0.6 + land * 0.07 - (hopping ? 0.025 : 0)
         // Working: a slow sway; spinning shapes turn their outline instead.
         let sway = mood == .working && !shape.spins ? sin(time * 2.1) * 0.07 * energy : 0
-        let spin = mood == .working && shape.spins ? time * 0.6 : sin(time * 0.35) * 0.04
+        let spin = still ? 0 : mood == .working && shape.spins ? time * 0.6 : sin(time * 0.35) * 0.04
         let radius = side * 0.36
         let ground = canvas.height / 2 + side * 0.40
         let center = CGPoint(x: canvas.width / 2, y: ground - radius * squashY * 1.06 - hop)
 
         // Soft contact shadow, smaller and lighter while it is in the air.
         let lift = hop / (side * 0.07 + 0.0001)
-        gc.drawLayer { layer in
-            layer.addFilter(.blur(radius: side * 0.025))
-            let width = side * 0.56 * (1 - lift * 0.25) * squashX
-            layer.fill(
-                Ellipse().path(in: CGRect(x: canvas.width / 2 - width / 2, y: ground - side * 0.035, width: width, height: side * 0.07)),
-                with: .color(.black.opacity(0.16 - lift * 0.06))
-            )
+        let shadowWidth = side * 0.56 * (1 - lift * 0.25) * squashX
+        let shadowRect = CGRect(x: canvas.width / 2 - shadowWidth / 2, y: ground - side * 0.035, width: shadowWidth, height: side * 0.07)
+        if detail {
+            gc.drawLayer { layer in
+                layer.addFilter(.blur(radius: side * 0.025))
+                layer.fill(Ellipse().path(in: shadowRect), with: .color(.black.opacity(0.16 - lift * 0.06)))
+            }
+        } else {
+            gc.fill(Ellipse().path(in: shadowRect.insetBy(dx: -side * 0.03, dy: -side * 0.01)), with: .radialGradient(
+                Gradient(colors: [.black.opacity(0.2 - lift * 0.07), .black.opacity(0)]),
+                center: CGPoint(x: shadowRect.midX, y: shadowRect.midY), startRadius: 0, endRadius: shadowWidth * 0.55
+            ))
         }
 
         let body: Path
@@ -268,7 +303,6 @@ struct BlobPainter {
                 .scaledBy(x: radius * squashX, y: radius * squashY)
             body = glyph.path.applying(place)
             face = glyph.face.applying(place)
-            faceRadius = min(radius, glyph.span * radius / 0.85)
         } else {
             body = outline(shape, center: center, radius: radius, sx: squashX, sy: squashY, spin: spin, tilt: sway)
         }
@@ -290,19 +324,30 @@ struct BlobPainter {
                 center: CGPoint(x: box.minX + box.width * 0.28, y: box.minY + box.height * 0.22),
                 startRadius: 0, endRadius: box.width * 0.62
             ))
-            // Shaded underside: the outline's inner edge, blurred, heavier low.
-            layer.drawLayer { shade in
-                shade.addFilter(.blur(radius: radius * 0.16))
-                shade.translateBy(x: 0, y: -radius * 0.14)
-                shade.stroke(body, with: .color(colors.shade.opacity(mood == .offline ? 0.25 : 0.38)), lineWidth: radius * 0.34)
-            }
-            // A soft specular highlight near the top.
-            layer.drawLayer { light in
-                light.addFilter(.blur(radius: radius * 0.09))
-                light.fill(
-                    Ellipse().path(in: CGRect(x: center.x - radius * 0.62, y: box.minY + radius * 0.14, width: radius * 0.62, height: radius * 0.32)),
-                    with: .color(.white.opacity(mood == .offline ? 0.35 : 0.62))
-                )
+            let shadeOpacity = mood == .offline ? 0.25 : 0.38
+            let lightRect = CGRect(x: center.x - radius * 0.62, y: box.minY + radius * 0.14, width: radius * 0.62, height: radius * 0.32)
+            let lightOpacity = mood == .offline ? 0.35 : 0.62
+            if detail {
+                // Shaded underside: the outline's inner edge, blurred, heavier low.
+                layer.drawLayer { shade in
+                    shade.addFilter(.blur(radius: radius * 0.16))
+                    shade.translateBy(x: 0, y: -radius * 0.14)
+                    shade.stroke(body, with: .color(colors.shade.opacity(shadeOpacity)), lineWidth: radius * 0.34)
+                }
+                // A soft specular highlight near the top.
+                layer.drawLayer { light in
+                    light.addFilter(.blur(radius: radius * 0.09))
+                    light.fill(Ellipse().path(in: lightRect), with: .color(.white.opacity(lightOpacity)))
+                }
+            } else {
+                layer.fill(body, with: .linearGradient(
+                    Gradient(stops: [.init(color: colors.shade.opacity(0), location: 0.5), .init(color: colors.shade.opacity(shadeOpacity * 0.8), location: 1)]),
+                    startPoint: CGPoint(x: box.midX, y: box.minY), endPoint: CGPoint(x: box.midX, y: box.maxY)
+                ))
+                layer.fill(Ellipse().path(in: lightRect.insetBy(dx: -radius * 0.08, dy: -radius * 0.06)), with: .radialGradient(
+                    Gradient(colors: [.white.opacity(lightOpacity), .white.opacity(0)]),
+                    center: CGPoint(x: lightRect.midX, y: lightRect.midY), startRadius: 0, endRadius: lightRect.width * 0.6
+                ))
             }
             // A thin bright rim (half the stroke lies inside the clip).
             layer.stroke(body, with: .linearGradient(
@@ -379,6 +424,29 @@ struct BlobPainter {
                 arc.addQuadCurve(to: CGPoint(x: x + eyeWidth * 0.75, y: eyeY), control: CGPoint(x: x, y: eyeY + eyeHeight * 0.32))
                 gc.stroke(arc, with: .color(ink.opacity(mood == .offline ? 0.5 : 0.9)), style: StrokeStyle(lineWidth: radius * 0.07, lineCap: .round))
             }
+        case .calm where look.shape == .letter, .working where look.shape == .letter, .needsYou where look.shape == .letter:
+            // Letters wear googly eyes: white, ringed, with a pupil that
+            // looks around. They read as eyes on any outline, even where
+            // they hang over a gap in the glyph.
+            let cycle = (time + look.hue * 3).truncatingRemainder(dividingBy: 4.5)
+            let open = cycle < 0.14 ? 0.15 : 1.0
+            let eye = radius * 0.34
+            let lookX = glance / (radius * 0.12 + 0.001) * 0.18 + gaze.width * 0.1
+            for side in [-1.0, 1.0] {
+                let mid = CGPoint(x: center.x + side * radius * 0.21, y: eyeY)
+                let rect = CGRect(x: mid.x - eye / 2, y: mid.y - eye * open / 2, width: eye, height: eye * open)
+                gc.fill(Ellipse().path(in: rect), with: .color(.white))
+                gc.stroke(Ellipse().path(in: rect), with: .color(ink.opacity(0.55)), lineWidth: max(0.6, radius * 0.025))
+                if open > 0.5 {
+                    let pupil = eye * (mood == .needsYou ? 0.6 : 0.5)
+                    let px = mid.x + lookX * eye * 0.5 - pupil / 2
+                    let py = mid.y + eye * 0.08 + gaze.height * eye * 0.12 - pupil / 2
+                    gc.fill(Circle().path(in: CGRect(x: px, y: py, width: pupil, height: pupil)), with: .color(ink))
+                    if radius > 8 {
+                        gc.fill(Circle().path(in: CGRect(x: px + pupil * 0.18, y: py + pupil * 0.14, width: pupil * 0.34, height: pupil * 0.34)), with: .color(.white.opacity(0.9)))
+                    }
+                }
+            }
         case .calm, .working, .needsYou:
             // Capsule eyes that blink for 0.14 s every ~4.5 s.
             let cycle = (time + look.hue * 3).truncatingRemainder(dividingBy: 4.5)
@@ -396,14 +464,13 @@ struct BlobPainter {
 
         // Blush, soft-edged, only when there is room for it.
         if mood != .offline, radius > 10, look.shape != .letter {
-            gc.drawLayer { layer in
-                layer.addFilter(.blur(radius: radius * 0.05))
-                for side in [-1.0, 1.0] {
-                    layer.fill(
-                        Ellipse().path(in: CGRect(x: center.x + side * radius * 0.56 - radius * 0.1, y: eyeY + radius * 0.17, width: radius * 0.2, height: radius * 0.1)),
-                        with: .color(Color(hue: 0.98, saturation: 0.55, brightness: 1).opacity(0.38))
-                    )
-                }
+            let blush = Color(hue: 0.98, saturation: 0.55, brightness: 1)
+            for side in [-1.0, 1.0] {
+                let rect = CGRect(x: center.x + side * radius * 0.56 - radius * 0.12, y: eyeY + radius * 0.15, width: radius * 0.24, height: radius * 0.14)
+                gc.fill(Ellipse().path(in: rect), with: .radialGradient(
+                    Gradient(colors: [blush.opacity(0.42), blush.opacity(0)]),
+                    center: CGPoint(x: rect.midX, y: rect.midY), startRadius: 0, endRadius: rect.width * 0.5
+                ))
             }
         }
 

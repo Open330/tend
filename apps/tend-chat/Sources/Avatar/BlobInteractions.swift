@@ -15,6 +15,7 @@ struct InteractiveBlob: View {
     var draggable = false
     /// Bump to make it hop once (a message was sent, an answer arrived).
     var hop: Int = 0
+    var live = true
     var onTap: () -> Void = {}
 
     @State private var drag: CGSize = .zero
@@ -25,7 +26,7 @@ struct InteractiveBlob: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TendBlob(look: look, mood: delighted ? .done : mood, size: size, phase: phase, gaze: currentGaze)
+        TendBlob(look: look, mood: delighted ? .done : mood, size: size, phase: phase, gaze: currentGaze, live: live || drag != .zero)
             .scaleEffect(x: scaleX, y: scaleY, anchor: .bottom)
             .offset(x: band(drag.width), y: band(drag.height) - (hopping ? size * 0.22 : 0))
             .contentShape(Circle())
@@ -133,7 +134,7 @@ struct AuroraBackground: View {
     @Environment(\.calmMotion) private var calm
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 15, paused: reduceMotion || calm)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 10, paused: reduceMotion || calm)) { context in
             let t = reduceMotion || calm ? 0 : context.date.timeIntervalSinceReferenceDate
             Group {
                 if #available(iOS 18.0, macOS 15.0, *) {

@@ -3,6 +3,9 @@
 // and how the app feels. A sheet on iPhone and iPad; the Settings window
 // (⌘,) on the Mac.
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct SettingsView: View {
     /// In a sheet with its own Done button (iOS).
@@ -12,6 +15,9 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showPairing = false
     @State private var confirmReset = false
+    @State private var language = AppLanguage.current
+    /// The language when Settings opened: a change needs a relaunch.
+    @State private var startLanguage = AppLanguage.current
 
     var body: some View {
         NavigationStack {
@@ -61,7 +67,7 @@ struct SettingsView: View {
             .padding(.vertical, 4)
             if store.isDemo {
                 Button { showPairing = true } label: { Label("Connect to Your Dashboard…", systemImage: "link") }
-                Button { store.startDemo(intro: true) } label: { Label("Restart the Demo", systemImage: "arrow.counterclockwise") }
+                Button { store.startDemo(intro: true, fresh: true) } label: { Label("Restart the Demo", systemImage: "arrow.counterclockwise") }
             } else {
                 Picker(selection: Bindable(store.prefs).pollSeconds) {
                     ForEach(Preferences.pollChoices, id: \.self) { Text(seconds($0)).tag($0) }
@@ -90,7 +96,7 @@ struct SettingsView: View {
             ForEach(HelperStrip.order(store.allHelpers)) { helper in
                 NavigationLink(value: SettingsPage.helper(helper.id)) {
                     HStack(spacing: 12) {
-                        TendBlob(look: helper.look, mood: helper.state.mood, size: 34, phase: helper.look.hue)
+                        TendBlob(look: helper.look, mood: helper.state.mood, size: 34, phase: helper.look.hue, live: false)
                         VStack(alignment: .leading, spacing: 1) {
                             Text("@\(helper.handle)").font(.rounded(.body, weight: .semibold))
                             Text("\(helper.host) · \(helper.state.label)").font(.caption).foregroundStyle(.secondary)
@@ -174,7 +180,20 @@ struct SettingsView: View {
     }
 
     private var feel: some View {
-        Section("Look and Feel") {
+        Section {
+            Picker(selection: $language) {
+                ForEach(AppLanguage.allCases, id: \.self) { Text($0.label).tag($0) }
+            } label: {
+                Label("Language", systemImage: "globe")
+            }
+            .onChange(of: language) { _, new in new.apply() }
+            if language != startLanguage {
+                #if os(macOS)
+                Button { relaunch() } label: { Label("Reopen Tend Chat Now", systemImage: "arrow.clockwise") }
+                #else
+                Text("Close Tend Chat and open it again to switch.").font(.caption).foregroundStyle(.secondary)
+                #endif
+            }
             Picker(selection: Bindable(store.prefs).appearance) {
                 ForEach(Appearance.allCases, id: \.self) { Text($0.label).tag($0) }
             } label: {
@@ -190,8 +209,24 @@ struct SettingsView: View {
                 Label("Haptics", systemImage: "hand.tap")
             }
             #endif
+        } header: {
+            Text("Look and Feel")
         }
     }
+
+    #if os(macOS)
+    /// Starts a new copy of the app and quits this one, so a language
+    /// change shows at once. The conversation is saved first.
+    private func relaunch() {
+        Task { @MainActor in
+            await store.saveNow()
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            _ = try? await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            NSApplication.shared.terminate(nil)
+        }
+    }
+    #endif
 
     private var about: some View {
         Section {
@@ -329,7 +364,7 @@ struct HelperStyleEditor: View {
                                 restyle { $0.shape = shape }
                             } label: {
                                 VStack(spacing: 4) {
-                                    TendBlob(look: BlobLook(hue: helper.look.hue, shape: shape, letter: helper.look.letter), mood: .calm, size: 50)
+                                    TendBlob(look: BlobLook(hue: helper.look.hue, shape: shape, letter: helper.look.letter), mood: .calm, size: 50, live: false)
                                     Text(shape.label).font(.rounded(.caption2, weight: .semibold)).foregroundStyle(helper.look.shape == shape ? Theme.accent : .secondary)
                                 }
                                 .padding(6)

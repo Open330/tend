@@ -19,6 +19,32 @@ enum SnapshotRunner {
             }
             NSApplication.shared.run()
         }
+        if arguments.contains("--bench-chat") {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                await benchChat()
+                exit(0)
+            }
+            NSApplication.shared.run()
+        }
+        if let index = arguments.firstIndex(of: "--render-audit"), index + 1 < arguments.count {
+            let folder = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                for scheme in [ColorScheme.light, .dark] {
+                    let tag = scheme == .light ? "light" : "dark"
+                    await capture(AuditLetters().environment(\.colorScheme, scheme), size: CGSize(width: 900, height: 760), name: "audit-letters-\(tag).png", folder: folder)
+                    await capture(AuditShapes().environment(\.colorScheme, scheme), size: CGSize(width: 900, height: 700), name: "audit-shapes-\(tag).png", folder: folder)
+                }
+                exit(0)
+            }
+            NSApplication.shared.run()
+        }
+        if arguments.contains("--bench-blobs") {
+            benchBlobs()
+            exit(0)
+        }
         guard let index = arguments.firstIndex(of: "--render-snapshots"), index + 1 < arguments.count else { return }
         let folder = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -31,7 +57,7 @@ enum SnapshotRunner {
     }
 
     private static func render(into folder: URL) async {
-        let store = ChatStore(prefs: .ephemeral())
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         let phone = CGSize(width: 430, height: 932)
 
@@ -62,6 +88,58 @@ enum SnapshotRunner {
         store.prefs.avatars = .shapes
         await capture(SettingsView().environment(store), size: CGSize(width: 500, height: 1400), name: "7-settings.png", folder: folder)
         await capture(RootLike(store: store) { HelperStyleEditor(helperID: "mbp/demo-migrate") }, size: CGSize(width: 430, height: 1100), name: "8-helper-editor.png", folder: folder)
+    }
+
+    /// Time to paint one avatar frame at a few sizes: what every animating
+    /// avatar costs, 20–30 times a second.
+    private static func benchBlobs() {
+        for size in [28.0, 34.0, 48.0, 96.0] {
+            for shape in [BlobShape.orb, .clover, .letter] {
+                let look = BlobLook(hue: 0.3, shape: shape, letter: "R")
+                let frames = 240
+                let start = Date()
+                for frame in 0..<frames {
+                    let renderer = ImageRenderer(content: Canvas { gc, canvas in
+                        BlobPainter(look: look, mood: .working, time: Double(frame) / 30).paint(&gc, canvas)
+                    }.frame(width: size, height: size))
+                    renderer.scale = 2
+                    _ = renderer.cgImage
+                }
+                let ms = Date().timeIntervalSince(start) * 1000 / Double(frames)
+                print(String(format: "size %3.0f %-7@ %.2f ms/frame", size, shape.rawValue, ms))
+            }
+        }
+    }
+
+    /// The main chat in a window for a while: how many avatar frames it
+    /// paints a second and how much CPU it takes while nothing happens.
+    private static func benchChat() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        for text in ["What's everyone doing?", "@everyone pull main", "Fix the flaky login test"] { store.send(text) }
+        try? await Task.sleep(for: .seconds(8))
+        let size = CGSize(width: 430, height: 932)
+        let hosting = NSHostingView(rootView: RootLike(store: store) { ChatView(path: .constant([])) }.frame(width: size.width, height: size.height))
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hosting
+        window.alphaValue = 0.01
+        window.ignoresMouseEvents = true
+        window.orderFrontRegardless()
+        try? await Task.sleep(for: .seconds(2))
+        let before = BlobPainter.paints
+        let clock = ProcessInfo.processInfo.systemUptime
+        let cpu0 = cpuSeconds()
+        try? await Task.sleep(for: .seconds(6))
+        let elapsed = ProcessInfo.processInfo.systemUptime - clock
+        let cpu = (cpuSeconds() - cpu0) / elapsed * 100
+        print(String(format: "avatar paints/s: %.0f   cpu: %.1f%%   messages: %d", Double(BlobPainter.paints - before) / elapsed, cpu, store.mainMessages.count))
+        window.orderOut(nil)
+    }
+
+    private static func cpuSeconds() -> Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
     }
 
     private static func capture(_ view: some View, size: CGSize, name: String, folder: URL, scale: CGFloat? = nil) async {
@@ -138,6 +216,52 @@ private struct MoodSheet: View {
                 }
             }
         }
+    }
+}
+
+/// Every letter and digit, big and small: where the eyes land on each.
+private struct AuditLetters: View {
+    var body: some View {
+        let characters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ").map(String.init)
+        VStack(alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(70)), count: 12), spacing: 6) {
+                ForEach(Array(characters.enumerated()), id: \.offset) { index, character in
+                    TendBlob(look: BlobLook(hue: BlobLook.hues[index % 11], shape: .letter, letter: character), mood: .calm, size: 64, live: false)
+                }
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34)), count: 25), spacing: 4) {
+                ForEach(Array(characters.enumerated()), id: \.offset) { index, character in
+                    TendBlob(look: BlobLook(hue: BlobLook.hues[index % 11], shape: .letter, letter: character), mood: index % 3 == 0 ? .done : .calm, size: 30, live: false)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.canvas)
+    }
+}
+
+/// Each shape at every size the app uses, and in every mood.
+private struct AuditShapes: View {
+    var body: some View {
+        let shapes = BlobShape.allCases
+        let moods: [BlobMood] = [.calm, .working, .needsYou, .done, .sleeping, .offline]
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(shapes.enumerated()), id: \.offset) { row, shape in
+                HStack(alignment: .bottom, spacing: 10) {
+                    ForEach([18.0, 28, 34, 48, 96], id: \.self) { size in
+                        TendBlob(look: BlobLook(hue: BlobLook.hues[(row * 2) % 11], shape: shape, letter: "K"), mood: .calm, size: size, live: false)
+                    }
+                    Divider().frame(height: 40)
+                    ForEach(Array(moods.enumerated()), id: \.offset) { index, mood in
+                        TendBlob(look: BlobLook(hue: BlobLook.hues[(row * 2) % 11], shape: shape, letter: "K"), mood: mood, size: 48, phase: Double(index), live: false)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.canvas)
     }
 }
 #endif

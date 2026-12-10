@@ -22,30 +22,52 @@ final class DemoFleet {
         }
         hosts = [
             ["alias": "mini", "local": false, "state": "online", "remote": ["agents": [
-                agent("demo-cache", "claude_code", "/work/billing-api", "Cache warm-up in half", state: "idle",
-                      prompt: "Cut the cache warm-up time in half",
-                      response: "Done. Warm-up now loads the hot keys first and the rest in the background: **41 s → 17 s** on the staging snapshot.\n\nPR: https://github.com/Open330/tend/pull/842\nBench notes: https://claude.ai/public/artifacts/cache-warmup-bench",
+                agent("demo-cache", "claude_code", "/work/billing-api", String(localized: "Cache warm-up in half"), state: "idle",
+                      prompt: String(localized: "Cut the cache warm-up time in half"),
+                      response: String(localized: "Done. Warm-up now loads the hot keys first and the rest in the background: **41 s → 17 s** on the staging snapshot.\n\nPR: https://github.com/Open330/tend/pull/842\nBench notes: https://claude.ai/public/artifacts/cache-warmup-bench"),
                       minutes: 7, pane: "%2"),
-                agent("demo-refund", "codex", "/work/billing-api", "Refund idempotency keys", state: "working",
-                      prompt: "Add idempotency keys to the refund endpoint", minutes: 3, pane: "%5"),
-                agent("demo-docs", "claude_code", "/work/tend", "Retry path docs", state: "idle",
-                      prompt: "Write the retry path into docs/IPC.md",
-                      response: "Wrote the retry section in docs/IPC.md.", minutes: 60 * 20, pane: "%7"),
+                agent("demo-refund", "codex", "/work/billing-api", String(localized: "Refund idempotency keys"), state: "working",
+                      prompt: String(localized: "Add idempotency keys to the refund endpoint"), minutes: 3, pane: "%5"),
+                agent("demo-docs", "claude_code", "/work/tend", String(localized: "Retry path docs"), state: "idle",
+                      prompt: String(localized: "Write the retry path into docs/IPC.md"),
+                      response: String(localized: "Wrote the retry section in docs/IPC.md."), minutes: 60 * 20, pane: "%7"),
             ]]],
             ["alias": "mbp", "local": false, "state": "online", "remote": ["agents": [
-                agent("demo-migrate", "claude_code", "/work/tend", "Storage migration rollout", state: "idle",
-                      prompt: "Roll out the storage migration",
-                      notification: "Tests pass on the new storage. How should I ship it?\n\n1. Behind a flag\n2. On for everyone\n3. Wait for the perf run",
+                agent("demo-migrate", "claude_code", "/work/tend", String(localized: "Storage migration rollout"), state: "idle",
+                      prompt: String(localized: "Roll out the storage migration"),
+                      notification: String(localized: "Tests pass on the new storage. How should I ship it?\n\n1. Behind a flag\n2. On for everyone\n3. Wait for the perf run"),
                       awaiting: true, minutes: 12, pane: "%3"),
-                agent("demo-hero", "claude_code", "/work/site", "Landing page hero", state: "working",
-                      prompt: "Refresh the landing page hero with the new blob mascot", minutes: 2, pane: "%9"),
+                agent("demo-hero", "claude_code", "/work/site", String(localized: "Landing page hero"), state: "working",
+                      prompt: String(localized: "Refresh the landing page hero with the new blob mascot"), minutes: 2, pane: "%9"),
             ]]],
             ["alias": "studio", "local": false, "state": "online", "remote": ["agents": []]],
             ["alias": "linux-box", "local": false, "state": "offline", "remote": ["agents": [
-                agent("demo-backup", "codex", "/srv/backup", "Nightly backup check", state: "working",
-                      prompt: "Check last night's backups", minutes: 95, pane: "%1"),
+                agent("demo-backup", "codex", "/srv/backup", String(localized: "Nightly backup check"), state: "working",
+                      prompt: String(localized: "Check last night's backups"), minutes: 95, pane: "%1"),
             ]]],
         ]
+    }
+
+    /// The fleet as it stands, to pick up where it was after a relaunch.
+    func archive() -> Data? {
+        try? JSONSerialization.data(withJSONObject: ["hosts": hosts, "counter": counter])
+    }
+
+    convenience init?(restoring data: Data?) {
+        guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hosts = object["hosts"] as? [[String: Any]] else { return nil }
+        self.init()
+        self.hosts = hosts
+        counter = object["counter"] as? Int ?? 0
+    }
+
+    /// The project folders each computer may start work in.
+    func projects(on host: String) -> [String] {
+        switch host {
+        case "mini": ["billing-api", "tend"]
+        case "mbp": ["tend", "site"]
+        default: ["site"]
+        }
     }
 
     static func iso(_ date: Date) -> String {
@@ -105,7 +127,7 @@ final class DemoFleet {
     }
 
     /// A new task on a computer: a new helper.
-    func start(on host: String, request: String) -> String {
+    func start(on host: String, project: String = "tend", request: String) -> String {
         counter += 1
         let id = "demo-new-\(counter)"
         let now = Self.iso(Date())
@@ -113,7 +135,7 @@ final class DemoFleet {
             var remote = hosts[index]["remote"] as? [String: Any] ?? [:]
             var agents = remote["agents"] as? [[String: Any]] ?? []
             agents.append([
-                "agent_session_id": id, "kind": "claude_code", "cwd": "/work/tend", "state": "working",
+                "agent_session_id": id, "kind": "claude_code", "cwd": "/work/\(project)", "state": "working",
                 "ai_title": String(request.prefix(60)), "last_prompt": request, "state_entered_at": now, "pane": "%\(20 + counter)",
             ])
             remote["agents"] = agents
@@ -124,16 +146,16 @@ final class DemoFleet {
 
     func reply(to text: String, helper: Helper) -> String {
         let lower = text.lowercased()
-        if helper.sessionID == "demo-migrate", lower.contains("flag") {
-            return "Shipped behind `storage_v2`. It's on for the team workspace only; flip it in Settings → Flags when you're ready.\n\nRollout checklist: https://claude.ai/public/artifacts/storage-rollout"
+        if helper.sessionID == "demo-migrate", (lower.contains("flag") || lower.contains("플래그")) {
+            return String(localized: "Shipped behind `storage_v2`. It's on for the team workspace only; flip it in Settings → Flags when you're ready.\n\nRollout checklist: https://claude.ai/public/artifacts/storage-rollout")
         }
-        if lower.contains("test") {
-            return "Added tests for it. All 214 pass."
+        if lower.contains("test") || lower.contains("테스트") {
+            return String(localized: "Added tests for it. All 214 pass.")
         }
         if lower.contains("pr") {
-            return "Opened the PR: https://github.com/Open330/tend/pull/\(843 + counter)"
+            return String(localized: "Opened the PR: https://github.com/Open330/tend/pull/\(843 + counter)")
         }
-        return "Done: \(text.firstLine ?? text). Anything else?"
+        return String(localized: "Done: \(text.firstLine ?? text). Anything else?")
     }
 
     func capture(_ helper: Helper) -> String {

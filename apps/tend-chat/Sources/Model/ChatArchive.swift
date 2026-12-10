@@ -1,0 +1,57 @@
+// Keeps a conversation across launches: the messages, the helpers as last
+// seen (so the next look reports only what changed) and, for the demo, the
+// pretend fleet itself. One JSON file per place the chat talks to, in the
+// app's Application Support folder; nothing leaves the device.
+import Foundation
+
+struct ChatArchive: Sendable {
+    let folder: URL
+
+    /// The most messages kept; older ones drop off the top.
+    static let limit = 400
+
+    static var standard: ChatArchive {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return ChatArchive(folder: base.appending(path: "dev.tend.chat/Conversations", directoryHint: .isDirectory))
+    }
+
+    struct Saved: Codable, Sendable {
+        var version = 1
+        var savedAt: Date
+        var messages: [ChatMessage]
+        var helpers: [Helper]
+        var computers: [Computer]
+        var sentTexts: [String: [String]]
+        /// The demo fleet's own state (DemoFleet.archive()).
+        var demo: Data?
+    }
+
+    func load(_ key: String) -> Saved? {
+        guard let data = try? Data(contentsOf: file(key)) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try? decoder.decode(Saved.self, from: data)
+    }
+
+    func save(_ saved: Saved, _ key: String) async {
+        let file = file(key)
+        let folder = folder
+        await Task.detached(priority: .utility) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            guard let data = try? encoder.encode(saved) else { return }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? data.write(to: file, options: [.atomic, .completeFileProtection])
+        }.value
+    }
+
+    func remove(_ key: String) {
+        try? FileManager.default.removeItem(at: file(key))
+    }
+
+    private func file(_ key: String) -> URL {
+        let safe = key.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" }
+        return folder.appending(path: String(safe) + ".json")
+    }
+}

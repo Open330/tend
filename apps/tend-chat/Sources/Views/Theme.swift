@@ -56,7 +56,7 @@ extension Font {
 func shortAge(_ date: Date, now: Date = Date()) -> String {
     let seconds = max(0, now.timeIntervalSince(date))
     if seconds < 60 { return String(localized: "now") }
-    if seconds < 3600 { return "\(Int(seconds / 60))m" }
-    if seconds < 86_400 { return "\(Int(seconds / 3600))h" }
+    if seconds < 3600 { return String(localized: "\(Int(seconds / 60))m", comment: "minutes ago, short") }
+    if seconds < 86_400 { return String(localized: "\(Int(seconds / 3600))h", comment: "hours ago, short") }
     return date.formatted(.dateTime.weekday(.abbreviated))
 }

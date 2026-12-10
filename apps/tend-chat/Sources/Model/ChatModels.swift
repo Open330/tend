@@ -13,7 +13,7 @@
 import Foundation
 
 /// One of your computers.
-struct Computer: Identifiable, Hashable, Sendable {
+struct Computer: Identifiable, Hashable, Sendable, Codable {
     let alias: String
     let online: Bool
     let local: Bool
@@ -23,7 +23,7 @@ struct Computer: Identifiable, Hashable, Sendable {
     var displayName: String { local && alias == "local" ? String(localized: "this computer") : alias }
 }
 
-enum HelperState: Sendable, Hashable {
+enum HelperState: Sendable, Hashable, Codable {
     case working
     case needsYou
     case finished
@@ -52,7 +52,7 @@ enum HelperState: Sendable, Hashable {
 }
 
 /// One agent session, as the chat shows it.
-struct Helper: Identifiable, Hashable, Sendable {
+struct Helper: Identifiable, Hashable, Sendable, Codable {
     let host: String
     let sessionID: String
     var kind: String
@@ -78,15 +78,15 @@ struct Helper: Identifiable, Hashable, Sendable {
 }
 
 /// Who wrote a message.
-enum Author: Hashable, Sendable {
+enum Author: Hashable, Sendable, Codable {
     case me
     case tend
     case helper(String)
 }
 
 /// Something a message carries that can be looked at in place.
-struct Attachment: Identifiable, Hashable, Sendable {
-    enum Kind: Hashable, Sendable {
+struct Attachment: Identifiable, Hashable, Sendable, Codable {
+    enum Kind: Hashable, Sendable, Codable {
         /// Any web page: a card with its title and picture; opens in place.
         case link(URL)
         /// A picture the agent linked.
@@ -147,7 +147,7 @@ struct Attachment: Identifiable, Hashable, Sendable {
 }
 
 /// How far a message sent to a helper got.
-enum Delivery: Hashable, Sendable {
+enum Delivery: Hashable, Sendable, Codable {
     case sending
     /// Waiting for the helper to be free.
     case queued
@@ -164,13 +164,17 @@ enum Delivery: Hashable, Sendable {
     }
 }
 
-struct ChatMessage: Identifiable, Hashable, Sendable {
-    enum Kind: Hashable, Sendable {
+struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
+    enum Kind: Hashable, Sendable, Codable {
         case text
         /// A helper asks you something; answer with a reply.
         case question(options: [String])
         /// Tend asks where a new task should run.
         case chooseWhere(request: String, computers: [String])
+        /// Then, when that computer has several, which project.
+        case chooseProject(request: String, computer: String, projects: [String])
+        /// A line across the chat: what is new since you were last here.
+        case divider
         /// A short line from Tend about what happened.
         case note
         /// Tend's answer to "what is everyone doing?": one row per helper.

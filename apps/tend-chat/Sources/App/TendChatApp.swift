@@ -16,6 +16,7 @@ struct TendChatApp: App {
                 .environment(store)
                 .tendPreferences(store.prefs)
                 .task {
+                    Notifier.start { [store] helper in store.openRequest = helper }
                     if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
                 }
         }
@@ -42,6 +43,8 @@ extension View {
 }
 
 struct RootView: View {
+    @Environment(ChatStore.self) private var store
+    @Environment(\.scenePhase) private var phase
     @State private var path: [String] = []
     @Namespace private var zoom
 
@@ -52,5 +55,14 @@ struct RootView: View {
         }
         .environment(\.zoomNamespace, zoom)
         .tint(Theme.accent)
+        .onChange(of: store.openRequest) { _, helper in
+            guard let helper else { return }
+            store.openRequest = nil
+            if path.last != helper { path = [helper] }
+        }
+        // Write the conversation out before the system may end the app.
+        .onChange(of: phase) { _, now in
+            if now != .active { Task { await store.saveNow() } }
+        }
     }
 }

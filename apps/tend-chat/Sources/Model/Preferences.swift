@@ -14,6 +14,37 @@ enum HelperRow: String, CaseIterable, Sendable {
     var label: String { self == .compact ? String(localized: "Stacked") : String(localized: "Always open") }
 }
 
+/// The app's language, apart from the system's.
+enum AppLanguage: String, CaseIterable, Sendable {
+    case system
+    case english = "en"
+    case korean = "ko"
+
+    var label: String {
+        switch self {
+        case .system: String(localized: "System")
+        case .english: "English"
+        case .korean: "한국어"
+        }
+    }
+
+    /// What the app was set to (its own AppleLanguages), if anything.
+    static var current: AppLanguage {
+        let domain = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
+        guard let first = (domain?["AppleLanguages"] as? [String])?.first else { return .system }
+        return first.hasPrefix("ko") ? .korean : first.hasPrefix("en") ? .english : .system
+    }
+
+    /// Takes effect the next time the app opens.
+    func apply() {
+        if self == .system {
+            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        } else {
+            UserDefaults.standard.set([rawValue], forKey: "AppleLanguages")
+        }
+    }
+}
+
 /// What helpers look like unless one was given its own shape.
 enum AvatarStyle: String, CaseIterable, Sendable {
     /// A geometric shape picked from the helper's id.
@@ -137,7 +168,7 @@ final class Preferences {
     /// digits and dashes, at most 24.
     static func cleanHandle(_ raw: String) -> String? {
         let mapped = raw.lowercased().map { character -> Character in
-            (character.isASCII && (character.isLetter || character.isNumber)) ? character : "-"
+            (character.isLetter || character.isNumber) ? character : "-"
         }
         let collapsed = String(mapped).split(separator: "-", omittingEmptySubsequences: true).joined(separator: "-")
         let clipped = String(collapsed.prefix(24))

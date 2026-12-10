@@ -65,14 +65,15 @@ enum FleetFeed {
         return agent.kind == "codex" ? "Codex" : "Claude"
     }
 
-    /// "Cut the cache warm-up time in half" → "cache-warmup": the first two
-    /// words that carry meaning, lowercased, ASCII letters and digits.
+    /// "Cut the cache warm-up time in half" → "cache-warm": the first two
+    /// words that carry meaning, lowercased; letters of any script, so
+    /// "스토리지 이전 준비" → "스토리지-이전".
     static func handle(from title: String, fallback: String) -> String {
         let skip: Set<String> = ["the", "a", "an", "to", "of", "in", "on", "for", "and", "add", "fix", "make", "cut", "write", "into", "with", "time", "half", "now", "please"]
         let words = title.lowercased()
-            .split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber)) })
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber) })
             .map(String.init)
-            .filter { $0.count > 1 && !skip.contains($0) }
+            .filter { ($0.count > 1 || !$0.allSatisfy(\.isASCII)) && !skip.contains($0) }
         let picked = words.prefix(2).joined(separator: "-")
         if !picked.isEmpty { return String(picked.prefix(24)) }
         return fallback == "codex" ? "codex" : "claude"
@@ -99,6 +100,12 @@ enum FleetFeed {
             // (asking, just finished) into the main chat as well.
             for helper in new.reversed() {
                 out += history(helper, now: now)
+            }
+            // Results so far stay in their threads; Tend lists who finished
+            // in one card instead of a screenful of reports.
+            let finished = new.filter { $0.state == .finished && $0.lastResponse != nil }.map(\.id)
+            if !finished.isEmpty {
+                out.append(ChatMessage(id: "recent-\(finished.joined().stableHash)", author: .tend, text: String(localized: "Finished lately:"), at: now, kind: .roster(helperIDs: finished)))
             }
             return out
         }
@@ -143,9 +150,7 @@ enum FleetFeed {
         switch helper.state {
         case .needsYou:
             out.append(ask(helper, now: helper.since ?? now))
-        case .finished:
-            if let response = helper.lastResponse { out.append(answer(helper, response: response, at: helper.lastResponseAt ?? now)) }
-        case .working, .idle, .offline:
+        case .finished, .working, .idle, .offline:
             if let response = helper.lastResponse {
                 var message = answer(helper, response: response, at: helper.lastResponseAt ?? now)
                 message.inMain = false

@@ -29,7 +29,7 @@ struct Composer: View {
                         ForEach(suggestions) { helper in
                             Button { complete(helper.handle) } label: {
                                 HStack(spacing: 5) {
-                                    TendBlob(look: helper.look, mood: helper.state.mood, size: 18)
+                                    TendBlob(look: helper.look, mood: helper.state.mood, size: 18, live: false)
                                     Text("@\(helper.handle)").font(.rounded(.caption, weight: .semibold))
                                 }
                                 .padding(.horizontal, 8).padding(.vertical, 4)
@@ -125,14 +125,14 @@ struct Composer: View {
         HStack(spacing: 6) {
             switch addressee {
             case .tend:
-                TendBlob(look: .tend, mood: .calm, size: 18)
+                TendBlob(look: .tend, mood: .calm, size: 18, live: false)
                 Text(text.isEmpty ? String(localized: "Tend hands new tasks to a computer") : String(localized: "New task for Tend"))
             case .everyone:
                 Image(systemName: "person.3.fill").font(.caption)
                 Text("Everyone who's free")
             case .helpers(let ids):
                 let helpers = ids.compactMap { store.helper($0) }
-                ForEach(helpers.prefix(4)) { TendBlob(look: $0.look, mood: $0.state.mood, size: 18) }
+                ForEach(helpers.prefix(4)) { TendBlob(look: $0.look, mood: $0.state.mood, size: 18, live: false) }
                 Text(store.replyTarget != nil ? String(localized: "Replying to @\(helpers.first?.handle ?? "")") : String(localized: "To \(helpers.map { "@\($0.handle)" }.joined(separator: ", "))"))
                 if let first = helpers.first, helpers.count == 1, first.state == .working {
                     Text("· gets it when free").foregroundStyle(.tertiary)

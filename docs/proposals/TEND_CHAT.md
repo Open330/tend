@@ -92,3 +92,22 @@ stills aren't sent by tend yet."
 3. Screens A + B (tendd + MCP tool + device route), then files.
 4. Push: "@storage-migration needs you" from the dashboard's push channel.
 5. Keep the conversation across launches (a local store per dashboard).
+
+## Scenarios walked (0.3.0)
+
+| Scenario | Gap found | Change |
+| --- | --- | --- |
+| Open the app in the morning | The chat started over on every launch; a dozen reports arrived at once | The conversation is kept per dashboard (Application Support, last 400 messages, helpers as last seen). On reopening, only what changed meanwhile arrives, under a "While you were away" line. |
+| First look at a busy fleet | Every finished helper's report landed in the main chat | Results stay in their threads; Tend lists who finished in one card. Questions still come one by one. Three or more results in one look are gathered the same way. |
+| A long report | One report could fill the screen | The main chat shows its first six lines with "Show more"; the thread shows it all. |
+| Start a new task | The first approved project was used without asking | After the computer, Tend asks which project when there are several. |
+| A reply fails | A red line and nothing to do | "Try Again" sends it again to the helpers it missed; replies cut off by closing the app are marked failed, not left "Sending…". |
+| A notification | Tapping it only opened the app | It opens that helper's thread. |
+| Korean titles and nicknames | Handles came out "claude", "claude-2" | Handles keep letters of any script ("스토리지-이전"); @mentions match them; letter avatars use the first consonant (ㅅ). |
+| Korean speakers | English only | String catalog with Korean; Settings → Language (System, English, 한국어); the demo fleet speaks Korean too. |
+
+Still open: stopping a helper and starting one with a chosen pipeline (needs device routes), finding a helper that has left (search over kept threads), and pushes while the app is closed.
+
+## Performance (0.3.0)
+
+`Tend Chat --bench-chat` keeps the main chat in a window for six seconds and reports avatar frames painted a second and the app's CPU. Before: 480 frames/s, 46 % CPU while nothing happened; after: 80 frames/s, about 10 %. What changed: avatars in messages, cards, Settings and the composer are still pictures (only the header, the open row, a thread's profile and typing ones move); avatars under 56 pt draw gradients instead of blurs and update at 20 fps; the "needs you" ring pulses only on big live avatars (a forever-running ring made the text around it redraw); markdown is parsed once per text; a look at the fleet that changed nothing no longer replaces the helper list.

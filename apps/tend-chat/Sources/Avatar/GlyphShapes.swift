@@ -48,7 +48,10 @@ final class GlyphShapes: @unchecked Sendable {
     }
 
     private static func make(_ letter: String) -> Entry? {
-        let font = font()
+        // The rounded face has Latin and digits; for anything else (한글)
+        // the system picks a font that has the character, at the same weight.
+        let base = font()
+        let font = CTFontCreateForString(base, letter as CFString, CFRange(location: 0, length: (letter as NSString).length))
         var characters = Array(letter.utf16.prefix(2))
         var glyphs = [CGGlyph](repeating: 0, count: characters.count)
         guard !characters.isEmpty, CTFontGetGlyphsForCharacters(font, &characters, &glyphs, characters.count), glyphs[0] != 0,
@@ -63,11 +66,12 @@ final class GlyphShapes: @unchecked Sendable {
         let path = Path(fitted)
         let bounds = path.boundingRect
 
-        // The widest solid run across rows near the middle, a little high.
+        // A wide solid run, preferring the upper middle (where a face
+        // sits); runs wider than an eye pair score no better.
         var best = (score: -CGFloat.infinity, mid: CGPoint.zero, span: CGFloat(0))
         let step: CGFloat = 0.02
-        var y = bounds.minY + bounds.height * 0.2
-        while y <= bounds.minY + bounds.height * 0.72 {
+        var y = bounds.minY + bounds.height * 0.1
+        while y <= bounds.minY + bounds.height * 0.75 {
             var x = bounds.minX
             var runStart: CGFloat?
             while x <= bounds.maxX + step {
@@ -75,7 +79,8 @@ final class GlyphShapes: @unchecked Sendable {
                 if inside, runStart == nil { runStart = x }
                 if !inside, let start = runStart {
                     let span = x - step - start
-                    let score = span - abs(y - (bounds.midY - bounds.height * 0.06)) * 0.5
+                    let height = (y - bounds.minY) / bounds.height
+                    let score = min(span, 1.0) - abs(height - 0.4) * 0.9
                     if score > best.score { best = (score, CGPoint(x: (start + x - step) / 2, y: y), span) }
                     runStart = nil
                 }
