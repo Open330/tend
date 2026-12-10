@@ -1085,14 +1085,23 @@ where
 {
     const POLL: std::time::Duration = std::time::Duration::from_millis(250);
     let deadline = tokio::time::Instant::now() + settle;
+    // The refusal, and whether waiting can clear it: only when every agent
+    // holding the worktree sits in a pane this task is about to close. Any
+    // other holder refuses at once. This only decides whether to wait; what
+    // lets Clean up go on is still the unchanged check.
     let check = |agents: &[tend::Agent]| {
-        worktree_live_agent(agents, root, panes, |agent| {
+        let holders = worktree_live_agents(agents, root, panes, |agent| {
             idle_pane_will_close(agent, close)
-        })
+        });
+        let own_only = !holders.is_empty()
+            && holders
+                .iter()
+                .all(|agent| close.iter().any(|pane| pane.matches_agent(agent)));
+        (live_agent_refusal(!holders.is_empty()), own_only)
     };
     // The first read is the check main always made, unbounded as before.
-    let mut blocker = check(&snapshot().await?);
-    while blocker.is_some() && !close.is_empty() {
+    let (mut blocker, mut own_only) = check(&snapshot().await?);
+    while blocker.is_some() && own_only {
         if tokio::time::Instant::now() + POLL >= deadline {
             break;
         }
@@ -1102,7 +1111,7 @@ where
         match tokio::time::timeout_at(deadline, snapshot()).await {
             // A reply polled ready after the window closed does not count.
             Ok(_) if tokio::time::Instant::now() >= deadline => break,
-            Ok(agents) => blocker = check(&agents?),
+            Ok(agents) => (blocker, own_only) = check(&agents?),
             Err(_) => break,
         }
     }
@@ -1128,29 +1137,45 @@ fn worktree_live_agent(
     panes: &[(String, PathBuf)],
     ignore: impl Fn(&tend::Agent) -> bool,
 ) -> Option<String> {
-    let inside =
-        |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
-    let live = agents.iter().any(|agent| {
-        if agent.state == tend::AgentState::Stopped || ignore(agent) {
-            return false;
-        }
-        agent
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| inside(Path::new(cwd)))
-            || agent.pane.as_deref().is_some_and(|agent_pane| {
-                panes.iter().any(|(key, cwd)| {
-                    key.rsplit_once(':').is_some_and(|(socket, pane)| {
-                        pane == agent_pane
-                            && (agent.tmux_socket.is_none()
-                                || matches_agent_pane(agent, socket, pane))
-                    }) && inside(cwd)
-                })
-            })
-    });
+    live_agent_refusal(!worktree_live_agents(agents, root, panes, ignore).is_empty())
+}
+
+fn live_agent_refusal(live: bool) -> Option<String> {
     live.then(|| {
         "A live agent still holds this worktree. Close the agent before cleaning up.".to_owned()
     })
+}
+
+/// The agents that keep the worktree at `root` from being removed.
+fn worktree_live_agents<'a>(
+    agents: &'a [tend::Agent],
+    root: &Path,
+    panes: &[(String, PathBuf)],
+    ignore: impl Fn(&tend::Agent) -> bool,
+) -> Vec<&'a tend::Agent> {
+    let inside =
+        |path: &Path| tend::paths::canonicalize(path).is_ok_and(|path| path.starts_with(root));
+    agents
+        .iter()
+        .filter(|agent| {
+            if agent.state == tend::AgentState::Stopped || ignore(agent) {
+                return false;
+            }
+            agent
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| inside(Path::new(cwd)))
+                || agent.pane.as_deref().is_some_and(|agent_pane| {
+                    panes.iter().any(|(key, cwd)| {
+                        key.rsplit_once(':').is_some_and(|(socket, pane)| {
+                            pane == agent_pane
+                                && (agent.tmux_socket.is_none()
+                                    || matches_agent_pane(agent, socket, pane))
+                        }) && inside(cwd)
+                    })
+                })
+        })
+        .collect()
 }
 
 /// Why the worktree at `root` must stay, if it must.
@@ -2026,6 +2051,24 @@ mod tests {
         .await;
         assert!(reason.unwrap().contains("live agent"));
         assert!((1..=3).contains(&reads), "{reads}");
+
+        // Another agent in the worktree, next to the task's own busy one:
+        // refused at once, without waiting.
+        let (reason, reads) = read_settled(
+            &tree,
+            &close,
+            vec![
+                vec![
+                    agent_row("own", "%1", &tree, Working),
+                    agent_row("theirs", "%2", &tree, Idle),
+                ];
+                4
+            ],
+            settle,
+        )
+        .await;
+        assert!(reason.unwrap().contains("live agent"));
+        assert_eq!(reads, 1);
 
         // A task with no agent of its own to close does not wait.
         let (reason, reads) = read_settled(
