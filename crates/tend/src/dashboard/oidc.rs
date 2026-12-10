@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 /// How long discovered provider metadata (and its signing keys) are reused.
 const METADATA_TTL: Duration = Duration::from_secs(300);
 
-pub(super) type TokenResponse<AC> = StandardTokenResponse<
+pub(crate) type TokenResponse<AC> = StandardTokenResponse<
     IdTokenFields<
         AC,
         EmptyExtraTokenFields,
@@ -35,7 +35,7 @@ pub(super) type TokenResponse<AC> = StandardTokenResponse<
 /// A discovered client with the authorization and token endpoints set.
 /// Generic over the ID token's additional claims so each caller parses only
 /// what it authorizes on.
-pub(super) type Client<AC> = openidconnect::Client<
+pub(crate) type Client<AC> = openidconnect::Client<
     AC,
     CoreAuthDisplay,
     CoreGenderClaim,
@@ -57,7 +57,7 @@ pub(super) type Client<AC> = openidconnect::Client<
 
 /// Validate the provider fields every OIDC-backed feature shares. `public_url`
 /// must be a bare origin: callbacks and cookie scope are derived from it.
-pub(super) fn validate_provider(
+pub(crate) fn validate_provider(
     public_url: &str,
     issuer_url: &str,
     client_id: &str,
@@ -86,7 +86,7 @@ pub(super) fn validate_provider(
     Ok(())
 }
 
-pub(super) fn secure_url(url: &url::Url) -> bool {
+pub(crate) fn secure_url(url: &url::Url) -> bool {
     url.scheme() == "https"
         || (url.scheme() == "http"
             && matches!(
@@ -96,7 +96,7 @@ pub(super) fn secure_url(url: &url::Url) -> bool {
 }
 
 /// Serialized origin of a validated `public_url`.
-pub(super) fn origin(public_url: &str) -> String {
+pub(crate) fn origin(public_url: &str) -> String {
     // Validated at configuration resolution, including for test fixtures.
     url::Url::parse(public_url)
         .expect("validated public_url")
@@ -105,12 +105,12 @@ pub(super) fn origin(public_url: &str) -> String {
 }
 
 /// Whether cookies for this origin can carry `Secure` and the `__Host-` prefix.
-pub(super) fn is_https(public_url: &str) -> bool {
+pub(crate) fn is_https(public_url: &str) -> bool {
     url::Url::parse(public_url).is_ok_and(|url| url.scheme() == "https")
 }
 
 /// Does a raw `Host` header name exactly the origin of `public_url`?
-pub(super) fn matches_host(public_url: &str, host: &str) -> bool {
+pub(crate) fn matches_host(public_url: &str, host: &str) -> bool {
     let Ok(public) = url::Url::parse(public_url) else {
         return false;
     };
@@ -125,7 +125,7 @@ pub(super) fn matches_host(public_url: &str, host: &str) -> bool {
 
 /// The single value of cookie `name`. Duplicates (e.g. a sibling-domain
 /// cookie shadowing ours) and oversized values fail closed.
-pub(super) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut values = headers
         .get_all(header::COOKIE)
         .iter()
@@ -142,7 +142,7 @@ pub(super) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// Opaque, unguessable identifier for sessions and browser bindings.
-pub(super) fn random_secret() -> String {
+pub(crate) fn random_secret() -> String {
     format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -153,7 +153,7 @@ pub(super) fn random_secret() -> String {
 /// A relying-party registration at one issuer. Discovery is single-flight and
 /// cached; the HTTP client never follows redirects so a compromised endpoint
 /// cannot bounce the code exchange elsewhere.
-pub(super) struct Provider {
+pub(crate) struct Provider {
     issuer_url: String,
     client_id: String,
     client_secret_env: Option<String>,
@@ -163,7 +163,7 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    pub(super) fn new(
+    pub(crate) fn new(
         issuer_url: &str,
         client_id: &str,
         client_secret_env: Option<&str>,
@@ -179,7 +179,7 @@ impl Provider {
         }
     }
 
-    pub(super) async fn client<AC: AdditionalClaims>(
+    pub(crate) async fn client<AC: AdditionalClaims>(
         &self,
     ) -> Result<(Client<AC>, reqwest::Client), ()> {
         let http = self
@@ -241,7 +241,7 @@ impl Provider {
 
 /// Check `at_hash` when the provider included one. The ID token itself must
 /// already have been verified with `verifier`.
-pub(super) fn check_access_token_hash<AC: AdditionalClaims>(
+pub(crate) fn check_access_token_hash<AC: AdditionalClaims>(
     tokens: &TokenResponse<AC>,
     token: &IdToken<
         AC,
@@ -271,7 +271,7 @@ pub(super) fn check_access_token_hash<AC: AdditionalClaims>(
 /// A mock OIDC provider for flow tests: discovery and JWKS for a fixed
 /// Ed25519 test key. Each test mounts its own `/token` response.
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
     use serde_json::{json, Value};
 
     // A publicly known test-only Ed25519 seed encoded as PKCS#8, never a provider key.
@@ -293,7 +293,7 @@ pub(super) mod testing {
         .unwrap()
     }
 
-    pub(in crate::dashboard) fn signed_token(claims: &Value) -> String {
+    pub(crate) fn signed_token(claims: &Value) -> String {
         use base64::Engine;
         use openidconnect::PrivateSigningKey;
         let encode = |data: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
@@ -311,7 +311,7 @@ pub(super) mod testing {
         format!("{input}.{}", encode(signature))
     }
 
-    pub(in crate::dashboard) async fn provider() -> wiremock::MockServer {
+    pub(crate) async fn provider() -> wiremock::MockServer {
         use openidconnect::PrivateSigningKey;
         use wiremock::{
             matchers::{method, path},

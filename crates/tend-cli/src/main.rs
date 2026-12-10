@@ -53,6 +53,7 @@ mod stats;
 mod swap;
 mod task_finish;
 mod task_start;
+mod team_cmd;
 mod theme;
 mod time_range;
 mod timeline;
@@ -283,6 +284,8 @@ enum Cmd {
     Review(Box<review_cmd::Args>),
     /// Your turn: questions, approvals, and results waiting on you.
     YourTurn(review_cmd::QueueArgs),
+    /// Preview and publish local Work to a team workspace.
+    Team(team_cmd::Args),
     /// Git worktrees tend created on this host, whether each could be
     /// cleaned up, and the cleanup: set aside, restore, delete. Lists only
     /// worktrees tend holds a receipt for; changes need --yes.
