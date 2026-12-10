@@ -706,6 +706,9 @@ pub async fn serve(
     let pusher = super::push::spawn(state.clone());
     // Queued follow-ups (`allow_session_followup`) move on their own.
     let followups = super::devices::spawn_followups(state.clone());
+    // Sweep expired external engagements' mutation keys on a timer, not only
+    // at startup, so result rows do not linger until the next restart.
+    let external_sweep = state.external.spawn_sweep();
     let app = router(state);
     tracing::info!(addr = %local, "dashboard listening");
     log_access_url(&config, local);
@@ -719,6 +722,7 @@ pub async fn serve(
         .await;
     drop(pusher);
     drop(followups);
+    drop(external_sweep);
     if let Some(link) = &bound_link {
         link.set(None);
     }

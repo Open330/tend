@@ -2602,6 +2602,48 @@ fn external_approval_is_refused_for_a_non_eligible_request() {
     assert!(matches!(devices.poll(&mcp_code), Poll::External { .. }));
 }
 
+#[test]
+fn a_full_device_table_does_not_block_an_external_approval() {
+    // The device-slot capacity gate applies only to device approvals. An
+    // external approval mints no device and takes no slot, so a full device
+    // table must not turn its poll into Poll::Full (which would tell the owner
+    // to remove a paired device for a participant that needs none).
+    let devices = Devices::memory();
+    for i in 0..MAX_DEVICES {
+        let code = approved(&devices, &format!("d{i}"));
+        assert!(matches!(devices.poll(&code), Poll::Issued(..)));
+    }
+    assert_eq!(devices.list().len(), MAX_DEVICES);
+    // A device approval now is full.
+    let full = approved(&devices, "one-too-many");
+    assert!(matches!(devices.poll(&full), Poll::Full));
+    // But an external approval polls as external, not Full.
+    let (ext_code, ext_user, _, _) = devices
+        .request_for_client(
+            "Agent · client.example",
+            "mcp",
+            Scope::Read,
+            Some("abc".into()),
+        )
+        .unwrap();
+    assert!(matches!(
+        devices.approve_as(
+            &ext_user,
+            token_by(),
+            Scope::Read,
+            Principal::External {
+                name: "dots".into(),
+                kind: "agent".into(),
+            },
+        ),
+        Approval::Approved(_)
+    ));
+    assert!(
+        matches!(devices.poll(&ext_code), Poll::External { .. }),
+        "a full device table must not block an external approval"
+    );
+}
+
 fn state_with_config(edit: impl FnOnce(&mut DashboardConfig)) -> AppState {
     let mut cfg = DashboardConfig::loopback_default();
     cfg.token = Some(TOKEN.to_owned());

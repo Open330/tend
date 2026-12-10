@@ -717,7 +717,15 @@ impl Devices {
             if registry.requests[index].approved_by.is_none() {
                 return Poll::Pending;
             }
-            if registry.devices.len() >= MAX_DEVICES {
+            // The device-slot capacity gate applies only to a device approval.
+            // An external approval mints no device and takes no slot, so a full
+            // device table must not block it — otherwise the owner is told to
+            // remove a paired device for a participant that needs none.
+            let is_external = matches!(
+                registry.requests[index].principal,
+                Principal::External { .. }
+            );
+            if !is_external && registry.devices.len() >= MAX_DEVICES {
                 return Poll::Full;
             }
             // Taken under the lock: a token is issued once, even to two

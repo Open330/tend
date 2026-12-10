@@ -10,12 +10,46 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `TEXT` → `MXEX`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_4558;
-/// 1: participants, engagements, credentials, mutation keys.
-const SCHEMA_VERSION: i64 = 1;
+/// Schema versions:
+/// - 1: participants, engagements, credentials, mutation keys.
+/// - 2: `mutation_keys.reservation` and a `meta` table (the monotonic
+///   reservation sequence). A v1 database — one a previous revision of this
+///   PR wrote before `reservation` existed — is migrated up in
+///   [`Storage::migrate`]; `CREATE TABLE IF NOT EXISTS` alone would leave the
+///   old `mutation_keys` without the column and the load query would fail.
+const SCHEMA_VERSION: i64 = 2;
 
 pub(super) struct Storage {
     connection: Mutex<Connection>,
     lock: File,
+    /// Test-only: the number of upcoming durable writes to fail (each one
+    /// decrements this), so a test can prove the durable-first, fail-closed,
+    /// retry-until-it-lands behaviour without a real disk fault.
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl Storage {
+    /// Make the next `count` durable writes fail (then succeed). Used by the
+    /// durability tests.
+    pub(super) fn fail_next_writes(&self, count: u64) {
+        self.fail_writes
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// If a failure is pending, consume one and return an error.
+    fn injected_failure(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self
+            .fail_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(io::Error::other("injected external store write failure"));
+        }
+        Ok(())
+    }
 }
 
 /// Everything loaded from the store at open.
@@ -73,7 +107,6 @@ impl Storage {
         connection
             .execute_batch(
                 "PRAGMA synchronous=FULL; PRAGMA application_id=0x4D584558; \
-                 PRAGMA user_version=1; \
                  CREATE TABLE IF NOT EXISTS participants (id TEXT PRIMARY KEY, \
                  name TEXT NOT NULL, kind TEXT NOT NULL, client TEXT, \
                  created_at INTEGER NOT NULL, revoked_at INTEGER); \
@@ -94,8 +127,16 @@ impl Storage {
                  result TEXT, reservation INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, \
                  PRIMARY KEY (engagement_id, op, key)); \
                  CREATE TABLE IF NOT EXISTS voided_families (family BLOB PRIMARY KEY, \
-                 voided_at INTEGER NOT NULL);",
+                 voided_at INTEGER NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
             )
+            .map_err(io::Error::other)?;
+        // A database a previous revision wrote may predate columns/tables this
+        // revision needs. Bring it up before anything reads them, then stamp
+        // the current schema version.
+        Self::migrate(&connection)?;
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(io::Error::other)?;
         let participants = Self::load_participants(&connection)?;
         let engagements = Self::load_engagements(&connection)?;
@@ -105,6 +146,8 @@ impl Storage {
             Self {
                 connection: Mutex::new(connection),
                 lock,
+                #[cfg(test)]
+                fail_writes: std::sync::atomic::AtomicU64::new(0),
             },
             Loaded {
                 participants,
@@ -119,6 +162,54 @@ impl Storage {
         self.connection
             .lock()
             .map_err(|_| io::Error::other("external storage unavailable"))
+    }
+
+    /// Bring a database an earlier revision wrote up to the current schema.
+    /// Idempotent: each step checks whether it is needed, so running it on an
+    /// already-current database is a no-op. Called under the exclusive lock at
+    /// open, before anything reads the migrated columns.
+    ///
+    /// v1 → v2: a previous revision of this PR shipped `mutation_keys` without
+    /// the `reservation` column. `CREATE TABLE IF NOT EXISTS` leaves that old
+    /// table as it is, so the load query (`SELECT … reservation …`) fails with
+    /// `no such column: reservation`. Add the column with the same default new
+    /// rows use; existing reservation rows (there can only be in-flight ones a
+    /// crash left) take generation 1, which the in-memory sequence then advances
+    /// past.
+    fn migrate(connection: &Connection) -> io::Result<()> {
+        let has_reservation = connection
+            .prepare("SELECT 1 FROM pragma_table_info('mutation_keys') WHERE name = 'reservation'")
+            .map_err(io::Error::other)?
+            .exists([])
+            .map_err(io::Error::other)?;
+        if !has_reservation {
+            connection
+                .execute_batch(
+                    "ALTER TABLE mutation_keys ADD COLUMN reservation INTEGER NOT NULL DEFAULT 1",
+                )
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    /// The monotonic reservation sequence's current value (0 if never set). A
+    /// reservation generation is drawn by advancing this, never restarting per
+    /// key, so a stale completion's generation can never match a later
+    /// reservation's — not even after the key was purged and recreated.
+    pub(super) fn load_reservation_seq(&self) -> io::Result<u64> {
+        let value: i64 = self
+            .connection()?
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'reservation_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(0),
+                other => Err(other),
+            })
+            .map_err(io::Error::other)?;
+        Ok(u64::try_from(value).unwrap_or(0))
     }
 
     fn load_participants(connection: &Connection) -> io::Result<Vec<Participant>> {
@@ -226,6 +317,8 @@ impl Storage {
         participant: &Participant,
         credential: &Credential,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute(
@@ -265,6 +358,8 @@ impl Storage {
     /// stop working at once), in one transaction. Engagements are marked
     /// revoked too.
     pub(super) fn revoke_participant(&self, id: &str, at: i64) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute(
@@ -308,6 +403,8 @@ impl Storage {
     }
 
     pub(super) fn revoke_engagement(&self, id: &str, at: i64) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         self.connection()?
             .execute(
                 "UPDATE engagements SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
@@ -359,6 +456,8 @@ impl Storage {
     /// a restart, closing the gap where an in-memory void outlives a failed
     /// durable delete.
     pub(super) fn delete_family(&self, family: &[u8; 32], at: i64) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         tx.execute(
@@ -424,6 +523,11 @@ impl Storage {
     /// overwritten with the new payload hash, reservation generation and
     /// timestamp and its result is cleared. The caller gates this on the TTL
     /// under the transition lock, so a live reservation is never clobbered.
+    ///
+    /// `reservation` is a globally monotonic generation (never per-key), so the
+    /// sequence high-water mark is persisted in the same transaction: a restart
+    /// reloads it and keeps drawing larger numbers, and a completion holding an
+    /// older generation can never match a newer reservation.
     pub(super) fn reserve_mutation(
         &self,
         engagement: &str,
@@ -433,24 +537,34 @@ impl Storage {
         reservation: u64,
         at: i64,
     ) -> io::Result<()> {
-        self.connection()?
-            .execute(
-                "INSERT INTO mutation_keys (engagement_id, op, key, payload_sha256, result, \
-                 reservation, created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6) \
-                 ON CONFLICT(engagement_id, op, key) DO UPDATE SET \
-                 payload_sha256 = excluded.payload_sha256, result = NULL, \
-                 reservation = excluded.reservation, created_at = excluded.created_at",
-                params![
-                    engagement,
-                    op,
-                    key,
-                    payload_sha256.as_slice(),
-                    i64::try_from(reservation).unwrap_or(i64::MAX),
-                    at
-                ],
-            )
-            .map(drop)
-            .map_err(io::Error::other)
+        let reservation = i64::try_from(reservation).unwrap_or(i64::MAX);
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT INTO mutation_keys (engagement_id, op, key, payload_sha256, result, \
+             reservation, created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6) \
+             ON CONFLICT(engagement_id, op, key) DO UPDATE SET \
+             payload_sha256 = excluded.payload_sha256, result = NULL, \
+             reservation = excluded.reservation, created_at = excluded.created_at",
+            params![
+                engagement,
+                op,
+                key,
+                payload_sha256.as_slice(),
+                reservation,
+                at
+            ],
+        )
+        .map_err(io::Error::other)?;
+        // Advance the persisted sequence to at least this generation, so a
+        // restart never hands out a generation at or below one already used.
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('reservation_seq', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+            params![reservation],
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Fill a reserved mutation key's result once its op finished, but only if
@@ -489,6 +603,8 @@ impl Storage {
         if engagements.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        self.injected_failure()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
         for engagement in engagements {
