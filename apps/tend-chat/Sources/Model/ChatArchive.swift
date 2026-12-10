@@ -25,6 +25,8 @@ struct ChatArchive: Sendable {
         var sentTexts: [String: [String]]
         /// The demo fleet's own state (DemoFleet.archive()).
         var demo: Data?
+        /// The app's language when saved.
+        var language: String?
     }
 
     func load(_ key: String) -> Saved? {
@@ -42,7 +44,14 @@ struct ChatArchive: Sendable {
             encoder.dateEncodingStrategy = .secondsSince1970
             guard let data = try? encoder.encode(saved) else { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try? data.write(to: file, options: [.atomic, .completeFileProtection])
+            // Not "complete" protection: that refuses the write while the
+            // device is locked, which is exactly when the app is sent away
+            // and saves. Readable after the first unlock since boot.
+            #if os(iOS)
+            try? data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try? data.write(to: file, options: [.atomic])
+            #endif
         }.value
     }
 

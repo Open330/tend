@@ -9,12 +9,13 @@ struct MessageRow: View {
     var onOpen: (String) -> Void = { _ in }
 
     @Environment(ChatStore.self) private var store
+    @Environment(\.roomLook) private var roomLook
     @State private var hovering = false
     @State private var expanded = false
 
     var body: some View {
         if message.kind == .divider {
-            NewLine(text: message.text)
+            NewLine(text: message.shown)
         } else {
             row
         }
@@ -47,7 +48,7 @@ struct MessageRow: View {
                 .font(.rounded(.body))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 14).padding(.vertical, 9)
-                .background(Theme.mine, in: BubbleShape(mine: true))
+                .background(roomLook.map(Theme.mine) ?? Theme.mine, in: BubbleShape(mine: true))
                 .textSelection(.enabled)
             if !message.delivery.isEmpty {
                 HStack(spacing: 3) {
@@ -135,7 +136,7 @@ struct MessageRow: View {
                 Button { onReply(helperID) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
                 Button { onOpen(helperID) } label: { Label("Open Thread", systemImage: "bubble.left.and.bubble.right") }
             }
-            Button { copy(message.text) } label: { Label("Copy", systemImage: "doc.on.doc") }
+            Button { copy(message.shown) } label: { Label("Copy", systemImage: "doc.on.doc") }
         }
     }
 
@@ -144,9 +145,9 @@ struct MessageRow: View {
         let isNote = message.kind == .note
         // In the main chat a long report shows its start; the rest unfolds
         // in place (or reads in full in the thread).
-        let folds = !inThread && !expanded && Self.isLong(message.text)
+        let folds = !inThread && !expanded && Self.isLong(message.shown)
         VStack(alignment: .leading, spacing: 6) {
-            Text(Self.markdown(message.text))
+            Text(Self.markdown(message.shown))
                 .lineLimit(folds ? 6 : nil)
             if folds {
                 Button {
@@ -160,7 +161,7 @@ struct MessageRow: View {
             .font(isNote ? .rounded(.subheadline) : .rounded(.body))
             .foregroundStyle(isNote ? .secondary : .primary)
             .padding(.horizontal, 14).padding(.vertical, 9)
-            .background(isNote ? Theme.note : Theme.bubble, in: BubbleShape(mine: false))
+            .background(isNote ? Theme.note : helperID != nil ? roomLook.map(Theme.roomBubble) ?? Theme.bubble : Theme.bubble, in: BubbleShape(mine: false))
             .overlay {
                 if case .question = message.kind {
                     BubbleShape(mine: false).stroke(Color.orange.opacity(0.7), lineWidth: 1.5)

@@ -1,18 +1,10 @@
 // Everything Settings changes, kept in UserDefaults. The store reads it to
 // decide what the chat shows (hidden computers, quiet helpers, how much
 // news), where new tasks go and how often it looks; the views read it for
-// the helper row, suggestions, haptics, motion and appearance.
+// suggestions, haptics, motion and appearance.
 import Foundation
 import Observation
 import SwiftUI
-
-/// The helper row under Tend: folded into a stack of faces, or always open.
-enum HelperRow: String, CaseIterable, Sendable {
-    case compact
-    case always
-
-    var label: String { self == .compact ? String(localized: "Stacked") : String(localized: "Always open") }
-}
 
 /// The app's language, apart from the system's.
 enum AppLanguage: String, CaseIterable, Sendable {
@@ -111,8 +103,8 @@ struct HelperStyle: Codable, Hashable, Sendable {
 final class Preferences {
     @ObservationIgnored private let defaults: UserDefaults
 
-    var helperRow: HelperRow { didSet { defaults.set(helperRow.rawValue, forKey: Key.helperRow) } }
     var avatars: AvatarStyle { didSet { defaults.set(avatars.rawValue, forKey: Key.avatars) } }
+    var finish: BlobFinish { didSet { defaults.set(finish.rawValue, forKey: Key.finish) } }
     var news: NewsLevel { didSet { defaults.set(news.rawValue, forKey: Key.news) } }
     var suggestions: Bool { didSet { defaults.set(suggestions, forKey: Key.suggestions) } }
     var haptics: Bool { didSet { defaults.set(haptics, forKey: Key.haptics) } }
@@ -132,8 +124,8 @@ final class Preferences {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        helperRow = defaults.string(forKey: Key.helperRow).flatMap(HelperRow.init) ?? .compact
         avatars = defaults.string(forKey: Key.avatars).flatMap(AvatarStyle.init) ?? .shapes
+        finish = defaults.string(forKey: Key.finish).flatMap(BlobFinish.init) ?? .clay
         news = defaults.string(forKey: Key.news).flatMap(NewsLevel.init) ?? .everything
         suggestions = defaults.object(forKey: Key.suggestions) as? Bool ?? true
         haptics = defaults.object(forKey: Key.haptics) as? Bool ?? true
@@ -176,8 +168,8 @@ final class Preferences {
     }
 
     func resetAll() {
-        helperRow = .compact
         avatars = .shapes
+        finish = .clay
         news = .everything
         suggestions = true
         haptics = true
@@ -196,8 +188,8 @@ final class Preferences {
     }
 
     private enum Key {
-        static let helperRow = "helperRow"
         static let avatars = "avatars"
+        static let finish = "finish"
         static let news = "news"
         static let suggestions = "suggestions"
         static let haptics = "haptics"

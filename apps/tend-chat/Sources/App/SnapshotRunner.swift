@@ -36,6 +36,7 @@ enum SnapshotRunner {
                     let tag = scheme == .light ? "light" : "dark"
                     await capture(AuditLetters().environment(\.colorScheme, scheme), size: CGSize(width: 900, height: 760), name: "audit-letters-\(tag).png", folder: folder)
                     await capture(AuditShapes().environment(\.colorScheme, scheme), size: CGSize(width: 900, height: 700), name: "audit-shapes-\(tag).png", folder: folder)
+                    await capture(AuditFinish().environment(\.colorScheme, scheme), size: CGSize(width: 900, height: 520), name: "audit-finish-\(tag).png", folder: folder)
                 }
                 exit(0)
             }
@@ -66,7 +67,7 @@ enum SnapshotRunner {
         store.send("Add a dark mode toggle to Settings")
         try? await Task.sleep(for: .seconds(4.5))
         store.replyTarget = "mini/demo-cache"
-        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "1-main-chat.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "1-main-chat.png", folder: folder)
 
         if let message = store.messages.first(where: { if case .chooseWhere = $0.kind { true } else { false } }) {
             store.choose("mbp", for: message.id)
@@ -76,15 +77,21 @@ enum SnapshotRunner {
             store.answer("Behind a flag", to: ask.id)
         }
         try? await Task.sleep(for: .seconds(6))
-        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "2-main-after-answers.png", folder: folder)
-        await capture(RootLike(store: store) { ThreadView(helperID: "mbp/demo-migrate") }, size: phone, name: "3-thread-migration.png", folder: folder)
-        await capture(RootLike(store: store) { ThreadView(helperID: "mbp/demo-hero") }, size: phone, name: "4-thread-browser.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "2-main-after-answers.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(initial: "mbp/demo-migrate") }, size: phone, name: "3-room-migration.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager(initial: "mbp/demo-hero") }, size: phone, name: "4-room-browser.png", folder: folder)
         await capture(MoodSheet(), size: CGSize(width: 640, height: 420), name: "0-avatars.png", folder: folder)
-        store.prefs.helperRow = .always
-        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "5-main-row-open.png", folder: folder)
-        store.prefs.helperRow = .compact
+        // A message to one helper from Tend's room: first a bubble, then
+        // (once it is on its way) a receipt, with the bubble in its room.
+        if let helper = store.helpers.first(where: { $0.state == .idle || $0.state == .finished }) {
+            store.send("@\(helper.handle) can you add a changelog entry?")
+            await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5a-sending.png", folder: folder)
+            try? await Task.sleep(for: .seconds(2))
+            await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "5b-settled.png", folder: folder)
+            await capture(RootLike(store: store) { ChatPager(initial: helper.id) }, size: phone, name: "5c-in-its-room.png", folder: folder)
+        }
         store.prefs.avatars = .letters
-        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "6-main-letters.png", folder: folder)
+        await capture(RootLike(store: store) { ChatPager() }, size: phone, name: "6-main-letters.png", folder: folder)
         store.prefs.avatars = .shapes
         await capture(SettingsView().environment(store), size: CGSize(width: 500, height: 1400), name: "7-settings.png", folder: folder)
         await capture(RootLike(store: store) { HelperStyleEditor(helperID: "mbp/demo-migrate") }, size: CGSize(width: 430, height: 1100), name: "8-helper-editor.png", folder: folder)
@@ -119,7 +126,7 @@ enum SnapshotRunner {
         for text in ["What's everyone doing?", "@everyone pull main", "Fix the flaky login test"] { store.send(text) }
         try? await Task.sleep(for: .seconds(8))
         let size = CGSize(width: 430, height: 932)
-        let hosting = NSHostingView(rootView: RootLike(store: store) { ChatView(path: .constant([])) }.frame(width: size.width, height: size.height))
+        let hosting = NSHostingView(rootView: RootLike(store: store) { ChatPager() }.frame(width: size.width, height: size.height))
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = hosting
         window.alphaValue = 0.01
@@ -172,6 +179,7 @@ private struct RootLike<Content: View>: View {
     var body: some View {
         NavigationStack { content() }
             .environment(store)
+            .environment(\.blobFinish, store.prefs.finish)
             .tint(Theme.accent)
     }
 }
@@ -232,6 +240,43 @@ private struct AuditLetters: View {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(34)), count: 25), spacing: 4) {
                 ForEach(Array(characters.enumerated()), id: \.offset) { index, character in
                     TendBlob(look: BlobLook(hue: BlobLook.hues[index % 11], shape: .letter, letter: character), mood: index % 3 == 0 ? .done : .calm, size: 30, live: false)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.canvas)
+    }
+}
+
+/// Clay and jelly side by side: big, small still, small moving.
+private struct AuditFinish: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(BlobFinish.allCases, id: \.self) { finish in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(finish.label).font(.rounded(.caption, weight: .bold)).foregroundStyle(.secondary)
+                    HStack(alignment: .bottom, spacing: 14) {
+                        ForEach(Array(BlobShape.allCases.enumerated()), id: \.offset) { index, shape in
+                            TendBlob(look: BlobLook(hue: BlobLook.hues[(index * 2) % 11], shape: shape, letter: "R"), mood: index == 3 ? .done : .calm, size: 96, live: false)
+                        }
+                        VStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                ForEach(0..<4) { index in
+                                    TendBlob(look: BlobLook(hue: BlobLook.hues[index * 3], shape: BlobLook.helperShapes[index]), mood: .calm, size: 34, live: false)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                ForEach(0..<4) { index in
+                                    Canvas { gc, canvas in
+                                        BlobPainter(look: BlobLook(hue: BlobLook.hues[index * 3], shape: BlobLook.helperShapes[index]), mood: .calm, time: 0.7, still: true, finish: finish, rich: false).paint(&gc, canvas)
+                                    }
+                                    .frame(width: 34, height: 34)
+                                }
+                            }
+                        }
+                    }
+                    .environment(\.blobFinish, finish)
                 }
             }
         }

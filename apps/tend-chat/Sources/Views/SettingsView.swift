@@ -89,11 +89,17 @@ struct SettingsView: View {
                 Label("Helpers look like", systemImage: "face.smiling")
             }
             .pickerStyle(.segmented)
+            Picker(selection: Bindable(store.prefs).finish) {
+                ForEach(BlobFinish.allCases, id: \.self) { Text($0.label).tag($0) }
+            } label: {
+                Label("Texture", systemImage: "drop")
+            }
+            .pickerStyle(.segmented)
             AvatarPreviewRow()
             if store.allHelpers.isEmpty {
                 Text("No helpers right now.").foregroundStyle(.secondary)
             }
-            ForEach(HelperStrip.order(store.allHelpers)) { helper in
+            ForEach(HelperOrder.sorted(store.allHelpers)) { helper in
                 NavigationLink(value: SettingsPage.helper(helper.id)) {
                     HStack(spacing: 12) {
                         TendBlob(look: helper.look, mood: helper.state.mood, size: 34, phase: helper.look.hue, live: false)
@@ -148,11 +154,6 @@ struct SettingsView: View {
 
     private var chat: some View {
         Section("Chat") {
-            Picker(selection: Bindable(store.prefs).helperRow) {
-                ForEach(HelperRow.allCases, id: \.self) { Text($0.label).tag($0) }
-            } label: {
-                Label("Helper row", systemImage: "circle.grid.3x3")
-            }
             Picker(selection: Bindable(store.prefs).news) {
                 ForEach(NewsLevel.allCases, id: \.self) { Text($0.label).tag($0) }
             } label: {

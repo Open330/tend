@@ -10,7 +10,7 @@ final class DemoFleet {
 
     init(now: Date = Date()) {
         func at(_ minutesAgo: Double) -> String { Self.iso(now.addingTimeInterval(-minutesAgo * 60)) }
-        func agent(_ id: String, _ kind: String, _ cwd: String, _ title: String, state: String, prompt: String, response: String? = nil, notification: String? = nil, awaiting: Bool = false, minutes: Double, pane: String) -> [String: Any] {
+        func agent(_ id: String, _ kind: String, _ cwd: String, _ title: String, state: String, prompt: String, response: String? = nil, notification: String? = nil, awaiting: Bool = false, recap: String? = nil, minutes: Double, pane: String) -> [String: Any] {
             var record: [String: Any] = [
                 "agent_session_id": id, "kind": kind, "cwd": cwd, "ai_title": title, "state": state,
                 "last_prompt": prompt, "state_entered_at": at(minutes), "last_activity_at": at(minutes), "pane": pane,
@@ -18,6 +18,7 @@ final class DemoFleet {
             if let response { record["last_response"] = response; record["last_response_at"] = at(minutes) }
             if let notification { record["last_notification"] = notification }
             if awaiting { record["awaiting_reply"] = ["since": at(minutes)] }
+            if let recap { record["recap"] = recap }
             return record
         }
         hosts = [
@@ -25,25 +26,25 @@ final class DemoFleet {
                 agent("demo-cache", "claude_code", "/work/billing-api", String(localized: "Cache warm-up in half"), state: "idle",
                       prompt: String(localized: "Cut the cache warm-up time in half"),
                       response: String(localized: "Done. Warm-up now loads the hot keys first and the rest in the background: **41 s → 17 s** on the staging snapshot.\n\nPR: https://github.com/Open330/tend/pull/842\nBench notes: https://claude.ai/public/artifacts/cache-warmup-bench"),
-                      minutes: 7, pane: "%2"),
+                      recap: String(localized: "Measured the warm-up on the staging snapshot, found it loaded every key in one pass, and split it: hot keys first, the rest in the background. Opened PR #842 with the bench notes."), minutes: 7, pane: "%2"),
                 agent("demo-refund", "codex", "/work/billing-api", String(localized: "Refund idempotency keys"), state: "working",
-                      prompt: String(localized: "Add idempotency keys to the refund endpoint"), minutes: 3, pane: "%5"),
+                      prompt: String(localized: "Add idempotency keys to the refund endpoint"), recap: String(localized: "Adding an Idempotency-Key header to POST /refunds: replays return the stored result, a changed body is refused. Handler done, writing the migration now."), minutes: 3, pane: "%5"),
                 agent("demo-docs", "claude_code", "/work/tend", String(localized: "Retry path docs"), state: "idle",
                       prompt: String(localized: "Write the retry path into docs/IPC.md"),
-                      response: String(localized: "Wrote the retry section in docs/IPC.md."), minutes: 60 * 20, pane: "%7"),
+                      response: String(localized: "Wrote the retry section in docs/IPC.md."), recap: String(localized: "Documented how a failed send is retried in docs/IPC.md, with the backoff table."), minutes: 60 * 20, pane: "%7"),
             ]]],
             ["alias": "mbp", "local": false, "state": "online", "remote": ["agents": [
                 agent("demo-migrate", "claude_code", "/work/tend", String(localized: "Storage migration rollout"), state: "idle",
                       prompt: String(localized: "Roll out the storage migration"),
                       notification: String(localized: "Tests pass on the new storage. How should I ship it?\n\n1. Behind a flag\n2. On for everyone\n3. Wait for the perf run"),
-                      awaiting: true, minutes: 12, pane: "%3"),
+                      awaiting: true, recap: String(localized: "Moved reads and writes to the new storage behind storage_v2; all tests pass. Waiting for you to choose how to ship it."), minutes: 12, pane: "%3"),
                 agent("demo-hero", "claude_code", "/work/site", String(localized: "Landing page hero"), state: "working",
-                      prompt: String(localized: "Refresh the landing page hero with the new blob mascot"), minutes: 2, pane: "%9"),
+                      prompt: String(localized: "Refresh the landing page hero with the new blob mascot"), recap: String(localized: "Rewriting the landing page hero around the blob mascot and checking it on a phone-sized viewport."), minutes: 2, pane: "%9"),
             ]]],
             ["alias": "studio", "local": false, "state": "online", "remote": ["agents": []]],
             ["alias": "linux-box", "local": false, "state": "offline", "remote": ["agents": [
                 agent("demo-backup", "codex", "/srv/backup", String(localized: "Nightly backup check"), state: "working",
-                      prompt: String(localized: "Check last night's backups"), minutes: 95, pane: "%1"),
+                      prompt: String(localized: "Check last night's backups"), recap: String(localized: "Checking that last night's backups finished and restore cleanly. Its computer went offline mid-check."), minutes: 95, pane: "%1"),
             ]]],
         ]
     }

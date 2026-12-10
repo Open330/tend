@@ -38,22 +38,6 @@
         }
       }
     },
-    "%@ on %@%@ · %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "%1$@ on %2$@%3$@ · %4$@"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%2$@의 %1$@%3$@ · %4$@"
-          }
-        }
-      }
-    },
     "%@ · %@": {
       "localizations": {
         "en": {
@@ -66,22 +50,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ · %2$@"
-          }
-        }
-      }
-    },
-    "%@, %@, on %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "%1$@, %2$@, on %3$@"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%1$@, %2$@, %3$@에서"
           }
         }
       }
@@ -132,22 +100,6 @@
         }
       }
     },
-    "%lld helpers · %lld computers": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "%1$lld helpers · %2$lld computers"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "도우미 %1$lld명 · 컴퓨터 %2$lld대"
-          }
-        }
-      }
-    },
     "%lld helpers · %lld of %lld computers online": {
       "localizations": {
         "en": {
@@ -160,22 +112,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "도우미 %1$lld명 · 컴퓨터 %3$lld대 중 %2$lld대 연결됨"
-          }
-        }
-      }
-    },
-    "%lld helpers, %lld need you": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "%1$lld helpers, %2$lld need you"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "도우미 %1$lld명, %2$lld명이 기다려요"
           }
         }
       }
@@ -248,16 +184,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld분"
-          }
-        }
-      }
-    },
-    "+%lld": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "+%lld"
           }
         }
       }
@@ -338,6 +264,22 @@
         }
       }
     },
+    "@%@, %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "@%1$@, %2$@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "@%1$@, %2$@"
+          }
+        }
+      }
+    },
     "@everyone": {
       "localizations": {
         "ko": {
@@ -378,6 +320,16 @@
         }
       }
     },
+    "About this session": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 세션은"
+          }
+        }
+      }
+    },
     "Add idempotency keys to the refund endpoint": {
       "localizations": {
         "ko": {
@@ -398,12 +350,12 @@
         }
       }
     },
-    "Always open": {
+    "Adding an Idempotency-Key header to POST /refunds: replays return the stored result, a changed body is refused. Handler done, writing the migration now.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "항상 펼치기"
+            "value": "POST /refunds에 Idempotency-Key 헤더를 넣는 중이에요. 같은 요청을 다시 보내면 저장된 결과를 돌려주고, 본문이 바뀌면 거절해요. 핸들러는 끝났고 지금 마이그레이션을 쓰고 있어요."
           }
         }
       }
@@ -468,12 +420,32 @@
         }
       }
     },
+    "Asking": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "질문"
+          }
+        }
+      }
+    },
     "Bloom": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "꽃"
+          }
+        }
+      }
+    },
+    "Browser": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "브라우저"
           }
         }
       }
@@ -544,6 +516,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "어젯밤 백업 확인해 줘"
+          }
+        }
+      }
+    },
+    "Checking that last night's backups finished and restore cleanly. Its computer went offline mid-check.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "어젯밤 백업이 끝났는지, 깨끗하게 복원되는지 확인하던 중이에요. 확인 도중 컴퓨터 연결이 끊겼어요."
           }
         }
       }
@@ -654,16 +636,6 @@
         }
       }
     },
-    "Customize": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "꾸미기"
-          }
-        }
-      }
-    },
     "Customize…": {
       "localizations": {
         "ko": {
@@ -736,6 +708,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "데모 플릿"
+          }
+        }
+      }
+    },
+    "Documented how a failed send is retried in docs/IPC.md, with the backoff table.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보내기에 실패했을 때 어떻게 다시 시도하는지 docs/IPC.md에 백오프 표와 함께 정리했어요."
           }
         }
       }
@@ -856,12 +838,12 @@
         }
       }
     },
-    "Fold helpers": {
+    "Folds the summary": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "도우미 접기"
+            "value": "요약을 접어요"
           }
         }
       }
@@ -886,6 +868,16 @@
         }
       }
     },
+    "Glossy jelly": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "말랑한 젤리"
+          }
+        }
+      }
+    },
     "Goes to every free helper at once; ones asking you something are left alone.": {
       "localizations": {
         "ko": {
@@ -902,16 +894,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "진동"
-          }
-        }
-      }
-    },
-    "Helper row": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "도우미 줄"
           }
         }
       }
@@ -1016,6 +998,26 @@
         }
       }
     },
+    "Last asked": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "마지막 요청"
+          }
+        }
+      }
+    },
+    "Latest result": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최근 결과"
+          }
+        }
+      }
+    },
     "Letter": {
       "localizations": {
         "ko": {
@@ -1102,12 +1104,32 @@
         }
       }
     },
+    "Measured the warm-up on the staging snapshot, found it loaded every key in one pass, and split it: hot keys first, the rest in the background. Opened PR #842 with the bench notes.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스테이징 스냅숏으로 워밍업을 재 보니 모든 키를 한 번에 불러오고 있었어요. 자주 쓰는 키를 먼저, 나머지는 뒤에서 불러오도록 나눴고, 측정 메모와 함께 PR #842를 열었어요."
+          }
+        }
+      }
+    },
     "Motion": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "움직임"
+          }
+        }
+      }
+    },
+    "Moved reads and writes to the new storage behind storage_v2; all tests pass. Waiting for you to choose how to ship it.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "읽기와 쓰기를 storage_v2 플래그 뒤의 새 저장소로 옮겼고 테스트는 모두 통과해요. 어떻게 내보낼지 골라 주시길 기다리고 있어요."
           }
         }
       }
@@ -1138,6 +1160,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "메인 대화에 올 소식"
+          }
+        }
+      }
+    },
+    "Next Room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음 방"
           }
         }
       }
@@ -1272,6 +1304,16 @@
         }
       }
     },
+    "Opens the helper's room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미의 방을 열어요"
+          }
+        }
+      }
+    },
     "Orb": {
       "localizations": {
         "ko": {
@@ -1308,6 +1350,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "글자나 숫자가 들어간 이름을 골라 주세요(\"everyone\"은 안 돼요)."
+          }
+        }
+      }
+    },
+    "Picture": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "사진"
+          }
+        }
+      }
+    },
+    "Previous Room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 방"
           }
         }
       }
@@ -1492,6 +1554,16 @@
         }
       }
     },
+    "Rewriting the landing page hero around the blob mascot and checking it on a phone-sized viewport.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "랜딩 페이지 첫 화면을 블롭 마스코트 중심으로 다시 쓰고, 휴대폰 크기 화면에서 확인하고 있어요."
+          }
+        }
+      }
+    },
     "Roll out the storage migration": {
       "localizations": {
         "ko": {
@@ -1592,6 +1664,16 @@
         }
       }
     },
+    "Shows the whole summary": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "요약을 모두 보여 줘요"
+          }
+        }
+      }
+    },
     "Sign Out": {
       "localizations": {
         "ko": {
@@ -1612,22 +1694,22 @@
         }
       }
     },
+    "Soft matte": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "보송한 무광"
+          }
+        }
+      }
+    },
     "Squircle": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "둥근 네모"
-          }
-        }
-      }
-    },
-    "Stacked": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "겹쳐 두기"
           }
         }
       }
@@ -1698,6 +1780,16 @@
         }
       }
     },
+    "Summary": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "요약"
+          }
+        }
+      }
+    },
     "System": {
       "localizations": {
         "ko": {
@@ -1748,6 +1840,16 @@
         }
       }
     },
+    "Terminal": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "터미널"
+          }
+        }
+      }
+    },
     "Terminal · %@": {
       "localizations": {
         "ko": {
@@ -1764,6 +1866,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "새 스토리지에서 테스트가 통과했어요. 어떻게 내보낼까요?\n\n1. 플래그 뒤에 두기\n2. 모두에게 켜기\n3. 성능 측정 기다리기"
+          }
+        }
+      }
+    },
+    "Texture": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "질감"
           }
         }
       }
@@ -2004,6 +2116,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "작업 중"
+          }
+        }
+      }
+    },
+    "Working on: %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "하는 일: %@"
           }
         }
       }

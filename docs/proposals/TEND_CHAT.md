@@ -111,3 +111,43 @@ Still open: stopping a helper and starting one with a chosen pipeline (needs dev
 ## Performance (0.3.0)
 
 `Tend Chat --bench-chat` keeps the main chat in a window for six seconds and reports avatar frames painted a second and the app's CPU. Before: 480 frames/s, 46 % CPU while nothing happened; after: 80 frames/s, about 10 %. What changed: avatars in messages, cards, Settings and the composer are still pictures (only the header, the open row, a thread's profile and typing ones move); avatars under 56 pt draw gradients instead of blurs and update at 20 fps; the "needs you" ring pulses only on big live avatars (a forever-running ring made the text around it redraw); markdown is parsed once per text; a look at the fleet that changed nothing no longer replaces the helper list.
+
+## Rooms side by side (0.4.0)
+
+The chat is a row of rooms you swipe through (⌘[ / ⌘] on the Mac):
+Tend's room first, then one room per helper, the ones that need you
+first on the first look and later ones appended so rooms do not jump.
+The header floats over the room: no bar, a fade (white plus a thin blur
+that thins to nothing) behind Tend's or the helper's face, name, line of
+facts and a row of room faces; the current one shows its name, one that
+needs you carries an orange dot.
+
+- **A message keeps its room.** Written in Tend's room to `@handle` (or
+  a reply, or `@everyone`), it shows there as your bubble until it is on
+  its way (about a second), then slides off to the right and a receipt
+  stays (`changelog entry → @cache-warm ✓`, tap to go there). The bubble
+  is in the helper's room from the start; that helper's face hops in the
+  row. Written in a helper's room, it goes only there.
+- **Helpers' news in Tend's room** is a card in the helper's colour
+  (questions keep their answer chips; tap opens the room); small news
+  is one line.
+- **Colour.** The page is white. A helper's room has a wash of its
+  colour from the top, its bubbles are tinted, and your bubbles there
+  take its colour.
+- **Summary.** A card pinned at the top of each room: title, maker ·
+  computer · project · since, and tend's `recap` for the session (the
+  device API's `WireAgent.recap`, which tendd keeps from the agent's
+  own summaries). Without one it shows the question, the last result or
+  the last request. Tap for the question, last request and last result.
+- **Language.** Tend's own lines are stored as what they mean
+  (`TendLine`) and worded when shown, so switching the language rewords
+  the whole conversation; the demo restarts in the new language.
+
+Avatar texture follows 2026 "soft toy" references: a soft tinted shadow
+instead of a hard one, a slightly feathered edge instead of a 1 px rim,
+light coming through the body (a core glow), a soft fresnel edge, and
+glass eyes with two catchlights. Two finishes in Settings → Helpers →
+Texture: soft matte (default, clay-like) and glossy jelly.
+
+`--bench-chat` after the change: 20 avatar frames/s, 5.9 % CPU (only
+the header face and the current room's tab move).

@@ -65,6 +65,8 @@ struct Helper: Identifiable, Hashable, Sendable, Codable {
     var lastResponse: String?
     var lastResponseAt: Date?
     var since: Date?
+    /// tend's running summary of the session (`recap`), when it has one.
+    var recap: String?
     /// Its handle in the chat, unique among the helpers shown.
     var handle: String
     /// Set from Settings (or the avatar style); otherwise from its id.
@@ -199,6 +201,11 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     var delivery: [String: Delivery] = [:]
     /// Set once a question or choice was answered from the card.
     var answered: String?
+    /// What Tend said, as meaning (re-read in the current language).
+    var line: TendLine?
+    /// Mine, to a helper, sent from the main chat: once delivered on its
+    /// way, the bubble leaves for that helper's room and a receipt stays.
+    var settled: Bool?
 }
 
 extension String {
@@ -208,4 +215,72 @@ extension String {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
     }
+}
+
+/// What Tend (or the app speaking for a helper) says, kept as meaning
+/// rather than words, so it reads in whatever language the app is in now,
+/// even in a conversation kept from before the language changed.
+enum TendLine: Codable, Hashable, Sendable {
+    case intro(Int)
+    case greeting(helpers: Int, online: Int, computers: Int, working: Int, waiting: Int)
+    case recentFinished
+    case startingOn(title: String)
+    case newInstruction(handle: String, prompt: String)
+    case lostTouch(host: String, handle: String)
+    case wrappedUp(handle: String)
+    case needYou
+    case whileAway
+    case finishedCount(Int)
+    case noComputers
+    case whereToRun
+    case everyoneBusy
+    case status(working: Int, waiting: Int)
+    case nobodyWorking
+    case whichProject(computer: String)
+    case started(work: String, computer: String, project: String)
+    case couldNotStart(computer: String, reason: String)
+
+    var text: String {
+        switch self {
+        case .intro(0): String(localized: "Hi! I'm Tend. 👋")
+        case .intro(1): String(localized: "I look after your helpers: the agents working on your computers. Their news comes to this chat.")
+        case .intro: String(localized: "Reply to one, @mention a few, or just tell me what you need. Try poking my blob.")
+        case .greeting(let helpers, let online, let computers, let working, let waiting):
+            if helpers == 0 { String(localized: "No helpers yet. Tell me what to do and I'll find a computer for it.") } else {
+                [
+                    String(localized: "\(helpers) helpers on \(online) of \(computers) computers."),
+                    working > 0 ? String(localized: "\(working) working.") : nil,
+                    waiting > 0 ? String(localized: "\(waiting) need you.") : nil,
+                ].compactMap { $0 }.joined(separator: " ")
+            }
+        case .recentFinished: String(localized: "Finished lately:")
+        case .startingOn(let title): String(localized: "Starting on: \(title)")
+        case .newInstruction(let handle, let prompt): String(localized: "@\(handle) got a new instruction: \(prompt)")
+        case .lostTouch(let host, let handle): String(localized: "Lost touch with \(host); @\(handle) will catch up when it's back.")
+        case .wrappedUp(let handle): String(localized: "@\(handle) wrapped up and left.")
+        case .needYou: String(localized: "I need you. Open my thread to see where I stopped.")
+        case .whileAway: String(localized: "While you were away")
+        case .finishedCount(let count): String(localized: "\(count) helpers finished. Tap one to see what it did.")
+        case .noComputers: String(localized: "None of your computers is reachable right now. I'll keep the request here; try again when one is back.")
+        case .whereToRun: String(localized: "Where should I do this?")
+        case .everyoneBusy: String(localized: "Everyone is busy or offline. Mention one helper to queue it for them.")
+        case .status(let working, let waiting):
+            String(localized: "\(working) working") + (waiting > 0 ? String(localized: ", \(waiting) waiting for you") : "") + "."
+        case .nobodyWorking: String(localized: "Nobody's working right now.")
+        case .whichProject(let computer): String(localized: "Which project on \(computer)?")
+        case .started(let work, let computer, let project): String(localized: "Started \(work) on \(computer) in \(project). A helper will show up here in a moment.")
+        case .couldNotStart(let computer, let reason): String(localized: "Couldn't start it on \(computer): \(reason)")
+        }
+    }
+}
+
+extension ChatMessage {
+    /// A line from Tend (or for a helper), in the app's current language.
+    init(id: String, author: Author = .tend, line: TendLine, at: Date, kind: Kind = .note, thread: String? = nil, inMain: Bool = true) {
+        self.init(id: id, author: author, text: line.text, at: at, kind: kind, thread: thread, inMain: inMain)
+        self.line = line
+    }
+
+    /// What the message reads now.
+    var shown: String { line?.text ?? text }
 }

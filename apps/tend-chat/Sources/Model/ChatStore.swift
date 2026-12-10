@@ -3,6 +3,7 @@
 // the fleet comes from and where a reply goes differ.
 import Foundation
 import Observation
+import SwiftUI
 
 /// Who a message goes to, worked out from the reply target and @mentions.
 enum Addressee: Equatable, Sendable {
@@ -58,6 +59,18 @@ final class ChatStore {
     private(set) var sendPulse = 0
     /// Bumps when a helper's message arrives.
     private(set) var arrivalPulse = 0
+    /// Per helper: bumps when a message from the main chat reaches its
+    /// room (its face hops in the header).
+    private(set) var receivedPulse: [String: Int] = [:]
+    /// The helpers' rooms, left to right, in the order they first showed
+    /// up: a room does not move while you look at it.
+    private(set) var roomOrder: [String] = []
+
+    /// The rooms the chat shows (helpers not on a hidden computer).
+    var rooms: [String] {
+        let shown = Set(helpers.map(\.id))
+        return roomOrder.filter { shown.contains($0) }
+    }
     private var arrivals: Task<Void, Never>?
 
     /// Where the conversation is kept between launches; nil keeps nothing
@@ -72,6 +85,9 @@ final class ChatStore {
         self.prefs = prefs
         self.archive = archive
     }
+
+    /// The language the app speaks now ("ko", "en").
+    static var language: String { Bundle.main.preferredLocalizations.first ?? "en" }
 
     private var archiveKey: String {
         switch source {
@@ -100,7 +116,8 @@ final class ChatStore {
             helpers: rawHelpers,
             computers: allComputers,
             sentTexts: sentTexts.mapValues { Array($0) },
-            demo: demo?.archive()
+            demo: demo?.archive(),
+            language: Self.language
         )
         await archive.save(saved, archiveKey)
     }
@@ -108,11 +125,15 @@ final class ChatStore {
     /// Picks up the saved conversation for the current source, if any.
     private func restore() -> Bool {
         guard let saved = archive?.load(archiveKey), !saved.messages.isEmpty else { return false }
+        // The demo's helpers speak the language they were made in: after a
+        // language change, start a fresh demo in the new one.
+        if source == .demo, saved.language != Self.language { return false }
         messages = saved.messages
         rawHelpers = saved.helpers
         byID = Dictionary(saved.helpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         allComputers = saved.computers
         sentTexts = saved.sentTexts.mapValues { Set($0) }
+        orderRooms()
         // Deliveries still in flight when the app closed will never settle.
         for index in messages.indices where messages[index].author == .me {
             for (helper, delivery) in messages[index].delivery where delivery == .sending {
@@ -240,6 +261,8 @@ final class ChatStore {
         tendTyping = false
         allComputers = []
         rawHelpers = []
+        roomOrder = []
+        receivedPulse = [:]
         byID = [:]
         messages = []
         screens = [:]
@@ -292,6 +315,7 @@ final class ChatStore {
         if newHelpers != rawHelpers {
             rawHelpers = newHelpers
             byID = Dictionary(newHelpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            orderRooms()
         }
         resumed = false
         var fresh: [ChatMessage] = []
@@ -303,7 +327,7 @@ final class ChatStore {
         }
         fresh = Self.condense(fresh, now: now)
         if resumedNow, fresh.contains(where: \.inMain) {
-            fresh.insert(ChatMessage(id: "new-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "While you were away"), at: now, kind: .divider), at: 0)
+            fresh.insert(ChatMessage(id: "new-\(now.timeIntervalSince1970)", line: .whileAway, at: now, kind: .divider), at: 0)
         }
         if fresh.isEmpty {
             settleDeliveries()
@@ -319,6 +343,18 @@ final class ChatStore {
         }
         settleDeliveries()
         loaded = true
+    }
+
+    /// New helpers' rooms go on the right; rooms of helpers that left go.
+    private func orderRooms() {
+        let live = Set(rawHelpers.map(\.id))
+        var order = roomOrder.filter { live.contains($0) }
+        let known = Set(order)
+        // Newest last; on the first look, the ones needing you first.
+        let rank: [HelperState: Int] = [.needsYou: 0, .working: 1, .finished: 2, .idle: 3, .offline: 4]
+        let fresh = rawHelpers.filter { !known.contains($0.id) }
+        order += (order.isEmpty ? fresh.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) } : fresh).map(\.id)
+        if order != roomOrder { roomOrder = order }
     }
 
     /// Many results at once read as a wall: past two, finished helpers are
@@ -339,7 +375,7 @@ final class ChatStore {
         out.append(ChatMessage(
             id: "finished-\(ids.joined().stableHash)",
             author: .tend,
-            text: String(localized: "\(ids.count) helpers finished. Tap one to see what it did."),
+            line: .finishedCount(ids.count),
             at: now,
             kind: .roster(helperIDs: ids)
         ))
@@ -382,13 +418,7 @@ final class ChatStore {
     }
 
     static func intro(_ now: Date) -> [ChatMessage] {
-        [
-            String(localized: "Hi! I'm Tend. 👋"),
-            String(localized: "I look after your helpers: the agents working on your computers. Their news comes to this chat."),
-            String(localized: "Reply to one, @mention a few, or just tell me what you need. Try poking my blob."),
-        ].enumerated().map { index, text in
-            ChatMessage(id: "intro-\(index)", author: .tend, text: text, at: now)
-        }
+        (0..<3).map { ChatMessage(id: "intro-\($0)", line: .intro($0), at: now, kind: .text) }
     }
 
     /// The helper's new prompt is what this chat sent it: no need to say so.
@@ -439,10 +469,10 @@ final class ChatStore {
             }
             let choices = computers.filter(\.online).map(\.alias)
             if choices.isEmpty {
-                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "None of your computers is reachable right now. I'll keep the request here; try again when one is back."), at: now, kind: .note))
+                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", line: .noComputers, at: now))
             } else {
                 let id = "where-\(UUID().uuidString)"
-                messages.append(ChatMessage(id: id, author: .tend, text: String(localized: "Where should I do this?"), at: now, kind: .chooseWhere(request: text, computers: choices)))
+                messages.append(ChatMessage(id: id, line: .whereToRun, at: now, kind: .chooseWhere(request: text, computers: choices)))
                 // Settings → New tasks go to: picked for the person, shown as picked.
                 if let preferred = prefs.defaultComputer, choices.contains(preferred) { choose(preferred, for: id) }
             }
@@ -453,7 +483,7 @@ final class ChatStore {
             // instruction as its answer.
             let ids = helpers.filter { $0.reachable && $0.state != .working && $0.state != .needsYou }.map(\.id)
             if ids.isEmpty {
-                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Everyone is busy or offline. Mention one helper to queue it for them."), at: now, kind: .note))
+                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", line: .everyoneBusy, at: now))
             } else {
                 deliver(text, to: ids, replyTo: nil, fromThread: nil)
             }
@@ -473,14 +503,12 @@ final class ChatStore {
         let ordered = helpers.sorted { (rank[$0.state] ?? 9) < (rank[$1.state] ?? 9) }
         let waiting = helpers.filter { $0.state == .needsYou }.count
         let working = helpers.filter { $0.state == .working }.count
-        var line = String(localized: "\(working) working")
-        if waiting > 0 { line += String(localized: ", \(waiting) waiting for you") }
-        let text = helpers.isEmpty ? String(localized: "Nobody's working right now.") : line + "."
+        let line: TendLine = helpers.isEmpty ? .nobodyWorking : .status(working: working, waiting: waiting)
         Task { @MainActor in
             self.tendTyping = true
             try? await Task.sleep(for: .milliseconds(700))
             self.tendTyping = false
-            self.messages.append(ChatMessage(id: "status-\(UUID().uuidString)", author: .tend, text: text, at: now, kind: .roster(helperIDs: ordered.map(\.id))))
+            self.messages.append(ChatMessage(id: "status-\(UUID().uuidString)", line: line, at: now, kind: .roster(helperIDs: ordered.map(\.id))))
         }
     }
 
@@ -502,6 +530,20 @@ final class ChatStore {
         for helperID in ids {
             guard let helper = byID[helperID] else { continue }
             Task { await self.followup(sent, to: helper, messageID: id) }
+        }
+        if fromThread == nil { settleLater(id, recipients: ids) }
+    }
+
+    /// A moment after a message to helpers leaves the main chat, its bubble
+    /// moves on to their rooms; a receipt stays, and each face hops.
+    private func settleLater(_ messageID: String, recipients: [String]) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1100))
+            guard let index = self.messages.firstIndex(where: { $0.id == messageID }) else { return }
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) {
+                self.messages[index].settled = true
+                for helper in recipients { self.receivedPulse[helper, default: 0] += 1 }
+            }
         }
     }
 
@@ -587,7 +629,7 @@ final class ChatStore {
                 guard !options.projects.isEmpty else { throw ChatError.off(String(localized: "\(computer) has no approved project folder.")) }
                 self.askProject(request: request, computer: computer, projects: options.projects, now: now)
             } catch {
-                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Couldn't start it on \(computer): \(error.localizedDescription)"), at: Date(), kind: .note))
+                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", line: .couldNotStart(computer: computer, reason: error.localizedDescription), at: Date()))
             }
         }
     }
@@ -599,8 +641,7 @@ final class ChatStore {
             return
         }
         messages.append(ChatMessage(
-            id: "project-\(UUID().uuidString)", author: .tend,
-            text: String(localized: "Which project on \(computer)?"), at: now,
+            id: "project-\(UUID().uuidString)", line: .whichProject(computer: computer), at: now,
             kind: .chooseProject(request: request, computer: computer, projects: projects)
         ))
     }
@@ -630,9 +671,9 @@ final class ChatStore {
             do {
                 let options = try await client.workOptions(host: computer)
                 let work = try await client.startWork(host: computer, project: project, pipeline: options.pipelines.first ?? "solo", request: request, key: UUID().uuidString)
-                self.messages.append(ChatMessage(id: "started-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Started \(work) on \(computer) in \(project). A helper will show up here in a moment."), at: Date(), kind: .note))
+                self.messages.append(ChatMessage(id: "started-\(now.timeIntervalSince1970)", line: .started(work: work, computer: computer, project: project), at: Date()))
             } catch {
-                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Couldn't start it on \(computer): \(error.localizedDescription)"), at: Date(), kind: .note))
+                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", line: .couldNotStart(computer: computer, reason: error.localizedDescription), at: Date()))
             }
         }
     }

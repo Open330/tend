@@ -41,6 +41,7 @@ enum FleetFeed {
                     lastResponse: agent.lastResponse,
                     lastResponseAt: agent.lastResponseAt ?? (agent.state == "idle" ? agent.stateEnteredAt : nil),
                     since: agent.stateEnteredAt ?? agent.lastActivityAt,
+                    recap: agent.recap,
                     handle: handle
                 ))
             }
@@ -95,7 +96,7 @@ enum FleetFeed {
     static func messages(old: [String: Helper], new: [Helper], computers: [Computer], first: Bool, now: Date = Date()) -> [ChatMessage] {
         var out: [ChatMessage] = []
         if first {
-            out.append(ChatMessage(id: "hello-\(now.timeIntervalSince1970)", author: .tend, text: greeting(new, computers: computers), at: now, kind: .note))
+            out.append(ChatMessage(id: "hello-\(now.timeIntervalSince1970)", line: greeting(new, computers: computers), at: now))
             // Each helper's last exchange goes into its thread; what is open
             // (asking, just finished) into the main chat as well.
             for helper in new.reversed() {
@@ -105,13 +106,13 @@ enum FleetFeed {
             // in one card instead of a screenful of reports.
             let finished = new.filter { $0.state == .finished && $0.lastResponse != nil }.map(\.id)
             if !finished.isEmpty {
-                out.append(ChatMessage(id: "recent-\(finished.joined().stableHash)", author: .tend, text: String(localized: "Finished lately:"), at: now, kind: .roster(helperIDs: finished)))
+                out.append(ChatMessage(id: "recent-\(finished.joined().stableHash)", line: .recentFinished, at: now, kind: .roster(helperIDs: finished)))
             }
             return out
         }
         for helper in new {
             guard let before = old[helper.id] else {
-                out.append(ChatMessage(id: "start-\(helper.id)-\(now.timeIntervalSince1970)", author: .helper(helper.id), text: String(localized: "Starting on: \(helper.title)"), at: now, kind: .note, thread: helper.id))
+                out.append(ChatMessage(id: "start-\(helper.id)-\(now.timeIntervalSince1970)", author: .helper(helper.id), line: .startingOn(title: helper.title), at: now, thread: helper.id))
                 continue
             }
             if helper.state == .needsYou, before.state != .needsYou {
@@ -119,27 +120,26 @@ enum FleetFeed {
             } else if let response = helper.lastResponse, response != before.lastResponse, helper.state != .working {
                 out.append(answer(helper, response: response, at: helper.lastResponseAt ?? now))
             } else if helper.state == .working, before.state != .working, let prompt = helper.lastPrompt, prompt != before.lastPrompt {
-                out.append(ChatMessage(id: "prompt-\(helper.id)-\(prompt.stableHash)", author: .tend, text: String(localized: "@\(helper.handle) got a new instruction: \(prompt.firstLine ?? prompt)"), at: now, kind: .note, thread: helper.id, inMain: false))
+                out.append(ChatMessage(id: "prompt-\(helper.id)-\(prompt.stableHash)", line: .newInstruction(handle: helper.handle, prompt: prompt.firstLine ?? prompt), at: now, thread: helper.id, inMain: false))
             }
             if helper.state == .offline, before.state != .offline {
-                out.append(ChatMessage(id: "off-\(helper.id)-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Lost touch with \(helper.host); @\(helper.handle) will catch up when it's back."), at: now, kind: .note, thread: helper.id))
+                out.append(ChatMessage(id: "off-\(helper.id)-\(now.timeIntervalSince1970)", line: .lostTouch(host: helper.host, handle: helper.handle), at: now, thread: helper.id))
             }
         }
         for gone in old.values where !new.contains(where: { $0.id == gone.id }) {
-            out.append(ChatMessage(id: "gone-\(gone.id)", author: .tend, text: String(localized: "@\(gone.handle) wrapped up and left."), at: now, kind: .note, thread: gone.id, inMain: false))
+            out.append(ChatMessage(id: "gone-\(gone.id)", line: .wrappedUp(handle: gone.handle), at: now, thread: gone.id, inMain: false))
         }
         return out
     }
 
-    static func greeting(_ helpers: [Helper], computers: [Computer]) -> String {
-        let online = computers.filter(\.online).count
-        let working = helpers.filter { $0.state == .working }.count
-        let waiting = helpers.filter { $0.state == .needsYou }.count
-        var parts = [String(localized: "\(helpers.count) helpers on \(online) of \(computers.count) computers.")]
-        if working > 0 { parts.append(String(localized: "\(working) working.")) }
-        if waiting > 0 { parts.append(String(localized: "\(waiting) need you.")) }
-        if helpers.isEmpty { parts = [String(localized: "No helpers yet. Tell me what to do and I'll find a computer for it.")] }
-        return parts.joined(separator: " ")
+    static func greeting(_ helpers: [Helper], computers: [Computer]) -> TendLine {
+        .greeting(
+            helpers: helpers.count,
+            online: computers.filter(\.online).count,
+            computers: computers.count,
+            working: helpers.filter { $0.state == .working }.count,
+            waiting: helpers.filter { $0.state == .needsYou }.count
+        )
     }
 
     private static func history(_ helper: Helper, now: Date) -> [ChatMessage] {
@@ -161,8 +161,10 @@ enum FleetFeed {
     }
 
     private static func ask(_ helper: Helper, now: Date) -> ChatMessage {
-        let question = helper.question ?? String(localized: "I need you. Open my thread to see where I stopped.")
-        return ChatMessage(id: "ask-\(helper.id)-\(question.stableHash)", author: .helper(helper.id), text: question, at: now, kind: .question(options: options(in: question)), attachments: Attachment.found(in: question), thread: helper.id)
+        let question = helper.question ?? TendLine.needYou.text
+        var message = ChatMessage(id: "ask-\(helper.id)-\(question.stableHash)", author: .helper(helper.id), text: question, at: now, kind: .question(options: options(in: question)), attachments: Attachment.found(in: question), thread: helper.id)
+        if helper.question == nil { message.line = .needYou }
+        return message
     }
 
     private static func answer(_ helper: Helper, response: String, at: Date) -> ChatMessage {

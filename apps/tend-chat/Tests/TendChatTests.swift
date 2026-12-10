@@ -178,7 +178,9 @@ private final class Marker {}
         store.prefs.avatars = .letters
         let lettered = store.helper(helper.id)!
         #expect(lettered.look.shape == .letter)
-        #expect(lettered.look.letter == String(lettered.handle.prefix(1)).uppercased())
+        // The demo's titles follow the app's language, so the handle may be Hangul.
+        #expect(lettered.look.letter == BlobLook.initial(of: lettered.handle))
+        #expect(BlobLook.initial(of: "cache-warm-up") == "C")
         store.prefs.setStyle(helper.id) { $0.shape = .bloom }
         #expect(store.helper(helper.id)?.look.shape == .bloom)
         #expect(BlobLook.seeded("x") == BlobLook.seeded("x"))
@@ -259,5 +261,36 @@ private final class Marker {}
         store.prefs.setStyle(cache.id) { $0.nickname = Preferences.cleanHandle("캐시 담당") }
         #expect(store.helper(cache.id)?.handle == "캐시-담당")
         #expect(store.addressee(of: "@캐시-담당 테스트 추가해줘", replyingTo: nil) == .helpers([cache.id]))
+    }
+
+    @Test func aMessageToAHelperMovesToItsRoom() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.send("@\(cache.handle) add a changelog entry")
+        let sent = store.messages.last!
+        #expect(sent.author == .me && sent.inMain && sent.settled != true)
+        #expect(store.thread(cache.id).contains { $0.id == sent.id })
+        try? await Task.sleep(for: .milliseconds(1500))
+        let settled = store.messages.first { $0.id == sent.id }!
+        #expect(settled.settled == true)
+        #expect((store.receivedPulse[cache.id] ?? 0) == 1)
+        #expect(store.rooms.contains(cache.id))
+    }
+
+    @Test func tendsLinesAreWordedWhenShown() {
+        let message = ChatMessage(id: "x", line: .status(working: 2, waiting: 1), at: Date())
+        #expect(message.line == .status(working: 2, waiting: 1))
+        #expect(message.shown == TendLine.status(working: 2, waiting: 1).text)
+        #expect(!message.shown.isEmpty)
+    }
+
+    @Test func roomsPutWhoNeedsYouFirst() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let rooms = store.rooms
+        #expect(Set(rooms) == Set(store.helpers.map(\.id)))
+        let firstWorking = rooms.firstIndex { store.helper($0)?.state != .needsYou } ?? rooms.count
+        #expect(rooms[..<firstWorking].allSatisfy { store.helper($0)?.state == .needsYou })
     }
 }

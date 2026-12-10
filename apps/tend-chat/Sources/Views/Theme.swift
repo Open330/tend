@@ -1,5 +1,5 @@
-// Shared look: soft surfaces, rounded type, one accent. Kept small; the
-// design pass replaces it.
+// Shared look: a white page, soft grey bubbles, rounded type, one accent,
+// and each helper's own colour in its room.
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -19,18 +19,39 @@ enum Theme {
         #endif
     }
 
-    /// Their bubbles and cards: frosted white over the pastel backdrop,
-    /// a lifted grey in dark appearance.
-    static let bubble = Color.adaptive(light: Color(white: 1).opacity(0.82), dark: Color(white: 1).opacity(0.10))
-    /// The header and composer bars: frosted, mostly opaque.
-    static let chrome = Color.adaptive(light: Color(white: 1).opacity(0.86), dark: Color(white: 0.08).opacity(0.82))
+    /// The page itself: plain white (near-black in dark appearance).
+    static let paper = Color.adaptive(light: .white, dark: Color(white: 0.06))
+    /// Their bubbles: a soft grey on white, a lifted grey in dark.
+    static let bubble = Color.adaptive(light: Color(white: 0.952), dark: Color(white: 1).opacity(0.10))
+    /// Cards that sit on the page (news, summaries): white with a shadow.
+    static let card = Color.adaptive(light: .white, dark: Color(white: 0.11))
     /// Tend's short notes: lighter than a bubble.
-    static let note = Color.adaptive(light: Color(white: 1).opacity(0.5), dark: Color(white: 1).opacity(0.05))
+    static let note = Color.adaptive(light: Color(white: 0.972), dark: Color(white: 1).opacity(0.05))
 
     static var hairline: Color { Color.primary.opacity(0.08) }
 
     static func tint(_ look: BlobLook) -> Color { Color(hue: look.hue, saturation: 0.55, brightness: 0.85) }
     static func wash(_ look: BlobLook) -> Color { Color(hue: look.hue, saturation: 0.25, brightness: 1).opacity(0.35) }
+    /// A helper's bubble in its own room: its colour, very light.
+    static func roomBubble(_ look: BlobLook) -> Color {
+        .adaptive(light: Color(hue: look.hue, saturation: 0.10, brightness: 0.985), dark: Color(hue: look.hue, saturation: 0.35, brightness: 0.30))
+    }
+    /// Your bubbles in a helper's room: its colour, full.
+    static func mine(_ look: BlobLook) -> LinearGradient {
+        LinearGradient(colors: [Color(hue: look.hue, saturation: 0.55, brightness: 0.90), Color(hue: look.hue + 0.03, saturation: 0.62, brightness: 0.82)], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+private struct RoomLookKey: EnvironmentKey {
+    static let defaultValue: BlobLook? = nil
+}
+
+extension EnvironmentValues {
+    /// Inside a helper's room: that helper's look, which colours bubbles.
+    var roomLook: BlobLook? {
+        get { self[RoomLookKey.self] }
+        set { self[RoomLookKey.self] = newValue }
+    }
 }
 
 extension Color {

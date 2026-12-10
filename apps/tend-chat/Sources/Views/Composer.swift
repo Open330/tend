@@ -69,7 +69,7 @@ struct Composer: View {
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 10)
-        .background { Theme.chrome.background(.ultraThinMaterial).ignoresSafeArea(edges: .bottom) }
+        .background { BottomFade() }
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: text.isEmpty)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: store.replyTarget)
         .tendFeedback(.impact(weight: .light), trigger: store.sendPulse)
