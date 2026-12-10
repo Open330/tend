@@ -14,6 +14,7 @@ struct TendChatApp: App {
         WindowGroup {
             RootView()
                 .environment(store)
+                .tendPreferences(store.prefs)
                 .task {
                     if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
                 }
@@ -21,6 +22,22 @@ struct TendChatApp: App {
         #if os(macOS)
         .defaultSize(width: 460, height: 760)
         #endif
+        #if os(macOS)
+        Settings {
+            SettingsView()
+                .environment(store)
+                .tendPreferences(store.prefs)
+        }
+        #endif
+    }
+}
+
+extension View {
+    /// What Settings says about haptics, motion and appearance, for every view below.
+    func tendPreferences(_ prefs: Preferences) -> some View {
+        environment(\.hapticsOn, prefs.haptics)
+            .environment(\.calmMotion, prefs.motion == .calm)
+            .preferredColorScheme(prefs.appearance.scheme)
     }
 }
 

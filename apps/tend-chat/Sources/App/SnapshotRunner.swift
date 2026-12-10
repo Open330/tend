@@ -31,7 +31,7 @@ enum SnapshotRunner {
     }
 
     private static func render(into folder: URL) async {
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         let phone = CGSize(width: 430, height: 932)
 
@@ -53,7 +53,15 @@ enum SnapshotRunner {
         await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "2-main-after-answers.png", folder: folder)
         await capture(RootLike(store: store) { ThreadView(helperID: "mbp/demo-migrate") }, size: phone, name: "3-thread-migration.png", folder: folder)
         await capture(RootLike(store: store) { ThreadView(helperID: "mbp/demo-hero") }, size: phone, name: "4-thread-browser.png", folder: folder)
-        await capture(MoodSheet(), size: CGSize(width: 560, height: 170), name: "0-blob-moods.png", folder: folder)
+        await capture(MoodSheet(), size: CGSize(width: 640, height: 420), name: "0-avatars.png", folder: folder)
+        store.prefs.helperRow = .always
+        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "5-main-row-open.png", folder: folder)
+        store.prefs.helperRow = .compact
+        store.prefs.avatars = .letters
+        await capture(RootLike(store: store) { ChatView(path: .constant([])) }, size: phone, name: "6-main-letters.png", folder: folder)
+        store.prefs.avatars = .shapes
+        await capture(SettingsView().environment(store), size: CGSize(width: 500, height: 1400), name: "7-settings.png", folder: folder)
+        await capture(RootLike(store: store) { HelperStyleEditor(helperID: "mbp/demo-migrate") }, size: CGSize(width: 430, height: 1100), name: "8-helper-editor.png", folder: folder)
     }
 
     private static func capture(_ view: some View, size: CGSize, name: String, folder: URL, scale: CGFloat? = nil) async {
@@ -96,8 +104,8 @@ private struct AppIconArt: View {
         ZStack {
             LinearGradient(colors: [Color(hue: 0.60, saturation: 0.22, brightness: 1), Color(hue: 0.74, saturation: 0.26, brightness: 0.98)], startPoint: .top, endPoint: .bottom)
             TendBlob(look: .tend, mood: .calm, size: 640).offset(x: -40, y: -10)
-            TendBlob(look: BlobLook(hue: 0.08), mood: .done, size: 250).offset(x: 290, y: 300)
-            TendBlob(look: BlobLook(hue: 0.33), mood: .calm, size: 190).offset(x: -320, y: 330)
+            TendBlob(look: BlobLook(hue: 0.08, shape: .tri), mood: .done, size: 260).offset(x: 290, y: 290)
+            TendBlob(look: BlobLook(hue: 0.33, shape: .clover), mood: .calm, size: 200).offset(x: -320, y: 320)
         }
         .frame(width: 1024, height: 1024)
         .clipped()
@@ -106,17 +114,30 @@ private struct AppIconArt: View {
 
 private struct MoodSheet: View {
     var body: some View {
-        HStack(spacing: 18) {
-            ForEach(Array([BlobMood.calm, .working, .needsYou, .done, .sleeping, .offline].enumerated()), id: \.offset) { index, mood in
-                VStack(spacing: 6) {
-                    TendBlob(look: index == 0 ? .tend : .seeded("mood-\(index)"), mood: mood, size: 70, phase: Double(index))
-                    Text(String(describing: mood)).font(.rounded(.caption, weight: .semibold)).foregroundStyle(.secondary)
-                }
-            }
+        VStack(alignment: .leading, spacing: 18) {
+            row("geometric", BlobShape.allCases.filter { $0 != .letter }.enumerated().map { (BlobLook(hue: BlobLook.hues[($0.offset * 2) % 11], shape: $0.element), BlobMood.calm, $0.element.rawValue) })
+            row("letters", ["A", "C", "M", "R", "S", "8"].enumerated().map { (BlobLook(hue: BlobLook.hues[($0.offset * 2 + 1) % 11], shape: .letter, letter: $0.element), BlobMood.calm, $0.element) })
+            row("moods", Array([BlobMood.calm, .working, .needsYou, .done, .sleeping, .offline].enumerated()).map { index, mood in
+                (index == 0 ? BlobLook.tend : .seeded("mood-\(index)"), mood, String(describing: mood))
+            })
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.canvas)
+    }
+
+    private func row(_ title: String, _ items: [(BlobLook, BlobMood, String)]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.rounded(.caption, weight: .bold)).foregroundStyle(.secondary)
+            HStack(spacing: 18) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    VStack(spacing: 4) {
+                        TendBlob(look: item.0, mood: item.1, size: 78, phase: Double(index))
+                        Text(item.2).font(.rounded(.caption2, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
 #endif

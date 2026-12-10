@@ -6,6 +6,7 @@ struct ThreadView: View {
     let helperID: String
     @Environment(ChatStore.self) private var store
     @State private var looking = false
+    @State private var customizing = false
 
     var body: some View {
         ScrollView {
@@ -39,6 +40,12 @@ struct ThreadView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { customizing = true } label: { Label("Customize", systemImage: "paintbrush") }
+            }
+        }
+        .sheet(isPresented: $customizing) { HelperStyleSheet(helperID: helperID) }
         .task(id: helperID) { await look() }
     }
 

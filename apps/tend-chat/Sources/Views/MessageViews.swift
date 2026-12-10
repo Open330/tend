@@ -212,7 +212,7 @@ struct ChoiceChips: View {
                 .animation(.spring(response: 0.4, dampingFraction: 0.62).delay(Double(index) * 0.06), value: appeared)
             }
         }
-        .sensoryFeedback(.selection, trigger: chosen)
+        .tendFeedback(.selection, trigger: chosen)
         .onAppear { appeared = true }
     }
 }

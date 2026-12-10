@@ -22,8 +22,12 @@ final class ChatStore {
     }
 
     private(set) var source: Source = .demo
-    private(set) var computers: [Computer] = []
-    private(set) var helpers: [Helper] = []
+    /// What Settings changed; the chat reads it as it goes.
+    let prefs: Preferences
+    /// Every computer, hidden ones too (Settings lists them all).
+    private(set) var allComputers: [Computer] = []
+    /// Every helper as the fleet reported it, before Settings styled it.
+    private var rawHelpers: [Helper] = []
     private(set) var messages: [ChatMessage] = []
     /// Latest look at a helper's screen, per helper.
     private(set) var screens: [String: [Attachment]] = [:]
@@ -51,6 +55,31 @@ final class ChatStore {
     private(set) var arrivalPulse = 0
     private var arrivals: Task<Void, Never>?
 
+    init(prefs: Preferences = Preferences()) {
+        self.prefs = prefs
+    }
+
+    /// The computers the chat shows (not hidden in Settings).
+    var computers: [Computer] { allComputers.filter { !prefs.hiddenComputers.contains($0.alias) } }
+
+    /// Every helper with its nickname and look from Settings.
+    var allHelpers: [Helper] { rawHelpers.map(styled) }
+
+    /// The helpers the chat shows: not on a hidden computer.
+    var helpers: [Helper] { allHelpers.filter { !prefs.hiddenComputers.contains($0.host) } }
+
+    private func styled(_ raw: Helper) -> Helper {
+        var helper = raw
+        let style = prefs.style(raw.id)
+        if let nickname = style.nickname { helper.handle = nickname }
+        var look = BlobLook.seeded(raw.id, letter: BlobLook.initial(of: helper.handle))
+        if prefs.avatars == .letters { look.shape = .letter }
+        if let hue = style.hue { look.hue = hue }
+        if let shape = style.shape { look.shape = shape }
+        helper.styledLook = look
+        return helper
+    }
+
     /// Helpers working on something you sent them and not yet answered:
     /// they show a typing bubble.
     var pendingReplies: [Helper] {
@@ -63,13 +92,25 @@ final class ChatStore {
         }
     }
 
-    var mainMessages: [ChatMessage] { messages.filter(\.inMain) }
+    /// The main chat: what is marked for it, minus hidden computers, quiet
+    /// helpers and (with less news) helper notes that live in threads.
+    var mainMessages: [ChatMessage] {
+        messages.filter { message in
+            guard message.inMain else { return false }
+            guard let thread = message.thread else { return true }
+            if let host = thread.split(separator: "/").first, prefs.hiddenComputers.contains(String(host)) { return false }
+            guard message.author != .me else { return true }
+            if prefs.style(thread).muted { return false }
+            if prefs.news == .important, message.kind == .note { return false }
+            return true
+        }
+    }
 
     func thread(_ helperID: String) -> [ChatMessage] {
         messages.filter { $0.thread == helperID || $0.recipients.contains(helperID) }
     }
 
-    func helper(_ id: String) -> Helper? { byID[id] }
+    func helper(_ id: String) -> Helper? { byID[id].map(styled) }
 
     func helper(handle: String) -> Helper? {
         helpers.first { $0.handle.caseInsensitiveCompare(handle) == .orderedSame }
@@ -103,7 +144,7 @@ final class ChatStore {
             while !Task.isCancelled {
                 await self?.poll(first: first)
                 first = false
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(self?.prefs.pollSeconds ?? 4))
             }
         }
     }
@@ -123,8 +164,8 @@ final class ChatStore {
         arrivals?.cancel()
         arrivals = nil
         tendTyping = false
-        computers = []
-        helpers = []
+        allComputers = []
+        rawHelpers = []
         byID = [:]
         messages = []
         screens = [:]
@@ -165,8 +206,8 @@ final class ChatStore {
         let newComputers = FleetFeed.computers(fleet)
         let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
         let incoming = FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
-        computers = newComputers
-        helpers = newHelpers
+        allComputers = newComputers
+        rawHelpers = newHelpers
         byID = Dictionary(uniqueKeysWithValues: newHelpers.map { ($0.id, $0) })
         var fresh: [ChatMessage] = []
         for message in incoming where !messages.contains(where: { $0.id == message.id }) {
@@ -179,10 +220,24 @@ final class ChatStore {
             arrive(one: fresh, intro: intro ? Self.intro(now) : [])
         } else {
             messages.append(contentsOf: fresh)
+            notify(fresh)
             if fresh.contains(where: { if case .helper = $0.author { true } else { false } }) { arrivalPulse += 1 }
         }
         settleDeliveries()
         loaded = true
+    }
+
+    /// Tells the person, when Tend Chat is in the background, that a helper
+    /// asks something or finished (Settings → Notifications).
+    private func notify(_ fresh: [ChatMessage]) {
+        for message in fresh {
+            guard case .helper(let id) = message.author, let helper = helper(id), !prefs.hiddenComputers.contains(helper.host) else { continue }
+            if case .question = message.kind, prefs.notifyNeedsYou {
+                Notifier.post(id: message.id, title: String(localized: "@\(helper.handle) needs you"), body: message.text)
+            } else if message.id.hasPrefix("re-"), prefs.notifyFinished {
+                Notifier.post(id: message.id, title: String(localized: "@\(helper.handle) finished"), body: message.text)
+            }
+        }
     }
 
     /// Lets messages in one at a time with Tend "typing" in between, so a
@@ -267,7 +322,10 @@ final class ChatStore {
             if choices.isEmpty {
                 messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "None of your computers is reachable right now. I'll keep the request here; try again when one is back."), at: now, kind: .note))
             } else {
-                messages.append(ChatMessage(id: "where-\(UUID().uuidString)", author: .tend, text: String(localized: "Where should I do this?"), at: now, kind: .chooseWhere(request: text, computers: choices)))
+                let id = "where-\(UUID().uuidString)"
+                messages.append(ChatMessage(id: id, author: .tend, text: String(localized: "Where should I do this?"), at: now, kind: .chooseWhere(request: text, computers: choices)))
+                // Settings → New tasks go to: picked for the person, shown as picked.
+                if let preferred = prefs.defaultComputer, choices.contains(preferred) { choose(preferred, for: id) }
             }
         case .helpers(let ids):
             deliver(text, to: ids, replyTo: replyTo, fromThread: thread)

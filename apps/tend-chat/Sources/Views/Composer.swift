@@ -19,7 +19,7 @@ struct Composer: View {
                     .foregroundStyle(.orange)
                     .lineLimit(2)
             }
-            if thread == nil, text.isEmpty, store.replyTarget == nil {
+            if thread == nil, text.isEmpty, store.replyTarget == nil, store.prefs.suggestions {
                 suggestions.transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if thread == nil { target }
@@ -72,7 +72,7 @@ struct Composer: View {
         .background { Theme.chrome.background(.ultraThinMaterial).ignoresSafeArea(edges: .bottom) }
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: text.isEmpty)
         .animation(.spring(response: 0.35, dampingFraction: 0.82), value: store.replyTarget)
-        .sensoryFeedback(.impact(weight: .light), trigger: store.sendPulse)
+        .tendFeedback(.impact(weight: .light), trigger: store.sendPulse)
         .onChange(of: store.replyTarget) { _, target in if target != nil { focused = true } }
         .onChange(of: focused) { _, now in if thread == nil { store.composing = now } }
     }

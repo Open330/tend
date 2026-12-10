@@ -67,9 +67,11 @@ struct Helper: Identifiable, Hashable, Sendable {
     var since: Date?
     /// Its handle in the chat, unique among the helpers shown.
     var handle: String
+    /// Set from Settings (or the avatar style); otherwise from its id.
+    var styledLook: BlobLook?
 
     var id: String { "\(host)/\(sessionID)" }
-    var look: BlobLook { .seeded(id) }
+    var look: BlobLook { styledLook ?? .seeded(id, letter: BlobLook.initial(of: handle)) }
     var maker: String { kind == "claude_code" ? "Claude" : kind == "codex" ? "Codex" : kind.replacingOccurrences(of: "_", with: " ") }
     /// Can take a follow-up now or when it is free.
     var reachable: Bool { state != .offline }

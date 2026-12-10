@@ -1,0 +1,211 @@
+// Everything Settings changes, kept in UserDefaults. The store reads it to
+// decide what the chat shows (hidden computers, quiet helpers, how much
+// news), where new tasks go and how often it looks; the views read it for
+// the helper row, suggestions, haptics, motion and appearance.
+import Foundation
+import Observation
+import SwiftUI
+
+/// The helper row under Tend: folded into a stack of faces, or always open.
+enum HelperRow: String, CaseIterable, Sendable {
+    case compact
+    case always
+
+    var label: String { self == .compact ? String(localized: "Stacked") : String(localized: "Always open") }
+}
+
+/// What helpers look like unless one was given its own shape.
+enum AvatarStyle: String, CaseIterable, Sendable {
+    /// A geometric shape picked from the helper's id.
+    case shapes
+    /// The first letter of the helper's handle.
+    case letters
+
+    var label: String { self == .shapes ? String(localized: "Shapes") : String(localized: "Letters") }
+}
+
+/// How much helper news reaches the main chat.
+enum NewsLevel: String, CaseIterable, Sendable {
+    /// Questions, results, starts and lost connections.
+    case everything
+    /// Only questions and results; the rest stays in each thread.
+    case important
+
+    var label: String { self == .everything ? String(localized: "Everything") : String(localized: "Questions and results") }
+}
+
+enum MotionLevel: String, CaseIterable, Sendable {
+    case lively
+    case calm
+
+    var label: String { self == .lively ? String(localized: "Lively") : String(localized: "Calm") }
+}
+
+enum Appearance: String, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    var label: String {
+        switch self {
+        case .system: String(localized: "System")
+        case .light: String(localized: "Light")
+        case .dark: String(localized: "Dark")
+        }
+    }
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+/// What the person changed about one helper.
+struct HelperStyle: Codable, Hashable, Sendable {
+    /// Its handle in the chat instead of the one made from its title.
+    var nickname: String?
+    var hue: Double?
+    var shape: BlobShape?
+    /// Its news stays in its thread, out of the main chat.
+    var muted = false
+
+    var isEmpty: Bool { nickname == nil && hue == nil && shape == nil && !muted }
+}
+
+@MainActor
+@Observable
+final class Preferences {
+    @ObservationIgnored private let defaults: UserDefaults
+
+    var helperRow: HelperRow { didSet { defaults.set(helperRow.rawValue, forKey: Key.helperRow) } }
+    var avatars: AvatarStyle { didSet { defaults.set(avatars.rawValue, forKey: Key.avatars) } }
+    var news: NewsLevel { didSet { defaults.set(news.rawValue, forKey: Key.news) } }
+    var suggestions: Bool { didSet { defaults.set(suggestions, forKey: Key.suggestions) } }
+    var haptics: Bool { didSet { defaults.set(haptics, forKey: Key.haptics) } }
+    var motion: MotionLevel { didSet { defaults.set(motion.rawValue, forKey: Key.motion) } }
+    var appearance: Appearance { didSet { defaults.set(appearance.rawValue, forKey: Key.appearance) } }
+    /// Where new tasks start without asking; nil asks each time.
+    var defaultComputer: String? { didSet { defaults.set(defaultComputer, forKey: Key.defaultComputer) } }
+    var notifyNeedsYou: Bool { didSet { defaults.set(notifyNeedsYou, forKey: Key.notifyNeedsYou) } }
+    var notifyFinished: Bool { didSet { defaults.set(notifyFinished, forKey: Key.notifyFinished) } }
+    /// Seconds between looks at the dashboard.
+    var pollSeconds: Double { didSet { defaults.set(pollSeconds, forKey: Key.pollSeconds) } }
+    /// Computers whose helpers the chat leaves out.
+    var hiddenComputers: Set<String> { didSet { defaults.set(Array(hiddenComputers).sorted(), forKey: Key.hiddenComputers) } }
+    private(set) var styles: [String: HelperStyle] { didSet { saveStyles() } }
+
+    static let pollChoices: [Double] = [2, 4, 10, 30]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        helperRow = defaults.string(forKey: Key.helperRow).flatMap(HelperRow.init) ?? .compact
+        avatars = defaults.string(forKey: Key.avatars).flatMap(AvatarStyle.init) ?? .shapes
+        news = defaults.string(forKey: Key.news).flatMap(NewsLevel.init) ?? .everything
+        suggestions = defaults.object(forKey: Key.suggestions) as? Bool ?? true
+        haptics = defaults.object(forKey: Key.haptics) as? Bool ?? true
+        motion = defaults.string(forKey: Key.motion).flatMap(MotionLevel.init) ?? .lively
+        appearance = defaults.string(forKey: Key.appearance).flatMap(Appearance.init) ?? .system
+        defaultComputer = defaults.string(forKey: Key.defaultComputer)
+        notifyNeedsYou = defaults.bool(forKey: Key.notifyNeedsYou)
+        notifyFinished = defaults.bool(forKey: Key.notifyFinished)
+        let poll = defaults.double(forKey: Key.pollSeconds)
+        pollSeconds = Self.pollChoices.contains(poll) ? poll : 4
+        hiddenComputers = Set(defaults.stringArray(forKey: Key.hiddenComputers) ?? [])
+        styles = (defaults.data(forKey: Key.styles)).flatMap { try? JSONDecoder().decode([String: HelperStyle].self, from: $0) } ?? [:]
+    }
+
+    /// Settings kept only in memory: tests and snapshots.
+    static func ephemeral() -> Preferences {
+        let name = "dev.tend.chat.ephemeral.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name) ?? .standard
+        defaults.removePersistentDomain(forName: name)
+        return Preferences(defaults: defaults)
+    }
+
+    func style(_ helperID: String) -> HelperStyle { styles[helperID] ?? HelperStyle() }
+
+    func setStyle(_ helperID: String, _ change: (inout HelperStyle) -> Void) {
+        var style = self.style(helperID)
+        change(&style)
+        styles[helperID] = style.isEmpty ? nil : style
+    }
+
+    /// A handle a person typed, made safe to @mention: lowercase letters,
+    /// digits and dashes, at most 24.
+    static func cleanHandle(_ raw: String) -> String? {
+        let mapped = raw.lowercased().map { character -> Character in
+            (character.isASCII && (character.isLetter || character.isNumber)) ? character : "-"
+        }
+        let collapsed = String(mapped).split(separator: "-", omittingEmptySubsequences: true).joined(separator: "-")
+        let clipped = String(collapsed.prefix(24))
+        return clipped.isEmpty || ["everyone", "all"].contains(clipped) ? nil : clipped
+    }
+
+    func resetAll() {
+        helperRow = .compact
+        avatars = .shapes
+        news = .everything
+        suggestions = true
+        haptics = true
+        motion = .lively
+        appearance = .system
+        defaultComputer = nil
+        notifyNeedsYou = false
+        notifyFinished = false
+        pollSeconds = 4
+        hiddenComputers = []
+        styles = [:]
+    }
+
+    private func saveStyles() {
+        if let data = try? JSONEncoder().encode(styles) { defaults.set(data, forKey: Key.styles) }
+    }
+
+    private enum Key {
+        static let helperRow = "helperRow"
+        static let avatars = "avatars"
+        static let news = "news"
+        static let suggestions = "suggestions"
+        static let haptics = "haptics"
+        static let motion = "motion"
+        static let appearance = "appearance"
+        static let defaultComputer = "defaultComputer"
+        static let notifyNeedsYou = "notifyNeedsYou"
+        static let notifyFinished = "notifyFinished"
+        static let pollSeconds = "pollSeconds"
+        static let hiddenComputers = "hiddenComputers"
+        static let styles = "helperStyles"
+    }
+}
+
+private struct HapticsKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Settings → Haptics.
+    var hapticsOn: Bool {
+        get { self[HapticsKey.self] }
+        set { self[HapticsKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// A haptic that respects Settings → Haptics.
+    func tendFeedback<T: Equatable>(_ feedback: SensoryFeedback, trigger: T) -> some View {
+        modifier(TendFeedback(feedback: feedback, trigger: trigger))
+    }
+}
+
+private struct TendFeedback<T: Equatable>: ViewModifier {
+    let feedback: SensoryFeedback
+    let trigger: T
+    @Environment(\.hapticsOn) private var on
+
+    func body(content: Content) -> some View {
+        content.sensoryFeedback(feedback, trigger: trigger) { _, _ in on }
+    }
+}

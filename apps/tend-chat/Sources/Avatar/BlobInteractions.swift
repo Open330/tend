@@ -31,7 +31,7 @@ struct InteractiveBlob: View {
             .contentShape(Circle())
             .gesture(draggable ? dragGesture : nil)
             .onTapGesture { poke() }
-            .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: taps)
+            .tendFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: taps)
             .onChange(of: hop) { _, _ in jump() }
             .accessibilityAddTraits(.isButton)
     }
@@ -130,10 +130,11 @@ struct TypingBubble: View {
 struct AuroraBackground: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.calmMotion) private var calm
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 15, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1 / 15, paused: reduceMotion || calm)) { context in
+            let t = reduceMotion || calm ? 0 : context.date.timeIntervalSinceReferenceDate
             Group {
                 if #available(iOS 18.0, macOS 15.0, *) {
                     MeshGradient(width: 3, height: 3, points: points(t), colors: colors)

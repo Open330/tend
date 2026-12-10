@@ -60,7 +60,7 @@ import Testing
 @MainActor
 @Suite struct AddressingTests {
     @Test func repliesMentionsAndEveryone() {
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         let cache = try! #require(store.helpers.first { $0.sessionID == "demo-cache" })
         #expect(store.addressee(of: "make it faster", replyingTo: nil) == .tend)
@@ -71,7 +71,7 @@ import Testing
     }
 
     @Test func everyoneSkipsAHelperThatIsAsking() {
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         store.send("@everyone pull main")
         let sent = store.messages.last!
@@ -92,14 +92,14 @@ import Testing
         #expect(ChatStore.asksForStatus("What's everyone doing?"))
         #expect(ChatStore.asksForStatus("다들 뭐해?"))
         #expect(!ChatStore.asksForStatus("Fix the flaky login test"))
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         store.send("What's everyone doing?")
         #expect(!store.messages.contains { if case .chooseWhere = $0.kind { true } else { false } })
     }
 
     @Test func aNewTaskAsksWhere() {
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         store.send("Add a dark mode toggle")
         guard case .chooseWhere(let request, let computers) = store.messages.last?.kind else {
@@ -110,7 +110,7 @@ import Testing
     }
 
     @Test func aReplyGoesToThatHelpersThread() {
-        let store = ChatStore()
+        let store = ChatStore(prefs: .ephemeral())
         store.startDemo()
         let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
         store.replyTarget = cache.id
@@ -124,3 +124,62 @@ import Testing
 }
 
 private final class Marker {}
+
+@MainActor
+@Suite struct SettingsTests {
+    @Test func aNicknameIsTheHandleAndCanBeMentioned() {
+        let store = ChatStore(prefs: .ephemeral())
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.prefs.setStyle(cache.id) { $0.nickname = "speedy" }
+        #expect(store.helper(cache.id)?.handle == "speedy")
+        #expect(store.addressee(of: "@speedy add tests", replyingTo: nil) == .helpers([cache.id]))
+        #expect(Preferences.cleanHandle("My Helper!") == "my-helper")
+        #expect(Preferences.cleanHandle("everyone") == nil)
+    }
+
+    @Test func aHiddenComputerLeavesTheChat() {
+        let store = ChatStore(prefs: .ephemeral())
+        store.startDemo()
+        store.prefs.hiddenComputers = ["mini"]
+        #expect(!store.helpers.contains { $0.host == "mini" })
+        #expect(store.allHelpers.contains { $0.host == "mini" })
+        #expect(!store.mainMessages.contains { $0.thread?.hasPrefix("mini/") ?? false })
+        store.send("Add a dark mode toggle")
+        guard case .chooseWhere(_, let computers) = store.messages.last?.kind else { Issue.record("no choice card"); return }
+        #expect(!computers.contains("mini"))
+    }
+
+    @Test func aQuietHelperStaysInItsThread() {
+        let store = ChatStore(prefs: .ephemeral())
+        store.startDemo()
+        let migrate = store.helpers.first { $0.sessionID == "demo-migrate" }!
+        #expect(store.mainMessages.contains { $0.thread == migrate.id && $0.author != .me })
+        store.prefs.setStyle(migrate.id) { $0.muted = true }
+        #expect(!store.mainMessages.contains { $0.thread == migrate.id && $0.author != .me })
+        #expect(!store.thread(migrate.id).isEmpty)
+    }
+
+    @Test func aDefaultComputerIsPickedForANewTask() {
+        let store = ChatStore(prefs: .ephemeral())
+        store.startDemo()
+        store.prefs.defaultComputer = "mbp"
+        store.send("Add a dark mode toggle")
+        let card = store.messages.last { if case .chooseWhere = $0.kind { true } else { false } }
+        #expect(card?.answered == "mbp")
+    }
+
+    @Test func lettersAndShapes() {
+        let store = ChatStore(prefs: .ephemeral())
+        store.startDemo()
+        let helper = store.helpers[0]
+        #expect(helper.look.shape != .letter && helper.look.shape != .orb)
+        store.prefs.avatars = .letters
+        let lettered = store.helper(helper.id)!
+        #expect(lettered.look.shape == .letter)
+        #expect(lettered.look.letter == String(lettered.handle.prefix(1)).uppercased())
+        store.prefs.setStyle(helper.id) { $0.shape = .bloom }
+        #expect(store.helper(helper.id)?.look.shape == .bloom)
+        #expect(BlobLook.seeded("x") == BlobLook.seeded("x"))
+    }
+}
