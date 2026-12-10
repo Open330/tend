@@ -16,6 +16,9 @@ struct AttachmentView: View {
     @State private var preview: URL?
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("AttachmentView.body")
+        #endif
         Group {
             switch attachment.kind {
             case .link(let url):

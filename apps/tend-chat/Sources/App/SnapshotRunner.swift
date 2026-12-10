@@ -10,6 +10,29 @@ import SwiftUI
 enum SnapshotRunner {
     static func runIfAsked() {
         let arguments = CommandLine.arguments
+        if let option = arguments.dropFirst().first, ["--prepare-chat-bench", "--bench-chat-large"].contains(option) {
+            let launchedAt = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_LAUNCH"].flatMap(Double.init)
+            guard arguments.count > 2 else {
+                print("usage: Tend Chat \(option) <fixture-folder>")
+                exit(2)
+            }
+            let folder = URL(fileURLWithPath: arguments[2], isDirectory: true)
+            NSApplication.shared.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                do {
+                    if option == "--prepare-chat-bench" {
+                        try await ChatPerformanceBench.prepare(in: folder)
+                    } else {
+                        try await ChatPerformanceBench.run(in: folder, launchedAt: launchedAt)
+                    }
+                    exit(0)
+                } catch {
+                    print("chat benchmark failed: \(error)")
+                    exit(1)
+                }
+            }
+            NSApplication.shared.run()
+        }
         if let index = arguments.firstIndex(of: "--render-icon"), index + 1 < arguments.count {
             let file = URL(fileURLWithPath: arguments[index + 1])
             NSApplication.shared.setActivationPolicy(.accessory)

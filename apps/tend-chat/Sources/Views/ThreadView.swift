@@ -44,7 +44,8 @@ struct CrewRoom: View {
                         if let first = working.first {
                             HStack(alignment: .bottom, spacing: 10) {
                                 HStack(spacing: -10) {
-                                    ForEach(working.prefix(3)) { TendBlob(look: $0.look, mood: .working, size: 34, phase: $0.look.hue) }
+                                    // Still faces: the bubble beside them already moves.
+                                    ForEach(working.prefix(3)) { TendBlob(look: $0.look, mood: .working, size: 34, phase: $0.look.hue, live: false) }
                                 }
                                 TypingBubble(look: first.look)
                             }

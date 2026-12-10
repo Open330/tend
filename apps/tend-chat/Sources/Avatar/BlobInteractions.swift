@@ -103,10 +103,11 @@ struct InteractiveBlob: View {
 /// Three little blobs bouncing in a bubble: a helper is on it.
 struct TypingBubble: View {
     var look: BlobLook
+    @State private var visible = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion || !visible)) { context in
             let time = context.date.timeIntervalSinceReferenceDate
             HStack(spacing: 5) {
                 ForEach(0..<3, id: \.self) { index in
@@ -122,6 +123,15 @@ struct TypingBubble: View {
             .padding(.vertical, 12)
             .background(Theme.bubble, in: BubbleShape(mine: false))
         }
+        .onGeometryChange(for: Bool.self) { proxy in
+            // A room can stay laid out while outside the pager's viewport.
+            // Check the outer pager as well as the room's own scroll view.
+            [Axis.horizontal, .vertical].allSatisfy { axis in
+                let space = NamedCoordinateSpace.scrollView(axis: axis)
+                guard let bounds = proxy.bounds(of: space) else { return true }
+                return proxy.frame(in: space).intersects(CGRect(origin: .zero, size: bounds.size))
+            }
+        } action: { visible = $0 }
         .accessibilityLabel("Working on it")
     }
 }

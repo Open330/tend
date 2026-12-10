@@ -179,6 +179,9 @@ struct TendBlob: View {
     @Environment(\.blobFinish) private var finish
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("TendBlob.body")
+        #endif
         Group {
             if live && !reduceMotion && mood != .offline {
                 // Small ones move less and need fewer frames.

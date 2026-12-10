@@ -17,6 +17,9 @@ struct MessageRow: View {
     @State private var expanded = false
 
     var body: some View {
+        #if os(macOS)
+        let _ = ChatPerformanceBench.count("MessageRow.body")
+        #endif
         if message.kind == .divider {
             NewLine(text: message.shown)
         } else {

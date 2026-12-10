@@ -41,6 +41,15 @@ struct AttachedFile: Hashable, Identifiable, Sendable {
     }
 }
 
+/// Views that read one helper observe that helper's changes.
+@MainActor
+@Observable
+private final class HelperEntry {
+    var value: Helper
+
+    init(_ value: Helper) { self.value = value }
+}
+
 @MainActor
 @Observable
 final class ChatStore {
@@ -55,11 +64,15 @@ final class ChatStore {
     /// Every computer, hidden ones too (Settings lists them all).
     private(set) var allComputers: [Computer] = []
     /// Every helper as the fleet reported it, before Settings styled it.
-    private var rawHelpers: [Helper] = []
+    private var rawHelpers: [Helper] = [] {
+        didSet { styledHelpers = nil }
+    }
     private(set) var messages: [ChatMessage] = [] {
         didSet {
             if !stamping { stampRooms(from: oldValue.count) }
             messageIDs = Set(messages.map(\.id))
+            mainMessageCache = nil
+            threads = nil
             scheduleSave()
         }
     }
@@ -83,6 +96,21 @@ final class ChatStore {
         stamping = false
     }
     @ObservationIgnored private var messageIDs: Set<String> = []
+    @ObservationIgnored private var threads: [String: [ChatMessage]]?
+    @ObservationIgnored private var mainMessageCache: (filter: MainMessageFilter, messages: [ChatMessage])?
+    @ObservationIgnored private var styledHelpers: (settings: HelperStyling, helpers: [Helper])?
+
+    private struct MainMessageFilter: Equatable {
+        let hiddenComputers: Set<String>
+        let styles: [String: HelperStyle]
+        let news: NewsLevel
+    }
+
+    private struct HelperStyling: Equatable {
+        let avatars: AvatarStyle
+        let styles: [String: HelperStyle]
+    }
+
     /// A helper to open, asked for from outside the chat (a notification).
     var openRequest: String?
     /// Latest look at a helper's screen, per helper.
@@ -109,7 +137,24 @@ final class ChatStore {
     private var demo: DemoFleet?
     private var client: ChatClient?
     private var poller: Task<Void, Never>?
-    private var byID: [String: Helper] = [:]
+    @ObservationIgnored private var byID: [String: Helper] = [:] {
+        didSet { updateHelperEntries() }
+    }
+    private var helperEntries: [String: HelperEntry] = [:]
+
+    private func updateHelperEntries() {
+        if byID.count != helperEntries.count || byID.keys.contains(where: { helperEntries[$0] == nil }) {
+            helperEntries = Dictionary(uniqueKeysWithValues: byID.map { id, helper in
+                (id, helperEntries[id] ?? HelperEntry(helper))
+            })
+        }
+        for (id, helper) in byID {
+            if let entry = helperEntries[id], entry.value != helper {
+                entry.value = helper
+            }
+        }
+    }
+
     /// What this chat sent each helper, as the helper got it.
     private var sentTexts: [String: Set<String>] = [:]
     /// Tend is "typing" (the first messages arrive one by one).
@@ -264,17 +309,30 @@ final class ChatStore {
     var computers: [Computer] { allComputers.filter { !prefs.hiddenComputers.contains($0.alias) } }
 
     /// Every helper with its nickname and look from Settings.
-    var allHelpers: [Helper] { rawHelpers.map(styled) }
+    var allHelpers: [Helper] {
+        #if os(macOS)
+        ChatPerformanceBench.count("allHelpers.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("allHelpers", since: began) } }
+        #endif
+        // Read observable dependencies on hits too, so settings and fleet
+        // changes still refresh callers.
+        let raw = rawHelpers
+        let settings = HelperStyling(avatars: prefs.avatars, styles: prefs.styles)
+        if let styledHelpers, styledHelpers.settings == settings { return styledHelpers.helpers }
+        let helpers = raw.map { styled($0, avatars: settings.avatars, style: settings.styles[$0.id] ?? HelperStyle()) }
+        styledHelpers = (settings, helpers)
+        return helpers
+    }
 
     /// The helpers the chat shows: not on a hidden computer.
     var helpers: [Helper] { allHelpers.filter { !prefs.hiddenComputers.contains($0.host) } }
 
-    private func styled(_ raw: Helper) -> Helper {
+    private func styled(_ raw: Helper, avatars: AvatarStyle, style: HelperStyle) -> Helper {
         var helper = raw
-        let style = prefs.style(raw.id)
         if let nickname = style.nickname { helper.handle = nickname }
         var look = BlobLook.seeded(raw.id, letter: BlobLook.initial(of: helper.handle))
-        if prefs.avatars == .letters { look.shape = .letter }
+        if avatars == .letters { look.shape = .letter }
         if let hue = style.hue { look.hue = hue }
         if let shape = style.shape { look.shape = shape }
         helper.styledLook = look
@@ -296,22 +354,51 @@ final class ChatStore {
     /// The main chat: what is marked for it, minus hidden computers, quiet
     /// helpers and (with less news) helper notes that live in threads.
     var mainMessages: [ChatMessage] {
-        messages.filter { message in
+        #if os(macOS)
+        ChatPerformanceBench.count("mainMessages.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("mainMessages", since: began) } }
+        #endif
+        let messages = messages
+        let filter = MainMessageFilter(hiddenComputers: prefs.hiddenComputers, styles: prefs.styles, news: prefs.news)
+        if let mainMessageCache, mainMessageCache.filter == filter { return mainMessageCache.messages }
+        let main = messages.filter { message in
             guard message.inMain else { return false }
             guard let thread = message.thread else { return true }
-            if let host = thread.split(separator: "/").first, prefs.hiddenComputers.contains(String(host)) { return false }
+            if !filter.hiddenComputers.isEmpty, let host = thread.split(separator: "/").first,
+               filter.hiddenComputers.contains(String(host)) { return false }
             guard message.author != .me else { return true }
-            if prefs.style(thread).muted { return false }
-            if prefs.news == .important, message.kind == .note { return false }
+            if filter.styles[thread]?.muted == true { return false }
+            if filter.news == .important, message.kind == .note { return false }
             return true
         }
+        mainMessageCache = (filter, main)
+        return main
     }
 
     func thread(_ helperID: String) -> [ChatMessage] {
-        messages.filter { $0.thread == helperID || $0.recipients.contains(helperID) }
+        #if os(macOS)
+        ChatPerformanceBench.count("thread.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("thread", since: began) } }
+        #endif
+        let messages = messages
+        if let threads { return threads[helperID] ?? [] }
+        var threads: [String: [ChatMessage]] = [:]
+        for message in messages {
+            if let thread = message.thread { threads[thread, default: []].append(message) }
+            for recipient in Set(message.recipients) where recipient != message.thread {
+                threads[recipient, default: []].append(message)
+            }
+        }
+        self.threads = threads
+        return threads[helperID] ?? []
     }
 
-    func helper(_ id: String) -> Helper? { byID[id].map(styled) }
+    func helper(_ id: String) -> Helper? {
+        guard let helper = helperEntries[id]?.value else { return nil }
+        return styled(helper, avatars: prefs.avatars, style: prefs.style(id))
+    }
 
     func helper(handle: String) -> Helper? {
         helpers.first { $0.handle.caseInsensitiveCompare(handle) == .orderedSame }
@@ -417,6 +504,12 @@ final class ChatStore {
         }
     }
 
+    #if os(macOS)
+    func applyBenchmarkFleet(_ fleet: WireFleet) {
+        apply(fleet, first: false)
+    }
+    #endif
+
     private var lastPollProblem: String?
 
     /// `resumedNow`: the first look after picking the chat up from the
@@ -425,10 +518,13 @@ final class ChatStore {
         let now = Date()
         let newComputers = FleetFeed.computers(fleet)
         let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
-        let incoming = FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
+        let helpersChanged = newHelpers != rawHelpers
+        let incoming = first || helpersChanged
+            ? FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
+            : []
         // Only touch what changed: every view reading helpers redraws otherwise.
         if newComputers != allComputers { allComputers = newComputers }
-        if newHelpers != rawHelpers {
+        if helpersChanged {
             rawHelpers = newHelpers
             byID = Dictionary(newHelpers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             // The first room each was seen in: where its older lines belong.
@@ -448,8 +544,8 @@ final class ChatStore {
             fresh.insert(ChatMessage(id: "new-\(now.timeIntervalSince1970)", line: .whileAway, at: now, kind: .divider), at: 0)
         }
         if fresh.isEmpty {
-            settleDeliveries()
-            loaded = true
+            if isDemo { settleDeliveries() }
+            if !loaded { loaded = true }
             return
         }
         if stagger {
@@ -459,8 +555,8 @@ final class ChatStore {
             notify(fresh)
             if fresh.contains(where: { if case .helper = $0.author { true } else { false } }) { arrivalPulse += 1 }
         }
-        settleDeliveries()
-        loaded = true
+        if isDemo { settleDeliveries() }
+        if !loaded { loaded = true }
     }
 
     /// New sessions' rooms go on the right; rooms whose helpers all left go.
