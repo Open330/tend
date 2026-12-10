@@ -355,6 +355,14 @@ async fn token(State(state): State<AppState>, body: Bytes) -> Response {
             )
                 .into_response()
         }
+        // An external participant is approved and polled through the remote
+        // MCP OAuth flow, which mints `tex_`/`ter_` tokens itself. A phone
+        // polling here never carries a client, so `approve_as` never marks
+        // its request external; should one arrive, it is not a device token.
+        Poll::External { .. } => error(
+            StatusCode::CONFLICT,
+            "this request was approved as an external participant; connect it through its MCP app",
+        ),
         Poll::Invalid => error(
             StatusCode::UNAUTHORIZED,
             "this pairing request is unknown, expired or already used; start again",
@@ -428,6 +436,17 @@ struct ApproveBody {
     /// less.
     #[serde(default)]
     scope: Option<String>,
+    /// Approve as an external participant rather than a device. Only a
+    /// remote MCP authorization (which carries a client) may; on any other
+    /// request this is ignored and a device is approved.
+    #[serde(default)]
+    external: bool,
+    /// The external participant's name (e.g. `dots`) when `external`.
+    #[serde(default)]
+    external_name: Option<String>,
+    /// The external participant's kind: `agent` (default) or `human`.
+    #[serde(default)]
+    external_kind: Option<String>,
 }
 
 async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -436,22 +455,62 @@ async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     };
     let grant = Scope::from_stored(body.scope.as_deref().unwrap_or("decide"));
     let by = approved_by(&state, &headers);
-    match state.devices.approve(&body.user_code, by.clone(), grant) {
-        Some(view) => {
+    let principal = if body.external {
+        super::Principal::External {
+            name: body
+                .external_name
+                .clone()
+                .unwrap_or_else(|| "participant".to_owned()),
+            kind: match body.external_kind.as_deref() {
+                Some("human") => "human".to_owned(),
+                _ => "agent".to_owned(),
+            },
+        }
+    } else {
+        super::Principal::Device
+    };
+    match state
+        .devices
+        .approve_as(&body.user_code, by.clone(), grant, principal)
+    {
+        super::Approval::Approved(view) => {
+            let external = body.external && view.external_eligible;
             audit(
                 &state,
                 json!({
                     "by": by, "action": "device_approved", "name": view.name,
-                    "platform": view.platform, "scope": view.scope, "status": 200,
+                    "platform": view.platform, "scope": view.scope,
+                    "principal": if external { "external" } else { "device" },
+                    "status": 200,
                 }),
             )
             .await;
             Json(json!({
-                "approved": { "name": view.name, "platform": view.platform, "scope": view.scope }
+                "approved": {
+                    "name": view.name, "platform": view.platform, "scope": view.scope,
+                    "principal": if external { "external" } else { "device" },
+                }
             }))
             .into_response()
         }
-        None => error(
+        super::Approval::NotExternalEligible => {
+            // Asked to approve a phone pairing as external: refuse, never a
+            // device. The owner was handed a non-MCP code by mistake (or a
+            // fail-open attempt).
+            audit(
+                &state,
+                json!({
+                    "by": by, "action": "external_approve_refused",
+                    "reason": "not_external_eligible", "status": 409,
+                }),
+            )
+            .await;
+            error(
+                StatusCode::CONFLICT,
+                "that pairing request is not a remote MCP authorization; it cannot be approved as an external participant",
+            )
+        }
+        super::Approval::Unknown => error(
             StatusCode::NOT_FOUND,
             "no device is waiting with that code; check it on the device",
         ),

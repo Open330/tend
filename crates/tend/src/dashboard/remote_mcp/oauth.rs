@@ -1,8 +1,9 @@
 //! OAuth 2.1 for remote MCP clients: metadata, registration, the
 //! authorization code flow with PKCE, and the token exchange. Approval is
 //! device pairing (see the module above).
-use super::{cimd, Code, Pending, CODE_TTL, MAX_PENDING, REQUEST_TTL};
+use super::{cimd, Code, ExternalCode, Pending, CODE_TTL, MAX_PENDING, REQUEST_TTL};
 use crate::dashboard::devices::{self, Poll, Scope};
+use crate::dashboard::external;
 use crate::dashboard::server::AppState;
 use axum::{
     body::Bytes,
@@ -808,6 +809,10 @@ pub(super) async fn wait(
             finish(&state, &hash);
             issue_code(&state, claimed, &device, token).await
         }
+        Poll::External { name, kind } => {
+            finish(&state, &hash);
+            issue_external_code(&state, claimed, &name, &kind).await
+        }
         Poll::Invalid => {
             finish(&state, &hash);
             refusal_page("This request expired. Start connecting again from the app.")
@@ -847,10 +852,11 @@ pub(super) async fn issue_code(
         binding: claimed.binding.clone(),
         redirect_uri: claimed.redirect_uri.clone(),
         redirect_given: claimed.redirect_given,
-        challenge: claimed.challenge,
+        challenge: claimed.challenge.clone(),
         scope: device.scope,
         created_at: device.created_at,
         expires: Instant::now() + CODE_TTL,
+        external: None,
     });
     audit(
         state,
@@ -862,10 +868,75 @@ pub(super) async fn issue_code(
         }),
     )
     .await;
+    redirect_with_code(state, &claimed, &code)
+}
+
+/// The key that tags external refresh tokens ([`external::RefreshKey`]):
+/// derived from the dashboard token, so it is never stored with the
+/// participants and rotating the token voids every external refresh family.
+/// A separate derivation from the device refresh key, so the two families
+/// can never collide.
+fn external_refresh_key(state: &AppState) -> Option<external::RefreshKey> {
+    let token = state.config.token.as_deref()?;
+    Some(sha256(&format!("tend external refresh tag v1\n{token}")))
+}
+
+/// Record the owner's external approval behind a one-time code and send the
+/// browser back. Nothing is minted here: the participant and its `tex_`/`ter_`
+/// credential are created only when the client exchanges the code
+/// ([`issue_external_token`]), so an unexchanged code leaves no participant
+/// occupying a slot. No device exists; `principal=external` is bound to the
+/// code and, at exchange, to the credential.
+async fn issue_external_code(
+    state: &AppState,
+    claimed: Claimed,
+    name: &str,
+    kind: &str,
+) -> Response {
+    if external_refresh_key(state).is_none() {
+        return refusal_page("Remote MCP is unavailable.");
+    }
+    let kind = match kind {
+        "human" => external::ParticipantKind::Human,
+        _ => external::ParticipantKind::Agent,
+    };
+    let code = random_secret();
+    state.remote_mcp.inner().codes.push(Code {
+        hash: sha256(&code),
+        // Placeholders: an external code never issues a device token.
+        token: String::new(),
+        device_id: String::new(),
+        client_id: claimed.client_id.clone(),
+        binding: claimed.binding.clone(),
+        redirect_uri: claimed.redirect_uri.clone(),
+        redirect_given: claimed.redirect_given,
+        challenge: claimed.challenge.clone(),
+        scope: Scope::Read,
+        created_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+        expires: Instant::now() + CODE_TTL,
+        external: Some(ExternalCode {
+            participant_name: name.to_owned(),
+            participant_kind: kind,
+        }),
+    });
+    audit(
+        state,
+        json!({
+            "by": "remote_mcp", "action": "external_participant_approved",
+            "name": name, "kind": kind.as_str(), "client": client_ref(&claimed.client_id),
+            "principal": "external", "status": 303,
+        }),
+    )
+    .await;
+    redirect_with_code(state, &claimed, &code)
+}
+
+/// Send the browser back to the client's redirect URI with the code.
+fn redirect_with_code(state: &AppState, claimed: &Claimed, code: &str) -> Response {
     let mut url = url::Url::parse(&claimed.redirect_uri).expect("validated redirect_uri");
     {
         let mut q = url.query_pairs_mut();
-        q.append_pair("code", &code);
+        q.append_pair("code", code);
         if let Some(st) = &claimed.state {
             q.append_pair("state", st);
         }
@@ -874,9 +945,13 @@ pub(super) async fn issue_code(
     Redirect::to(url.as_str()).into_response()
 }
 
-/// Remove the devices of codes that expired unexchanged.
+/// Remove the devices of codes that expired unexchanged — a device minted at
+/// approval but never handed to a client. An expired external code mints
+/// nothing (its participant is created only at exchange), so it just drops in
+/// [`super::RemoteMcp::prune`] with nothing to clean up.
 async fn remove_expired(state: &AppState) {
-    for id in state.remote_mcp.prune() {
+    let pruned = state.remote_mcp.prune();
+    for id in pruned.devices {
         if let Err(error) = state.devices.remove(&id) {
             tracing::warn!(%error, device = %id, "could not remove an unexchanged MCP device");
             continue;
@@ -1126,23 +1201,24 @@ async fn exchange_code(
         field("redirect_uri").is_empty() || field("redirect_uri") == code.redirect_uri
     };
     if !(pkce && client_ok && redirect_ok) {
-        // The code may have leaked: its device never becomes usable.
-        let _ = state.devices.remove(&code.device_id);
-        audit(
-            state,
-            json!({
-                "by": "remote_mcp", "action": "mcp_token_refused", "id": code.device_id,
-                "client": client_ref(&code.client_id),
-                "reason": if !pkce { "pkce" } else if !client_ok { "client" } else { "redirect_uri" },
-                "status": 400,
-            }),
-        )
-        .await;
+        let reason = if !pkce {
+            "pkce"
+        } else if !client_ok {
+            "client"
+        } else {
+            "redirect_uri"
+        };
+        refuse_code(state, &code, reason).await;
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "the code does not match this client, redirect URI or verifier",
         );
+    }
+    // An external authorization is minted and handed back (retry-safe) by its
+    // own helper; a device authorization continues below.
+    if code.external.is_some() {
+        return exchange_external_code(state, code, known).await;
     }
     // A client registered for refresh tokens gets one, and a device token
     // that lasts an hour; any other keeps the device's own lifetime.
@@ -1193,6 +1269,156 @@ async fn exchange_code(
     Json(answer).into_response()
 }
 
+/// A code that failed its PKCE/client/redirect check may have leaked: the
+/// device behind it never becomes usable, and the refusal is audited (no
+/// body). An external code mints nothing until a clean exchange, so a refused
+/// one has no participant to revoke — dropping the code is enough.
+async fn refuse_code(state: &AppState, code: &Code, reason: &str) {
+    if code.external.is_some() {
+        audit(
+            state,
+            json!({
+                "by": "remote_mcp", "action": "external_token_refused",
+                "client": client_ref(&code.client_id),
+                "reason": reason, "principal": "external", "status": 400,
+            }),
+        )
+        .await;
+    } else {
+        let _ = state.devices.remove(&code.device_id);
+        audit(
+            state,
+            json!({
+                "by": "remote_mcp", "action": "mcp_token_refused", "id": code.device_id,
+                "client": client_ref(&code.client_id),
+                "reason": reason, "status": 400,
+            }),
+        )
+        .await;
+    }
+}
+
+/// Exchange a verified external authorization code: mint the participant and
+/// its `tex_`/`ter_` pair now (never at approval), so an unexchanged code
+/// leaves no participant behind. No device, no scope — external authority is
+/// engagement-scoped, and the "scope omitted means Operate" default never
+/// applies here.
+///
+/// Retry-safe: the code was removed up-front (a code is tried once), but a
+/// *transient* store failure means nothing was issued, so the code is put back
+/// and the client may retry. A hard failure (the participant cap) stays
+/// consumed. The participant is minted only after its durable write succeeds,
+/// so a `temporarily_unavailable` never leaves a half-issued credential.
+async fn exchange_external_code(
+    state: &AppState,
+    mut code: Code,
+    known: Option<&Known>,
+) -> Response {
+    let wants_refresh = known.is_some_and(|known| known.client.refresh);
+    let external = code
+        .external
+        .take()
+        .expect("exchange_external_code is only called for an external code");
+    let (response, restore) = issue_external_token(
+        state,
+        &code.client_id,
+        &code.binding,
+        wants_refresh,
+        external,
+    )
+    .await;
+    if let Some(external) = restore {
+        // Nothing was issued durably; put the code back so a retry can try
+        // again rather than seeing `invalid_grant` for a consumed code.
+        code.external = Some(external);
+        state.remote_mcp.inner().codes.push(code);
+    }
+    response
+}
+
+/// Mint the external participant and its `tex_`/`ter_` credential, and hand the
+/// pair back. No scope: an external credential is engagement-scoped, never a
+/// device scope. A client registered only for `authorization_code` gets no
+/// refresh token.
+///
+/// Returns the response and, when nothing was issued durably because of a
+/// *transient* store failure, the [`ExternalCode`] intent so the caller can
+/// put the code back for a retry. A success or a hard refusal (the participant
+/// cap) returns `None`.
+async fn issue_external_token(
+    state: &AppState,
+    client_id: &str,
+    binding: &str,
+    client_wants_refresh: bool,
+    external: ExternalCode,
+) -> (Response, Option<ExternalCode>) {
+    let Some(key) = external_refresh_key(state) else {
+        return (
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "remote MCP is unavailable",
+            ),
+            None,
+        );
+    };
+    let minted = match state.external.approve_participant(
+        &external.participant_name,
+        external.participant_kind,
+        binding,
+        &key,
+    ) {
+        Ok(Some(minted)) => minted,
+        Ok(None) => {
+            return (
+                oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_grant",
+                    "this dashboard has as many external participants as it allows; revoke one, then connect again",
+                ),
+                None,
+            )
+        }
+        Err(error) => {
+            // Nothing durable was written (the participant and its credential
+            // are inserted in one transaction). Hand the code back so a retry
+            // can try again instead of hitting `invalid_grant` for a consumed
+            // code.
+            tracing::warn!(%error, "external participant store failed");
+            return (
+                oauth_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    "the external participant store is unavailable; try again",
+                ),
+                Some(external),
+            );
+        }
+    };
+    let (participant, credential) = minted;
+    audit(
+        state,
+        json!({
+            "by": "remote_mcp", "action": "external_token_issued",
+            "participant": participant.id, "name": participant.name,
+            "client": client_ref(client_id), "refresh": client_wants_refresh,
+            "principal": "external", "status": 200,
+        }),
+    )
+    .await;
+    let mut answer = json!({
+        "access_token": credential.access_token,
+        "token_type": "Bearer",
+        "expires_in": credential.expires_in,
+    });
+    // Only a client registered for the refresh grant gets a refresh token;
+    // otherwise the refresh endpoint would reject the token it was handed.
+    if client_wants_refresh {
+        answer["refresh_token"] = json!(credential.refresh_token);
+    }
+    (Json(answer).into_response(), None)
+}
+
 /// `grant_type=refresh_token` (RFC 6749 §6): a new device token and refresh
 /// token for the same device, scope and approval. A `scope` parameter is
 /// ignored: the answer always carries the device's scope as it is now
@@ -1210,6 +1436,12 @@ async fn refresh_grant(
             "invalid_request",
             "refresh_token and client_id are required",
         );
+    }
+    // An external refresh token (`ter_`) is traded in the external store,
+    // never the device store: a device refresh token (`tdr_`) and an
+    // external one never cross. The client binding still gates it.
+    if presented.starts_with("ter_") {
+        return external_refresh_grant(state, presented, client_id, known).await;
     }
     // Only a client this dashboard registered (and, if confidential,
     // authenticated above): rotating the dashboard token voids every
@@ -1292,6 +1524,99 @@ async fn refresh_grant(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
                 "the device store is unavailable; try again",
+            )
+        }
+    }
+}
+
+/// Trade an external refresh token (`ter_`) for a new `tex_`/`ter_` pair.
+/// The client binding gates it exactly as the device path does; a replay
+/// voids the whole family. No scope is returned: external authority is
+/// engagement-scoped.
+async fn external_refresh_grant(
+    state: &AppState,
+    presented: &str,
+    client_id: &str,
+    known: Option<&Known>,
+) -> Response {
+    // Like the device path: only a client this dashboard still knows and
+    // that registered for the refresh grant may refresh. A client that
+    // dropped refresh (or an unknown id) is refused before the store.
+    if !known.is_some_and(|known| known.client.refresh) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "this client is no longer registered here; connect again",
+        );
+    }
+    let Some(key) = external_refresh_key(state) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "remote MCP is unavailable",
+        );
+    };
+    let client = client_binding(client_id, known);
+    match state.external.refresh(presented, &client, &key) {
+        external::Refresh::Issued {
+            participant_id,
+            access_token,
+            refresh_token,
+            expires_in,
+        } => {
+            audit(
+                state,
+                json!({
+                    "by": "remote_mcp", "action": "external_token_refreshed",
+                    "participant": participant_id, "client": client,
+                    "principal": "external", "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "refresh_token": refresh_token,
+            }))
+            .into_response()
+        }
+        external::Refresh::Reused => {
+            audit(
+                state,
+                json!({
+                    "by": "remote_mcp", "action": "external_refresh_reused",
+                    "client": client, "principal": "external", "status": 400,
+                }),
+            )
+            .await;
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "this refresh token was already used; connect again",
+            )
+        }
+        external::Refresh::Invalid => {
+            audit(
+                state,
+                json!({
+                    "by": "remote_mcp", "action": "external_refresh_refused",
+                    "client": client, "principal": "external", "status": 400,
+                }),
+            )
+            .await;
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "unknown, expired, used or revoked refresh token, or another client's",
+            )
+        }
+        external::Refresh::Storage(message) => {
+            tracing::warn!(%message, "external participant store failed");
+            oauth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "the external participant store is unavailable; try again",
             )
         }
     }

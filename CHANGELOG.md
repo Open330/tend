@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- External participants (P1): an owner can approve a remote MCP authorization as an *external participant* (an agent or person from outside the Fleet) rather than a device. External credentials use their own namespace (`tex_` access, `ter_` refresh) and their own validator — never the device validator, in either direction — with no `operate` default, and authority comes only from an engagement (one participant × one Work × one host × expiry × allowed actions × input level, with budgets) that is re-checked on every call and refuses the next call once revoked or expired. Owner CLI `tend external list|approve|revoke|engage|engagements|disengage` and a new owner-only dashboard admin API (`/api/external/participants`, `/api/external/engagements`) behind the operator write gate manage them. The participant and its credential are minted only when the client exchanges its one-time code (an unexchanged approval leaves nothing behind), the browser pairing dialog makes the device-vs-external choice explicit for an eligible request, and the owner CLI talks to the dashboard over loopback only, never through a proxy.
+
 ## [0.10.74] - 2026-12-10
 
 ### Fixed

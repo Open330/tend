@@ -1,0 +1,617 @@
+//! `tend external`: the owner manages external participants and engagements
+//! by calling the local dashboard's operator admin HTTP API.
+//!
+//! An external participant is an agent or person from outside the Fleet that
+//! the owner lets work on one Work through one engagement at a time. A
+//! participant is not created here — it is minted by approving a remote MCP
+//! authorization as external in the OAuth/web flow. This CLI approves such a
+//! pending authorization (`approve`), lists and revokes participants, and
+//! opens and lists engagements.
+//!
+//! Every call authenticates to the dashboard with the configured dashboard
+//! token as `Authorization: Bearer <token>`, which the dashboard's write
+//! gate accepts as an operator (no CSRF needed for bearer auth). The origin
+//! is derived from `[dashboard] bind` (loopback, default `127.0.0.1:7878`).
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use std::time::Duration;
+use tend::config::Config;
+
+const DEADLINE: Duration = Duration::from_secs(15);
+const DEFAULT_BIND: &str = "127.0.0.1:7878";
+
+#[derive(Debug, clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    action: ExternalCmd,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum ExternalCmd {
+    /// List external participants, revoked ones included.
+    List,
+    /// Approve a pending remote-MCP authorization as an external participant.
+    ///
+    /// The participant is created by the OAuth/web approval; this names it.
+    Approve {
+        /// The user code shown by the connecting MCP client.
+        #[arg(long)]
+        user_code: String,
+        /// A name for the participant, for example `dots`.
+        #[arg(long)]
+        name: String,
+        /// The participant's kind.
+        #[arg(long, value_enum, default_value_t = Kind::Agent)]
+        kind: Kind,
+    },
+    /// Revoke a participant by id or name: its tokens stop working and its
+    /// engagements close.
+    Revoke {
+        /// The participant's id or name.
+        who: String,
+    },
+    /// Open an engagement: one participant on one Work, with an expiry, a set
+    /// of allowed actions and an input level.
+    Engage {
+        /// The Work, as `WORKSPACE/WORK`.
+        #[arg(long)]
+        work: String,
+        /// The participant's id or name.
+        #[arg(long)]
+        participant: String,
+        /// What may go out as the Work's input.
+        #[arg(long, value_enum, default_value_t = InputLevel::Excerpts)]
+        input_level: InputLevel,
+        /// How long the engagement lives, for example `7d`, `48h`, `30m`.
+        #[arg(long, default_value = "7d")]
+        expires: String,
+        /// Allowed actions, comma-separated: `converse,text_result,patch`.
+        #[arg(long, default_value = "converse")]
+        actions: String,
+        /// The host the engagement runs on. Default `local`.
+        #[arg(long)]
+        host_node: Option<String>,
+    },
+    /// List engagements, closed and expired ones included.
+    Engagements,
+    /// Revoke one engagement by id: its next call is 401, while the
+    /// participant and its other engagements stay.
+    Disengage {
+        /// The engagement id (from `tend external engagements`).
+        engagement: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Kind {
+    Agent,
+    Human,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Human => "human",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum InputLevel {
+    Repo,
+    Excerpts,
+    PrivateRepo,
+}
+
+impl InputLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Excerpts => "excerpts",
+            Self::PrivateRepo => "private_repo",
+        }
+    }
+}
+
+/// Parse a short human duration (`7d`, `48h`, `30m`, `45s`, or a bare
+/// seconds count) into whole seconds.
+fn parse_duration_secs(s: &str) -> Result<i64> {
+    let s = s.trim();
+    anyhow::ensure!(!s.is_empty(), "empty duration");
+    let (num, mult) = match s.chars().last() {
+        Some('d') => (&s[..s.len() - 1], 86_400),
+        Some('h') => (&s[..s.len() - 1], 3_600),
+        Some('m') => (&s[..s.len() - 1], 60),
+        Some('s') => (&s[..s.len() - 1], 1),
+        _ => (s, 1),
+    };
+    let val: i64 = num
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid duration: {s:?} (try 7d, 48h, 30m)"))?;
+    anyhow::ensure!(val > 0, "duration must be positive: {s:?}");
+    Ok(val * mult)
+}
+
+/// The local admin origin, from `[dashboard] bind`. A wildcard or unspecified
+/// host becomes loopback, since the CLI talks to the dashboard on this host.
+/// Test-only: the live path builds the origin inside [`call`] after the
+/// loopback check.
+#[cfg(test)]
+fn origin(cfg: &Config) -> String {
+    let (host, port) = host_port(cfg);
+    format!("http://{host}:{port}")
+}
+
+/// The resolved host and port for the admin API: a wildcard or unspecified
+/// host folds to loopback (the CLI reaches the dashboard on this host).
+fn host_port(cfg: &Config) -> (String, String) {
+    let bind = cfg
+        .dashboard
+        .bind
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BIND.to_owned());
+    let (host, port) = match bind.rsplit_once(':') {
+        Some((host, port)) => (host, port),
+        None => (bind.as_str(), "7878"),
+    };
+    let host = match host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        other => other,
+    };
+    (host.to_owned(), port.to_owned())
+}
+
+/// Whether `host` is a loopback literal. The admin API carries the owner's
+/// dashboard bearer token in plaintext `http`, so it may only be sent to this
+/// host — never out over the network (and never through a proxy).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// The configured dashboard token, or a clear error telling the owner where
+/// to set it.
+fn token(cfg: &Config) -> Result<String> {
+    match cfg.dashboard.token.as_deref() {
+        Some(token) if !token.trim().is_empty() => Ok(token.to_owned()),
+        _ => bail!(
+            "no dashboard token configured; set [dashboard] token in config.toml (the dashboard must run with auth = \"token\")"
+        ),
+    }
+}
+
+/// Call the admin API and return the parsed JSON body, turning an HTTP error
+/// into the server's `error` field with context.
+async fn call(
+    cfg: &Config,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let (host, port) = host_port(cfg);
+    // The dashboard bearer token travels in plaintext `http`. Refuse to send
+    // it anywhere but loopback, so the owner credential never leaves this
+    // host over the network.
+    anyhow::ensure!(
+        is_loopback_host(&host),
+        "refusing to send the dashboard token over http to a non-loopback host ({host}); \
+         the admin API is loopback-only"
+    );
+    let origin = format!("http://{host}:{port}");
+    let token = token(cfg)?;
+    // Never route the admin API through an HTTP(S) proxy: a configured proxy
+    // without a loopback exemption would otherwise receive the owner token,
+    // even for a 127.0.0.1 target. `no_proxy()` drops all proxy settings,
+    // including ones inherited from the environment.
+    let client = reqwest::Client::builder()
+        .timeout(DEADLINE)
+        .no_proxy()
+        .build()?;
+    let url = format!("{origin}{path}");
+    let mut request = client
+        .request(method, &url)
+        .header("Authorization", format!("Bearer {token}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.with_context(|| {
+        format!("reaching the dashboard at {origin} (is tendd running with the dashboard enabled?)")
+    })?;
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| status.to_string(), str::to_owned);
+        bail!("dashboard refused {path} ({status}): {message}");
+    }
+    Ok(value)
+}
+
+fn when(unix: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| unix.to_string())
+}
+
+pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path>) -> Result<()> {
+    match args.action {
+        ExternalCmd::List => list(cfg).await,
+        ExternalCmd::Approve {
+            user_code,
+            name,
+            kind,
+        } => approve(cfg, &user_code, &name, kind).await,
+        ExternalCmd::Revoke { who } => revoke(cfg, &who).await,
+        ExternalCmd::Engage {
+            work,
+            participant,
+            input_level,
+            expires,
+            actions,
+            host_node,
+        } => {
+            engage(
+                cfg,
+                &work,
+                &participant,
+                input_level,
+                &expires,
+                &actions,
+                host_node.as_deref(),
+            )
+            .await
+        }
+        ExternalCmd::Engagements => engagements(cfg).await,
+        ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
+    }
+}
+
+async fn list(cfg: &Config) -> Result<()> {
+    let value = call(
+        cfg,
+        reqwest::Method::GET,
+        "/api/external/participants",
+        None,
+    )
+    .await?;
+    let participants = value["participants"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if participants.is_empty() {
+        println!("no external participants");
+        return Ok(());
+    }
+    println!(
+        "{:<40}  {:<16}  {:<6}  {:<20}  STATE",
+        "ID", "NAME", "KIND", "CREATED"
+    );
+    for p in participants {
+        let state = match p.get("revoked_at").and_then(Value::as_i64) {
+            Some(at) => format!("revoked {}", when(at)),
+            None => "live".to_owned(),
+        };
+        println!(
+            "{:<40}  {:<16}  {:<6}  {:<20}  {}",
+            p["id"].as_str().unwrap_or("?"),
+            p["name"].as_str().unwrap_or("?"),
+            p["kind"].as_str().unwrap_or("?"),
+            when(p["created_at"].as_i64().unwrap_or_default()),
+            state
+        );
+    }
+    Ok(())
+}
+
+async fn approve(cfg: &Config, user_code: &str, name: &str, kind: Kind) -> Result<()> {
+    let body = serde_json::json!({
+        "user_code": user_code,
+        "external": true,
+        "external_name": name,
+        "external_kind": kind.as_str(),
+    });
+    let value = call(
+        cfg,
+        reqwest::Method::POST,
+        "/api/devices/approve",
+        Some(body),
+    )
+    .await?;
+    let approved = &value["approved"];
+    println!(
+        "approved {} as {} ({})",
+        approved["name"].as_str().unwrap_or(name),
+        approved["principal"].as_str().unwrap_or("external"),
+        kind.as_str()
+    );
+    Ok(())
+}
+
+async fn revoke(cfg: &Config, who: &str) -> Result<()> {
+    // Resolve a name to an id so the path route (which takes an id) is right.
+    let value = call(
+        cfg,
+        reqwest::Method::GET,
+        "/api/external/participants",
+        None,
+    )
+    .await?;
+    let participants = value["participants"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let id = select_revoke_id(&participants, who)?;
+    let Some(id) = id else {
+        bail!(
+            "no external participant with id or name {who:?}; list them with `tend external list`"
+        );
+    };
+    let path = format!("/api/external/participants/{id}/revoke");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("revoked {id}");
+    Ok(())
+}
+
+/// Resolve the `tend external revoke <who>` argument to a single participant
+/// id, or refuse. An exact id wins outright (ids are unique) — a retry after a
+/// failed revoke should name the id so it targets the very same grant.
+/// Otherwise match by name across *all* participants (live and locally
+/// revoked). If more than one shares the name — e.g. the grant whose revoke
+/// failed plus a newly approved live one of the same name — refuse and list
+/// their ids: we must never silently revoke a *different* participant than the
+/// owner meant and report success while the original grant stays active on
+/// disk. `Ok(None)` when nothing matches.
+fn select_revoke_id(participants: &[Value], who: &str) -> Result<Option<String>> {
+    if let Some(p) = participants.iter().find(|p| p["id"].as_str() == Some(who)) {
+        return Ok(p["id"].as_str().map(str::to_owned));
+    }
+    let matched: Vec<&Value> = participants
+        .iter()
+        .filter(|p| p["name"].as_str() == Some(who))
+        .collect();
+    if matched.len() > 1 {
+        let ids: Vec<&str> = matched.iter().filter_map(|p| p["id"].as_str()).collect();
+        bail!(
+            "more than one external participant is named {who:?} ({}); name the exact one by id (tend external list)",
+            ids.join(", ")
+        );
+    }
+    Ok(matched
+        .first()
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_owned))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn engage(
+    cfg: &Config,
+    work: &str,
+    participant: &str,
+    input_level: InputLevel,
+    expires: &str,
+    actions: &str,
+    host_node: Option<&str>,
+) -> Result<()> {
+    let (workspace, work_id) = work
+        .split_once('/')
+        .with_context(|| format!("--work must be WORKSPACE/WORK, got {work:?}"))?;
+    anyhow::ensure!(
+        !workspace.is_empty() && !work_id.is_empty(),
+        "--work must be WORKSPACE/WORK, got {work:?}"
+    );
+    let actions: Vec<String> = actions
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(
+        !actions.is_empty(),
+        "name at least one action: --actions converse,text_result,patch"
+    );
+    let expires_at =
+        time::OffsetDateTime::now_utc().unix_timestamp() + parse_duration_secs(expires)?;
+    let mut body = serde_json::json!({
+        "participant": participant,
+        "workspace": workspace,
+        "work": work_id,
+        "expires_at": expires_at,
+        "actions": actions,
+        "input_level": input_level.as_str(),
+    });
+    if let Some(host) = host_node {
+        body["host_node"] = serde_json::json!(host);
+    }
+    let value = call(
+        cfg,
+        reqwest::Method::POST,
+        "/api/external/engagements",
+        Some(body),
+    )
+    .await?;
+    let engagement = &value["engagement"];
+    println!(
+        "opened engagement {} for {} on {}/{} until {}",
+        engagement["id"].as_str().unwrap_or("?"),
+        participant,
+        workspace,
+        work_id,
+        when(engagement["expires_at"].as_i64().unwrap_or(expires_at))
+    );
+    Ok(())
+}
+
+async fn disengage(cfg: &Config, engagement: &str) -> Result<()> {
+    let path = format!("/api/external/engagements/{engagement}/revoke");
+    call(cfg, reqwest::Method::POST, &path, None).await?;
+    println!("revoked engagement {engagement}");
+    Ok(())
+}
+
+async fn engagements(cfg: &Config) -> Result<()> {
+    let value = call(cfg, reqwest::Method::GET, "/api/external/engagements", None).await?;
+    let engagements = value["engagements"].as_array().cloned().unwrap_or_default();
+    if engagements.is_empty() {
+        println!("no engagements");
+        return Ok(());
+    }
+    println!(
+        "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  STATE",
+        "ID", "PARTICIPANT", "WORK", "EXPIRES", "INPUT", "ACTIONS"
+    );
+    for e in engagements {
+        let actions = e["actions"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let state = match e.get("revoked_at").and_then(Value::as_i64) {
+            Some(at) => format!("revoked {}", when(at)),
+            None => "live".to_owned(),
+        };
+        let work = format!(
+            "{}/{}",
+            e["workspace_id"].as_str().unwrap_or("?"),
+            e["work_id"].as_str().unwrap_or("?")
+        );
+        println!(
+            "{:<42}  {:<40}  {:<18}  {:<20}  {:<10}  {:<24}  {}",
+            e["id"].as_str().unwrap_or("?"),
+            e["participant_id"].as_str().unwrap_or("?"),
+            work,
+            when(e["expires_at"].as_i64().unwrap_or_default()),
+            e["input_level"].as_str().unwrap_or("?"),
+            actions,
+            state
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn durations_parse() {
+        assert_eq!(parse_duration_secs("7d").unwrap(), 7 * 86_400);
+        assert_eq!(parse_duration_secs("48h").unwrap(), 48 * 3_600);
+        assert_eq!(parse_duration_secs("30m").unwrap(), 30 * 60);
+        assert_eq!(parse_duration_secs("45s").unwrap(), 45);
+        assert_eq!(parse_duration_secs("120").unwrap(), 120);
+        assert!(parse_duration_secs("0d").is_err());
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    fn origin_folds_wildcard_to_loopback() {
+        let origin_for = |bind: Option<&str>| {
+            let mut cfg = Config::default();
+            cfg.dashboard.bind = bind.map(str::to_owned);
+            origin(&cfg)
+        };
+        assert_eq!(origin_for(None), "http://127.0.0.1:7878");
+        assert_eq!(origin_for(Some("0.0.0.0:8080")), "http://127.0.0.1:8080");
+        assert_eq!(origin_for(Some("127.0.0.1:9000")), "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for host in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+            "127.5.5.5",
+        ] {
+            assert!(is_loopback_host(host), "{host} is loopback");
+        }
+        for host in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "192.168.1.2",
+            "example.com",
+            "8.8.8.8",
+            "::",
+        ] {
+            assert!(!is_loopback_host(host), "{host} is not loopback");
+        }
+    }
+
+    #[test]
+    fn revoke_by_name_refuses_when_a_duplicate_name_exists() {
+        // A revoke whose durable marker failed leaves the grant locally
+        // revoked but still active on disk. If the owner later approves a new
+        // live participant of the same name and retries `revoke <name>`, the
+        // CLI must NOT silently pick the live one (revoking the wrong grant and
+        // reporting success while the original stays active). It refuses and
+        // lists the ids so the owner retries with the exact id.
+        let participants = vec![
+            json!({ "id": "external_old", "name": "dots", "revoked_at": 1 }),
+            json!({ "id": "external_new", "name": "dots", "revoked_at": null }),
+        ];
+        let err = select_revoke_id(&participants, "dots")
+            .expect_err("a duplicate name must be refused, never silently resolved");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("external_old") && msg.contains("external_new"),
+            "the refusal lists both ids, got: {msg}"
+        );
+        // An exact id still resolves to that very grant (the retry route).
+        assert_eq!(
+            select_revoke_id(&participants, "external_old").unwrap(),
+            Some("external_old".to_owned()),
+            "an exact id targets the same grant the revoke failed on"
+        );
+        // A single match by name (no duplicate) still resolves.
+        let one = vec![json!({ "id": "external_solo", "name": "mono", "revoked_at": null })];
+        assert_eq!(
+            select_revoke_id(&one, "mono").unwrap(),
+            Some("external_solo".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn call_refuses_a_non_loopback_dashboard() {
+        // A bind on a routable address must never see the bearer token over
+        // http: the call fails before any request is built.
+        let mut cfg = Config::default();
+        cfg.dashboard.bind = Some("10.0.0.1:7878".into());
+        cfg.dashboard.token = Some("s3cret".into());
+        let err = call(
+            &cfg,
+            reqwest::Method::GET,
+            "/api/external/participants",
+            None,
+        )
+        .await
+        .expect_err("a non-loopback host must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("loopback"),
+            "the refusal names the loopback rule, got: {msg}"
+        );
+    }
+}
