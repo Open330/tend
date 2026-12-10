@@ -95,6 +95,33 @@ impl Env {
             .unwrap()
     }
 
+    /// Bind a Work (WS, `work`) to a checkout directory in the Work store, so an
+    /// excerpt's root is resolved server-side from the binding (finding 4),
+    /// never an agent's pane cwd.
+    async fn bind_checkout(&self, work: &str, path: &std::path::Path) {
+        let record = crate::work::WorkRecord {
+            identity: crate::work::WorkIdentity {
+                workspace_id: WS.into(),
+                work_id: work.into(),
+            },
+            metadata: crate::work::WorkMetadata {
+                title: None,
+                goal: None,
+                next_action: None,
+                stage: crate::work::WorkStage::default(),
+                updated_at: time::OffsetDateTime::now_utc(),
+            },
+            external_items: Vec::new(),
+            legacy_binding: None,
+            plan: Some(crate::work::WorkPlan {
+                cwd: Some(path.display().to_string()),
+                ..crate::work::WorkPlan::default()
+            }),
+            created_at: time::OffsetDateTime::now_utc(),
+        };
+        self.state.work_store.lock().await.restore_in_memory(record);
+    }
+
     async fn post(&self, uri: &str, bearer: &str, body: &Value) -> (StatusCode, Value) {
         let mut request = Request::post(uri).header(header::CONTENT_TYPE, "application/json");
         if !bearer.is_empty() {
@@ -482,28 +509,35 @@ async fn a_card_not_from_the_relay_is_never_carried_out() {
 async fn inputs_above_the_engagement_level_are_refused() {
     let env = env().await;
     let (pid, _) = env.participant("dots");
+    // A checkout bound to the excerpt Works, holding the file the server reads.
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("src-lib.rs"), "fn a() {}\nfn b() {}\n").ok();
+    std::fs::create_dir_all(checkout.path().join("src")).unwrap();
+    std::fs::write(checkout.path().join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
     let repo_only = env.engage(&pid, "local", WORK, InputLevel::Repo);
-    let excerpt =
-        json!([{"kind": "excerpt", "path": "src/lib.rs", "lines": "1-2", "text": "fn a() {}"}]);
+    let excerpt = json!([{"kind": "excerpt", "path": "src/lib.rs", "lines": "1-2", "text": ""}]);
+    // Above the engagement level: refused for level before any file is read.
     let (status, reply) = env.assign(&repo_only.id, excerpt.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("up to `repo`"));
 
     let excerpts = env.engage(&pid, "local", "work-2", InputLevel::Excerpts);
-    let (status, _) = env.assign(&excerpts.id, excerpt).await;
-    assert_eq!(status, StatusCode::OK);
+    env.bind_checkout("work-2", checkout.path()).await;
+    let (status, reply) = env.assign(&excerpts.id, excerpt).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
     let grant = json!([{"kind": "private_repo", "grant": "deploy-key-1"}]);
     let (status, reply) = env.assign(&excerpts.id, grant.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     let private = env.engage(&pid, "local", "work-3", InputLevel::PrivateRepo);
+    env.bind_checkout("work-3", checkout.path()).await;
     let (status, _) = env.assign(&private.id, grant).await;
     assert_eq!(status, StatusCode::OK);
 
-    // Paths outside the checkout are refused at any level.
+    // A path outside the checkout is refused by the server's confined read.
     let (status, _) = env
         .assign(
             &private.id,
-            json!([{"kind": "excerpt", "path": "../secrets", "text": "x"}]),
+            json!([{"kind": "excerpt", "path": "../secrets", "text": ""}]),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -871,9 +905,13 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
     let checkout = tempfile::tempdir().unwrap();
     std::fs::write(checkout.path().join("notes.txt"), "one\ntwo\nthree\n").unwrap();
     std::fs::write(checkout.path().join("../outside-secret.txt"), "secret").ok();
+    // The excerpt root is the Work's checkout binding (finding 4), not the
+    // agent's cwd: bind both Works used below to this checkout.
+    env.bind_checkout(WORK, checkout.path()).await;
+    env.bind_checkout("work-9", checkout.path()).await;
     let relay = env.relay();
     let proposal = |work: &str, locator: &str| ExternalProposal {
-        from: agent(Some(checkout.path())),
+        from: agent(None),
         workspace_id: WS.into(),
         work_id: work.into(),
         kind: ExternalProposalKind::Assign {
@@ -961,7 +999,7 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
         .tool(
             &token,
             "ext_update",
-            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": secret_question}),
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": secret_question, "question": true}),
         )
         .await;
     assert!(!is_error);
@@ -1000,7 +1038,20 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
     assert_eq!(count, 1);
 
     // The agent's short answer within the fixed set goes directly; the
-    // participant sees it as the requester's.
+    // participant sees it as the requester's. It answers the question the
+    // participant just posted (its update sequence).
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
     let answer = |from: Participant, work: &str| ExternalProposal {
         from,
         workspace_id: WS.into(),
@@ -1008,6 +1059,7 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
         kind: ExternalProposalKind::Answer {
             request_id: id.clone(),
             body: "No. Use the excerpt only.".into(),
+            answers_seq: question_seq,
         },
     };
     let error = relay
@@ -1061,6 +1113,7 @@ async fn any_free_text_answer_asks_the_owner() {
             Payload::Answer {
                 request_id: id,
                 body: "y".into(),
+                answers_seq: 1,
             },
             None,
         )
@@ -1256,10 +1309,22 @@ async fn a_reply_to_an_external_question_always_asks_the_owner() {
     env.tool(
         &token,
         "ext_update",
-        json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?"}),
+        json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
     )
     .await;
     // The delegating agent's one-word reply is free text: it waits.
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
     let receipt = relay
         .propose_from_agent(ExternalProposal {
             from: agent(None),
@@ -1268,6 +1333,7 @@ async fn a_reply_to_an_external_question_always_asks_the_owner() {
             kind: ExternalProposalKind::Answer {
                 request_id: id.clone(),
                 body: "main".into(),
+                answers_seq: question_seq,
             },
         })
         .await
@@ -1378,30 +1444,56 @@ async fn only_relayed_requester_text_reaches_the_participant() {
             .is_err(),
         "a non-relay console write to an external request is refused"
     );
-    // Two identical answers: each is free text, so each waits for the owner,
-    // and each approved answer is its own appended answer.
-    for _ in 0..2 {
-        let receipt = env
-            .relay()
-            .propose(
-                &relay_console(),
-                &engagement,
-                "dots",
-                Payload::Answer {
-                    request_id: id.clone(),
-                    body: "yes".into(),
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
-        env.decide(
-            receipt["approval_request_id"].as_str().unwrap(),
-            ApprovalDecision::Approved,
+    // The participant asks a question; the owner's approved answer is the only
+    // console text that reaches the thread (an owner answer must name a still-
+    // pending question — B's (request, question seq) identity).
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c0"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
         )
         .await;
-    }
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    let receipt = env
+        .relay()
+        .propose(
+            &relay_console(),
+            &engagement,
+            "dots",
+            Payload::Answer {
+                request_id: id.clone(),
+                body: "yes".into(),
+                answers_seq: question_seq,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
     let (view, _) = env
         .tool(&token, "ext_get_assignment", json!({"id": id}))
         .await;
@@ -1411,7 +1503,8 @@ async fn only_relayed_requester_text_reaches_the_participant() {
         .iter()
         .map(|u| u["body"].as_str().unwrap())
         .collect();
-    assert_eq!(bodies, ["yes", "yes"], "{view}");
+    // The question and its one approved answer — nothing else reached the thread.
+    assert_eq!(bodies, ["which branch?", "yes"], "{view}");
 }
 
 #[tokio::test]
@@ -1602,11 +1695,14 @@ async fn a_device_never_sees_an_external_card_in_the_queue() {
     let env = env().await;
     let (pid, _) = env.participant("dots");
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
+    env.bind_checkout(WORK, checkout.path()).await;
     // An assignment that waits for approval (an excerpt input creates a card).
     let (status, receipt) = env
         .assign(
             &engagement.id,
-            json!([{"kind": "excerpt", "path": "a.txt", "text": "x"}]),
+            json!([{"kind": "excerpt", "path": "a.txt", "text": ""}]),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
@@ -1734,5 +1830,66 @@ async fn ext_submit_requires_a_generation() {
     assert!(
         is_error,
         "a submit without a generation must be refused: {err}"
+    );
+}
+
+/// Finding 4: a Work with no checkout binding refuses an excerpt (the owner
+/// sends it at repo level instead) — the excerpt is never read from the agent's
+/// own cwd.
+#[tokio::test]
+async fn an_excerpt_on_a_work_without_a_checkout_is_refused() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    // No bind_checkout call: this Work has no checkout binding.
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, reply) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "excerpt", "path": "src/lib.rs", "text": ""}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("no checkout"),
+        "{reply}"
+    );
+}
+
+/// Finding 2 / step 3: revoking an engagement through the admin route closes its
+/// open mailbox requests, so an already-approved owner answer cannot land on it.
+#[tokio::test]
+async fn revoking_an_engagement_closes_its_open_requests() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    // The request is open before the revoke.
+    assert!(!env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .status
+        .is_terminal());
+    // Revoke the engagement through the operator admin route.
+    let (status, reply) = env
+        .post(
+            &format!("/api/external/engagements/{}/revoke", engagement.id),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Its open mailbox request is now terminally closed.
+    assert!(
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &id)
+            .await
+            .unwrap()
+            .status
+            .is_terminal(),
+        "a revoked engagement's open request must be closed"
     );
 }

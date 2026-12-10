@@ -316,7 +316,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             let cwd = std::env::current_dir().context("reading the current directory")?;
             let inputs = inputs
                 .iter()
-                .map(|spec| parse_input(&cwd, spec))
+                .map(|spec| parse_input(spec))
                 .collect::<Result<Vec<_>>>()?;
             let basis = basis.or_else(|| git_head(&cwd));
             let mut body = serde_json::json!({
@@ -352,8 +352,10 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
 }
 
 /// One `--input`: `repo=<url>`, `excerpt=<path>[:<a>-<b>]`, or
-/// `private_repo=<grant>`. An excerpt's text is read now, relative to `cwd`.
-fn parse_input(cwd: &std::path::Path, spec: &str) -> Result<Value> {
+/// `private_repo=<grant>`. An excerpt sends only its path (and optional line
+/// range): the server reads the text itself, confined to the Work's checkout
+/// binding, so the client cwd cannot smuggle in a file outside the Work.
+fn parse_input(spec: &str) -> Result<Value> {
     let Some((kind, value)) = spec.split_once('=') else {
         bail!("--input {spec:?}: use repo=<url>, excerpt=<path>[:<start>-<end>] or private_repo=<grant>");
     };
@@ -367,13 +369,10 @@ fn parse_input(cwd: &std::path::Path, spec: &str) -> Result<Value> {
                 }
                 _ => (value, None),
             };
-            // Read confined to the current checkout, never following a symlink
-            // out of it (the same reader the server uses): an in-tree alias
-            // cannot pull in an outside file or Git metadata before the payload
-            // is sent for approval.
-            let text = tend::excerpt::read(cwd, path, lines)
-                .map_err(|e| anyhow::anyhow!("excerpt {path}: {e}"))?;
-            let mut input = serde_json::json!({ "kind": "excerpt", "path": path, "text": text });
+            // Send the path only; the server reads the text, confined to the
+            // Work's checkout. `text` is empty here and the server overwrites
+            // it — the client never resolves the file.
+            let mut input = serde_json::json!({ "kind": "excerpt", "path": path, "text": "" });
             if let Some(lines) = lines {
                 input["lines"] = serde_json::json!(lines);
             }
@@ -654,23 +653,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn inputs_parse_and_excerpts_read_their_lines_now() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        let repo = parse_input(dir.path(), "repo=https://example.test/r").unwrap();
+    fn inputs_parse_and_excerpts_send_only_their_path() {
+        let repo = parse_input("repo=https://example.test/r").unwrap();
         assert_eq!(repo["kind"], "repo");
         assert_eq!(repo["url"], "https://example.test/r");
-        let excerpt = parse_input(dir.path(), "excerpt=a.txt:2-3").unwrap();
-        assert_eq!(excerpt["text"], "two\nthree");
+        // An excerpt sends its path and (optional) line range only; the text is
+        // empty for the server to fill from the Work's checkout.
+        let excerpt = parse_input("excerpt=a.txt:2-3").unwrap();
+        assert_eq!(excerpt["kind"], "excerpt");
+        assert_eq!(excerpt["path"], "a.txt");
+        assert_eq!(excerpt["text"], "");
         assert_eq!(excerpt["lines"], "2-3");
-        let whole = parse_input(dir.path(), "excerpt=a.txt").unwrap();
-        assert_eq!(whole["text"], "one\ntwo\nthree\n");
+        let whole = parse_input("excerpt=a.txt").unwrap();
+        assert_eq!(whole["path"], "a.txt");
+        assert_eq!(whole["text"], "");
         assert!(whole.get("lines").is_none());
-        let grant = parse_input(dir.path(), "private_repo=key-1").unwrap();
+        let grant = parse_input("private_repo=key-1").unwrap();
         assert_eq!(grant["grant"], "key-1");
-        assert!(parse_input(dir.path(), "file=x").is_err());
-        assert!(parse_input(dir.path(), "nonsense").is_err());
-        assert!(parse_input(dir.path(), "excerpt=a.txt:3-2").is_err());
+        assert!(parse_input("file=x").is_err());
+        assert!(parse_input("nonsense").is_err());
     }
 
     #[test]

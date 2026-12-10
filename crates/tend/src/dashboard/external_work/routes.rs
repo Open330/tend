@@ -73,14 +73,56 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
         .find(|p| p.id == engagement.participant_id)
         .map(|p| p.name)
         .unwrap_or_default();
+    let relay = Relay::from_state(&state);
+    // Level check first: an excerpt input to a repo-level engagement is refused
+    // for being above level before any file is read, so the error names the
+    // level rather than a missing checkout.
+    for input in &body.inputs {
+        if input.level() > engagement.input_level {
+            return error(
+                StatusCode::CONFLICT,
+                &format!(
+                    "this engagement allows inputs up to `{}`; a {} input needs `{}`",
+                    engagement.input_level.as_str(),
+                    input.level().as_str(),
+                    input.level().as_str()
+                ),
+            );
+        }
+    }
+    // The server reads every excerpt itself, confined to the Work's checkout
+    // binding (finding 4): the owner CLI sends only the relative path, never the
+    // bytes, so the client cwd can never smuggle in a file outside the Work. A
+    // Work with no checkout binding refuses the excerpt.
+    let checkout = relay
+        .work_checkout(&engagement.workspace_id, &engagement.work_id)
+        .await;
+    let mut inputs = Vec::with_capacity(body.inputs.len());
+    for input in body.inputs {
+        match input {
+            super::Input::Excerpt { path, lines, .. } => {
+                let Some(root) = checkout.as_deref() else {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "this Work has no checkout to read an excerpt from; send the input at repo level",
+                    );
+                };
+                let text = match super::read_excerpt(root, &path, lines.as_deref()) {
+                    Ok(text) => text,
+                    Err(message) => return error(StatusCode::CONFLICT, &message),
+                };
+                inputs.push(super::Input::Excerpt { path, lines, text });
+            }
+            other => inputs.push(other),
+        }
+    }
     let payload = Payload::Assignment {
         objective: body.objective,
         acceptance_criteria: body.acceptance_criteria,
         basis_revision: body.basis_revision,
-        inputs: body.inputs,
+        inputs,
         brief: body.brief,
     };
-    let relay = Relay::from_state(&state);
     match relay
         .propose(&super::relay_console(), &engagement, &name, payload, None)
         .await

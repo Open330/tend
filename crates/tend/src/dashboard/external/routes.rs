@@ -15,7 +15,7 @@
 //! Approvals, revocations and openings are written to the decision audit
 //! (never a token, never a request body).
 
-use super::{Action, InputLevel};
+use super::{Action, Engagement, InputLevel};
 use crate::dashboard::server::AppState;
 use axum::{
     body::Bytes,
@@ -108,9 +108,19 @@ async fn revoke_participant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    // The engagements this revoke closes, captured before the registry marks
+    // them revoked, so we can terminally close their mailbox endpoints: a
+    // revoked engagement must not receive an already-approved answer.
+    let affected: Vec<super::Engagement> = state
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| e.participant_id == id && e.revoked_at.is_none())
+        .collect();
     match state.external.revoke_participant(&id) {
         Ok(true) => {
             tracing::info!(participant = %id, "external participant revoked");
+            close_engagement_endpoints(&state, &affected, "participant revoked").await;
             audit(
                 &state,
                 json!({
@@ -317,9 +327,18 @@ async fn revoke_engagement(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    // Captured before the registry marks it revoked, so its mailbox endpoint
+    // can be terminally closed on success.
+    let affected: Vec<super::Engagement> = state
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| e.id == id && e.revoked_at.is_none())
+        .collect();
     match state.external.revoke_engagement(&id) {
         Ok(true) => {
             tracing::info!(engagement = %id, "external engagement revoked");
+            close_engagement_endpoints(&state, &affected, "engagement revoked").await;
             audit(
                 &state,
                 json!({
@@ -340,6 +359,24 @@ async fn revoke_engagement(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "revoke was not saved; retry (the external participant store is unavailable)",
             )
+        }
+    }
+}
+
+/// Terminally close every open mailbox request of each engagement's endpoint,
+/// so an engagement whose authority was just revoked can no longer receive an
+/// already-approved owner answer (the owner-answer path refuses a non-open
+/// request). Best-effort: a close failure is logged, not surfaced — the
+/// authority removal (the registry revoke) already committed.
+async fn close_engagement_endpoints(state: &AppState, engagements: &[Engagement], reason: &str) {
+    for engagement in engagements {
+        let endpoint = crate::dashboard::external_work::endpoint(engagement);
+        if let Err(error) = state
+            .collaboration
+            .close_external_endpoint(&endpoint, reason)
+            .await
+        {
+            tracing::warn!(%error, engagement = %engagement.id, "closing external endpoint on revoke failed");
         }
     }
 }

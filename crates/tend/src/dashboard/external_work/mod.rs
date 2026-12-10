@@ -216,8 +216,15 @@ pub(in crate::dashboard) enum Payload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brief: Option<String>,
     },
-    /// An answer on an open external request.
-    Answer { request_id: String, body: String },
+    /// An answer on an open external request. `answers_seq` is the sequence of
+    /// the external participant's question update this answers — B's owner-answer
+    /// identity is `(request, question seq)`, so no caller idempotency key is
+    /// needed and an exact retry returns the existing answer.
+    Answer {
+        request_id: String,
+        body: String,
+        answers_seq: u64,
+    },
     /// An external participant's message to the owner (inbound rows only).
     Message { body: String },
 }
@@ -291,7 +298,9 @@ impl Payload {
                     }
                 }
             }
-            Self::Answer { request_id, body } => {
+            Self::Answer {
+                request_id, body, ..
+            } => {
                 clean(request_id, 128, "the request id")?;
                 clean(body, 8192, "the answer")?;
             }
@@ -419,6 +428,11 @@ pub(in crate::dashboard) struct Relay {
     pub external: Arc<External>,
     pub store: Arc<store::Store>,
     pub collaboration: Arc<CollaborationStore>,
+    /// The Work metadata store, consulted to resolve a Work's **checkout
+    /// binding** — the directory an excerpt is read from. An excerpt's root is
+    /// the Work's bound checkout, never the agent's live pane cwd (finding 4);
+    /// a Work with no binding refuses excerpts.
+    pub work_store: Arc<tokio::sync::Mutex<crate::dashboard::work_store::WorkStore>>,
     pub local_node: Option<String>,
     pub audit: Option<PathBuf>,
 }
@@ -460,12 +474,32 @@ impl Relay {
             external: state.external.clone(),
             store: state.outbound.clone(),
             collaboration: state.collaboration.clone(),
+            work_store: state.work_store.clone(),
             local_node: state
                 .proof_node
                 .clone()
                 .or_else(crate::worktree_change::local_node),
             audit: state.decision_audit.clone(),
         }
+    }
+
+    /// The Work's **checkout binding** — the directory an excerpt is read from.
+    /// This is the directory the Work is bound to (`WorkCheckout.path`, else the
+    /// plan's `cwd`), resolved server-side from the Work metadata store, never
+    /// the agent's live pane cwd. `None` when the Work has no binding: an
+    /// excerpt is then refused (the caller falls the input back to repo level).
+    async fn work_checkout(&self, workspace_id: &str, work_id: &str) -> Option<PathBuf> {
+        let identity = crate::work::WorkIdentity {
+            workspace_id: workspace_id.to_owned(),
+            work_id: work_id.to_owned(),
+        };
+        let record = self.work_store.lock().await.get(&identity)?;
+        let plan = record.plan?;
+        plan.checkout
+            .map(|c| c.path)
+            .or(plan.cwd)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 
     async fn audit(&self, row: &Row, by: &str, outcome: &str) {
@@ -1076,31 +1110,45 @@ impl Relay {
                 .map_err(|e| e.to_string())?
                 .id
             }
-            Payload::Answer { request_id, body } => {
-                // Keyed by the row on both sides: the relayed table skips a
-                // re-send once set, and the same key into external_answer
-                // dedupes the mailbox append even if a crash lands between the
-                // append and set_relayed (the retry returns the prior update
-                // instead of appending a second answer).
+            Payload::Answer {
+                request_id,
+                body,
+                answers_seq,
+            } => {
+                // The relayed table skips a re-send once set. B's owner-answer
+                // identity is (request, question seq): an exact retry of
+                // `external_owner_answer` returns the existing answer rather than
+                // appending a second time, so a crash between the append and
+                // `set_relayed` is recovered by re-running this branch — the
+                // append is idempotent on `answers_seq` with no caller key.
                 if self
                     .store
                     .relayed(&row.id)
                     .map_err(|e| e.to_string())?
                     .is_none()
                 {
-                    let (_updated, answer_seq) = self
+                    let updated = self
                         .collaboration
-                        .external_answer(
+                        .external_owner_answer(
                             &relay_console(),
+                            &endpoint(&engagement),
                             request_id,
                             body.clone(),
-                            Some(format!("xo-answer:{}", row.id)),
+                            *answers_seq,
                         )
                         .await
                         .map_err(|e| e.to_string())?;
                     // Record the approved answer's OWN update sequence — not the
                     // request's generation, which drifts as later updates arrive
-                    // and would make the external projection drop the answer.
+                    // and would make the external projection drop the answer. The
+                    // answer the owner-answer path appended is the one with
+                    // `answers == answers_seq`.
+                    let answer_seq = updated
+                        .updates
+                        .iter()
+                        .rev()
+                        .find(|u| u.answers == Some(*answers_seq))
+                        .map_or_else(|| updated.generation(), |u| u.sequence);
                     self.store
                         .set_relayed(&row.id, request_id, answer_seq)
                         .map_err(|e| e.to_string())?;
@@ -1386,6 +1434,7 @@ struct Hook {
     external: Arc<External>,
     store: Arc<store::Store>,
     collaboration: Weak<CollaborationStore>,
+    work_store: Arc<tokio::sync::Mutex<crate::dashboard::work_store::WorkStore>>,
     local_node: Option<String>,
     audit: Option<PathBuf>,
 }
@@ -1401,6 +1450,7 @@ impl ExternalOutbound for Hook {
                 external: self.external.clone(),
                 store: self.store.clone(),
                 collaboration,
+                work_store: self.work_store.clone(),
                 local_node: self.local_node.clone(),
                 audit: self.audit.clone(),
             };
@@ -1429,7 +1479,10 @@ impl Relay {
                     ),
                     None => None,
                 };
-                let payload = agent_assignment(&proposal.from, &request)?;
+                let checkout = self
+                    .work_checkout(&proposal.workspace_id, &proposal.work_id)
+                    .await;
+                let payload = agent_assignment(&request, checkout.as_deref())?;
                 match self.engagement_by_name(
                     &recipient,
                     &proposal.workspace_id,
@@ -1458,7 +1511,11 @@ impl Relay {
                     )),
                 }
             }
-            ExternalProposalKind::Answer { request_id, body } => {
+            ExternalProposalKind::Answer {
+                request_id,
+                body,
+                answers_seq,
+            } => {
                 let request = self
                     .collaboration
                     .peek_for(&relay_console(), &request_id)
@@ -1490,7 +1547,11 @@ impl Relay {
                     &proposal.from,
                     &engagement,
                     &name,
-                    Payload::Answer { request_id, body },
+                    Payload::Answer {
+                        request_id,
+                        body,
+                        answers_seq,
+                    },
                     None,
                 )
                 .await
@@ -1505,7 +1566,7 @@ impl Relay {
 /// `repo:<url>`, `private_repo:<grant>`, or `excerpt:<path>#<a>-<b>`, whose
 /// text the relay reads from the agent's own checkout now (so the owner and
 /// the participant see the same bytes).
-fn agent_assignment(from: &Participant, request: &NewRequest) -> Result<Payload, String> {
+fn agent_assignment(request: &NewRequest, checkout: Option<&Path>) -> Result<Payload, String> {
     let (objective, acceptance_criteria, basis_revision, refs, brief) = match &request.task_contract
     {
         Some(contract) => (
@@ -1537,11 +1598,15 @@ fn agent_assignment(from: &Participant, request: &NewRequest) -> Result<Payload,
                 Some((path, lines)) => (path, Some(lines.to_owned())),
                 None => (spec, None),
             };
-            let checkout = from
-                .cwd
-                .as_deref()
-                .ok_or_else(|| "an excerpt needs the agent's checkout (no cwd known)".to_owned())?;
-            let text = read_excerpt(Path::new(checkout), path, lines.as_deref())?;
+            // The excerpt root is the Work's checkout binding, resolved
+            // server-side — never the agent's live pane cwd (finding 4). A Work
+            // with no binding refuses the excerpt; the caller must send the
+            // input at repo level instead.
+            let checkout = checkout.ok_or_else(|| {
+                "an excerpt needs the Work's checkout; this Work has none, so send it at repo level"
+                    .to_owned()
+            })?;
+            let text = read_excerpt(checkout, path, lines.as_deref())?;
             inputs.push(Input::Excerpt {
                 path: path.to_owned(),
                 lines,
@@ -1603,6 +1668,7 @@ pub(in crate::dashboard) fn start(state: &crate::dashboard::server::AppState) ->
         external: relay.external.clone(),
         store: relay.store.clone(),
         collaboration: Arc::downgrade(&relay.collaboration),
+        work_store: relay.work_store.clone(),
         local_node: relay.local_node.clone(),
         audit: relay.audit.clone(),
     }));

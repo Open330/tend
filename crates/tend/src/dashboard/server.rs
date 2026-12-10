@@ -718,7 +718,7 @@ pub async fn serve(
     let relay = super::external_work::start(&state);
     // Sweep expired external engagements' mutation keys on a timer, not only
     // at startup, so result rows do not linger until the next restart.
-    let external_sweep = state.external.spawn_sweep();
+    let external_sweep = state.external.spawn_sweep(Arc::clone(&state.collaboration));
     let app = router(state);
     tracing::info!(addr = %local, "dashboard listening");
     log_access_url(&config, local);

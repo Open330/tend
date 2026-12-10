@@ -518,10 +518,16 @@ impl External {
     /// Run the expiry sweep on a timer for the life of the dashboard. Startup
     /// alone is not enough: an engagement that expires *while the daemon runs*
     /// would keep its result rows (counting against the budget) until the next
-    /// restart. This drops them within one [`SWEEP_INTERVAL`] of expiry. The
-    /// returned worker stops the task when it is dropped (on every exit).
+    /// restart. This drops them within one [`SWEEP_INTERVAL`] of expiry and, in
+    /// the same tick, terminally closes the open mailbox requests of every
+    /// time-expired engagement through `collaboration`, so an expired engagement
+    /// can no longer receive an already-approved owner answer. The returned
+    /// worker stops the task when it is dropped (on every exit).
     #[must_use]
-    pub(in crate::dashboard) fn spawn_sweep(self: &Arc<Self>) -> crate::dashboard::push::Worker {
+    pub(in crate::dashboard) fn spawn_sweep(
+        self: &Arc<Self>,
+        collaboration: Arc<crate::collaboration::CollaborationStore>,
+    ) -> crate::dashboard::push::Worker {
         let external = Arc::clone(self);
         crate::dashboard::push::Worker::new(tokio::spawn(async move {
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
@@ -534,8 +540,23 @@ impl External {
                 let external = Arc::clone(&external);
                 // The sweep takes the transition lock and may touch SQLite;
                 // keep it off the async runtime's worker thread.
-                let _ =
-                    tokio::task::spawn_blocking(move || external.sweep_expired_mutations()).await;
+                let endpoints = tokio::task::spawn_blocking(move || {
+                    external.sweep_expired_mutations();
+                    external.expired_endpoints()
+                })
+                .await
+                .unwrap_or_default();
+                // Close the open mailbox requests of time-expired engagements.
+                // Best-effort: a close failure is logged and retried next tick
+                // (the engagement stays expired, so it reappears in the list).
+                for endpoint in endpoints {
+                    if let Err(error) = collaboration
+                        .close_external_endpoint(&endpoint, "engagement expired")
+                        .await
+                    {
+                        tracing::warn!(%error, "closing an expired external endpoint failed");
+                    }
+                }
             }
         }))
     }
@@ -749,6 +770,22 @@ impl External {
             .mutations
             .retain(|m| !purged.contains(&m.engagement));
         purged.len()
+    }
+
+    /// The mailbox endpoints of engagements that have **expired by time**. The
+    /// periodic sweep closes their open mailbox requests through the
+    /// collaboration store, so an expired engagement can no longer receive an
+    /// already-approved owner answer (the owner-answer path refuses a non-open
+    /// request). Only time-expiry is reported here; revocation closes the
+    /// endpoints at the revoke site, which holds the collaboration store.
+    pub(in crate::dashboard) fn expired_endpoints(&self) -> Vec<crate::collaboration::Participant> {
+        let at = now_unix();
+        self.registry()
+            .engagements
+            .iter()
+            .filter(|e| e.expires_at <= at)
+            .map(|e| crate::collaboration::Participant::external(&e.participant_id, &e.id))
+            .collect()
     }
 
     /// Bytes of recorded mutation results held for one engagement — what

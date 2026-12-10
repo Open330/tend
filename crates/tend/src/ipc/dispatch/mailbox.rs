@@ -956,15 +956,34 @@ async fn collaboration_update(
                     .await
                     .ok()
                     .filter(|request| request.to.is_external());
-                if let (Some(_), false) = (&external_target, current.console) {
-                    Box::pin(propose_external_answer(
-                        collaboration,
-                        &topology,
-                        current,
-                        request_id,
-                        body,
-                    ))
-                    .await
+                if let (Some(request), false) = (&external_target, current.console) {
+                    // B's owner-answer identity is (request, question seq): the
+                    // answer names the latest still-pending question update. If
+                    // the external participant has posted no question, there is
+                    // nothing to answer — say so rather than route an answer with
+                    // no target.
+                    let answers_seq = request
+                        .updates
+                        .iter()
+                        .rev()
+                        .find(|u| u.question)
+                        .map(|u| u.sequence);
+                    match answers_seq {
+                        Some(answers_seq) => {
+                            Box::pin(propose_external_answer(
+                                collaboration,
+                                &topology,
+                                current,
+                                request_id,
+                                body,
+                                answers_seq,
+                            ))
+                            .await
+                        }
+                        None => Response::err(
+                            "this external request has no open question to answer; send progress with tend_update_request only when the participant asked",
+                        ),
+                    }
                 } else {
                     match collaboration
                         .update_request(&current, &request_id, body)
@@ -1645,6 +1664,7 @@ async fn propose_external_answer(
     sender: crate::collaboration::Participant,
     request_id: String,
     body: String,
+    answers_seq: u64,
 ) -> Response {
     let Some(relay) = collaboration.external_outbound() else {
         return Response::err(
@@ -1658,7 +1678,11 @@ async fn propose_external_answer(
         from: sender,
         workspace_id,
         work_id,
-        kind: crate::collaboration::ExternalProposalKind::Answer { request_id, body },
+        kind: crate::collaboration::ExternalProposalKind::Answer {
+            request_id,
+            body,
+            answers_seq,
+        },
     };
     match relay.propose(proposal).await {
         // Not an update: say plainly what happened instead, so the agent does

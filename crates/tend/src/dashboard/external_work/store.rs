@@ -354,6 +354,7 @@ impl Store {
                         payload: Payload::Answer {
                             request_id: String::new(),
                             body: String::new(),
+                            answers_seq: 0,
                         },
                         state: State::parse(&row.get::<_, String>(8)?),
                         approval_request_id: row.get(9)?,

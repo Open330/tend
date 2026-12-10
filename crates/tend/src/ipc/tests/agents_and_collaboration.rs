@@ -919,6 +919,7 @@ impl collaboration::ExternalOutbound for RecordingRelay {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: assign proposal, then a question and its outbound answer
 async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("external-propose.sock");
@@ -987,15 +988,18 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
     }
 
     // An external request the agent delegated: its update is never appended
-    // directly; it becomes an outbound answer proposal.
+    // directly; it becomes an outbound answer proposal. The participant must
+    // first post a question — an owner answer names a pending question (B's
+    // (request, question seq) identity).
     let room = client.collaboration_context(&agent).await.unwrap();
     let contract = serde_json::json!({
         "version": 1, "task_id": "T-1", "objective": "do it", "acceptance_criteria": ["done"],
     });
+    let endpoint = collaboration::Participant::external("dots", "eng-1");
     let external = mailbox
         .external_dispatch(
             room.current.clone(),
-            collaboration::Participant::external("dots", "eng-1"),
+            endpoint.clone(),
             collaboration::NewRequest {
                 kind: collaboration::RequestKind::Task,
                 body: "subtask".into(),
@@ -1005,6 +1009,24 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
         )
         .await
         .unwrap();
+    let attempt = external.attempt.as_ref().unwrap().id.clone();
+    mailbox
+        .external_claim(&endpoint, &external.id, &attempt)
+        .await
+        .unwrap();
+    let asked = mailbox
+        .external_update(
+            &endpoint,
+            &external.id,
+            &attempt,
+            0,
+            "which secret?".into(),
+            Some("q".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    let question_seq = asked.updates.last().unwrap().sequence;
     let error = client
         .collaboration_update(&agent, &external.id, "here is the secret")
         .await
@@ -1012,13 +1034,16 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
         .to_string();
     assert!(error.contains("not appended directly"), "{error}");
     let stored = mailbox.peek_for(&room.current, &external.id).await.unwrap();
-    assert!(stored.updates.is_empty(), "nothing reached the participant");
+    assert!(
+        stored.updates.iter().all(|u| !u.author.console),
+        "no console text reached the participant; only the participant's own question is on the thread"
+    );
     {
         let proposals = relay.0.lock().unwrap();
         assert!(matches!(
             &proposals[1].kind,
-            collaboration::ExternalProposalKind::Answer { request_id, body }
-                if request_id == &external.id && body == "here is the secret"
+            collaboration::ExternalProposalKind::Answer { request_id, body, answers_seq }
+                if request_id == &external.id && body == "here is the secret" && *answers_seq == question_seq
         ));
     }
 
