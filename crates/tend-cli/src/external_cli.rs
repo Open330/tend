@@ -355,22 +355,37 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    // An exact id wins outright (ids are unique). Otherwise match live
-    // participants by name, and refuse when more than one shares it rather
-    // than silently revoking the oldest.
+    // An exact id wins outright (ids are unique). Otherwise match participants
+    // by name, and refuse when more than one shares it rather than silently
+    // revoking the oldest. A revoke whose durable write failed leaves the
+    // participant revoked locally but still durably active; a retry by name
+    // must still reach it, so the name match falls back to revoked
+    // participants when no live one matches (the API re-attempts the durable
+    // marker, or answers 404 if it is already durably revoked).
     let id = if let Some(p) = participants.iter().find(|p| p["id"].as_str() == Some(who)) {
         p["id"].as_str().map(str::to_owned)
     } else {
-        let live: Vec<&Value> = participants
-            .iter()
-            .filter(|p| p["revoked_at"].is_null() && p["name"].as_str() == Some(who))
-            .collect();
-        if live.len() > 1 {
+        let by_name = |live_only: bool| -> Vec<&Value> {
+            participants
+                .iter()
+                .filter(|p| {
+                    p["name"].as_str() == Some(who) && (!live_only || p["revoked_at"].is_null())
+                })
+                .collect()
+        };
+        let live = by_name(true);
+        let matched = if live.is_empty() {
+            by_name(false)
+        } else {
+            live
+        };
+        if matched.len() > 1 {
             bail!(
-                "more than one live external participant is named {who:?}; name it by id (tend external list)"
+                "more than one external participant is named {who:?}; name it by id (tend external list)"
             );
         }
-        live.first()
+        matched
+            .first()
             .and_then(|p| p["id"].as_str())
             .map(str::to_owned)
     };

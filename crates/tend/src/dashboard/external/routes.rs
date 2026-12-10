@@ -126,7 +126,7 @@ async fn revoke_participant(
             tracing::warn!(error = %e, "external participant store failed");
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the external participant store is unavailable",
+                "revoke was not saved; retry (the external participant store is unavailable)",
             )
         }
     }
@@ -338,7 +338,7 @@ async fn revoke_engagement(
             tracing::warn!(error = %e, "external engagement store failed");
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the external participant store is unavailable",
+                "revoke was not saved; retry (the external participant store is unavailable)",
             )
         }
     }
