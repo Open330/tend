@@ -89,16 +89,7 @@ struct ChatPager: View {
             history.removeAll { $0 != Self.tend && !rooms.contains($0) }
             if let page, page != Self.tend, !rooms.contains(page) { move(to: Self.tend) }
         }
-        .onChange(of: current) { old, new in
-            // A reply being written in Tend's room keeps its helper.
-            // (Saved every time, nil included: a reply you cancelled stays
-            // cancelled.)
-            if old == Self.tend {
-                store.drafts[old, default: Draft()].replyTo = store.replyTarget
-            }
-            // Even if that helper has left since: the composer then says so
-            // and holds the message, rather than turning it into a new task.
-            store.replyTarget = new == Self.tend ? store.drafts[new]?.replyTo : nil
+        .onChange(of: current) { _, _ in
             if !store.prefs.roomsAlwaysShown { withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { roomsOpen = false } }
         }
         .focusedSceneValue(\.pager, actions)

@@ -365,4 +365,19 @@ private final class Marker {}
         let sent = store.messages.last { $0.author == .me }!
         if case .failed = sent.delivery["gone/nobody"] {} else if !sent.recipients.contains("gone/nobody") {} else { Issue.record("still sending: \(sent.delivery)") }
     }
+
+    @Test func answeringAnotherHelperKeepsTheReplyBeingWritten() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let ids = store.helpers.map(\.id)
+        let a = ids[0], b = ids[1]
+        store.replyTarget = a
+        store.drafts["tend", default: Draft()].text = "for A"
+        // What a card's option does: send it into B's room.
+        store.send("yes", thread: b)
+        #expect(store.replyTarget == a)
+        #expect(store.drafts["tend"]?.text == "for A")
+        store.send("for A")
+        #expect(store.replyTarget == nil)
+    }
 }

@@ -64,8 +64,14 @@ final class ChatStore {
     var openRequest: String?
     /// Latest look at a helper's screen, per helper.
     private(set) var screens: [String: [Attachment]] = [:]
-    /// The helper the main composer replies to.
-    var replyTarget: String?
+    /// The helper the main composer replies to. Kept in Tend's own draft,
+    /// so only that draft being sent, or cancelled, lets it go: answering a
+    /// card or moving between rooms (in any window) leaves it as it is.
+    var replyTarget: String? {
+        get { drafts[Self.tendDraft]?.replyTo }
+        set { drafts[Self.tendDraft, default: Draft()].replyTo = newValue }
+    }
+    static let tendDraft = "tend"
     /// What was typed (and attached) in each room's field and not sent:
     /// kept when you move to another room and back.
     var drafts: [String: Draft] = [:]
@@ -297,7 +303,6 @@ final class ChatStore {
         messages = []
         screens = [:]
         sentTexts = [:]
-        replyTarget = nil
         // Unsent text and files belong to the place they were written for.
         drafts = [:]
         problem = nil
@@ -500,7 +505,7 @@ final class ChatStore {
         guard !text.isEmpty || !files.isEmpty else { return }
         let replyTo = thread == nil ? lastMessage(from: replyTarget) : lastMessage(from: thread)
         let addressee = addressee(of: text, replyingTo: thread ?? replyTarget)
-        replyTarget = nil
+        if thread == nil { replyTarget = nil }
         sendPulse += 1
         let now = Date()
         switch addressee {
