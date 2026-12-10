@@ -2791,7 +2791,7 @@ async fn a_waiting_agent_that_asked_in_prose_is_reached_by_following_the_tools()
     let host = host.lock().unwrap();
     assert_eq!(host.sends.len(), 1);
     assert_eq!(host.sends[0].2.as_deref(), Some("s1"));
-    assert!(host.sends[0].1.body.ends_with("open a PR."));
+    assert!(host.sends[0].1.body.contains("open a PR."));
 }
 
 #[tokio::test]

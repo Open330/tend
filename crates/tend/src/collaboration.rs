@@ -8070,6 +8070,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_console_followup_shaped_execute_request_follows_the_reservation_rule() {
+        // A device follow-up is an ordinary execute request that expects a
+        // reply, sent from the operator console to one agent session. It takes
+        // the normal reservation path: allowed when that session itself holds
+        // the overlapping reservation (same-recipient work), refused when
+        // another agent holds it (approval to one session never overrides
+        // another agent's hold).
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("%1", "lead");
+        let console = Participant::console(lead.room.clone());
+        let target = participant("%2", "target");
+        let other = participant("%3", "other");
+        let follow_up = |paths: &[&str]| NewRequest {
+            kind: RequestKind::Task,
+            work_mode: WorkMode::Execute,
+            body: "follow-up".into(),
+            expects_reply: true,
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            ..NewRequest::default()
+        };
+        let task = |paths: &[&str]| NewRequest {
+            kind: RequestKind::Task,
+            work_mode: WorkMode::Execute,
+            body: "edit".into(),
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            ..NewRequest::default()
+        };
+        // The target itself holds src/auth: a console follow-up to that same
+        // session is accepted (same-recipient work), and reserves it.
+        store
+            .create(lead.clone(), target.clone(), task(&["src/auth"]))
+            .await
+            .unwrap();
+        let accepted = store
+            .create(console.clone(), target.clone(), follow_up(&["src/auth"]))
+            .await
+            .expect("same-recipient work is allowed");
+        assert_eq!(
+            accepted.execute_scope.as_deref(),
+            Some(&[crate::test_paths::abs("/repo/src/auth")][..])
+        );
+        // Another agent holds src/api: a console follow-up to target overlaps
+        // it and is refused with PathOverlap.
+        let held = store
+            .create(lead.clone(), other.clone(), task(&["src/api"]))
+            .await
+            .unwrap();
+        let refused = store
+            .create(console.clone(), target.clone(), follow_up(&["src/api"]))
+            .await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::PathOverlap { request_id, .. }) if *request_id == held.id),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_adopting_a_pending_execute_request_must_be_able_to_reserve_it() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
         let lead = participant("%1", "lead");
