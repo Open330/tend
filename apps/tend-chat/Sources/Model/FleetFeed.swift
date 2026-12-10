@@ -126,7 +126,8 @@ enum FleetFeed {
                 out.append(ChatMessage(id: "off-\(helper.id)-\(now.timeIntervalSince1970)", line: .lostTouch(host: helper.host, handle: helper.handle), at: now, thread: helper.id))
             }
         }
-        for gone in old.values where !new.contains(where: { $0.id == gone.id }) {
+        let live = Set(new.map(\.id))
+        for gone in old.values where !live.contains(gone.id) {
             out.append(ChatMessage(id: "gone-\(gone.id)", line: .wrappedUp(handle: gone.handle), at: now, thread: gone.id, inMain: false))
         }
         return out

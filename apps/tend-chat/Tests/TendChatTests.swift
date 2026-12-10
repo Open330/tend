@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import Tend_Chat
 
@@ -218,6 +219,61 @@ private final class Marker {}
         let fresh = ChatStore(prefs: .ephemeral(), archive: archive)
         fresh.startDemo(fresh: true)
         #expect(!fresh.messages.contains { $0.id == sentID })
+    }
+
+    @Test func aCachedThreadPreservesArchiveOrderAndRefreshesAfterSending() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let demo = DemoFleet()
+        let fleet = demo.snapshot()
+        let helpers = FleetFeed.helpers(fleet)
+        let cache = try #require(helpers.first { $0.sessionID == "demo-cache" })
+        let docs = try #require(helpers.first { $0.sessionID == "demo-docs" })
+        let now = Date()
+        let direct = ChatMessage(id: "direct", author: .helper(cache.id), text: "Done", at: now, thread: cache.id)
+        let group = ChatMessage(id: "group", author: .me, text: "Review this", at: now, thread: docs.id,
+                                recipients: [cache.id, docs.id, cache.id])
+        await archive.save(.init(savedAt: now, messages: [direct, group], helpers: helpers,
+                                 computers: FleetFeed.computers(fleet), sentTexts: [:],
+                                 demo: demo.archive(), language: ChatStore.language), "demo")
+        let store = ChatStore(prefs: .ephemeral(), archive: archive)
+        store.startDemo()
+        #expect(store.thread(cache.id).map(\.id) == ["direct", "group"])
+        #expect(store.thread(docs.id).map(\.id) == ["group"])
+        store.send("Review a second change", thread: cache.id)
+        let thread = store.thread(cache.id)
+        #expect(Array(thread.prefix(2)).map(\.id) == ["direct", "group"])
+        #expect(thread.last?.text == "Review a second change")
+    }
+
+    @Test func aRecapChangeOnlyInvalidatesReadersOfThatHelper() async throws {
+        func fleet(recap: String) throws -> WireFleet {
+            let agents = [
+                ["agent_session_id": "first", "pane": "%1", "state": "working"],
+                ["agent_session_id": "second", "pane": "%2", "state": "working", "recap": recap],
+            ]
+            let json = ["hosts": [["alias": "test", "state": "online", "remote": ["agents": agents]]]]
+            return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(recap: "Before"))
+        withObservationTracking {
+            #expect(store.helper("test/first") != nil)
+        } onChange: {
+            Issue.record("An unrelated helper read was invalidated")
+        }
+        let changed = try fleet(recap: "After")
+        await confirmation("The changed helper invalidates its readers") { changedHelper in
+            withObservationTracking {
+                #expect(store.helper("test/second")?.recap == "Before")
+            } onChange: {
+                changedHelper()
+            }
+            store.applyBenchmarkFleet(changed)
+        }
+        #expect(store.helper("test/second")?.recap == "After")
+        #expect(store.helpers.first { $0.id == "test/second" }?.recap == "After")
     }
 
     @Test func theFirstLookListsResultsInOneCard() {

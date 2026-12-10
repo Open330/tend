@@ -138,10 +138,12 @@ enum ChatPerformanceBench {
 
         let data = try Data(contentsOf: folder.appending(path: "fleet.json"))
         let fleet = try JSONDecoder().decode(WireFleet.self, from: data)
-        var changed = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-        var hosts = changed["hosts"] as! [[String: Any]]
-        var remote = hosts[3]["remote"] as! [String: Any]
-        var agents = remote["agents"] as! [[String: Any]]
+        guard var changed = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var hosts = changed["hosts"] as? [[String: Any]], hosts.count == 4,
+              var remote = hosts[3]["remote"] as? [String: Any],
+              var agents = remote["agents"] as? [[String: Any]], agents.count == 12 else {
+            throw BenchError.fixture
+        }
         agents[11]["recap"] = "Latest release checks reviewed again."
         remote["agents"] = agents
         hosts[3]["remote"] = remote
