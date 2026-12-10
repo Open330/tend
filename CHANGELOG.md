@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.74] - 2026-12-10
+
 ### Fixed
 - `tend swap` no longer skips a Codex agent stopped by its usage limit as "mid-turn". Codex fires no hook when a turn ends on the limit, so its row stayed `working` while the pane showed `■ You've hit your usage limit …` over an empty `›`. A swap now reads the pane of each agent it could take: the provider's own limit banner directly above the agent's last, empty prompt (Codex history quotes earlier prompts with `›` too), with no interrupt hint, spinner or dialog, counts as capped, so the agent moves without `--force`, is in `--limited`, and gets the follow-up; a Codex `Goal stalled (/goal resume)` there counts as idle. Right before the stop the screen is read again: if it no longer shows what the swap planned on, the agent is left alone (`screen_changed`). `--when-idle` reads the screen the same way while it waits.
 - Codex agents resumed by hand or by a restore are swapped again. Codex fires no hook on resume until its next prompt, so such a pane was only a screen-detected row and the swap found "nothing to swap". A row no hook registered, whose pane runs exactly one Claude or Codex resuming a conversation by its command line and rests at its empty prompt, is now taken as that agent. Two agents in one pane, of either provider, are never guessed between.
