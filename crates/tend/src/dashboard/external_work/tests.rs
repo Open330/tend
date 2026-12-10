@@ -36,6 +36,12 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(true).await
+}
+
+/// Build an [`Env`] with collaboration enabled or disabled, for the revoke tests
+/// that need a `Disabled` mailbox (finding 5).
+async fn env_with(collaboration_enabled: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let external = External::open(Some(dir.path().join("external.sqlite3")))
         .await
@@ -43,6 +49,10 @@ async fn env() -> Env {
     let mut config = DashboardConfig::loopback_default();
     config.token = Some(TOKEN.into());
     config.remote_mcp_origin = Some(ORIGIN.to_owned());
+    let options = CollaborationOptions {
+        enabled: collaboration_enabled,
+        ..CollaborationOptions::default()
+    };
     let mut state = AppState::new(
         crate::Store::shared(),
         Arc::new(config),
@@ -51,9 +61,7 @@ async fn env() -> Env {
         ))),
         crate::session::PtySessionBackend::shared(),
     )
-    .with_collaboration(CollaborationStore::in_memory(
-        CollaborationOptions::default(),
-    ))
+    .with_collaboration(CollaborationStore::in_memory(options))
     .with_proof_node("node-local");
     state.external = external.clone();
     Env {
@@ -2483,4 +2491,177 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
         State::Sent,
         "an expired/cancelled dispatch must not land Sent"
     );
+}
+
+/// Round-6 finding 1: the approval card's dispatch id is derived from the
+/// proposal row id, so two concurrent creators (foreground and the recovery
+/// sweep) dedupe to the SAME mailbox card — one card, never an orphan.
+#[tokio::test]
+async fn two_concurrent_card_creators_make_one_card() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // A bound row needing approval (an excerpt input) with no card yet.
+    let proposer = agent(None);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // Two concurrent recovery passes race to card the same row.
+    let relay = env.relay();
+    tokio::join!(relay.recover_unlinked(&row), relay.recover_unlinked(&row));
+    // The row links to exactly one card, and the mailbox holds exactly one
+    // approval card for the owner — a second create would have orphaned one.
+    let linked = env
+        .state
+        .outbound
+        .get(&row.id)
+        .unwrap()
+        .unwrap()
+        .approval_request_id
+        .expect("the row is linked to a card");
+    let cards = env
+        .state
+        .collaboration
+        .list_for(
+            &relay_console(),
+            crate::collaboration::RequestMailbox::Incoming,
+            crate::collaboration::MailboxScope::Caller,
+        )
+        .await
+        .unwrap();
+    let approvals: Vec<_> = cards.iter().filter(|c| c.human_action.is_some()).collect();
+    assert_eq!(
+        approvals.len(),
+        1,
+        "exactly one approval card exists after two concurrent creators: {approvals:?}"
+    );
+    assert_eq!(approvals[0].id, linked, "the row links to that one card");
+}
+
+/// Round-6 finding 2: a message write that crosses the engagement deadline is
+/// refused by the mailbox itself — B now checks the deadline when the external
+/// endpoint is the SENDER (an `ext_message`), not only the recipient.
+#[tokio::test]
+async fn b_refuses_a_message_past_the_deadline() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // Call the mailbox write directly with a past deadline (bypassing C's own
+    // precheck) to prove B is the one refusing it.
+    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let message = env
+        .state
+        .collaboration
+        .external_message(
+            &super::endpoint(&engagement),
+            relay_console(),
+            "late message",
+            (WS.into(), WORK.into()),
+            uuid::Uuid::new_v4().to_string(),
+            Some(past),
+        )
+        .await;
+    assert!(
+        message.is_err(),
+        "the mailbox must refuse a message past the engagement deadline: {message:?}"
+    );
+}
+
+/// Round-6 finding 4: when the engagement is no longer live, the recovery sweep
+/// marks the row failed instead of leaving it `AwaitingApproval` forever.
+#[tokio::test]
+async fn recovery_on_a_dead_engagement_marks_the_row_failed() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let proposer = agent(None);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The engagement expires before the sweep runs.
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        State::Refused,
+        "a row on a dead engagement must be marked failed, not left waiting"
+    );
+}
+
+/// Round-6 finding 5: with the mailbox disabled there is nothing to fence, so a
+/// close that returns `Disabled` is treated as success and the revoke commits.
+#[tokio::test]
+async fn a_disabled_mailbox_does_not_block_a_revoke() {
+    let env = env_with(false).await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, reply) = env
+        .post(
+            &format!("/api/external/engagements/{}/revoke", engagement.id),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a disabled mailbox must not block the revoke: {reply}"
+    );
+    assert!(env
+        .external
+        .engagements()
+        .iter()
+        .find(|e| e.id == engagement.id)
+        .unwrap()
+        .revoked_at
+        .is_some());
 }

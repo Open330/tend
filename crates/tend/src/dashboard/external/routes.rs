@@ -400,6 +400,11 @@ async fn revoke_engagement(
 /// afterward. `Err(())` if ANY close fails: the caller must then NOT commit the
 /// revoke (return 503), so the fence is never missing behind a committed
 /// revoke. The caller keeps its in-memory denial in place regardless.
+///
+/// A `Disabled` mailbox is treated as success: with collaboration off there are
+/// no open requests to fence and no durable marker to miss, so the revoke must
+/// still commit — otherwise disabling collaboration would block every revoke and
+/// a restart could restore a grant that phase 1 denied only in memory.
 async fn close_engagement_endpoints(
     state: &AppState,
     engagements: &[Engagement],
@@ -408,13 +413,16 @@ async fn close_engagement_endpoints(
     let mut ok = true;
     for engagement in engagements {
         let endpoint = crate::dashboard::external_work::endpoint(engagement);
-        if let Err(error) = state
+        match state
             .collaboration
             .close_external_endpoint(&endpoint, reason)
             .await
         {
-            tracing::warn!(%error, engagement = %engagement.id, "closing external endpoint on revoke failed");
-            ok = false;
+            Ok(_) | Err(crate::collaboration::CollaborationError::Disabled) => {}
+            Err(error) => {
+                tracing::warn!(%error, engagement = %engagement.id, "closing external endpoint on revoke failed");
+                ok = false;
+            }
         }
     }
     if ok {

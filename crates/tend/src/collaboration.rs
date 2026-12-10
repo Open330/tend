@@ -3898,13 +3898,15 @@ impl CollaborationStore {
         reject_blank_withdrawals(&input.withdraw_reply_wakes)?;
         let review_route = self.protected_review_route(&from, &to, &input).await;
         let _transaction = self.transaction_lock.lock().await;
-        // A closed or expired external endpoint accepts no new dispatch: a
-        // previously admitted dispatch cannot create a fresh open row after its
-        // engagement was revoked, nor after its window has passed. Both are
-        // checked here, under the same lock the close takes, so a dispatch that
-        // waited on the lock past the deadline is refused rather than committed.
-        if let Some(external) = to.external.as_ref() {
+        // A closed or expired external endpoint accepts no new request, whether
+        // the endpoint is the recipient (an outbound dispatch) or the sender (an
+        // inbound `ext_message`). Both are checked here, under the same lock the
+        // close takes, so a write that waited on the lock past the deadline is
+        // refused rather than committed.
+        if let Some(external) = to.external.as_ref().or(from.external.as_ref()) {
             self.ensure_endpoint_live(external, input.external_expires_at)?;
+        }
+        if to.external.is_some() {
             // An external dispatch commits alone: no side effects on other
             // requests, so a dispatch that reaches its commit after the
             // deadline can be stored cancelled without touching anything else.
@@ -6795,16 +6797,19 @@ impl CollaborationStore {
         if let Some(expires_at) = expires_at {
             let now = OffsetDateTime::now_utc();
             if now >= expires_at {
-                // A write to an existing external row is refused, naming that
-                // row's own endpoint. A NEW external row (a dispatch that waited
-                // past the deadline) is not refused — the caller already did
+                // A write to an EXISTING external row is refused, naming that
+                // row's own endpoint. A new INBOUND external row (an `ext_message`
+                // whose endpoint is the sender) is likewise refused: there is no
+                // admitted-dispatch work to preserve, so no open owner question is
+                // committed past the deadline. A new OUTBOUND dispatch row that
+                // waited past the deadline is not refused — the caller already did
                 // work it cannot undo, such as admitting the sender — but is
                 // committed already cancelled, so no open row outlives the
                 // engagement.
                 if let Some(external) = rows
                     .iter()
-                    .filter(|row| requests.contains_key(&row.id))
-                    .find_map(|row| row.to.external.as_ref())
+                    .filter(|row| requests.contains_key(&row.id) || row.from.external.is_some())
+                    .find_map(|row| row.to.external.as_ref().or(row.from.external.as_ref()))
                 {
                     return Err(CollaborationError::EndpointExpired(external::endpoint_key(
                         external,

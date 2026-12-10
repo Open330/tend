@@ -81,6 +81,22 @@ fn sha256_hex(text: &str) -> String {
         })
 }
 
+/// A deterministic dispatch id for an approval card, derived from the proposal
+/// row id, so `CollaborationStore::create` dedupes a second create (foreground,
+/// sweep, or the unbound flow) to the SAME card instead of making a new one.
+/// Linking that one card is then idempotent by construction. The row id itself
+/// carries the proposal identity (participant + the caller's dispatch id for a
+/// retried proposal reuse the same row id via `insert_deduped`).
+fn card_dispatch_id(row_id: &str) -> String {
+    let digest = Sha256::digest(format!("tend:external-approval-card:{row_id}").as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .hyphenated()
+        .to_string()
+}
+
 fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -820,28 +836,36 @@ impl Relay {
         // idempotent, so a lost nudge only delays, never doubles.
         self.recover_unlinked(&stored).await;
         let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
-        self.audit(
-            &latest,
-            &by,
-            if reason.is_some() {
-                "awaiting_approval"
-            } else {
-                "queued"
-            },
-        )
-        .await;
-        match (reason, latest.state) {
-            (_, State::Refused) => Err(latest
+        // The receipt reflects what actually happened to the row, not what was
+        // intended: "sent" ONLY once a request id exists; "awaiting approval"
+        // when a card is linked; otherwise the send has not landed yet
+        // ("queued" — the worker retries) or it already failed ("refused").
+        let outcome = match latest.state {
+            State::Refused => "refused",
+            State::Sent if latest.request_id.is_some() => "sent",
+            State::AwaitingApproval if latest.approval_request_id.is_some() => "awaiting_approval",
+            _ => "queued",
+        };
+        self.audit(&latest, &by, outcome).await;
+        match outcome {
+            "refused" => Err(latest
                 .note
                 .clone()
                 .unwrap_or_else(|| "the relay could not send it".into())),
-            (Some(reason), _) => Ok(receipt(
-                &latest,
-                &format!("waiting for the owner's approval ({reason}); nothing was sent yet"),
-            )),
-            (None, _) => Ok(receipt(
+            "sent" => Ok(receipt(
                 &latest,
                 "sent: within the engagement's fixed input set, so no approval was needed",
+            )),
+            "awaiting_approval" => Ok(receipt(
+                &latest,
+                &format!(
+                    "waiting for the owner's approval ({}); nothing was sent yet",
+                    reason.as_deref().unwrap_or("owner approval required")
+                ),
+            )),
+            _ => Ok(receipt(
+                &latest,
+                "queued for the relay; nothing has been sent yet",
             )),
         }
     }
@@ -883,7 +907,7 @@ impl Relay {
             }
         }
         let at = now_unix();
-        let mut row = Row {
+        let row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
             engagement_id: String::new(),
             participant_id: participant_id.to_owned(),
@@ -900,6 +924,17 @@ impl Relay {
             updated_at: at,
             dispatch_id,
         };
+        // Insert the row FIRST (deduped by the caller's dispatch id), then make
+        // the card. The card's dispatch id is derived from the stored row id, so
+        // a concurrent or retried create returns the SAME card from the mailbox
+        // store (it dedupes by dispatch id) rather than orphaning a second one.
+        let (mut row, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
+        if !fresh {
+            return Ok(receipt(
+                &row,
+                "already waiting for the owner to open an engagement in the decision queue",
+            ));
+        }
         let card = Self::open_engagement_card(&row, proposer)?;
         let approval = Box::pin(self.collaboration.create(
             outbound_sender(),
@@ -908,8 +943,11 @@ impl Relay {
         ))
         .await
         .map_err(|e| e.to_string())?;
+        // Link only while still unlinked, so a racing create cannot double-link.
+        self.store
+            .set_approval(&row.id, &approval.id, now_unix())
+            .map_err(|e| e.to_string())?;
         row.approval_request_id = Some(approval.id);
-        self.store.insert(&row).map_err(|e| e.to_string())?;
         let by = if proposer.console {
             "owner".to_owned()
         } else {
@@ -954,6 +992,7 @@ impl Relay {
             expects_reply: true,
             workspace_id: Some(row.workspace_id.clone()),
             work_id: Some(row.work_id.clone()),
+            dispatch_id: Some(card_dispatch_id(&row.id)),
             ..NewRequest::default()
         })
     }
@@ -999,6 +1038,7 @@ impl Relay {
             expects_reply: true,
             workspace_id: Some(engagement.workspace_id.clone()),
             work_id: Some(engagement.work_id.clone()),
+            dispatch_id: Some(card_dispatch_id(&row.id)),
             ..NewRequest::default()
         })
     }
@@ -1213,7 +1253,7 @@ impl Relay {
         if row.engagement_id.is_empty() {
             return;
         }
-        let Ok(engagement) = self.live_engagement(
+        let engagement = match self.live_engagement(
             &row.participant_id,
             &row.participant_name,
             &row.engagement_id,
@@ -1223,8 +1263,23 @@ impl Relay {
             },
             &row.workspace_id,
             &row.work_id,
-        ) else {
-            return;
+        ) {
+            Ok(engagement) => engagement,
+            Err(error) => {
+                // The engagement is no longer live (revoked or expired): the
+                // proposal can never be sent, so mark it failed rather than
+                // leaving it AwaitingApproval forever. The transition is a no-op
+                // if another pass already moved it.
+                let _ = self.store.transition(
+                    &row.id,
+                    State::AwaitingApproval,
+                    State::Refused,
+                    None,
+                    Some(&error),
+                    now_unix(),
+                );
+                return;
+            }
         };
         let Ok(proposer) = serde_json::from_str::<Participant>(&row.proposer) else {
             return;
