@@ -365,12 +365,12 @@ pub(crate) fn reply_value(
     value
 }
 
-/// Rewrite the `reply` and `late_replies` of an already-serialized request value
-/// so an EXTERNAL assignment's replies are sanitized and marked untrusted. Used
-/// by read paths (the MCP message listing, the full view) that serialize the
-/// request directly rather than through [`outcome`]; a no-op for a local
-/// assignment. The `request` supplies the authority (`to.is_external()`) and the
-/// unsanitized reply bodies.
+/// Rewrite the `reply`, `late_replies` and external-authored `updates` of an
+/// already-serialized request value so an EXTERNAL assignment's untrusted bodies
+/// are sanitized and marked. Used by read paths (the MCP message listing, the
+/// full view) that serialize the request directly rather than through
+/// [`outcome`]/[`updates`]; a no-op for a local assignment. The `request`
+/// supplies the authority (`to.is_external()`) and the unsanitized bodies.
 pub(crate) fn mark_external_replies(value: &mut Value, request: &CollaborationRequest) {
     if !request.to.is_external() {
         return;
@@ -386,6 +386,21 @@ pub(crate) fn mark_external_replies(value: &mut Value, request: &CollaborationRe
             .iter()
             .map(|reply| reply_value(reply, true))
             .collect::<Vec<_>>());
+    }
+    // The full/raw serialization also carries every `updates` entry — questions
+    // and progress the external participant wrote. Sanitize each external-authored
+    // body and flag the source, matching the `updates` projection, so a full MCP
+    // read never hands a model raw external text.
+    if !request.updates.is_empty() && value.get("updates").and_then(Value::as_array).is_some() {
+        if let Some(entries) = value["updates"].as_array_mut() {
+            for (entry, update) in entries.iter_mut().zip(request.updates.iter()) {
+                if update.author.is_external() {
+                    entry["body"] = json!(sanitize_terminal(&update.body));
+                    entry["untrusted"] = json!(true);
+                    entry["source"] = json!("external");
+                }
+            }
+        }
     }
 }
 

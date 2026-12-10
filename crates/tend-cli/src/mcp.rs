@@ -5365,6 +5365,7 @@ fn new_request_from_args(
         links: string_array(args, "links"),
         withdraw_reply_wakes: request_id_array(args, "withdraw_reply_wakes")?.unwrap_or_default(),
         recipient_slot: None,
+        external_expires_at: None,
         user_authorized: match args.get("user_authorized") {
             None => false,
             Some(Value::Bool(authorized)) => *authorized,
@@ -7500,6 +7501,52 @@ mod tests {
         });
         let local_full = report_view(&local, &json!({"full": true}));
         assert!(local_full["reply"].get("untrusted").is_none());
+    }
+
+    #[test]
+    fn full_reads_mark_external_update_bodies_untrusted() {
+        // Finding 4 (round 6): full `tend_peer_report`/`tend_list_messages` reads
+        // serialize the whole request and previously rewrote only replies. The
+        // external participant's question/progress update bodies must also be
+        // sanitized and marked untrusted.
+        use tend::collaboration::{CollaborationUpdate, Participant};
+        let mut request = crate::collaboration_output::fixture();
+        let endpoint = Participant::external("dots", "eng-1");
+        request.to = endpoint.clone();
+        request.updates = vec![
+            CollaborationUpdate {
+                sequence: 1,
+                author: request.from.clone(),
+                body: "local note".into(),
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                key: None,
+                question: false,
+                answers: None,
+            },
+            CollaborationUpdate {
+                sequence: 2,
+                author: endpoint,
+                body: "which\u{1b}[2Jconfig?".into(),
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                key: Some("q".into()),
+                question: true,
+                answers: None,
+            },
+        ];
+        for view in [
+            report_view(&request, &json!({"full": true})),
+            message_view(&request, &json!({"full": true})),
+        ] {
+            // The local update is untouched.
+            assert!(view["updates"][0].get("untrusted").is_none());
+            // The external update is sanitized and marked.
+            assert_eq!(view["updates"][1]["untrusted"], json!(true));
+            assert_eq!(view["updates"][1]["source"], json!("external"));
+            assert!(!view["updates"][1]["body"]
+                .as_str()
+                .unwrap()
+                .contains('\u{1b}'));
+        }
     }
 
     #[test]

@@ -522,7 +522,7 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 || async {
                     relay
                         .collaboration
-                        .external_claim(&me, id, &attempt)
+                        .external_claim(&me, id, &attempt, super::engagement_deadline(&engagement))
                         .await
                         .map(|request| brief(&request))
                         .map_err(|e| mailbox_error(&e))
@@ -571,6 +571,7 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                             // too, so the update is never appended twice.
                             Some(format!("ext_update:{key}")),
                             is_question,
+                            super::engagement_deadline(&engagement),
                         )
                         .await
                         .map(|request| brief(&request))
@@ -789,11 +790,16 @@ async fn submit(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         key,
         &payload,
         || async {
-            Box::pin(
-                relay
-                    .collaboration
-                    .external_submit(&me, id, attempt, generation, status, body, report),
-            )
+            Box::pin(relay.collaboration.external_submit(
+                &me,
+                id,
+                attempt,
+                generation,
+                status,
+                body,
+                report,
+                super::engagement_deadline(&engagement),
+            ))
             .await
             .map(|request| brief(&request))
             .map_err(|e| mailbox_error(&e))

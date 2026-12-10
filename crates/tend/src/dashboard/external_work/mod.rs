@@ -417,6 +417,16 @@ pub(in crate::dashboard) fn endpoint(engagement: &Engagement) -> Participant {
     Participant::external(&engagement.participant_id, &engagement.id)
 }
 
+/// The engagement's own expiry as an `OffsetDateTime`, passed to every B
+/// external write/dispatch so the mailbox refuses a call that reaches the write
+/// past the engagement window (checked under B's transaction lock). `None` only
+/// if the stored unix-seconds deadline is unrepresentable.
+pub(in crate::dashboard) fn engagement_deadline(
+    engagement: &Engagement,
+) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::from_unix_timestamp(engagement.expires_at).ok()
+}
+
 /// Whether an engagement's host is this one. P1 serves only local Work.
 pub(in crate::dashboard) fn is_local(host_node: &str, local_node: Option<&str>) -> bool {
     host_node == "local" || local_node.is_some_and(|node| node == host_node)
@@ -1105,6 +1115,7 @@ impl Relay {
                     proposer,
                     endpoint(&engagement),
                     request,
+                    engagement_deadline(&engagement),
                 ))
                 .await
                 .map_err(|e| e.to_string())?
@@ -1135,6 +1146,7 @@ impl Relay {
                             request_id,
                             body.clone(),
                             *answers_seq,
+                            engagement_deadline(&engagement),
                         )
                         .await
                         .map_err(|e| e.to_string())?;

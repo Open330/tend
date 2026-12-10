@@ -80,13 +80,32 @@ impl Env {
     }
 
     fn engage(&self, participant: &str, host: &str, work: &str, level: InputLevel) -> Engagement {
+        self.engage_until(
+            participant,
+            host,
+            work,
+            level,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+        )
+    }
+
+    /// Open an engagement with an explicit expiry (unix seconds), for the
+    /// expiry-fence test.
+    fn engage_until(
+        &self,
+        participant: &str,
+        host: &str,
+        work: &str,
+        level: InputLevel,
+        expires_at: i64,
+    ) -> Engagement {
         self.external
             .open_engagement(
                 participant,
                 host,
                 WS,
                 work,
-                time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                expires_at,
                 vec![Action::Converse, Action::TextResult],
                 level,
                 "owner-cli",
@@ -2130,5 +2149,117 @@ async fn the_excerpt_reader_refuses_a_fifo_without_blocking() {
     assert!(
         read.is_err(),
         "a FIFO is not a regular file and must be refused: {read:?}"
+    );
+}
+
+/// Step 3 (final integration): revoke closes the endpoint FIRST (B's ordering
+/// contract), so an owner answer approved into the queue but carried out after
+/// the revoke is refused — the request is already terminally closed.
+#[tokio::test]
+async fn an_owner_answer_after_revoke_is_refused() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    // The participant asks a question, so there is a pending question to answer.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    // Revoke the engagement (closes the endpoint first, per the ordering fence).
+    let (status, _) = env
+        .post(
+            &format!("/api/external/engagements/{}/revoke", engagement.id),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // An owner answer carried out now is refused: the endpoint was closed
+    // (durable fence) before the revoke committed, and the request is terminal.
+    let answer = env
+        .state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await;
+    assert!(
+        answer.is_err(),
+        "an answer after revoke must be refused: {answer:?}"
+    );
+}
+
+/// Step 3 (final integration): a mailbox write past the engagement's expiry is
+/// refused — the deadline is passed to every B external write and checked under
+/// B's transaction lock.
+#[tokio::test]
+async fn a_write_past_the_engagement_expiry_is_refused() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    // Engage with a deadline far in the future, dispatch and claim, then present
+    // an already-elapsed deadline to the write: B refuses it.
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.state
+        .collaboration
+        .external_claim(
+            &super::endpoint(&engagement),
+            &id,
+            &attempt,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // A write presented with a past deadline is refused by the mailbox.
+    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let update = env
+        .state
+        .collaboration
+        .external_update(
+            &super::endpoint(&engagement),
+            &id,
+            &attempt,
+            0,
+            "late progress".into(),
+            Some("k-late".into()),
+            false,
+            Some(past),
+        )
+        .await;
+    assert!(
+        update.is_err(),
+        "a write past the engagement expiry must be refused: {update:?}"
     );
 }

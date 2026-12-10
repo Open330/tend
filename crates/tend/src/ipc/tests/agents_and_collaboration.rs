@@ -874,6 +874,7 @@ async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
                 task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -1006,12 +1007,13 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
                 task_contract: Some(collaboration::TaskContract::from_input(contract).unwrap()),
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();
     let attempt = external.attempt.as_ref().unwrap().id.clone();
     mailbox
-        .external_claim(&endpoint, &external.id, &attempt)
+        .external_claim(&endpoint, &external.id, &attempt, None)
         .await
         .unwrap();
     let asked = mailbox
@@ -1023,6 +1025,7 @@ async fn a_local_agents_external_sends_go_through_the_outbound_relay_only() {
             "which secret?".into(),
             Some("q".into()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1990,6 +1993,7 @@ async fn widening_a_listing_over_ipc_is_console_only() {
                         links: Vec::new(),
                         withdraw_reply_wakes: Vec::new(),
                         recipient_slot: None,
+                        external_expires_at: None,
                     },
                 )
                 .await
@@ -2147,6 +2151,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -2183,6 +2188,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -2313,6 +2319,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -2475,6 +2482,7 @@ async fn collaboration_round_trip_over_ipc_tracks_reply_and_cancellation() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await

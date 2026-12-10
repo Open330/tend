@@ -652,6 +652,7 @@ async fn collaboration_waker_reacts_to_mailbox_revision() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -892,6 +893,7 @@ async fn collaboration_waker_delivers_to_a_launched_pane_before_it_registers() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -994,6 +996,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1062,6 +1065,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1136,6 +1140,7 @@ async fn operator_full_wake_injects_console_requests() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
             Some(CollaborationProvenance {
                 client_kind: CollaborationClientKind::Watch,
@@ -1231,6 +1236,7 @@ async fn operator_full_wake_keeps_agent_requests_in_the_mailbox() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1530,6 +1536,7 @@ async fn full_wake_submits_only_one_request_per_idle_generation() {
                     links: Vec::new(),
                     withdraw_reply_wakes: Vec::new(),
                     recipient_slot: None,
+                    external_expires_at: None,
                 },
             )
             .await
@@ -1685,6 +1692,7 @@ async fn direct_wake_recovers_without_reinjecting_the_request_body() {
                     links: Vec::new(),
                     withdraw_reply_wakes: Vec::new(),
                     recipient_slot: None,
+                    external_expires_at: None,
                 },
             )
             .await
@@ -2282,6 +2290,7 @@ async fn terminal_reply_wakes_idle_sender_without_injecting_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
             Some(CollaborationProvenance {
                 client_kind: CollaborationClientKind::Watch,
@@ -2419,6 +2428,7 @@ async fn a_console_sender_is_woken_for_nothing() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
