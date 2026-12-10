@@ -14,6 +14,7 @@
 /apps/tend-macos/FirstRunUITests/TendFirstRun.xcodeproj/
 /apps/tend-ios/.build/
 /apps/tend-ios/TendiOS.xcodeproj/
+/apps/tend-chat/TendChat.xcodeproj/
 /apps/tend-ios/*.xcresult/
 # Claude Code's sub-agent isolation worktrees + local agent state.
 .claude/

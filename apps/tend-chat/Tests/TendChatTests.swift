@@ -1,0 +1,116 @@
+import Foundation
+import Testing
+@testable import Tend_Chat
+
+@Suite struct FleetFeedTests {
+    private func fixture() throws -> WireFleet {
+        let url = try #require(Bundle(for: Marker.self).url(forResource: "device-fleet", withExtension: "json"))
+        return try JSONDecoder().decode(WireFleet.self, from: Data(contentsOf: url))
+    }
+
+    @Test func readsTheRecordedFleet() throws {
+        let fleet = try fixture()
+        let helpers = FleetFeed.helpers(fleet)
+        #expect(!helpers.isEmpty)
+        #expect(Set(helpers.map(\.handle)).count == helpers.count, "handles are unique")
+        #expect(helpers.allSatisfy { !$0.sessionID.isEmpty })
+    }
+
+    @Test func handlesComeFromTheTitle() {
+        #expect(FleetFeed.handle(from: "Cut the cache warm-up time in half", fallback: "claude_code") == "cache-warm")
+        #expect(FleetFeed.handle(from: "Add idempotency keys to the refund endpoint", fallback: "claude_code") == "idempotency-keys")
+        #expect(FleetFeed.handle(from: "스토리지 이전", fallback: "codex") == "codex")
+        var taken: Set<String> = ["docs"]
+        #expect(FleetFeed.uniqueHandle("docs", taken: &taken) == "docs-2")
+    }
+
+    @Test func optionsAreReadFromAListedQuestion() {
+        #expect(FleetFeed.options(in: "How should I ship it?\n\n1. Behind a flag\n2. On for everyone") == ["Behind a flag", "On for everyone"])
+        #expect(FleetFeed.options(in: "Should I commit?").isEmpty)
+    }
+
+    @Test func attachmentsAreClassified() {
+        let found = Attachment.found(in: "PR: https://github.com/Open330/tend/pull/842 and https://claude.ai/public/artifacts/x and https://example.com/a.png and https://example.com")
+        let kinds = found.map(\.kind)
+        #expect(kinds.count == 4)
+        if case .pullRequest(_, let repo, let number) = kinds[0] {
+            #expect(repo == "Open330/tend" && number == 842)
+        } else { Issue.record("not a PR: \(kinds[0])") }
+        if case .artifact = kinds[1] {} else { Issue.record("not an artifact") }
+        if case .image = kinds[2] {} else { Issue.record("not an image") }
+        if case .link = kinds[3] {} else { Issue.record("not a link") }
+    }
+
+    @Test func aFinishedHelperSpeaksInTheMainChat() throws {
+        let fleet = try fixture()
+        let before = FleetFeed.helpers(fleet)
+        var after = before
+        let index = try #require(after.firstIndex { $0.state != .working })
+        after[index].lastResponse = "All done: https://github.com/o/r/pull/1"
+        after[index].state = .finished
+        let old = Dictionary(uniqueKeysWithValues: before.map { ($0.id, $0) })
+        let messages = FleetFeed.messages(old: old, new: after, computers: [], first: false)
+        let message = try #require(messages.first)
+        #expect(message.author == .helper(after[index].id))
+        #expect(message.inMain)
+        #expect(message.attachments.count == 1)
+    }
+}
+
+@MainActor
+@Suite struct AddressingTests {
+    @Test func repliesMentionsAndEveryone() {
+        let store = ChatStore()
+        store.startDemo()
+        let cache = try! #require(store.helpers.first { $0.sessionID == "demo-cache" })
+        #expect(store.addressee(of: "make it faster", replyingTo: nil) == .tend)
+        #expect(store.addressee(of: "@\(cache.handle) add tests", replyingTo: nil) == .helpers([cache.id]))
+        #expect(store.addressee(of: "anything", replyingTo: cache.id) == .helpers([cache.id]))
+        #expect(store.addressee(of: "@everyone pull main", replyingTo: nil) == .everyone)
+        #expect(store.addressee(of: "@nobody hi", replyingTo: nil) == .tend)
+    }
+
+    @Test func everyoneSkipsAHelperThatIsAsking() {
+        let store = ChatStore()
+        store.startDemo()
+        store.send("@everyone pull main")
+        let sent = store.messages.last!
+        let asking = store.helpers.filter { $0.state == .needsYou }.map(\.id)
+        #expect(!asking.isEmpty)
+        #expect(!sent.recipients.isEmpty)
+        #expect(Set(sent.recipients).isDisjoint(with: asking))
+    }
+
+    @Test func theAddressIsNotSentToTheHelper() {
+        #expect(ChatStore.stripAddress("@everyone pull main", handles: []) == "pull main")
+        #expect(ChatStore.stripAddress("@cache-warm, add tests @cache-warm", handles: ["cache-warm"]) == "add tests")
+        #expect(ChatStore.stripAddress("ask @docs about it", handles: ["cache-warm"]) == "ask @docs about it")
+        #expect(ChatStore.stripAddress("@cache-warm", handles: ["cache-warm"]) == "@cache-warm")
+    }
+
+    @Test func aNewTaskAsksWhere() {
+        let store = ChatStore()
+        store.startDemo()
+        store.send("Add a dark mode toggle")
+        guard case .chooseWhere(let request, let computers) = store.messages.last?.kind else {
+            Issue.record("no choice card"); return
+        }
+        #expect(request == "Add a dark mode toggle")
+        #expect(computers.contains("mini") && !computers.contains("linux-box"))
+    }
+
+    @Test func aReplyGoesToThatHelpersThread() {
+        let store = ChatStore()
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.replyTarget = cache.id
+        store.send("also add tests")
+        let sent = store.messages.last!
+        #expect(sent.recipients == [cache.id])
+        #expect(sent.inMain)
+        #expect(store.thread(cache.id).contains { $0.id == sent.id })
+        #expect(store.replyTarget == nil)
+    }
+}
+
+private final class Marker {}

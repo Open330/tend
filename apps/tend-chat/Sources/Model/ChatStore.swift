@@ -1,0 +1,360 @@
+// The chat's state: computers, helpers, every message, and what sending
+// means. One store for the demo fleet and a paired dashboard; only where
+// the fleet comes from and where a reply goes differ.
+import Foundation
+import Observation
+
+/// Who a message goes to, worked out from the reply target and @mentions.
+enum Addressee: Equatable, Sendable {
+    /// No helper named: a new task for Tend to place.
+    case tend
+    case helpers([String])
+    /// @everyone: every helper that can take it.
+    case everyone
+}
+
+@MainActor
+@Observable
+final class ChatStore {
+    enum Source: Equatable {
+        case demo
+        case dashboard(Pairing)
+    }
+
+    private(set) var source: Source = .demo
+    private(set) var computers: [Computer] = []
+    private(set) var helpers: [Helper] = []
+    private(set) var messages: [ChatMessage] = []
+    /// Latest look at a helper's screen, per helper.
+    private(set) var screens: [String: [Attachment]] = [:]
+    /// The helper the main composer replies to.
+    var replyTarget: String?
+    /// One line about something that went wrong, shown over the composer.
+    var problem: String?
+    /// The dashboard allows replies to a helper (`followup` feature).
+    private(set) var canReply = true
+    private(set) var loaded = false
+
+    private var demo: DemoFleet?
+    private var client: ChatClient?
+    private var poller: Task<Void, Never>?
+    private var byID: [String: Helper] = [:]
+    /// What this chat sent each helper, as the helper got it.
+    private var sentTexts: [String: Set<String>] = [:]
+
+    var mainMessages: [ChatMessage] { messages.filter(\.inMain) }
+
+    func thread(_ helperID: String) -> [ChatMessage] {
+        messages.filter { $0.thread == helperID || $0.recipients.contains(helperID) }
+    }
+
+    func helper(_ id: String) -> Helper? { byID[id] }
+
+    func helper(handle: String) -> Helper? {
+        helpers.first { $0.handle.caseInsensitiveCompare(handle) == .orderedSame }
+    }
+
+    var isDemo: Bool { source == .demo }
+
+    // MARK: Source
+
+    func startDemo() {
+        stop()
+        source = .demo
+        demo = DemoFleet()
+        client = nil
+        canReply = true
+        reset()
+        apply(demo!.snapshot(), first: true)
+    }
+
+    func connect(_ pairing: Pairing) {
+        stop()
+        source = .dashboard(pairing)
+        demo = nil
+        client = ChatClient(origin: pairing.origin, token: pairing.token)
+        reset()
+        poller = Task { [weak self] in
+            await self?.loadFeatures()
+            var first = true
+            while !Task.isCancelled {
+                await self?.poll(first: first)
+                first = false
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    func signOut() {
+        if let client { Task { try? await client.forget() } }
+        Pairing.clear()
+        startDemo()
+    }
+
+    func stop() {
+        poller?.cancel()
+        poller = nil
+    }
+
+    private func reset() {
+        computers = []
+        helpers = []
+        byID = [:]
+        messages = []
+        screens = [:]
+        sentTexts = [:]
+        replyTarget = nil
+        problem = nil
+        loaded = false
+    }
+
+    private func loadFeatures() async {
+        guard let client else { return }
+        if let features = try? await client.features() {
+            canReply = features.contains("followup")
+        }
+    }
+
+    private func poll(first: Bool) async {
+        guard let client else { return }
+        do {
+            let fleet = try await client.fleet()
+            apply(fleet, first: first || !loaded)
+            if problem != nil, problem == lastPollProblem { problem = nil }
+            lastPollProblem = nil
+        } catch is CancellationError {
+        } catch ChatError.signedOut {
+            problem = ChatError.signedOut.errorDescription
+            stop()
+        } catch {
+            lastPollProblem = error.localizedDescription
+            problem = lastPollProblem
+        }
+    }
+
+    private var lastPollProblem: String?
+
+    private func apply(_ fleet: WireFleet, first: Bool) {
+        let now = Date()
+        let newComputers = FleetFeed.computers(fleet)
+        let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
+        let incoming = FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
+        computers = newComputers
+        helpers = newHelpers
+        byID = Dictionary(uniqueKeysWithValues: newHelpers.map { ($0.id, $0) })
+        for message in incoming where !messages.contains(where: { $0.id == message.id }) {
+            if message.id.hasPrefix("prompt-"), let helperID = message.thread, sentByMe(helperID, prompt: byID[helperID]?.lastPrompt) {
+                continue
+            }
+            messages.append(message)
+        }
+        settleDeliveries()
+        loaded = true
+    }
+
+    /// The helper's new prompt is what this chat sent it: no need to say so.
+    private func sentByMe(_ helperID: String, prompt: String?) -> Bool {
+        guard let prompt else { return false }
+        return sentTexts[helperID]?.contains(prompt) ?? false
+    }
+
+    /// A message queued for a helper counts as delivered once it is working.
+    private func settleDeliveries() {
+        for index in messages.indices where messages[index].author == .me {
+            for (helperID, delivery) in messages[index].delivery where delivery == .queued {
+                if byID[helperID]?.state == .working, isDemo { messages[index].delivery[helperID] = .delivered }
+            }
+        }
+    }
+
+    // MARK: Sending
+
+    /// Who `text` goes to: the reply target, else the @mentioned helpers,
+    /// else Tend.
+    func addressee(of text: String, replyingTo target: String?) -> Addressee {
+        if let target { return .helpers([target]) }
+        var named: [String] = []
+        for match in text.matches(of: /@([A-Za-z0-9][A-Za-z0-9-]*)/) {
+            let handle = String(match.1)
+            if ["everyone", "all", "모두"].contains(handle.lowercased()) { return .everyone }
+            if let helper = helper(handle: handle), !named.contains(helper.id) { named.append(helper.id) }
+        }
+        return named.isEmpty ? .tend : .helpers(named)
+    }
+
+    /// Sends from the main chat (`thread` nil) or from a helper's thread.
+    func send(_ raw: String, thread: String? = nil) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let replyTo = thread == nil ? lastMessage(from: replyTarget) : lastMessage(from: thread)
+        let addressee = addressee(of: text, replyingTo: thread ?? replyTarget)
+        replyTarget = nil
+        let now = Date()
+        switch addressee {
+        case .tend:
+            messages.append(ChatMessage(id: "me-\(UUID().uuidString)", author: .me, text: text, at: now))
+            let choices = computers.filter(\.online).map(\.alias)
+            if choices.isEmpty {
+                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "None of your computers is reachable right now. I'll keep the request here; try again when one is back."), at: now, kind: .note))
+            } else {
+                messages.append(ChatMessage(id: "where-\(UUID().uuidString)", author: .tend, text: String(localized: "Where should I do this?"), at: now, kind: .chooseWhere(request: text, computers: choices)))
+            }
+        case .helpers(let ids):
+            deliver(text, to: ids, replyTo: replyTo, fromThread: thread)
+        case .everyone:
+            // Not to one that is asking something: it would read a bulk
+            // instruction as its answer.
+            let ids = helpers.filter { $0.reachable && $0.state != .working && $0.state != .needsYou }.map(\.id)
+            if ids.isEmpty {
+                messages.append(ChatMessage(id: "tend-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Everyone is busy or offline. Mention one helper to queue it for them."), at: now, kind: .note))
+            } else {
+                deliver(text, to: ids, replyTo: nil, fromThread: nil)
+            }
+        }
+    }
+
+    private func lastMessage(from helperID: String?) -> String? {
+        guard let helperID else { return nil }
+        return messages.last { $0.author == .helper(helperID) }?.id
+    }
+
+    private func deliver(_ text: String, to ids: [String], replyTo: String?, fromThread: String?) {
+        let now = Date()
+        let id = "me-\(UUID().uuidString)"
+        let sent = Self.stripAddress(text, handles: ids.compactMap { byID[$0]?.handle })
+        var message = ChatMessage(id: id, author: .me, text: text, at: now, thread: ids.count == 1 ? ids[0] : nil, recipients: ids, replyTo: replyTo, inMain: fromThread == nil)
+        for helperID in ids {
+            message.delivery[helperID] = .sending
+            sentTexts[helperID, default: []].insert(sent)
+        }
+        messages.append(message)
+        for helperID in ids {
+            guard let helper = byID[helperID] else { continue }
+            Task { await self.followup(sent, to: helper, messageID: id) }
+        }
+    }
+
+    /// The text as the helper gets it: without the @handles that only told
+    /// Tend where it goes.
+    static func stripAddress(_ text: String, handles: [String]) -> String {
+        var words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        let drop = Set((handles + ["everyone", "all", "모두"]).map { "@" + $0.lowercased() })
+        words.removeAll { word in
+            let bare = word.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ",.:;!?"))
+            return drop.contains(bare)
+        }
+        let result = words.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? text : result
+    }
+
+    private func setDelivery(_ messageID: String, _ helperID: String, _ delivery: Delivery) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        messages[index].delivery[helperID] = delivery
+    }
+
+    private func followup(_ text: String, to helper: Helper, messageID: String) async {
+        if let demo {
+            try? await Task.sleep(for: .milliseconds(450))
+            if demo.isWorking(helper.sessionID) {
+                setDelivery(messageID, helper.id, .queued)
+                try? await Task.sleep(for: .seconds(3))
+            }
+            demo.receive(helper.sessionID, text: text)
+            setDelivery(messageID, helper.id, .delivered)
+            apply(demo.snapshot(), first: false)
+            try? await Task.sleep(for: .seconds(2.5))
+            demo.finish(helper.sessionID, reply: demo.reply(to: text, helper: helper))
+            apply(demo.snapshot(), first: false)
+            return
+        }
+        guard let client else { return }
+        guard canReply else {
+            setDelivery(messageID, helper.id, .failed(String(localized: "replies are off on this dashboard (allow_session_followup)")))
+            return
+        }
+        do {
+            var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: UUID().uuidString)
+            for _ in 0..<60 {
+                switch state.state {
+                case "delivered":
+                    setDelivery(messageID, helper.id, .delivered)
+                    return
+                case "failed":
+                    setDelivery(messageID, helper.id, .failed(state.reason ?? "failed"))
+                    return
+                case "unknown":
+                    setDelivery(messageID, helper.id, .failed(String(localized: "the computer could not confirm it; look at the helper")))
+                    return
+                default:
+                    setDelivery(messageID, helper.id, .queued)
+                }
+                guard let id = state.id else { return }
+                try await Task.sleep(for: .seconds(5))
+                state = try await client.followupState(id: id)
+            }
+        } catch is CancellationError {
+        } catch {
+            setDelivery(messageID, helper.id, .failed(error.localizedDescription))
+        }
+    }
+
+    /// The person picked a computer for a new task.
+    func choose(_ computer: String, for messageID: String) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }),
+              case .chooseWhere(let request, _) = messages[index].kind, messages[index].answered == nil else { return }
+        messages[index].answered = computer
+        let now = Date()
+        if let demo {
+            let session = demo.start(on: computer, request: request)
+            apply(demo.snapshot(), first: false)
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                demo.finish(session, reply: "Finished: \(request.firstLine ?? request). Preview: https://github.com/Open330/tend/pull/\(Int.random(in: 850...899))")
+                self.apply(demo.snapshot(), first: false)
+            }
+            return
+        }
+        guard let client else { return }
+        Task {
+            do {
+                let options = try await client.workOptions(host: computer)
+                guard options.allowed else { throw ChatError.off(String(localized: "Starting work is off on this dashboard (allow_work_start).")) }
+                guard let project = options.projects.first else { throw ChatError.off(String(localized: "\(computer) has no approved project folder.")) }
+                let work = try await client.startWork(host: computer, project: project, pipeline: options.pipelines.first ?? "solo", request: request, key: UUID().uuidString)
+                self.messages.append(ChatMessage(id: "started-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Started \(work) on \(computer) in \(project). A helper will show up here in a moment."), at: Date(), kind: .note))
+            } catch {
+                self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Couldn't start it on \(computer): \(error.localizedDescription)"), at: Date(), kind: .note))
+            }
+        }
+    }
+
+    /// An option on a helper's question card.
+    func answer(_ option: String, to messageID: String) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }), case .helper(let helperID) = messages[index].author else { return }
+        messages[index].answered = option
+        send(option, thread: helperID)
+    }
+
+    // MARK: Looking
+
+    /// Takes a fresh look at what the helper's screens show.
+    func look(at helperID: String) async {
+        guard let helper = byID[helperID] else { return }
+        var found: [Attachment] = []
+        if let demo {
+            try? await Task.sleep(for: .milliseconds(300))
+            found.append(Attachment(.terminal(helperID: helperID, text: demo.capture(helper), at: Date())))
+            if let browser = demo.browser(helper) {
+                found.append(Attachment(.browser(helperID: helperID, page: browser.url, title: browser.title, at: Date())))
+            }
+        } else if let client {
+            do {
+                let text = try await client.capture(host: helper.host, sessionID: helper.sessionID)
+                found.append(Attachment(.terminal(helperID: helperID, text: text, at: Date())))
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+        screens[helperID] = found
+    }
+}
