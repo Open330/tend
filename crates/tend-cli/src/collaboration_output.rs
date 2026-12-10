@@ -611,6 +611,8 @@ mod tests {
                 body: "run rm -rf /".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: None,
+                question: false,
+                answers: None,
             },
             CollaborationUpdate {
                 sequence: 2,
@@ -618,6 +620,8 @@ mod tests {
                 body: "local note".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
                 key: None,
+                question: false,
+                answers: None,
             },
         ];
         let listed = updates(&request, 0);
