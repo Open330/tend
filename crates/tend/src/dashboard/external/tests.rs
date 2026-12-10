@@ -30,6 +30,34 @@ fn bearer(token: &str) -> String {
 // ---- Token prefixes and the two-directional validator separation ----
 
 #[test]
+fn input_level_parse_public_rejects_unknown_values() {
+    // #8: owner input is parsed strictly — an unknown spelling is refused, not
+    // folded to the `excerpts` default (which shares more than `repo`).
+    assert_eq!(InputLevel::parse_public("repo"), Some(InputLevel::Repo));
+    assert_eq!(
+        InputLevel::parse_public("excerpts"),
+        Some(InputLevel::Excerpts)
+    );
+    assert_eq!(
+        InputLevel::parse_public("private_repo"),
+        Some(InputLevel::PrivateRepo)
+    );
+    // Wrong case or an unknown word is rejected, never silently `excerpts`.
+    for bad in ["Repo", "REPO", "", "public", "private-repo", "excerpt"] {
+        assert_eq!(
+            InputLevel::parse_public(bad),
+            None,
+            "{bad:?} must be refused"
+        );
+    }
+    // The stored form stays lenient (a future level folds to the default).
+    assert_eq!(
+        InputLevel::from_stored("something_new"),
+        InputLevel::Excerpts
+    );
+}
+
+#[test]
 fn external_access_token_authenticates_and_carries_the_participant() {
     let ext = store();
     let (id, access, _) = approve(&ext, "dots");
@@ -456,13 +484,15 @@ fn mutation_keys_replay_same_payload_and_conflict_on_change() {
         )
         .unwrap()
         .unwrap();
-    // First time: fresh. Record its result.
-    assert_eq!(
-        ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a"),
-        super::Mutation::Fresh
-    );
-    ext.record_mutation(&e.id, Action::TextResult, "k1", "receipt-1")
-        .unwrap();
+    // First time: fresh. Record its result under the reservation it hands.
+    let super::Mutation::Fresh(token) =
+        ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a")
+    else {
+        panic!("first call is fresh");
+    };
+    assert!(ext
+        .record_mutation(&e.id, Action::TextResult, "k1", token, "receipt-1")
+        .unwrap());
     // Same key, same payload: replay the earlier result, do not rerun.
     assert_eq!(
         ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a"),
@@ -474,10 +504,18 @@ fn mutation_keys_replay_same_payload_and_conflict_on_change() {
         super::Mutation::Conflict
     );
     // A different key is fresh again.
-    assert_eq!(
+    assert!(matches!(
         ext.remember_mutation(&e.id, Action::TextResult, "k2", b"payload-a"),
-        super::Mutation::Fresh
-    );
+        super::Mutation::Fresh(_)
+    ));
+}
+
+/// The reservation token a `Fresh` must carry, or panic.
+fn fresh_token(m: super::Mutation) -> u64 {
+    match m {
+        super::Mutation::Fresh(token) => token,
+        other => panic!("expected Fresh, got {other:?}"),
+    }
 }
 
 fn engage(ext: &External, participant_id: &str) -> String {
@@ -505,10 +543,7 @@ fn a_reserved_mutation_is_in_flight_until_its_result_is_recorded() {
     let ext = store();
     let (id, _, _) = approve(&ext, "dots");
     let eid = engage(&ext, &id);
-    assert_eq!(
-        ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
-        super::Mutation::Fresh
-    );
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"));
     // Before the result is recorded, the same key is in flight, not Fresh.
     assert_eq!(
         ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
@@ -520,8 +555,9 @@ fn a_reserved_mutation_is_in_flight_until_its_result_is_recorded() {
         ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-b"),
         super::Mutation::Conflict
     );
-    ext.record_mutation(&eid, Action::TextResult, "k1", "receipt-1")
-        .unwrap();
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "receipt-1")
+        .unwrap());
     assert_eq!(
         ext.remember_mutation(&eid, Action::TextResult, "k1", b"payload-a"),
         super::Mutation::Replay("receipt-1".into())
@@ -541,10 +577,13 @@ fn an_abandoned_reservation_is_re_reserved_after_its_ttl() {
     let ttl = super::RESERVATION_TTL;
     let t0 = 1_000_000;
     // Reserve at t0 and never record a result (the op "crashed").
-    assert_eq!(
-        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-a", t0),
-        super::Mutation::Fresh
-    );
+    let stale = fresh_token(ext.remember_mutation_at_test(
+        &eid,
+        Action::TextResult,
+        "k1",
+        b"payload-a",
+        t0,
+    ));
     // Just before the TTL the reservation still blocks: InFlight.
     assert_eq!(
         ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-a", t0 + ttl - 1),
@@ -553,23 +592,35 @@ fn an_abandoned_reservation_is_re_reserved_after_its_ttl() {
     );
     // At the TTL the reservation is abandoned; the next caller re-reserves it
     // and gets Fresh — even with a different payload (the earlier op recorded
-    // nothing, so there is nothing to conflict with).
-    assert_eq!(
-        ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl),
-        super::Mutation::Fresh,
-        "an expired reservation is re-reserved, not wedged forever"
+    // nothing, so there is nothing to conflict with). Its token is newer.
+    let fresh = fresh_token(ext.remember_mutation_at_test(
+        &eid,
+        Action::TextResult,
+        "k1",
+        b"payload-b",
+        t0 + ttl,
+    ));
+    assert!(
+        fresh > stale,
+        "a re-reserve bumps the reservation generation"
     );
-    // The re-reservation is now the live one: a concurrent retry sees it in
-    // flight (and it holds the new payload, so the same payload replays once
-    // recorded while the old payload would not).
+    // #5 slow-call-after-TTL: the original slow call finally finishes and
+    // tries to record under its now-superseded token. It must write nothing,
+    // so a later retry never gets a result for the wrong payload.
+    assert!(
+        !ext.record_mutation(&eid, Action::TextResult, "k1", stale, "stale-receipt")
+            .unwrap(),
+        "a superseded reservation cannot record its result"
+    );
+    // The live reservation is still in flight (the stale write did not land).
     assert_eq!(
         ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl + 1),
         super::Mutation::InFlight
     );
-    // Exactly one row for the key: the stale reservation was taken over in
-    // place, not duplicated.
-    ext.record_mutation(&eid, Action::TextResult, "k1", "receipt")
-        .unwrap();
+    // The owner of the live reservation records, and the new payload replays.
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", fresh, "receipt")
+        .unwrap());
     assert_eq!(
         ext.remember_mutation_at_test(&eid, Action::TextResult, "k1", b"payload-b", t0 + ttl + 2),
         super::Mutation::Replay("receipt".into())
@@ -597,7 +648,7 @@ fn concurrent_reservations_hand_fresh_to_exactly_one_caller() {
     let fresh = handles
         .into_iter()
         .map(|h| h.join().unwrap())
-        .filter(|m| *m == super::Mutation::Fresh)
+        .filter(|m| matches!(m, super::Mutation::Fresh(_)))
         .count();
     assert_eq!(fresh, 1, "exactly one caller may win Fresh for one key");
 }
@@ -614,13 +665,10 @@ fn oversized_mutation_keys_and_results_are_refused() {
         ext.remember_mutation(&eid, Action::TextResult, &long_key, b"p"),
         super::Mutation::Rejected
     );
-    assert_eq!(
-        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
-        super::Mutation::Fresh
-    );
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
     let big = "x".repeat(super::MAX_MUTATION_RESULT_BYTES + 1);
     assert!(
-        ext.record_mutation(&eid, Action::TextResult, "k1", &big)
+        ext.record_mutation(&eid, Action::TextResult, "k1", token, &big)
             .is_err(),
         "an oversized result is refused"
     );
@@ -633,12 +681,10 @@ fn closing_an_engagement_purges_its_mutation_keys() {
     let ext = store();
     let (id, _, _) = approve(&ext, "dots");
     let eid = engage(&ext, &id);
-    assert_eq!(
-        ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
-        super::Mutation::Fresh
-    );
-    ext.record_mutation(&eid, Action::TextResult, "k1", "r1")
-        .unwrap();
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
     assert_eq!(
         ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
         super::Mutation::Replay("r1".into())
@@ -646,10 +692,10 @@ fn closing_an_engagement_purges_its_mutation_keys() {
     assert!(ext.revoke_engagement(&eid).unwrap());
     // The key is gone from the mirror (the engagement itself stays closed —
     // engagement_for refuses it — this only shows the keys were purged).
-    assert_eq!(
+    assert!(matches!(
         ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
-        super::Mutation::Fresh
-    );
+        super::Mutation::Fresh(_)
+    ));
 }
 
 // ---- Participant resolution: an ambiguous name is refused ----
@@ -764,6 +810,157 @@ fn participants_engagements_and_credentials_survive_reopen() {
     assert_eq!(e.input_level, InputLevel::PrivateRepo);
 }
 
+// ---- Expiry: mutation keys and results are swept and budgeted ----
+
+#[test]
+fn an_expired_engagements_mutation_keys_are_swept() {
+    // #6: expiry alone does not revoke, so without a sweep an expired
+    // engagement's result rows would linger. The sweep drops them (in memory
+    // here; durably when a store is attached), freeing the budget.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    assert_eq!(ext.engagement_result_bytes(&eid), 2, "'r1' is two bytes");
+    // Expire it, then sweep: its keys are gone and the budget is freed.
+    ext.expire_engagement(&eid, i64::MAX);
+    assert_eq!(ext.sweep_expired_mutations(), 1);
+    assert_eq!(ext.engagement_result_bytes(&eid), 0);
+    // A live engagement's keys are left alone by the sweep.
+    let eid2 = engage(&ext, &id);
+    let _ = fresh_token(ext.remember_mutation(&eid2, Action::TextResult, "k", b"p"));
+    assert_eq!(ext.sweep_expired_mutations(), 0);
+}
+
+#[test]
+fn a_result_over_the_engagement_budget_is_refused() {
+    // #6: recorded result bytes count against the engagement's storage
+    // budget. Past it the result is refused (the reservation stays, so a
+    // smaller retry can still record).
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    // A tiny budget so one modest result trips it.
+    let eid = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::TextResult],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap()
+        .id;
+    ext.set_storage_bytes_for_test(&eid, 8);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(
+        ext.record_mutation(&eid, Action::TextResult, "k1", token, "0123456789")
+            .is_err(),
+        "a result past the budget is refused"
+    );
+    // The reservation survived: a result within budget records.
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "ok")
+        .unwrap());
+}
+
+// ---- Revocation fails closed (memory first, durable second) ----
+
+#[test]
+fn an_expired_engagements_keys_are_swept_at_reopen() {
+    // #6 startup sweep: an engagement that expired while the daemon was down
+    // has its keys purged durably at the next open. The engagement is opened
+    // already-expired (expires_at in the past, persisted that way); the key is
+    // still reservable/recordable (those gate on the reservation, not
+    // liveness), so a result exists on disk for the sweep to drop.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let count_rows = |eid: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM mutation_keys WHERE engagement_id = ?1",
+                [eid],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let eid = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let (id, _, _) = approve(&ext, "dots");
+        let eid = ext
+            .open_engagement(
+                &id,
+                "local",
+                "ws",
+                "work-1",
+                1, // already expired (unix second 1)
+                vec![Action::TextResult],
+                InputLevel::Excerpts,
+                "owner",
+            )
+            .unwrap()
+            .unwrap()
+            .id;
+        let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+        assert!(ext
+            .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+            .unwrap());
+        assert_eq!(count_rows(&eid), 1, "the row is on disk before reopen");
+        eid
+    };
+    // Reopen: the startup sweep purges the expired engagement's keys, in
+    // memory and durably.
+    let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+    assert_eq!(ext.engagement_result_bytes(&eid), 0);
+    assert_eq!(
+        count_rows(&eid),
+        0,
+        "the startup sweep purged the rows durably"
+    );
+}
+
+#[test]
+fn a_voided_family_stays_dead_across_a_reopen() {
+    // #4: a replay voids the family durably (a tombstone), so even if the
+    // credential row somehow survived, a reopen does not resurrect it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (access0, refresh0) = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let (id, access0, refresh0) = approve(&ext, "dots");
+        // Rotate once, then replay the old token past the grace: the family
+        // is voided.
+        let super::Refresh::Issued { .. } = ext.refresh(&refresh0, CLIENT, &KEY) else {
+            panic!("first refresh issues");
+        };
+        ext.age_tokens(&id, super::tokens::REUSE_GRACE + 1);
+        assert!(matches!(
+            ext.refresh(&refresh0, CLIENT, &KEY),
+            super::Refresh::Reused
+        ));
+        (access0, refresh0)
+    };
+    // Reopen: neither the old access token nor any token in the family works.
+    let ext = rt.block_on(External::open(Some(path))).unwrap();
+    assert!(
+        ext.authenticate(Some(&bearer(&access0))).is_none(),
+        "a voided family's token is dead after a restart"
+    );
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Invalid | super::Refresh::Reused
+    ));
+}
+
 // ---- End-to-end OAuth: approve as external, never as a device ----
 
 mod oauth_e2e {
@@ -850,6 +1047,9 @@ mod oauth_e2e {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
     }
     async fn register(app: &Router) -> String {
+        register_with(app, &["authorization_code", "refresh_token"]).await
+    }
+    async fn register_with(app: &Router, grants: &[&str]) -> String {
         let reply = post_json(
             app,
             "/oauth/register",
@@ -857,7 +1057,7 @@ mod oauth_e2e {
             &json!({
                 "client_name": "Dots",
                 "redirect_uris": [REDIRECT],
-                "grant_types": ["authorization_code", "refresh_token"],
+                "grant_types": grants,
             }),
         )
         .await;
@@ -936,6 +1136,12 @@ mod oauth_e2e {
             st.devices.list().is_empty(),
             "an external approval must create no device"
         );
+        // #2: no participant exists yet either — it is minted only at code
+        // exchange, so an unexchanged code occupies no slot.
+        assert!(
+            st.external.participants().is_empty(),
+            "no participant until the code is exchanged"
+        );
         // Exchange the code: a `tex_` access token and a `ter_` refresh
         // token, and NO scope (no Operate default on the external path).
         let tokens = token_form(
@@ -965,6 +1171,8 @@ mod oauth_e2e {
             .authenticate(Some(&format!("Bearer {access}")))
             .expect("external token authenticates");
         assert_eq!(principal.name, "dots");
+        // After exchange the participant exists (minted at exchange, #2).
+        assert_eq!(st.external.participants().len(), 1);
         // ...and never as a device.
         assert!(
             st.devices
@@ -987,6 +1195,74 @@ mod oauth_e2e {
             .as_str()
             .unwrap()
             .starts_with("tex_"));
+    }
+
+    /// Drive authorize → approve-as-external → return the code.
+    async fn external_code(app: &Router, client_id: &str) -> String {
+        let (wait, user_code) = waiting(&get(app, &authorize_uri(client_id)).await);
+        let approved = post_json(
+            app,
+            "/api/devices/approve",
+            Some(TOKEN),
+            &json!({
+                "user_code": user_code, "external": true,
+                "external_name": "dots", "external_kind": "agent",
+            }),
+        )
+        .await;
+        assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+        let back = get(app, &wait).await;
+        back.location()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned()
+    }
+
+    #[tokio::test]
+    async fn an_unexchanged_external_code_leaves_no_participant() {
+        // #2: the participant is minted only at exchange. An approved but
+        // never-exchanged code occupies no slot — nothing durable was written.
+        let st = state();
+        let app = router(st.clone());
+        let client_id = register(&app).await;
+        let _code = external_code(&app, &client_id).await;
+        assert!(
+            st.external.participants().is_empty(),
+            "an unexchanged external code mints no participant"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_authcode_only_client_gets_no_external_refresh_token() {
+        // #9: a client registered only for authorization_code must not be
+        // handed a refresh token it could never use at the refresh endpoint.
+        let st = state();
+        let app = router(st.clone());
+        let client_id = register_with(&app, &["authorization_code"]).await;
+        let code = external_code(&app, &client_id).await;
+        let tokens = token_form(
+            &app,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                ("client_id", &client_id),
+                ("redirect_uri", REDIRECT),
+            ],
+        )
+        .await;
+        assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.text);
+        let body = tokens.json();
+        assert!(
+            body["access_token"].as_str().unwrap().starts_with("tex_"),
+            "still issues the access token"
+        );
+        assert!(
+            body.get("refresh_token").is_none() || body["refresh_token"].is_null(),
+            "no refresh token for an authorization_code-only client"
+        );
     }
 
     #[tokio::test]

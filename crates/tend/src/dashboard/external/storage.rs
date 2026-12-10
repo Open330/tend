@@ -91,8 +91,10 @@ impl Storage {
                  access_expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL); \
                  CREATE TABLE IF NOT EXISTS mutation_keys (engagement_id TEXT NOT NULL, \
                  op TEXT NOT NULL, key TEXT NOT NULL, payload_sha256 BLOB NOT NULL, \
-                 result TEXT, created_at INTEGER NOT NULL, \
-                 PRIMARY KEY (engagement_id, op, key));",
+                 result TEXT, reservation INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, \
+                 PRIMARY KEY (engagement_id, op, key)); \
+                 CREATE TABLE IF NOT EXISTS voided_families (family BLOB PRIMARY KEY, \
+                 voided_at INTEGER NOT NULL);",
             )
             .map_err(io::Error::other)?;
         let participants = Self::load_participants(&connection)?;
@@ -173,9 +175,10 @@ impl Storage {
     fn load_credentials(connection: &Connection) -> io::Result<Vec<Credential>> {
         let mut statement = connection
             .prepare(
-                "SELECT token_hash, participant_id, client, refresh_hash, refresh_family, \
-                 refresh_generation, refresh_issued_at, access_expires_at, created_at \
-                 FROM credentials",
+                "SELECT c.token_hash, c.participant_id, c.client, c.refresh_hash, \
+                 c.refresh_family, c.refresh_generation, c.refresh_issued_at, \
+                 c.access_expires_at, c.created_at FROM credentials c \
+                 WHERE c.refresh_family NOT IN (SELECT family FROM voided_families)",
             )
             .map_err(io::Error::other)?;
         let rows = statement
@@ -349,16 +352,26 @@ impl Storage {
         tx.commit().map_err(io::Error::other)
     }
 
-    /// Delete every credential of a refresh family (a replay voids the
-    /// family).
-    pub(super) fn delete_family(&self, family: &[u8; 32]) -> io::Result<()> {
-        self.connection()?
-            .execute(
-                "DELETE FROM credentials WHERE refresh_family = ?1",
-                [family.as_slice()],
-            )
-            .map(drop)
-            .map_err(io::Error::other)
+    /// Void a refresh family durably: write a tombstone and delete its
+    /// credentials in one transaction. The tombstone survives even if the
+    /// credentials row somehow lingers, and [`Self::load_credentials`] skips
+    /// any family it names — so a replayed family can never be resurrected by
+    /// a restart, closing the gap where an in-memory void outlives a failed
+    /// durable delete.
+    pub(super) fn delete_family(&self, family: &[u8; 32], at: i64) -> io::Result<()> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO voided_families (family, voided_at) VALUES (?1, ?2)",
+            params![family.as_slice(), at],
+        )
+        .map_err(io::Error::other)?;
+        tx.execute(
+            "DELETE FROM credentials WHERE refresh_family = ?1",
+            [family.as_slice()],
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
     }
 
     /// Every mutation key kept, for loading the in-memory mirror at open. A
@@ -368,7 +381,7 @@ impl Storage {
     fn load_mutations(connection: &Connection) -> io::Result<Vec<super::MutationRow>> {
         let mut statement = connection
             .prepare(
-                "SELECT engagement_id, op, key, payload_sha256, result, created_at \
+                "SELECT engagement_id, op, key, payload_sha256, result, reservation, created_at \
                  FROM mutation_keys",
             )
             .map_err(io::Error::other)?;
@@ -381,12 +394,13 @@ impl Storage {
                     row.get::<_, Vec<u8>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             })
             .map_err(io::Error::other)?;
         let mut out = Vec::new();
         for row in rows {
-            let (engagement, op, key, payload, result, created_at) =
+            let (engagement, op, key, payload, result, reservation, created_at) =
                 row.map_err(io::Error::other)?;
             let payload_sha256: [u8; 32] = payload
                 .try_into()
@@ -397,6 +411,7 @@ impl Storage {
                 key,
                 payload_sha256,
                 result,
+                reservation: u64::try_from(reservation).unwrap_or(0),
                 created_at,
             });
         }
@@ -406,46 +421,66 @@ impl Storage {
     /// Reserve a mutation key (result NULL) before its op runs. If a row for
     /// this (engagement, op, key) already exists — a stale reservation the
     /// caller decided to take over, or a re-reserve after the TTL — it is
-    /// overwritten with the new payload hash and timestamp and its result is
-    /// cleared. The caller gates this on the TTL under the transition lock, so
-    /// a live reservation is never clobbered here.
+    /// overwritten with the new payload hash, reservation generation and
+    /// timestamp and its result is cleared. The caller gates this on the TTL
+    /// under the transition lock, so a live reservation is never clobbered.
     pub(super) fn reserve_mutation(
         &self,
         engagement: &str,
         op: &str,
         key: &str,
         payload_sha256: &[u8; 32],
+        reservation: u64,
         at: i64,
     ) -> io::Result<()> {
         self.connection()?
             .execute(
                 "INSERT INTO mutation_keys (engagement_id, op, key, payload_sha256, result, \
-                 created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5) \
+                 reservation, created_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6) \
                  ON CONFLICT(engagement_id, op, key) DO UPDATE SET \
                  payload_sha256 = excluded.payload_sha256, result = NULL, \
-                 created_at = excluded.created_at",
-                params![engagement, op, key, payload_sha256.as_slice(), at],
+                 reservation = excluded.reservation, created_at = excluded.created_at",
+                params![
+                    engagement,
+                    op,
+                    key,
+                    payload_sha256.as_slice(),
+                    i64::try_from(reservation).unwrap_or(i64::MAX),
+                    at
+                ],
             )
             .map(drop)
             .map_err(io::Error::other)
     }
 
-    /// Fill a reserved mutation key's result once its op finished.
+    /// Fill a reserved mutation key's result once its op finished, but only if
+    /// the row still carries the `reservation` the caller holds — a superseded
+    /// slow call (the key was re-reserved) writes nothing. `true` when a row
+    /// was updated.
     pub(super) fn record_mutation(
         &self,
         engagement: &str,
         op: &str,
         key: &str,
+        reservation: u64,
         result: &str,
-    ) -> io::Result<()> {
-        self.connection()?
+    ) -> io::Result<bool> {
+        let changed = self
+            .connection()?
             .execute(
-                "UPDATE mutation_keys SET result = ?4 \
-                 WHERE engagement_id = ?1 AND op = ?2 AND key = ?3",
-                params![engagement, op, key, result],
+                "UPDATE mutation_keys SET result = ?5 \
+                 WHERE engagement_id = ?1 AND op = ?2 AND key = ?3 AND reservation = ?4 \
+                 AND result IS NULL",
+                params![
+                    engagement,
+                    op,
+                    key,
+                    i64::try_from(reservation).unwrap_or(i64::MAX),
+                    result
+                ],
             )
-            .map(drop)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        Ok(changed > 0)
     }
 
     /// Drop every mutation key of an engagement (it closed: its keys are

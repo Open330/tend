@@ -136,23 +136,23 @@ struct Code {
     created_at: i64,
     expires: Instant,
     /// Set when the authorization was approved as an **external
-    /// participant**, not a device: the `tex_`/`ter_` pair minted at
-    /// approval, returned by the code exchange. `token`/`device_id`/`scope`
-    /// are then placeholders (no device exists); the external principal path
-    /// never touches them.
+    /// participant**, not a device: the approval *intent* (the name and kind
+    /// the owner chose). The participant and its `tex_`/`ter_` credential are
+    /// minted only when the client exchanges this code, so an unexchanged code
+    /// leaves no participant behind — a restart drops the in-memory code and
+    /// nothing durable was written. `token`/`device_id`/`scope` are then
+    /// placeholders (no device exists); the external principal path never
+    /// touches them.
     external: Option<ExternalCode>,
 }
 
-/// The external credential a one-time code hands back: the participant it
-/// was minted for and its token pair. `principal=external` is bound here
-/// (and in the participant's credential), so a device token never comes out
-/// of an external code and vice versa.
+/// The external approval a one-time code carries: what the owner approved,
+/// pending the client's exchange. `principal=external` is bound here (and in
+/// the credential minted at exchange), so a device token never comes out of
+/// an external code and vice versa. Nothing durable exists until exchange.
 struct ExternalCode {
-    participant_id: String,
     participant_name: String,
-    access_token: String,
-    refresh_token: String,
-    expires_in: i64,
+    participant_kind: crate::dashboard::external::ParticipantKind,
 }
 
 #[derive(Default)]
@@ -163,12 +163,12 @@ struct Inner {
     calls: HashMap<String, VecDeque<Instant>>,
 }
 
-/// What an expiry sweep turned up behind codes no client exchanged: devices
-/// to remove and external participants to revoke.
+/// Devices to remove behind codes no client exchanged. An external code
+/// holds no device and now mints nothing until exchange, so an unexchanged
+/// external code needs no cleanup — dropping it is enough.
 #[derive(Default)]
 struct Pruned {
     devices: Vec<String>,
-    external_participants: Vec<String>,
 }
 
 /// The OAuth flow's short-lived state. Nothing here outlives a restart: a
@@ -187,9 +187,11 @@ impl RemoteMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drop expired requests and codes: the devices and external
-    /// participants behind expired codes, which no client ever received, for
-    /// the caller to remove — neither should linger unexchanged.
+    /// Drop expired requests and codes, handing back the devices behind
+    /// expired codes for the caller to remove — a device minted at approval
+    /// but never exchanged should not linger. An expired external code mints
+    /// nothing (its participant is created only at exchange), so it just
+    /// drops.
     fn prune(&self) -> Pruned {
         let now = Instant::now();
         let mut inner = self.inner();
@@ -197,15 +199,8 @@ impl RemoteMcp {
         let mut pruned = Pruned::default();
         inner.codes.retain(|code| {
             let keep = code.expires > now;
-            if !keep {
-                match &code.external {
-                    // An external code holds no device: its participant, never
-                    // handed to a client, is revoked instead.
-                    Some(external) => pruned
-                        .external_participants
-                        .push(external.participant_id.clone()),
-                    None => pruned.devices.push(code.device_id.clone()),
-                }
+            if !keep && code.external.is_none() {
+                pruned.devices.push(code.device_id.clone());
             }
             keep
         });
