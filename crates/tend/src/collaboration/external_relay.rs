@@ -96,11 +96,18 @@ impl CollaborationStore {
     /// [`CollaborationStore::commit_request_rows`], which derives and writes
     /// the `updated` event in the same transaction — stream C never emits the
     /// event itself.
+    ///
+    /// `key` makes the answer idempotent: a retry after a crash between the
+    /// row append and the relay recording what it sent carries the same key,
+    /// and a prior relay update with that key is returned unchanged rather
+    /// than appended a second time. (A `None` key always appends, for callers
+    /// with their own dedupe.)
     pub async fn external_answer(
         &self,
         relay: &Participant,
         request_id: &str,
         body: String,
+        key: Option<String>,
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         if !relay.console {
@@ -118,7 +125,7 @@ impl CollaborationStore {
         }
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
-        let updated = {
+        let (updated, duplicate) = {
             let request = staged
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
@@ -127,19 +134,37 @@ impl CollaborationStore {
                     "this request is not with an external participant".into(),
                 ));
             }
-            if request.status.is_terminal() {
-                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+            // Idempotency first, by the relay's own key: a prior relay update
+            // carrying the same key is the same answer, returned unchanged.
+            let prior = key.as_ref().and_then(|key| {
+                request
+                    .updates
+                    .iter()
+                    .any(|u| u.author.console && u.key.as_deref() == Some(key.as_str()))
+                    .then(|| request.clone())
+            });
+            if let Some(prior) = prior {
+                (prior, true)
+            } else {
+                if request.status.is_terminal() {
+                    return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
+                }
+                request.append_update_keyed(
+                    relay.clone(),
+                    body,
+                    OffsetDateTime::now_utc(),
+                    key,
+                );
+                (request.clone(), false)
             }
-            // Every call appends: the relay keys each answer by its own row,
-            // so two approved identical answers are two answers.
-            request.append_update(relay.clone(), body, OffsetDateTime::now_utc());
-            request.clone()
         };
-        // `to` is the external endpoint, so the grown `updates` derives an
-        // `Updated` event inside the same transaction as the row.
-        self.commit_request_rows(std::slice::from_ref(&updated))
-            .await?;
-        self.publish_change();
+        if !duplicate {
+            // `to` is the external endpoint, so the grown `updates` derives an
+            // `Updated` event inside the same transaction as the row.
+            self.commit_request_rows(std::slice::from_ref(&updated))
+                .await?;
+            self.publish_change();
+        }
         Ok(updated)
     }
 
@@ -232,7 +257,7 @@ impl CollaborationStore {
                 .expect("mailbox event mirror")
                 .get(&key)
                 .is_some_and(|feed| {
-                    feed.iter().any(|event| {
+                    feed.events.iter().any(|event| {
                         event.request_id == request_id
                             && event.kind == external::ExternalEventKind::Replied
                     })
@@ -248,6 +273,8 @@ impl CollaborationStore {
                 external::ExternalEventKind::Replied,
                 request_id.to_string(),
             )],
+            // A reply note carries no update idempotency key of its own.
+            &[],
         )?;
         self.publish_change();
         Ok(true)
@@ -298,18 +325,30 @@ mod tests {
         let mut pane = console();
         pane.console = false;
         assert!(store
-            .external_answer(&pane, &task.id, "x".into())
+            .external_answer(&pane, &task.id, "x".into(), None)
             .await
             .is_err());
         store
-            .external_answer(&console(), &task.id, "approved answer".into())
+            .external_answer(&console(), &task.id, "approved answer".into(), None)
             .await
             .unwrap();
         let again = store
-            .external_answer(&console(), &task.id, "approved answer".into())
+            .external_answer(&console(), &task.id, "approved answer".into(), None)
             .await
             .unwrap();
         assert_eq!(again.updates.len(), 2);
+        // A keyed answer is idempotent: a crash-retry with the same key does
+        // not append a second time.
+        let keyed = store
+            .external_answer(&console(), &task.id, "keyed".into(), Some("k1".into()))
+            .await
+            .unwrap();
+        assert_eq!(keyed.updates.len(), 3);
+        let retry = store
+            .external_answer(&console(), &task.id, "keyed".into(), Some("k1".into()))
+            .await
+            .unwrap();
+        assert_eq!(retry.updates.len(), 3, "same key does not append again");
         // A message to the owner, labelled; its answer noted once.
         let message = store
             .external_message(
@@ -339,14 +378,16 @@ mod tests {
             .unwrap();
         assert!(store.external_note_reply(&message.id).await.unwrap());
         assert!(!store.external_note_reply(&message.id).await.unwrap());
-        // Durable: after a reload the feed holds dispatched, two updated and
-        // one replied, and the note is still not repeated.
+        // Durable: after a reload the feed holds dispatched, three updated
+        // (two no-key answers + one keyed) and one replied, and the note is
+        // still not repeated.
         drop(store);
         let reloaded = CollaborationStore::load(options).await.unwrap();
         let kinds: Vec<_> = reloaded
             .external_events(&endpoint, 0, 64)
             .await
             .unwrap()
+            .events
             .into_iter()
             .map(|event| event.kind)
             .collect();
@@ -354,6 +395,7 @@ mod tests {
             kinds,
             [
                 ExternalEventKind::Dispatched,
+                ExternalEventKind::Updated,
                 ExternalEventKind::Updated,
                 ExternalEventKind::Updated,
                 ExternalEventKind::Replied

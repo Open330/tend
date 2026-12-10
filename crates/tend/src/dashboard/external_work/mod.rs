@@ -1044,8 +1044,11 @@ impl Relay {
                 .id
             }
             Payload::Answer { request_id, body } => {
-                // Keyed by the row: a second pass over the same approved row
-                // never answers twice.
+                // Keyed by the row on both sides: the relayed table skips a
+                // re-send once set, and the same key into external_answer
+                // dedupes the mailbox append even if a crash lands between the
+                // append and set_relayed (the retry returns the prior update
+                // instead of appending a second answer).
                 if self
                     .store
                     .relayed(&row.id)
@@ -1054,7 +1057,12 @@ impl Relay {
                 {
                     let updated = self
                         .collaboration
-                        .external_answer(&relay_console(), request_id, body.clone())
+                        .external_answer(
+                            &relay_console(),
+                            request_id,
+                            body.clone(),
+                            Some(format!("xo-answer:{}", row.id)),
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
                     self.store

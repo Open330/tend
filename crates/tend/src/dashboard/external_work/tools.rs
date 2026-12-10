@@ -81,12 +81,13 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "ext_update",
         title: "Post progress or a question",
-        description: "A progress note or a question on an assignment. Pass the attempt and the generation from ext_get_assignment; an update against an older generation is refused (read again first). The requester's answer arrives as an updated event.",
+        description: "A progress note or a question on an assignment. Pass the attempt and the generation from ext_get_assignment; an update against an older generation is refused (read again first). Set `question` true when the update asks the requester something that blocks progress — only then is an idle requester nudged; a plain progress note never wakes anyone. The requester's answer arrives as an updated event.",
         read_only: false,
         schema: || json!({ "type": "object", "required": ["id", "attempt", "generation", "key", "body"], "properties": {
             "id": { "type": "string" }, "attempt": { "type": "string" },
             "generation": { "type": "integer", "minimum": 0 }, "key": key_schema(),
             "body": { "type": "string", "minLength": 1, "maxLength": 8192 },
+            "question": { "type": "boolean", "default": false, "description": "True if this update is a question that blocks progress." },
         }, "additionalProperties": false }),
     },
     Tool {
@@ -411,14 +412,30 @@ where
             StatusCode::BAD_REQUEST,
             "the idempotency key is too long, or this engagement has too many keys",
         )),
-        Mutation::Fresh => {
+        Mutation::Closed => Err(refuse(
+            // The engagement died (revoked or expired) between authorization and
+            // the key reservation: A refuses to reserve or resurrect a key for a
+            // dead engagement, so this slow call stops here rather than running.
+            StatusCode::UNAUTHORIZED,
+            "the engagement is revoked or expired",
+        )),
+        Mutation::Fresh(reservation) => {
             let value = run().await?;
-            if let Err(error) =
-                relay
-                    .external
-                    .record_mutation(&engagement.id, op, &scoped, &value.to_string())
-            {
-                tracing::warn!(%error, "external mutation key not recorded");
+            // Record under the reservation token we were handed: a call whose
+            // reservation was taken over after its TTL cannot write its result
+            // into the newer reservation (A returns `false`, we just warn).
+            match relay.external.record_mutation(
+                &engagement.id,
+                op,
+                &scoped,
+                reservation,
+                &value.to_string(),
+            ) {
+                Ok(false) => {
+                    tracing::warn!("external mutation result dropped: reservation superseded")
+                }
+                Err(error) => tracing::warn!(%error, "external mutation key not recorded"),
+                Ok(true) => {}
             }
             Ok(value)
         }
@@ -498,10 +515,14 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 .get("generation")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "generation is required"))?;
+            // The requester nudge is declared, never inferred from prose: only
+            // an explicit `question: true` arms the metadata wake for a blocked
+            // question. A progress update (default) never wakes anyone.
+            let is_question = args.get("question").and_then(Value::as_bool).unwrap_or(false);
             let (_, engagement, _) = locate(&relay, principal, id, &[Action::Converse]).await?;
             let me = endpoint(&engagement);
             let payload =
-                json!({ "id": id, "attempt": attempt, "generation": generation, "body": body });
+                json!({ "id": id, "attempt": attempt, "generation": generation, "body": body, "question": is_question });
             keyed(
                 &relay,
                 &engagement,
@@ -512,7 +533,19 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
                 || async {
                     relay
                         .collaboration
-                        .external_update(&me, id, attempt, generation, body.to_owned())
+                        .external_update(
+                            &me,
+                            id,
+                            attempt,
+                            generation,
+                            body.to_owned(),
+                            // The same idempotency key `keyed` dedupes on:
+                            // a crash-retry after the row was appended but
+                            // before the key was recorded is recognised by B
+                            // too, so the update is never appended twice.
+                            Some(format!("ext_update:{key}")),
+                            is_question,
+                        )
                         .await
                         .map(|request| brief(&request))
                         .map_err(|e| mailbox_error(&e))
@@ -588,13 +621,34 @@ async fn events(relay: &Relay, principal: &ExternalPrincipal, args: &Value) -> O
         }
     };
     let engagement = engagement(relay, principal, &engagement_id, &ANY)?;
-    let events = relay
+    let feed = relay
         .collaboration
         .external_events(&endpoint(&engagement), after, limit)
         .await
         .map_err(|e| mailbox_error(&e))?;
-    let next = events.last().map_or(after, |event| event.seq);
-    Ok(json!({ "engagement": engagement.id, "events": events, "next_after": next }))
+    // The cursor to poll from next is the last event's seq, or — when the
+    // reader fell behind retention and must re-snapshot — the oldest still
+    // retained, so the next poll resumes from live history rather than a gap.
+    let next = feed.events.last().map_or_else(
+        || {
+            if feed.snapshot_needed {
+                feed.oldest_retained.saturating_sub(1)
+            } else {
+                after
+            }
+        },
+        |event| event.seq,
+    );
+    Ok(json!({
+        "engagement": engagement.id,
+        "events": feed.events,
+        "next_after": next,
+        // The reader's cursor fell behind pruning: some events are gone, so it
+        // should re-read current state (ext_get_assignment) rather than trust
+        // a contiguous feed. `latest_seq` is where the feed now stands.
+        "snapshot_needed": feed.snapshot_needed,
+        "latest_seq": feed.latest_seq,
+    }))
 }
 
 #[allow(clippy::too_many_lines)] // argument checks, inline evidence, then one keyed op

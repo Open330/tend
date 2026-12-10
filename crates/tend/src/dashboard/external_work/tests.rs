@@ -342,7 +342,7 @@ async fn the_first_send_waits_for_approval_then_the_fixed_set_goes_directly() {
         .external_events(&super::endpoint(&engagement), 0, 10)
         .await
         .unwrap();
-    assert!(events.is_empty(), "nothing goes out before approval");
+    assert!(events.events.is_empty(), "nothing goes out before approval");
 
     // Approved: dispatched, and the engagement's inputs are fixed.
     env.decide(card_id, ApprovalDecision::Approved).await;
@@ -352,7 +352,7 @@ async fn the_first_send_waits_for_approval_then_the_fixed_set_goes_directly() {
         .external_events(&super::endpoint(&engagement), 0, 10)
         .await
         .unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.events.len(), 1);
 
     // A later send within the fixed set goes directly.
     let (status, receipt) = env.assign(&engagement.id, repo).await;
@@ -388,6 +388,7 @@ async fn the_first_send_waits_for_approval_then_the_fixed_set_goes_directly() {
             .external_events(&super::endpoint(&engagement), 0, 10)
             .await
             .unwrap()
+            .events
             .len(),
         2
     );
@@ -418,6 +419,7 @@ async fn an_approval_for_a_revoked_engagement_is_not_sent() {
         .external_events(&super::endpoint(&engagement), 0, 10)
         .await
         .unwrap()
+        .events
         .is_empty());
 }
 
@@ -1300,6 +1302,7 @@ async fn a_paired_device_never_approves_what_leaves_the_fleet() {
         .external_events(&super::endpoint(&engagement), 0, 10)
         .await
         .unwrap()
+        .events
         .is_empty());
 }
 
