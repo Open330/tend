@@ -1170,18 +1170,7 @@ impl TmuxFitGuard {
             .next()
             .zip(dimensions.next())
             .map(|(width, height)| (width.to_string(), height.to_string()));
-        let was_zoomed = tend::tmux::capture_control_on(
-            Some(&socket),
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                &pane.pane_id,
-                "#{window_zoomed_flag}",
-            ],
-        )?
-        .trim()
-            == "1";
+        let was_zoomed = window_zoomed(&socket, &pane.pane_id)?;
         let mut guard = Self {
             socket,
             window_target,
@@ -1204,21 +1193,14 @@ impl TmuxFitGuard {
             ],
         )?;
         tend::tmux::run_control_on(Some(&guard.socket), &["select-pane", "-t", &guard.pane])?;
-        // Selecting another pane unzooms the window: read it again, and put
-        // the earlier pane's zoom back on the way out.
-        let zoomed_now = tend::tmux::capture_control_on(
-            Some(&guard.socket),
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                &guard.pane,
-                "#{window_zoomed_flag}",
-            ],
-        )?
-        .trim()
-            == "1";
-        guard.rezoom_previous = was_zoomed && !zoomed_now && guard.previous_pane != guard.pane;
+        // Selecting another pane unzooms the window: mark the earlier pane's
+        // zoom for restoring before anything else can fail, then read it
+        // again (a failed read counts as unzoomed).
+        guard.rezoom_previous = was_zoomed && guard.previous_pane != guard.pane;
+        let zoomed_now = window_zoomed(&guard.socket, &guard.pane).unwrap_or(false);
+        if zoomed_now {
+            guard.rezoom_previous = false;
+        }
         if !zoomed_now {
             tend::tmux::run_control_on(
                 Some(&guard.socket),
@@ -1228,6 +1210,16 @@ impl TmuxFitGuard {
         }
         Ok(Some(guard))
     }
+}
+
+/// Whether the window holding `pane` is zoomed.
+fn window_zoomed(socket: &str, pane: &str) -> Result<bool> {
+    Ok(tend::tmux::capture_control_on(
+        Some(socket),
+        &["display-message", "-p", "-t", pane, "#{window_zoomed_flag}"],
+    )?
+    .trim()
+        == "1")
 }
 
 impl Drop for TmuxFitGuard {
