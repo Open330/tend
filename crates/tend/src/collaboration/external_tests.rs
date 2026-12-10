@@ -1897,11 +1897,199 @@ async fn closing_an_endpoint_fences_a_later_owner_answer() {
     assert_eq!(closed, vec![request.id.clone()]);
     let row = store.row_for_test(&request.id).await.unwrap();
     assert!(row.status.is_terminal(), "the request is closed");
-    // An approval that was in flight now refuses: the request is not open.
+    // An approval that was in flight now refuses: the endpoint is closed (the
+    // durable fence is checked before the terminal-status check).
     assert!(matches!(
         store
             .external_owner_answer(&console, &endpoint, &request.id, "too late".into(), 1)
             .await,
-        Err(CollaborationError::AlreadyTerminal(_))
+        Err(CollaborationError::EndpointClosed(_))
+    ));
+}
+
+/// Finding 2 (round 6): the history cap must never evict a pending (unanswered)
+/// question. Pushing many progress updates past the 32-cap keeps the pending
+/// question readable, so the wake cursor and the owner-answer binding still work.
+#[tokio::test]
+async fn history_cap_never_evicts_a_pending_question() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // The question is the first update (sequence 1).
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "the blocking question".into(),
+            Some("q1".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    // Flood with far more than the 32-item cap of progress updates.
+    for i in 0..60 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                format!("progress {i}"),
+                Some(format!("p{i}")),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let row = store.row_for_test(&request.id).await.unwrap();
+    // The pending question at sequence 1 survived the flood.
+    assert!(
+        row.updates.iter().any(|u| u.sequence == 1 && u.question),
+        "the pending question is never evicted by the cap"
+    );
+    // The owner can still answer it, bound to its sequence.
+    let answered = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "here is the answer".into(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered.updates.last().unwrap().answers, Some(1));
+    // Once answered, the question is no longer pending and may be evicted; push
+    // more progress to confirm no panic and the answer linkage persists.
+    for i in 60..80 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                format!("more {i}"),
+                Some(format!("m{i}")),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Finding 3 (round 6): a different approved answer to the same question must get
+/// a conflict, never a false success. The first answer wins; a second call for
+/// the same sequence with different text returns a conflict error.
+#[tokio::test]
+async fn owner_answer_same_seq_different_body_conflicts() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "q".into(),
+            Some("q1".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    // First answer to seq 1 commits.
+    store
+        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1)
+        .await
+        .unwrap();
+    // Exact retry (same body) is idempotent.
+    store
+        .external_owner_answer(&console, &endpoint, &request.id, "answer A".into(), 1)
+        .await
+        .unwrap();
+    // A DIFFERENT body for the same seq is a conflict, not a false Ok.
+    assert!(matches!(
+        store
+            .external_owner_answer(&console, &endpoint, &request.id, "answer B".into(), 1)
+            .await,
+        Err(CollaborationError::UpdateKeyConflict { .. })
+    ));
+    // Only answer A was stored.
+    let row = store.row_for_test(&request.id).await.unwrap();
+    assert_eq!(
+        row.updates.iter().filter(|u| u.answers == Some(1)).count(),
+        1
+    );
+    assert!(row.updates.iter().any(|u| u.body == "answer A"));
+    assert!(!row.updates.iter().any(|u| u.body == "answer B"));
+}
+
+/// Finding 1 (round 6): closing an endpoint records a durable fence, so a
+/// previously admitted dispatch cannot open a new request after the close, and
+/// every write path (update/claim) refuses the closed endpoint.
+#[tokio::test]
+async fn closed_endpoint_refuses_new_dispatch_and_writes() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    // Close the endpoint (no caller key needed).
+    store
+        .close_external_endpoint(&endpoint, "revoked")
+        .await
+        .unwrap();
+    // A brand-new dispatch to the closed endpoint is refused.
+    assert!(matches!(
+        store
+            .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+            .await,
+        Err(CollaborationError::EndpointClosed(_))
+    ));
+    // An update onto the (now cancelled) request is refused as closed.
+    assert!(matches!(
+        store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                1,
+                "late update".into(),
+                Some("k".into()),
+                false,
+            )
+            .await,
+        Err(CollaborationError::EndpointClosed(_))
     ));
 }

@@ -224,6 +224,11 @@ CREATE TABLE IF NOT EXISTS collaboration_external_update_keys (
     body_hash TEXT NOT NULL,
     at_ns INTEGER NOT NULL,
     PRIMARY KEY (endpoint_key, request_id, kind, update_key)
+);
+CREATE TABLE IF NOT EXISTS collaboration_external_closed_endpoints (
+    endpoint_key TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    at_ns INTEGER NOT NULL
 );";
 
 /// What a feed read returns: the events after the cursor, plus whether the
@@ -640,33 +645,6 @@ pub(super) fn check_update_key(
     })
 }
 
-/// Whether a durable owner-answer row already exists for `answers_seq` on
-/// `request_id` — the at-most-one-answer-per-question marker. Survives
-/// restart and in-memory history trimming, so an exact answer retry is
-/// recognised even after the original question update has aged out.
-pub(super) fn owner_answer_exists(
-    connection: &Connection,
-    endpoint: &ExternalEndpoint,
-    request_id: &str,
-    answers_seq: u64,
-) -> rusqlite::Result<bool> {
-    let endpoint_key = endpoint_key(endpoint);
-    let found: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM collaboration_external_update_keys
-             WHERE endpoint_key = ?1 AND request_id = ?2 AND kind = ?3 AND update_key = ?4",
-            params![
-                endpoint_key,
-                request_id,
-                KeyKind::OwnerAnswer.as_str(),
-                answers_seq.to_string()
-            ],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(found.is_some())
-}
-
 /// Record `key` of `kind` → payload fingerprint for `request_id` on `endpoint`
 /// inside the open `transaction`, in the same commit as the update it fences.
 /// `INSERT OR IGNORE` keeps the first write authoritative under a concurrent
@@ -713,6 +691,41 @@ pub(super) fn delete_keys_for_requests(
         )?;
     }
     Ok(())
+}
+
+/// Record that `endpoint` is closed, inside the open `transaction` (the same one
+/// that terminally cancels its open rows). Idempotent: the first reason wins.
+pub(super) fn record_closed_endpoint(
+    transaction: &Connection,
+    endpoint: &ExternalEndpoint,
+    reason: &str,
+    at: OffsetDateTime,
+) -> rusqlite::Result<()> {
+    let at_ns = i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX);
+    transaction.execute(
+        "INSERT OR IGNORE INTO collaboration_external_closed_endpoints
+             (endpoint_key, reason, at_ns)
+         VALUES (?1, ?2, ?3)",
+        params![endpoint_key(endpoint), reason, at_ns],
+    )?;
+    Ok(())
+}
+
+/// Whether `endpoint` has a durable closed marker — a revoked/expired
+/// engagement. Every write path checks this under the transaction lock and
+/// refuses, so a write that races the close is refused once the close committed.
+pub(super) fn endpoint_is_closed(
+    connection: &Connection,
+    endpoint: &ExternalEndpoint,
+) -> rusqlite::Result<bool> {
+    let found: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM collaboration_external_closed_endpoints WHERE endpoint_key = ?1",
+            params![endpoint_key(endpoint)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 /// Read `endpoint`'s events after cursor `after`, oldest first, capped at
