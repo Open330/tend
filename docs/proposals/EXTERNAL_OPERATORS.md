@@ -1,6 +1,6 @@
 # 외부 참여자: Fleet 밖의 에이전트와 사람에게 일을 맡기기
 
-상태는 **제안**입니다. 오너 결정과 보안 peer 리뷰 전에는 구현을 머지하지 않습니다. 1차 peer 리뷰(Codex)는 "방향은 맞음, 수정 필요"였고, 그 지적을 이 판에 반영했습니다.
+상태는 **승인됨(P1 진행 중)**입니다. 오너가 2026-12-10에 아래 "오너 결정"대로 승인했고, Codex peer 리뷰(AGREE, 수정 반영)를 거쳤습니다. 구현 PR마다 별도 보안 리뷰를 받습니다.
 
 ## 배경
 
@@ -135,10 +135,44 @@ Tend의 원격 참여 경로는 지금 두 가지입니다.
 | P3 | 청크 업로드 일반화, 웹훅, 사람 게스트 웹 화면, Home "외부" 묶음 |
 | P4 | Fleet 원격 호스트의 Work에 참여 열기(검사는 오너 호스트에서) |
 
-## 오너가 정할 것
+## 오너 결정 (2026-12-10)
 
-1. **승인 단위**: 매 전송마다 승인할지, 아니면 참여별로 고정 입력 집합을 한 번 승인할지 정합니다. 제안은 첫 전송과 고정 집합 밖의 모든 전송을 승인하는 것입니다.
-2. **밖으로 보낼 수 있는 입력**: 저장소 URL만 보낼지, 파일 발췌도 허용할지, 비공개 저장소 접근은 어떻게 줄지 정합니다.
-3. **예산**: 참여당 동시 하위 작업 수와 저장 한도를 정합니다. 제안은 동시 3개, 50 MB입니다.
-4. **사람 게스트**: 사람 게스트를 P3에 넣을지, #842와 함께 진행할지 정합니다.
-5. **시범 대상**: 실제 Dots와 Muse 중 무엇으로 P1을 검증할지, 접속 정보를 누가 준비할지 정합니다.
+1. **승인 단위**: 첫 전송, 그리고 참여에 정해 둔 고정 입력 집합 밖의 모든 전송을 오너가 승인합니다.
+2. **밖으로 보낼 입력**: 참여마다 옵션으로 정합니다. 단계는 `repo`(저장소 URL과 기준 커밋만), `excerpts`(파일 발췌까지), `private_repo`(비공개 저장소 접근 grant)입니다. 기본값은 `excerpts`이고, `private_repo`는 따로 켜야 합니다.
+3. **예산**: 참여당 동시 하위 작업 3개, 저장 50 MB.
+4. **사람 게스트**: #842 팀 기능과 함께 진행합니다. 팀 초대와 OIDC 위에 참여 grant를 얹습니다.
+5. **시범**: Dots, Muse, Pickle 세 곳에서 병렬로 진행합니다. Muse는 이미 `agent.meta.ai`에서 DCR로 기기(decide)로 붙어 있으며, P1 이후 외부 참여자로 옮깁니다.
+
+## P1 인터페이스 계약
+
+병렬 구현을 위해 모듈 사이의 경계를 먼저 고정합니다.
+
+**A. 신원과 참여** (`crates/tend/src/dashboard/external/`, 대시보드 전용)
+- 저장소: `external.sqlite3`(owner-only). 테이블은 `participants(id, name, kind, client, created_at, revoked_at)`, `engagements(id, participant_id, host_node, workspace_id, work_id, expires_at, actions, input_level, max_concurrent, storage_bytes, created_by, revoked_at)`, `credentials(token_hash, participant_id, refresh_family…)`, `mutation_keys(engagement_id, op, key, payload_sha256, result)`입니다.
+- 토큰 접두사는 `tex_`(access)와 `ter_`(refresh)이고, 기기 토큰(`tdv_`/`tdr_`)과 검증기를 공유하지 않습니다.
+- OAuth: 승인 화면에서 "외부 참여자"를 고르면, 대기 중 승인 요청, 일회용 코드, 토큰, refresh family 모두에 `principal=external`이 묶입니다. 외부 경로에는 scope 생략 시 `Operate`가 되는 기본값을 적용하지 않습니다.
+- 제공하는 함수: `authenticate(bearer) -> ExternalPrincipal{participant_id, name}`, `engagement_for(principal, engagement_id, op) -> Result<Engagement>`. 모든 외부 동작은 이 두 함수를 거칩니다. `remember_mutation(engagement, op, key, payload) -> Replay|Fresh|Conflict`도 제공합니다.
+- 오너 CLI: `tend external list|approve|revoke`, `tend external engage --work <ws/work> --participant <name> [--input-level …] [--expires …]`, `tend external engagements`.
+
+**B. 메일박스의 외부 endpoint** (`crates/tend/src/collaboration*`)
+- 새 참여자 종류 `Participant::External{participant_id, engagement_id}`를 추가합니다. 기존 pane/console 레코드는 그대로 디코딩합니다.
+- 외부 endpoint는 wake, hook offer, pane 채택, 후임 세션 탐색에서 빠집니다. `RecipientSlot`이 외부 요청을 재할당하지 않습니다. reply wake는 pane 송신자에게만 쌓입니다.
+- 외부 요청이 업데이트되면, 맡긴 로컬 송신자에게 메타데이터만 담은 알림을 보냅니다.
+- tendd IPC 동작(capability `external_participant_v1`):
+  - `external_dispatch(request with TaskContract, endpoint)`
+  - `external_claim(request_id, attempt_id)`: dispatch 때 만들어진 attempt를 수락
+  - `external_update(request_id, attempt_id, generation, body)`: generation 필수
+  - `external_submit(request_id, attempt_id, report)`: attempt와 generation 필수
+  - `external_cancel(request_id)`: claim 이후에도 가능, 이후 제출은 기록만 함
+  - `external_events(endpoint, after) -> [Event{seq, kind, request_id, …}]`: 메일박스 변경과 같은 트랜잭션으로 기록
+- 외부 요청의 `execute_scope`는 비어 있습니다.
+
+**C. 외부 MCP 도구와 승인**(A, B 이후)
+- `/mcp`에서 `tex_` 토큰이면 `ext_*` 도구만 보입니다.
+- 밖으로 나가는 페이로드는 `human_action` 승인을 거칩니다. 승인 화면에는 정확한 본문과 수신자가 보여야 합니다.
+- 외부가 읽는 하위 작업은 허용 필드만 투영한 사본입니다.
+- Home과 결정 큐에 "외부" 묶음을 추가합니다.
+
+## 열린 질문
+
+- Dots와 Pickle의 MCP 클라이언트가 DCR + OAuth refresh를 지원하는지는 시범에서 확인합니다.
