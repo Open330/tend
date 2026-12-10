@@ -740,11 +740,6 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
     for gone in ["tmux_socket", "pid", "workload"] {
         assert!(agent.get(gone).is_none(), "{gone}");
     }
-    // The tmux server only as an opaque key, never its socket's path.
-    let server = agent["tmux_server"].as_str().unwrap();
-    assert_eq!(server.len(), 16);
-    assert!(!server.contains("tmp"));
-    assert!(!cut.to_string().contains("/tmp/x"));
     assert!(agent["last_response"].as_str().unwrap().len() <= 16 * 1024 + 4);
     // Nested text is bounded too, and only listed nested fields pass.
     assert!(agent["awaiting_reply"]["question"].as_str().unwrap().len() <= 16 * 1024 + 4);

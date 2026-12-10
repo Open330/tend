@@ -498,12 +498,4 @@ private final class Marker {}
         #expect(!store.messages(in: elsewhere).contains { $0.recipients == [review.id] })
     }
 
-    @Test func twoTmuxServersKeepTheirSameNamedSessionsApart() throws {
-        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"a","kind":"codex","state":"idle","pane":"%1","tmux_session":"work","tmux_server":"aa"},{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%1","tmux_session":"work","tmux_server":"bb"},{"agent_session_id":"c","kind":"codex","state":"idle","pane":"%2","tmux_session":"solo","tmux_server":"aa"}]}}]}"#
-        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
-        let rooms = Crew.group(FleetFeed.helpers(fleet), letters: false)
-        // Only a clash puts the server in the key: other rooms keep the
-        // key an older dashboard gave them.
-        #expect(Set(rooms.keys) == ["h#aa/work", "h#bb/work", "h#solo"])
-    }
 }

@@ -73,19 +73,15 @@ struct Helper: Identifiable, Hashable, Sendable, Codable {
     var styledLook: BlobLook?
     /// The tmux session it runs in; helpers in one session share a room.
     var session: String? = nil
-    /// Which tmux server that session is on (an opaque key; nil from an
-    /// older dashboard).
-    var server: String? = nil
     /// Its pane ("%12"): orders the helpers within a room.
     var pane: String? = nil
 
     var id: String { "\(host)/\(sessionID)" }
     /// Its room: the tmux session on its computer, or itself alone.
-    /// Set (from `server`) only when two tmux servers on its computer
-    /// have a session of this name: otherwise rooms keep the plain key,
-    /// so a dashboard that starts sending servers moves nothing.
-    var serverInRoom: String? = nil
-    var roomID: String { session.map { "\(host)#\(serverInRoom.map { "\($0)/" } ?? "")\($0)" } ?? id }
+    /// Two tmux servers on one computer with a session of the same name
+    /// share a room (the device API names sessions, not servers); each
+    /// helper in it is still addressed on its own.
+    var roomID: String { session.map { "\(host)#\($0)" } ?? id }
     var paneNumber: Int { pane.flatMap { Int($0.drop { !$0.isNumber }) } ?? Int.max }
     var look: BlobLook { styledLook ?? .seeded(id, letter: BlobLook.initial(of: handle)) }
     var maker: String { kind == "claude_code" ? "Claude" : kind == "codex" ? "Codex" : kind.replacingOccurrences(of: "_", with: " ") }

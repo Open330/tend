@@ -118,7 +118,9 @@ private struct Receipt: View {
         let tint = single.map { Theme.tint($0.look) } ?? Theme.accent
         HStack {
             Spacer(minLength: 48)
-            Button { if let single { go(single.id) } } label: {
+            // To the room it was said in, while that room is there; else
+            // to wherever its helper is now.
+            Button { if let single { go(message.room.flatMap { store.crew($0) != nil ? $0 : nil } ?? single.id) } } label: {
                 HStack(spacing: 6) {
                     HStack(spacing: -6) {
                         ForEach(helpers.prefix(3)) { TendBlob(look: $0.look, mood: $0.state.mood, size: 18, live: false) }

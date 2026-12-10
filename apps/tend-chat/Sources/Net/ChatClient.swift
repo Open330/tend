@@ -268,8 +268,6 @@ struct WireAgent: Decodable, Sendable {
     let pane: String?
     /// The tmux session it runs in: its room in the chat.
     let tmuxSession: String?
-    /// Which tmux server, as an opaque key (one computer can run several).
-    let tmuxServer: String?
     let cwd: String?
     let state: String
     let awaitingReply: Bool
@@ -286,7 +284,6 @@ struct WireAgent: Decodable, Sendable {
         case kind, pane, cwd, state, recap
         case sessionID = "agent_session_id"
         case tmuxSession = "tmux_session"
-        case tmuxServer = "tmux_server"
         case awaitingReply = "awaiting_reply"
         case lastPrompt = "last_prompt"
         case lastResponse = "last_response"
@@ -306,7 +303,6 @@ struct WireAgent: Decodable, Sendable {
         sessionID = text(.sessionID) ?? ""
         pane = text(.pane)
         tmuxSession = text(.tmuxSession)
-        tmuxServer = text(.tmuxServer)
         cwd = text(.cwd)
         state = try values.decode(String.self, forKey: .state)
         awaitingReply = values.contains(.awaitingReply) && !((try? values.decodeNil(forKey: .awaitingReply)) ?? true)

@@ -197,12 +197,13 @@ final class ChatStore {
     /// in it (its room fixed then), and older lines by who it was with,
     /// helpers that have left included.
     func messages(in crew: Crew) -> [ChatMessage] {
-        var ids = crew.memberIDs
-        for (helper, room) in roomOf where room == crew.id { ids.insert(helper) }
+        // Older lines (said before rooms were fixed on them): where their
+        // helper was first seen, else where it is now. One room each.
+        func home(_ helper: String) -> String? { roomOf[helper] ?? byID[helper]?.roomID }
         return messages.filter { message in
             if let room = message.room { return room == crew.id }
-            if let thread = message.thread, ids.contains(thread) { return true }
-            return message.recipients.contains { ids.contains($0) }
+            if let thread = message.thread { return home(thread) == crew.id }
+            return message.recipients.contains { home($0) == crew.id }
         }
     }
 
