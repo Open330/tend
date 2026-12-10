@@ -186,7 +186,14 @@ final class ChatStore {
     var computers: [Computer] { allComputers.filter { !prefs.hiddenComputers.contains($0.alias) } }
 
     /// Every helper with its nickname and look from Settings.
-    var allHelpers: [Helper] { rawHelpers.map(styled) }
+    var allHelpers: [Helper] {
+        #if os(macOS)
+        ChatPerformanceBench.count("allHelpers.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("allHelpers", since: began) } }
+        #endif
+        return rawHelpers.map(styled)
+    }
 
     /// The helpers the chat shows: not on a hidden computer.
     var helpers: [Helper] { allHelpers.filter { !prefs.hiddenComputers.contains($0.host) } }
@@ -218,7 +225,12 @@ final class ChatStore {
     /// The main chat: what is marked for it, minus hidden computers, quiet
     /// helpers and (with less news) helper notes that live in threads.
     var mainMessages: [ChatMessage] {
-        messages.filter { message in
+        #if os(macOS)
+        ChatPerformanceBench.count("mainMessages.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("mainMessages", since: began) } }
+        #endif
+        return messages.filter { message in
             guard message.inMain else { return false }
             guard let thread = message.thread else { return true }
             if let host = thread.split(separator: "/").first, prefs.hiddenComputers.contains(String(host)) { return false }
@@ -230,7 +242,12 @@ final class ChatStore {
     }
 
     func thread(_ helperID: String) -> [ChatMessage] {
-        messages.filter { $0.thread == helperID || $0.recipients.contains(helperID) }
+        #if os(macOS)
+        ChatPerformanceBench.count("thread.read")
+        let began = ChatPerformanceBench.measuring ? ContinuousClock.now : nil
+        defer { if let began { ChatPerformanceBench.measure("thread", since: began) } }
+        #endif
+        return messages.filter { $0.thread == helperID || $0.recipients.contains(helperID) }
     }
 
     func helper(_ id: String) -> Helper? { byID[id].map(styled) }
@@ -337,6 +354,12 @@ final class ChatStore {
             problem = lastPollProblem
         }
     }
+
+    #if os(macOS)
+    func applyBenchmarkFleet(_ fleet: WireFleet) {
+        apply(fleet, first: false)
+    }
+    #endif
 
     private var lastPollProblem: String?
 
