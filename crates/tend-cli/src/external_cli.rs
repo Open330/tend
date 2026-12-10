@@ -355,40 +355,7 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    // An exact id wins outright (ids are unique). Otherwise match participants
-    // by name, and refuse when more than one shares it rather than silently
-    // revoking the oldest. A revoke whose durable write failed leaves the
-    // participant revoked locally but still durably active; a retry by name
-    // must still reach it, so the name match falls back to revoked
-    // participants when no live one matches (the API re-attempts the durable
-    // marker, or answers 404 if it is already durably revoked).
-    let id = if let Some(p) = participants.iter().find(|p| p["id"].as_str() == Some(who)) {
-        p["id"].as_str().map(str::to_owned)
-    } else {
-        let by_name = |live_only: bool| -> Vec<&Value> {
-            participants
-                .iter()
-                .filter(|p| {
-                    p["name"].as_str() == Some(who) && (!live_only || p["revoked_at"].is_null())
-                })
-                .collect()
-        };
-        let live = by_name(true);
-        let matched = if live.is_empty() {
-            by_name(false)
-        } else {
-            live
-        };
-        if matched.len() > 1 {
-            bail!(
-                "more than one external participant is named {who:?}; name it by id (tend external list)"
-            );
-        }
-        matched
-            .first()
-            .and_then(|p| p["id"].as_str())
-            .map(str::to_owned)
-    };
+    let id = select_revoke_id(&participants, who)?;
     let Some(id) = id else {
         bail!(
             "no external participant with id or name {who:?}; list them with `tend external list`"
@@ -398,6 +365,36 @@ async fn revoke(cfg: &Config, who: &str) -> Result<()> {
     call(cfg, reqwest::Method::POST, &path, None).await?;
     println!("revoked {id}");
     Ok(())
+}
+
+/// Resolve the `tend external revoke <who>` argument to a single participant
+/// id, or refuse. An exact id wins outright (ids are unique) — a retry after a
+/// failed revoke should name the id so it targets the very same grant.
+/// Otherwise match by name across *all* participants (live and locally
+/// revoked). If more than one shares the name — e.g. the grant whose revoke
+/// failed plus a newly approved live one of the same name — refuse and list
+/// their ids: we must never silently revoke a *different* participant than the
+/// owner meant and report success while the original grant stays active on
+/// disk. `Ok(None)` when nothing matches.
+fn select_revoke_id(participants: &[Value], who: &str) -> Result<Option<String>> {
+    if let Some(p) = participants.iter().find(|p| p["id"].as_str() == Some(who)) {
+        return Ok(p["id"].as_str().map(str::to_owned));
+    }
+    let matched: Vec<&Value> = participants
+        .iter()
+        .filter(|p| p["name"].as_str() == Some(who))
+        .collect();
+    if matched.len() > 1 {
+        let ids: Vec<&str> = matched.iter().filter_map(|p| p["id"].as_str()).collect();
+        bail!(
+            "more than one external participant is named {who:?} ({}); name the exact one by id (tend external list)",
+            ids.join(", ")
+        );
+    }
+    Ok(matched
+        .first()
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_owned))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,6 +510,7 @@ async fn engagements(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn durations_parse() {
@@ -560,6 +558,39 @@ mod tests {
         ] {
             assert!(!is_loopback_host(host), "{host} is not loopback");
         }
+    }
+
+    #[test]
+    fn revoke_by_name_refuses_when_a_duplicate_name_exists() {
+        // A revoke whose durable marker failed leaves the grant locally
+        // revoked but still active on disk. If the owner later approves a new
+        // live participant of the same name and retries `revoke <name>`, the
+        // CLI must NOT silently pick the live one (revoking the wrong grant and
+        // reporting success while the original stays active). It refuses and
+        // lists the ids so the owner retries with the exact id.
+        let participants = vec![
+            json!({ "id": "external_old", "name": "dots", "revoked_at": 1 }),
+            json!({ "id": "external_new", "name": "dots", "revoked_at": null }),
+        ];
+        let err = select_revoke_id(&participants, "dots")
+            .expect_err("a duplicate name must be refused, never silently resolved");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("external_old") && msg.contains("external_new"),
+            "the refusal lists both ids, got: {msg}"
+        );
+        // An exact id still resolves to that very grant (the retry route).
+        assert_eq!(
+            select_revoke_id(&participants, "external_old").unwrap(),
+            Some("external_old".to_owned()),
+            "an exact id targets the same grant the revoke failed on"
+        );
+        // A single match by name (no duplicate) still resolves.
+        let one = vec![json!({ "id": "external_solo", "name": "mono", "revoked_at": null })];
+        assert_eq!(
+            select_revoke_id(&one, "mono").unwrap(),
+            Some("external_solo".to_owned())
+        );
     }
 
     #[tokio::test]

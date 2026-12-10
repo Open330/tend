@@ -29,6 +29,11 @@ pub(super) struct Storage {
     /// can prove the tombstone survives a failed cleanup.
     #[cfg(test)]
     fail_family_cleanup: std::sync::atomic::AtomicBool,
+    /// Test-only: fail the next [`Self::delete_engagement_mutations`] (the
+    /// revoke cleanup), without failing the revoke marker, so a test can prove
+    /// the in-memory rows are kept for the sweep / a repeat revoke to retry.
+    #[cfg(test)]
+    fail_mutation_delete: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -45,6 +50,13 @@ impl Storage {
     /// failed cleanup.
     pub(super) fn fail_next_family_cleanup(&self) {
         self.fail_family_cleanup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next [`Self::delete_engagement_mutations`] (revoke cleanup)
+    /// fail, without touching the revoke marker.
+    pub(super) fn fail_next_mutation_delete(&self) {
+        self.fail_mutation_delete
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -161,6 +173,8 @@ impl Storage {
                 fail_writes: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 fail_family_cleanup: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_mutation_delete: std::sync::atomic::AtomicBool::new(false),
             },
             Loaded {
                 participants,
@@ -620,6 +634,15 @@ impl Storage {
     pub(super) fn delete_engagement_mutations(&self, engagements: &[String]) -> io::Result<()> {
         if engagements.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .fail_mutation_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other(
+                "injected external mutation delete failure",
+            ));
         }
         #[cfg(test)]
         self.injected_failure()?;

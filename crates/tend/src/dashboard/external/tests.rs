@@ -866,6 +866,126 @@ fn a_replay_void_commits_the_tombstone_before_deleting_credentials() {
 }
 
 #[test]
+fn a_failed_replay_void_is_denied_in_memory_and_retried_until_durable() {
+    // Round-4 finding 2: if the tombstone write itself fails, the family must
+    // NOT be dropped from memory. It stays denied in memory (every token stops
+    // working at once) and every refresh re-attempts the tombstone until it
+    // lands, so a transient store failure is recovered without a restart and
+    // the current refresh token can never rotate again.
+    let (dir, rt, ext) = durable();
+    let (id, access0, refresh0) = approve(&ext, "dots");
+    // Rotate once so the old refresh token becomes a replayable prior token.
+    let super::Refresh::Issued {
+        refresh_token: refresh1,
+        ..
+    } = ext.refresh(&refresh0, CLIENT, &KEY)
+    else {
+        panic!("first refresh issues");
+    };
+    ext.age_tokens(&id, super::tokens::REUSE_GRACE + 1);
+    // The tombstone write fails on the replay AND on the first retry (two
+    // injected failures), so we can observe the current token refused while the
+    // void is still pending before it finally lands.
+    ext.fail_next_writes_for_test(2);
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Storage(_)
+    ));
+    // Fail closed at once: neither the old access token nor the *current* valid
+    // refresh token works while the void is pending.
+    assert!(
+        ext.authenticate(Some(&bearer(&access0))).is_none(),
+        "a denied family's access token stops at once"
+    );
+    assert!(
+        matches!(ext.refresh(&refresh1, CLIENT, &KEY), super::Refresh::Storage(_)),
+        "the current refresh token cannot rotate while the void is pending; it retries the tombstone"
+    );
+    // The injected failures are spent, so the next retry lands the tombstone
+    // and reports Reused.
+    assert!(matches!(
+        ext.refresh(&refresh1, CLIENT, &KEY),
+        super::Refresh::Reused
+    ));
+    // The tombstone is durable now: a reopen keeps the whole family dead.
+    let path = dir.path().join("external.sqlite3");
+    drop(ext);
+    let reopened = rt.block_on(External::open(Some(path))).unwrap();
+    assert!(
+        reopened.authenticate(Some(&bearer(&access0))).is_none(),
+        "the voided family stays dead across the restart"
+    );
+    assert!(
+        matches!(
+            reopened.refresh(&refresh1, CLIENT, &KEY),
+            super::Refresh::Invalid
+        ),
+        "no token in the voided family can rotate after the restart"
+    );
+}
+
+#[test]
+fn a_failed_revoke_cleanup_keeps_rows_for_the_sweep_and_a_repeat_revoke() {
+    // Round-4 finding 3: a revoke's marker commits but its durable mutation
+    // delete fails. The in-memory rows must be kept (not dropped before the
+    // delete) so the periodic sweep can still find the now-revoked engagement
+    // and retry, and a repeat revoke on the already-marked grant re-runs the
+    // cleanup. Without this the stored results outlive the revoke for the whole
+    // daemon uptime.
+    let (_dir, _rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    // The marker commits, the mutation delete fails: revoke still succeeds, but
+    // the result rows are kept in memory (and on disk) for a retry.
+    ext.fail_next_mutation_delete_for_test();
+    assert!(
+        ext.revoke_engagement(&eid).unwrap(),
+        "the marker committed, so the revoke succeeded"
+    );
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        2,
+        "the result rows are kept in memory until the durable delete lands"
+    );
+    // The periodic sweep finds the revoked (no-longer-live) engagement and
+    // retries the delete, which now lands.
+    assert_eq!(
+        ext.sweep_expired_mutations(),
+        1,
+        "the sweep retries the cleanup"
+    );
+    assert_eq!(ext.engagement_result_bytes(&eid), 0);
+}
+
+#[test]
+fn a_repeat_revoke_reruns_a_failed_cleanup() {
+    // Round-4 finding 3, the repeat-revoke path: a repeat revoke on a grant
+    // whose marker is already set but whose cleanup failed must re-run the
+    // cleanup rather than skip it as a no-op.
+    let (_dir, _rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    ext.fail_next_mutation_delete_for_test();
+    assert!(ext.revoke_engagement(&eid).unwrap());
+    assert_eq!(ext.engagement_result_bytes(&eid), 2, "cleanup left pending");
+    // A repeat revoke re-runs the cleanup (the delete lands this time).
+    let _ = ext.revoke_engagement(&eid);
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        0,
+        "the repeat revoke re-ran the cleanup and the rows are gone"
+    );
+}
+
+#[test]
 fn a_failed_expiry_sweep_keeps_the_rows_for_the_next_sweep() {
     // The expiry sweep deletes durably first and keeps the in-memory rows
     // of any engagement whose durable delete failed, so a later sweep retries

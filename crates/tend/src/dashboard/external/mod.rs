@@ -400,6 +400,15 @@ struct Registry {
     /// high-water mark is persisted (see [`storage::Storage::reserve_mutation`])
     /// and reloaded at open, so a restart keeps drawing larger numbers.
     reservation_seq: u64,
+    /// Refresh families a replay condemned but whose durable tombstone did not
+    /// land yet. Keyed by the family's SHA-256. The credential rows stay in
+    /// memory (so the family is still *found*) but every refresh for a denied
+    /// family is refused **and** re-attempts the durable tombstone write, so a
+    /// transient store failure becomes recoverable without a restart: the void
+    /// is retried on the next refresh until it is durable. A token in a denied
+    /// family also stops authenticating at once (fail closed). Entries are
+    /// dropped once the tombstone commits.
+    denied_families: std::collections::HashSet<[u8; 32]>,
 }
 
 /// The external participant store and registry. One per dashboard.
@@ -563,6 +572,15 @@ impl External {
             .credentials
             .iter()
             .find(|credential| tokens::same(&credential.token_hash, &hash))?;
+        // A family a replay condemned (its durable void is pending) stops
+        // authenticating at once, even though its credential row is kept in
+        // memory for the pending-void retry. Fail closed.
+        if registry
+            .denied_families
+            .contains(&credential.refresh.family)
+        {
+            return None;
+        }
         if at >= credential.access_expires_at {
             return None;
         }
@@ -1032,6 +1050,46 @@ impl External {
         )))
     }
 
+    /// Void a refresh family durably on a detected replay, and refuse the
+    /// refresh (`Reused`). Called under the transition lock.
+    ///
+    /// The tombstone is the durable authority; it is committed in its own
+    /// transaction (before the credential delete, so a failed delete cannot
+    /// roll it back). On success the family's credentials are dropped from
+    /// memory and any `denied_families` mark is cleared. **If the tombstone
+    /// write fails**, the credentials are *kept* in memory and the family is
+    /// marked [`Registry::denied_families`] — its tokens stop working at once
+    /// (fail closed, consulted by [`Self::authenticate`] and the top of
+    /// [`Self::refresh`]) and the next refresh retries the tombstone, so a
+    /// transient store failure is recovered without a restart and the current
+    /// token pair can never rotate again. The refresh reports the store error
+    /// while the void is pending.
+    fn void_family_durably(&self, family_hash: &[u8; 32], at: i64) -> Refresh {
+        let durable = match self.storage() {
+            Ok(Some(storage)) => storage.delete_family(family_hash, at),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match durable {
+            Ok(()) => {
+                let mut registry = self.registry();
+                registry
+                    .credentials
+                    .retain(|c| !tokens::same(&c.refresh.family, family_hash));
+                registry.denied_families.remove(family_hash);
+                Refresh::Reused
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not durably void a reused external family; denied in memory, will retry");
+                // Keep the credentials in memory so the family is still found
+                // on the next refresh (which retries the tombstone); mark it
+                // denied so it is refused at once meanwhile.
+                self.registry().denied_families.insert(*family_hash);
+                Refresh::Storage(error.to_string())
+            }
+        }
+    }
+
     /// Trade an external refresh token for a new pair. `client` is the
     /// client reference the token's grant is bound to (so one client's token
     /// is never redeemed by another). Mirrors the device refresh family.
@@ -1047,6 +1105,13 @@ impl External {
         let (family_hash, hash) = (tokens::sha256(family), tokens::sha256(refresh_token));
         let _transition = self.transition();
         let at = now_unix();
+        // A family a replay already condemned, whose durable void has not
+        // landed yet: every refresh for it is refused *and* re-attempts the
+        // tombstone, so a transient store failure is recovered without a
+        // restart. Only when the tombstone commits is the family dropped.
+        if self.registry().denied_families.contains(&family_hash) {
+            return self.void_family_durably(&family_hash, at);
+        }
         let (mut credential, revoked) = {
             let registry = self.registry();
             let Some(credential) = registry
@@ -1082,27 +1147,14 @@ impl External {
             if retry {
                 return Refresh::Invalid;
             }
-            // A replay: void the whole family. Durable-first — the tombstone
-            // is committed in its own transaction (before the credential
-            // delete), then the family is dropped from memory. If the durable
-            // write fails the family is still dropped from memory (it fails
-            // closed in this process: the leaked access and refresh tokens stop
-            // authenticating at once) and the refresh reports a store error.
-            // The tombstone (consulted at load) keeps the family dead across a
-            // restart once it lands.
-            let durable = match self.storage() {
-                Ok(Some(storage)) => storage.delete_family(&family_hash, at),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            self.registry()
-                .credentials
-                .retain(|c| !tokens::same(&c.refresh.family, &family_hash));
-            if let Err(error) = durable {
-                tracing::warn!(%error, "could not durably void a reused external family");
-                return Refresh::Storage(error.to_string());
-            }
-            return Refresh::Reused;
+            // A replay: void the whole family durably. [`Self::void_family_durably`]
+            // writes the tombstone and, only on success, drops the family's
+            // credentials from memory. If the tombstone write fails the family
+            // is held as denied (its tokens stop working at once, fail closed)
+            // and the next refresh retries the tombstone — so a transient store
+            // failure never leaves a leaked family able to rotate again, in
+            // this process or across a restart.
+            return self.void_family_durably(&family_hash, at);
         }
         if generation != credential.refresh.generation
             || !tokens::same(&credential.refresh.hash, &hash)
@@ -1175,24 +1227,37 @@ impl External {
 
     /// Revoke a participant: its credentials stop working (the next call is
     /// 401) and its engagements are closed. `false` when there is no such
-    /// participant at all, or it is already durably revoked (a no-op).
+    /// participant at all, or it is already durably revoked with no cleanup
+    /// still pending (a no-op).
     ///
     /// **Durable-first, fail hard.** The one durable write a revoke rests on is
     /// the revoked marker (`UPDATE … revoked_at`), committed in its own
     /// transaction. It is attempted first:
-    /// - On success the authority is dropped in memory and the now-dead
-    ///   credentials and mutation keys are deleted as cleanup (a cleanup
-    ///   failure is harmless — the marker alone makes a restart refuse the
-    ///   participant).
-    /// - On failure the authority is still dropped in memory (the credential is
-    ///   refused at once) and the call returns the store error, so the owner's
-    ///   CLI exits non-zero and asks for a retry. A restart before a successful
-    ///   retry reloads the unrevoked row — but the owner has been told the
-    ///   revoke was not saved, and a retry re-attempts the marker (the in-memory
-    ///   revoke does not short-circuit it).
+    /// - On success the authority is dropped in memory. The now-dead
+    ///   credentials and mutation keys are deleted as cleanup; the in-memory
+    ///   mutation rows are kept **until that durable delete succeeds**, so if
+    ///   it fails the periodic sweep (which finds the revoked, no-longer-live
+    ///   engagement) retries them and a repeat revoke re-runs the cleanup — the
+    ///   stored results never outlive the revoke for the daemon's uptime.
+    /// - On a marker failure the authority is still dropped in memory (the
+    ///   credential is refused at once) and the call returns the store error
+    ///   (503 to the owner). The store cannot persist anything, so nothing is
+    ///   made durable; the owner retries. A restart before a successful retry
+    ///   reloads the unrevoked row — the accepted contract (see
+    ///   `docs/EXTERNAL.md`): in-memory denial holds, the owner was told to
+    ///   retry, and the retry re-attempts the marker (the in-memory revoke does
+    ///   not short-circuit it).
     pub(in crate::dashboard) fn revoke_participant(&self, id: &str) -> std::io::Result<bool> {
         let _transition = self.transition();
         let at = now_unix();
+        // The engagements this revoke closes; their mutation keys are purged.
+        let closed: Vec<String> = self
+            .registry()
+            .engagements
+            .iter()
+            .filter(|e| e.participant_id == id)
+            .map(|e| e.id.clone())
+            .collect();
         let (known, was_live) = {
             let registry = self.registry();
             let known = registry.participants.iter().any(|p| p.id == id);
@@ -1205,23 +1270,18 @@ impl External {
         if !known {
             return Ok(false);
         }
-        // The engagements this revoke closes; their mutation keys are purged.
-        let closed: Vec<String> = self
-            .registry()
-            .engagements
-            .iter()
-            .filter(|e| e.participant_id == id)
-            .map(|e| e.id.clone())
-            .collect();
-        // Durable-first: commit the revoked marker before touching memory. With
-        // no store the in-memory transition (was_live) stands in for it.
+        // Always attempt the durable marker when the participant is known — the
+        // in-memory revoke must never short-circuit a retry whose earlier
+        // durable write failed. The marker's rows-changed (via `marked`) tells
+        // a genuine no-op (already durably revoked) from a transition.
         let marked = match self.storage() {
             Ok(Some(storage)) => storage.revoke_participant_mark(id, at),
             Ok(None) => Ok(was_live),
             Err(error) => Err(error),
         };
         // Drop authority in memory regardless of the durable outcome (fail
-        // closed): the credential is refused at once.
+        // closed): the credential is refused at once. The mutation rows are
+        // kept for now — they are dropped only once their durable delete lands.
         {
             let mut registry = self.registry();
             if let Some(p) = registry
@@ -1239,23 +1299,30 @@ impl External {
                 e.revoked_at = Some(at);
             }
             registry.credentials.retain(|c| c.participant_id != id);
-            registry
-                .mutations
-                .retain(|m| !closed.contains(&m.engagement));
         }
         let marked = marked?;
-        // The marker is durable now. Delete the dead credentials and mutation
-        // keys as cleanup; a failure here is harmless (the marker already
-        // refuses them at load), so it is logged, not surfaced.
-        if marked {
-            if let Ok(Some(storage)) = self.storage() {
-                if let Err(error) = storage.revoke_participant_cleanup(id) {
-                    tracing::warn!(%error, participant = %id, "external revoke cleanup (credentials) failed; harmless");
+        // The marker is durable now (or this is a cleanup-only repeat revoke).
+        // Delete the dead credentials and mutation keys; keep the in-memory
+        // mutation rows if the durable delete fails, so the sweep retries.
+        if let Ok(Some(storage)) = self.storage() {
+            if let Err(error) = storage.revoke_participant_cleanup(id) {
+                tracing::warn!(%error, participant = %id, "external revoke cleanup (credentials) failed; harmless, marker stands");
+            }
+            match storage.delete_engagement_mutations(&closed) {
+                Ok(()) => {
+                    self.registry()
+                        .mutations
+                        .retain(|m| !closed.contains(&m.engagement));
                 }
-                if let Err(error) = storage.delete_engagement_mutations(&closed) {
-                    tracing::warn!(%error, participant = %id, "external revoke cleanup (mutations) failed; harmless");
+                Err(error) => {
+                    tracing::warn!(%error, participant = %id, "external revoke cleanup (mutations) failed; kept in memory for the sweep to retry");
                 }
             }
+        } else {
+            // No store: nothing durable to fail, drop the rows directly.
+            self.registry()
+                .mutations
+                .retain(|m| !closed.contains(&m.engagement));
         }
         Ok(marked)
     }
@@ -1310,13 +1377,16 @@ impl External {
     }
 
     /// Revoke an engagement: its next call is 401. `false` when there is no
-    /// such engagement, or it is already durably revoked (a no-op).
+    /// such engagement, or it is already durably revoked with no cleanup still
+    /// pending (a no-op).
     ///
     /// Durable-first and fail hard, exactly like [`Self::revoke_participant`]:
     /// the revoked marker is committed first; on success the engagement is
-    /// revoked in memory and its mutation keys are purged as cleanup; on a
+    /// revoked in memory and its mutation keys are deleted as cleanup — the
+    /// in-memory rows are kept until that durable delete lands, so the sweep
+    /// retries a failed delete and a repeat revoke re-runs the cleanup. On a
     /// marker failure the engagement is revoked in memory anyway (fail closed)
-    /// and the store error is returned, so the owner is told to retry.
+    /// and the store error is returned (503; the owner retries).
     pub(in crate::dashboard) fn revoke_engagement(&self, id: &str) -> std::io::Result<bool> {
         let _transition = self.transition();
         let at = now_unix();
@@ -1332,6 +1402,8 @@ impl External {
         if !known {
             return Ok(false);
         }
+        // Always attempt the durable marker when known: a retry after a failed
+        // write must not be short-circuited by the in-memory revoke.
         let closed = [id.to_owned()];
         let marked = match self.storage() {
             Ok(Some(storage)) => storage.revoke_engagement(id, at),
@@ -1347,15 +1419,19 @@ impl External {
             {
                 e.revoked_at = Some(at);
             }
-            registry.mutations.retain(|m| m.engagement != id);
         }
         let marked = marked?;
-        if marked {
-            if let Ok(Some(storage)) = self.storage() {
-                if let Err(error) = storage.delete_engagement_mutations(&closed) {
-                    tracing::warn!(%error, engagement = %id, "external engagement revoke cleanup failed; harmless");
+        if let Ok(Some(storage)) = self.storage() {
+            match storage.delete_engagement_mutations(&closed) {
+                Ok(()) => {
+                    self.registry().mutations.retain(|m| m.engagement != id);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, engagement = %id, "external engagement revoke cleanup failed; kept in memory for the sweep to retry");
                 }
             }
+        } else {
+            self.registry().mutations.retain(|m| m.engagement != id);
         }
         Ok(marked)
     }
@@ -1432,6 +1508,15 @@ impl External {
     pub(in crate::dashboard) fn fail_next_family_cleanup_for_test(&self) {
         if let Ok(Some(storage)) = self.storage() {
             storage.fail_next_family_cleanup();
+        }
+    }
+
+    /// Make the next revoke cleanup (mutation delete) fail without failing the
+    /// marker, for finding 3's test (rows kept for the sweep / a repeat revoke).
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_next_mutation_delete_for_test(&self) {
+        if let Ok(Some(storage)) = self.storage() {
+            storage.fail_next_mutation_delete();
         }
     }
 }
