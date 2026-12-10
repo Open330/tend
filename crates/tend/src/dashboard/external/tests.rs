@@ -674,7 +674,7 @@ fn oversized_mutation_keys_and_results_are_refused() {
     );
 }
 
-// ---- Revocation fails closed (durable-first, retry re-attempts) ----
+// ---- Revocation is durable-first and fails hard ----
 
 /// A durable store in a temp dir, with its runtime, for the durability tests.
 fn durable() -> (
@@ -690,16 +690,51 @@ fn durable() -> (
 }
 
 #[test]
+fn startup_skips_a_revoked_participant_even_if_its_credential_lingers() {
+    // Finding #1: the revoked marker (not the credential delete) is the durable
+    // authority. If the marker commits but the credential cleanup never ran, a
+    // restart must still refuse the credential — startup skips revoked
+    // participants (and their credentials). Here the credential row is left on
+    // disk deliberately; the reopened store must not honor it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let access = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let (id, access, _) = approve(&ext, "dots");
+        assert!(ext.authenticate(Some(&bearer(&access))).is_some());
+        drop(ext);
+        // Simulate "marker committed, cleanup never ran": mark the participant
+        // revoked on disk but leave its credential row in place.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE participants SET revoked_at = 1 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        access
+    };
+    let reopened = rt.block_on(External::open(Some(path))).unwrap();
+    assert!(
+        reopened.authenticate(Some(&bearer(&access))).is_none(),
+        "a revoked participant's lingering credential is skipped at startup"
+    );
+}
+
+#[test]
 fn a_failed_participant_revoke_fails_closed_and_the_retry_relands_it() {
-    // Finding #1: a durable revoke that fails must not return 404 on retry and
-    // leave the durable row active for a restart to revive. The in-memory
-    // authority is dropped at once (fail closed), the call reports the store
-    // error, and a retry re-attempts the durable write until it lands.
+    // Finding #1: a durable revoke whose marker write fails returns the store
+    // error (the owner's CLI exits non-zero and asks for a retry), never a
+    // silent success. The in-memory authority is dropped at once (fail closed),
+    // and a retry by the owner re-attempts the marker until it lands (the
+    // in-memory revoke does not short-circuit the retry).
     let (dir, rt, ext) = durable();
     let (id, access, _) = approve(&ext, "dots");
     let _e = engage(&ext, &id);
     assert!(ext.authenticate(Some(&bearer(&access))).is_some());
-    // The next durable write fails. revoke returns the error — never Ok(false).
+    // The next durable write (the revoked marker) fails. revoke returns the
+    // error — never Ok(false).
     ext.fail_next_writes_for_test(1);
     assert!(
         ext.revoke_participant(&id).is_err(),
@@ -711,7 +746,7 @@ fn a_failed_participant_revoke_fails_closed_and_the_retry_relands_it() {
         ext.authenticate(Some(&bearer(&access))).is_none(),
         "the credential is refused at once"
     );
-    // The retry re-attempts the durable write (not Ok(false)) and lands it.
+    // The retry re-attempts the durable marker (not Ok(false)) and lands it.
     assert!(
         ext.revoke_participant(&id).unwrap(),
         "the retry re-attempts the durable write and succeeds"
@@ -771,33 +806,108 @@ fn a_failed_engagement_revoke_fails_closed_and_the_retry_relands_it() {
 }
 
 #[test]
-fn a_failed_replay_void_fails_closed_and_the_next_refresh_relands_it() {
-    // Finding #2: a refresh replay voids the family durable-first. If the
-    // durable tombstone write fails, the family is still dropped from memory
-    // (the leaked tokens die at once) and a later refresh for the family
-    // re-attempts the durable void, so a restart cannot resurrect it.
+fn record_mutation_refuses_an_expired_engagement_mid_flight() {
+    // Finding #3: record_mutation checks engagement liveness (revoked or
+    // expired) under the same lock it checks reservation ownership, so a slow
+    // in-flight call cannot commit a result after the engagement is no longer
+    // live. Expiry is the case that genuinely retains the reservation: expiry
+    // does not revoke (nothing drops the reservation) and the sweep may not
+    // have run yet, so without this liveness check the completion would write.
+    let ext = store();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    // Reserve while the engagement is live.
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    // The engagement expires before the op finishes (the reservation stays in
+    // memory — expiry only moves expires_at, it does not revoke or sweep).
+    ext.expire_engagement(&eid, i64::MAX);
+    // The completion still owns the reservation, but the engagement is no
+    // longer live: record refuses rather than committing the result.
+    assert!(
+        !ext.record_mutation(&eid, Action::TextResult, "k1", token, "late")
+            .unwrap(),
+        "a result cannot commit into an expired engagement, even owning the reservation"
+    );
+    // The in-memory result stays unrecorded (nothing was written).
+    assert_eq!(ext.engagement_result_bytes(&eid), 0);
+}
+
+#[test]
+fn a_replay_void_commits_the_tombstone_before_deleting_credentials() {
+    // Finding #2: the replay void writes the tombstone in its own transaction
+    // *before* the credential delete, so a failed delete cannot roll the
+    // tombstone back. Startup treats a tombstoned family as void even if its
+    // credential row lingered. Here the credential delete is made to fail
+    // after the tombstone commits; the void still survives a restart.
     let (dir, rt, ext) = durable();
     let (id, access0, refresh0) = approve(&ext, "dots");
     let super::Refresh::Issued { .. } = ext.refresh(&refresh0, CLIENT, &KEY) else {
         panic!("first refresh issues");
     };
     ext.age_tokens(&id, super::tokens::REUSE_GRACE + 1);
-    // The durable tombstone write fails: the void is Storage, not Reused.
-    ext.fail_next_writes_for_test(1);
+    // The cleanup (credential delete) fails after the tombstone has committed:
+    // the void reports a store error, but the tombstone is already durable.
+    ext.fail_next_family_cleanup_for_test();
     assert!(matches!(
         ext.refresh(&refresh0, CLIENT, &KEY),
         super::Refresh::Storage(_)
     ));
-    // Fail closed: the old access token is dead in memory even though the
-    // tombstone did not land.
+    // Fail closed: the old access token is dead in memory at once.
     assert!(ext.authenticate(Some(&bearer(&access0))).is_none());
-    // A later refresh for the voided family re-attempts the durable void (the
-    // injected failure is spent, so it lands now) and reports Reused.
+    // The tombstone committed before the failed delete: a reopen loads it and
+    // skips the (still-present) credential row, so the family stays dead.
+    let path = dir.path().join("external.sqlite3");
+    drop(ext);
+    let reopened = rt.block_on(External::open(Some(path))).unwrap();
+    assert!(
+        reopened.authenticate(Some(&bearer(&access0))).is_none(),
+        "the tombstone survived the failed credential delete across a restart"
+    );
+}
+
+#[test]
+fn a_failed_replay_void_is_denied_in_memory_and_retried_until_durable() {
+    // Round-4 finding 2: if the tombstone write itself fails, the family must
+    // NOT be dropped from memory. It stays denied in memory (every token stops
+    // working at once) and every refresh re-attempts the tombstone until it
+    // lands, so a transient store failure is recovered without a restart and
+    // the current refresh token can never rotate again.
+    let (dir, rt, ext) = durable();
+    let (id, access0, refresh0) = approve(&ext, "dots");
+    // Rotate once so the old refresh token becomes a replayable prior token.
+    let super::Refresh::Issued {
+        refresh_token: refresh1,
+        ..
+    } = ext.refresh(&refresh0, CLIENT, &KEY)
+    else {
+        panic!("first refresh issues");
+    };
+    ext.age_tokens(&id, super::tokens::REUSE_GRACE + 1);
+    // The tombstone write fails on the replay AND on the first retry (two
+    // injected failures), so we can observe the current token refused while the
+    // void is still pending before it finally lands.
+    ext.fail_next_writes_for_test(2);
     assert!(matches!(
         ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Storage(_)
+    ));
+    // Fail closed at once: neither the old access token nor the *current* valid
+    // refresh token works while the void is pending.
+    assert!(
+        ext.authenticate(Some(&bearer(&access0))).is_none(),
+        "a denied family's access token stops at once"
+    );
+    assert!(
+        matches!(ext.refresh(&refresh1, CLIENT, &KEY), super::Refresh::Storage(_)),
+        "the current refresh token cannot rotate while the void is pending; it retries the tombstone"
+    );
+    // The injected failures are spent, so the next retry lands the tombstone
+    // and reports Reused.
+    assert!(matches!(
+        ext.refresh(&refresh1, CLIENT, &KEY),
         super::Refresh::Reused
     ));
-    // The tombstone is durable now: a reopen keeps the family dead.
+    // The tombstone is durable now: a reopen keeps the whole family dead.
     let path = dir.path().join("external.sqlite3");
     drop(ext);
     let reopened = rt.block_on(External::open(Some(path))).unwrap();
@@ -805,11 +915,140 @@ fn a_failed_replay_void_fails_closed_and_the_next_refresh_relands_it() {
         reopened.authenticate(Some(&bearer(&access0))).is_none(),
         "the voided family stays dead across the restart"
     );
+    assert!(
+        matches!(
+            reopened.refresh(&refresh1, CLIENT, &KEY),
+            super::Refresh::Invalid
+        ),
+        "no token in the voided family can rotate after the restart"
+    );
+}
+
+#[test]
+fn a_failed_revoke_cleanup_keeps_rows_for_the_sweep_and_a_repeat_revoke() {
+    // Round-4 finding 3: a revoke's marker commits but its durable mutation
+    // delete fails. The in-memory rows must be kept (not dropped before the
+    // delete) so the periodic sweep can still find the now-revoked engagement
+    // and retry, and a repeat revoke on the already-marked grant re-runs the
+    // cleanup. Without this the stored results outlive the revoke for the whole
+    // daemon uptime.
+    let (_dir, _rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    // The marker commits, the mutation delete fails: revoke still succeeds, but
+    // the result rows are kept in memory (and on disk) for a retry.
+    ext.fail_next_mutation_delete_for_test();
+    assert!(
+        ext.revoke_engagement(&eid).unwrap(),
+        "the marker committed, so the revoke succeeded"
+    );
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        2,
+        "the result rows are kept in memory until the durable delete lands"
+    );
+    // The periodic sweep finds the revoked (no-longer-live) engagement and
+    // retries the delete, which now lands.
+    assert_eq!(
+        ext.sweep_expired_mutations(),
+        1,
+        "the sweep retries the cleanup"
+    );
+    assert_eq!(ext.engagement_result_bytes(&eid), 0);
+}
+
+#[test]
+fn a_repeat_revoke_reruns_a_failed_cleanup() {
+    // Round-4 finding 3, the repeat-revoke path: a repeat revoke on a grant
+    // whose marker is already set but whose cleanup failed must re-run the
+    // cleanup rather than skip it as a no-op.
+    let (_dir, _rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    ext.fail_next_mutation_delete_for_test();
+    assert!(ext.revoke_engagement(&eid).unwrap());
+    assert_eq!(ext.engagement_result_bytes(&eid), 2, "cleanup left pending");
+    // A repeat revoke re-runs the cleanup (the delete lands this time).
+    let _ = ext.revoke_engagement(&eid);
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        0,
+        "the repeat revoke re-ran the cleanup and the rows are gone"
+    );
+}
+
+#[test]
+fn the_sweep_keeps_records_of_an_in_memory_only_revoke_until_it_is_durable() {
+    // Round-5 finding: a revoke whose marker write fails marks the engagement
+    // revoked *in memory* only. The sweep must NOT use that in-memory flag to
+    // delete the engagement's durable idempotency records — if it did, a
+    // restart before a successful retry would reload the (still-active-on-disk)
+    // grant *without* its replay protection, and a retried completed mutation
+    // would get Fresh and run again.
+    let (dir, rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    // The revoke marker write fails: deny-in-memory, 503 to the owner, nothing
+    // durable. (fail_next_writes fails the very first durable write — the
+    // marker — so the engagement is revoked only in memory.)
+    ext.fail_next_writes_for_test(1);
+    assert!(
+        ext.revoke_engagement(&eid).is_err(),
+        "a failed marker write surfaces the store error"
+    );
+    // Storage has recovered (the injected failure is spent). The sweep runs but
+    // must find nothing to clean: the engagement is not durably revoked and has
+    // not expired, so its records stay on disk.
+    assert_eq!(
+        ext.sweep_expired_mutations(),
+        0,
+        "the sweep leaves an in-memory-only revoke's records in place"
+    );
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        2,
+        "the durable idempotency record survives the sweep"
+    );
+    // A restart before a successful revoke retry reloads the grant from disk,
+    // where its marker never committed — so the engagement is live again. Its
+    // idempotency record must still be there, so a retry of the completed
+    // mutation replays instead of receiving Fresh and running a second time.
+    let path = dir.path().join("external.sqlite3");
+    drop(ext);
+    let reopened = rt.block_on(External::open(Some(path.clone()))).unwrap();
+    assert_eq!(
+        reopened.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Replay("r1".to_owned()),
+        "after a restart the reloaded grant still replays its completed mutation, never Fresh"
+    );
+    // Now the owner's revoke retry lands the durable marker: the engagement is
+    // durably revoked, so cleanup (and the sweep) may remove its records.
+    assert!(
+        reopened.revoke_engagement(&eid).unwrap(),
+        "the retry commits the durable marker"
+    );
+    assert_eq!(
+        reopened.engagement_result_bytes(&eid),
+        0,
+        "once durably revoked, the records are cleaned"
+    );
 }
 
 #[test]
 fn a_failed_expiry_sweep_keeps_the_rows_for_the_next_sweep() {
-    // Finding #3: the sweep deletes durably first and keeps the in-memory rows
+    // The expiry sweep deletes durably first and keeps the in-memory rows
     // of any engagement whose durable delete failed, so a later sweep retries
     // and the budget keeps counting the result until it is truly gone.
     let (_dir, _rt, ext) = durable();
@@ -1200,65 +1439,56 @@ fn a_voided_family_stays_dead_across_a_reopen() {
     ));
 }
 
-// ---- Schema migration from a previous PR revision ----
+// ---- Single-version schema, created in one transaction ----
 
 #[test]
-fn a_v1_database_without_reservation_is_migrated_and_opens() {
-    // Finding #4: a database a previous revision of this PR wrote is at schema
-    // version 1 with a `mutation_keys` table that has no `reservation` column.
-    // `CREATE TABLE IF NOT EXISTS` would leave it as it is and the load query
-    // (`SELECT … reservation …`) would fail with `no such column: reservation`.
-    // The migration adds the column, so this HEAD opens the old database and
-    // can read and write it.
+fn an_empty_or_interrupted_first_init_opens_cleanly() {
+    // Finding #4: the application id, every table and `user_version` are
+    // created in one transaction, so there is no half-made state with the
+    // application id stamped but no version. An interrupted first init leaves
+    // the file empty (nothing committed); the next open creates it cleanly
+    // rather than rejecting it. There is no migration path (this store has
+    // never shipped): a database is either empty or already at version 1.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("external.sqlite3");
-    // Hand-build a v1 database: the old mutation_keys schema (no reservation),
-    // one in-flight reservation row (result NULL), application id and version.
+    // An empty database file, as a crash between create-file and the schema
+    // transaction would leave it: no application id, no tables, no version.
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "PRAGMA application_id=0x4D584558; PRAGMA user_version=1; \
-             CREATE TABLE participants (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
-             kind TEXT NOT NULL, client TEXT, created_at INTEGER NOT NULL, revoked_at INTEGER); \
-             CREATE TABLE engagements (id TEXT PRIMARY KEY, participant_id TEXT NOT NULL, \
-             host_node TEXT NOT NULL, workspace_id TEXT NOT NULL, work_id TEXT NOT NULL, \
-             expires_at INTEGER NOT NULL, actions TEXT NOT NULL, input_level TEXT NOT NULL, \
-             max_concurrent INTEGER NOT NULL, storage_bytes INTEGER NOT NULL, \
-             created_by TEXT NOT NULL, revoked_at INTEGER); \
-             CREATE TABLE credentials (token_hash BLOB PRIMARY KEY, participant_id TEXT NOT NULL, \
-             client TEXT NOT NULL, refresh_hash BLOB NOT NULL, refresh_family BLOB NOT NULL, \
-             refresh_generation INTEGER NOT NULL, refresh_issued_at INTEGER NOT NULL, \
-             access_expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL); \
-             CREATE TABLE mutation_keys (engagement_id TEXT NOT NULL, op TEXT NOT NULL, \
-             key TEXT NOT NULL, payload_sha256 BLOB NOT NULL, result TEXT, \
-             created_at INTEGER NOT NULL, PRIMARY KEY (engagement_id, op, key));",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO mutation_keys (engagement_id, op, key, payload_sha256, result, created_at) \
-             VALUES ('eng', 'text_result', 'k1', ?1, NULL, 1)",
-            [&[0u8; 32][..]],
-        )
-        .unwrap();
+        let application: i64 = conn
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (application, tables),
+            (0, 0),
+            "an empty, uninitialized file"
+        );
     }
-    // Open at this HEAD: the migration runs and the load succeeds.
+    // Open at this HEAD: it initializes cleanly and stamps the one version.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let ext = rt
         .block_on(External::open(Some(path.clone())))
-        .expect("a v1 database opens after migration");
+        .expect("an empty database initializes and opens");
+    // A round-trip still works (it really is a usable store).
+    let (_id, access, _) = approve(&ext, "dots");
+    assert!(ext.authenticate(Some(&bearer(&access))).is_some());
     drop(ext);
-    // The column exists and the version is stamped to the current schema.
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let has_reservation: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('mutation_keys') WHERE name = 'reservation'")
-        .unwrap()
-        .exists([])
+    let application: i64 = conn
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
         .unwrap();
-    assert!(has_reservation, "the reservation column was added");
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2, "the schema version was stamped");
+    assert_eq!(application, 0x4D58_4558, "the application id is stamped");
+    assert_eq!(version, 1, "the one and only schema version is stamped");
 }
 
 // ---- End-to-end OAuth: approve as external, never as a device ----

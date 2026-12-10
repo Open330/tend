@@ -10,23 +10,30 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `TEXT` → `MXEX`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_4558;
-/// Schema versions:
-/// - 1: participants, engagements, credentials, mutation keys.
-/// - 2: `mutation_keys.reservation` and a `meta` table (the monotonic
-///   reservation sequence). A v1 database — one a previous revision of this
-///   PR wrote before `reservation` existed — is migrated up in
-///   [`Storage::migrate`]; `CREATE TABLE IF NOT EXISTS` alone would leave the
-///   old `mutation_keys` without the column and the load query would fail.
-const SCHEMA_VERSION: i64 = 2;
+/// The one and only schema version. This store has never shipped, so there is
+/// no older on-disk shape to migrate from: a database is either empty (created
+/// here in one transaction) or already at version 1. There is no `ALTER` and
+/// no migration path.
+const SCHEMA_VERSION: i64 = 1;
 
 pub(super) struct Storage {
     connection: Mutex<Connection>,
     lock: File,
     /// Test-only: the number of upcoming durable writes to fail (each one
-    /// decrements this), so a test can prove the durable-first, fail-closed,
-    /// retry-until-it-lands behaviour without a real disk fault.
+    /// decrements this), so a test can prove the durable-first, fail-closed
+    /// behaviour without a real disk fault.
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicU64,
+    /// Test-only: fail the **credential delete** step of the next
+    /// [`Self::delete_family`] *after* its tombstone has committed, so a test
+    /// can prove the tombstone survives a failed cleanup.
+    #[cfg(test)]
+    fail_family_cleanup: std::sync::atomic::AtomicBool,
+    /// Test-only: fail the next [`Self::delete_engagement_mutations`] (the
+    /// revoke cleanup), without failing the revoke marker, so a test can prove
+    /// the in-memory rows are kept for the sweep / a repeat revoke to retry.
+    #[cfg(test)]
+    fail_mutation_delete: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -36,6 +43,21 @@ impl Storage {
     pub(super) fn fail_next_writes(&self, count: u64) {
         self.fail_writes
             .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next [`Self::delete_family`]'s credential-delete step fail,
+    /// *after* its tombstone has committed. Proves the tombstone survives a
+    /// failed cleanup.
+    pub(super) fn fail_next_family_cleanup(&self) {
+        self.fail_family_cleanup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next [`Self::delete_engagement_mutations`] (revoke cleanup)
+    /// fail, without touching the revoke marker.
+    pub(super) fn fail_next_mutation_delete(&self) {
+        self.fail_mutation_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// If a failure is pending, consume one and return an error.
@@ -75,8 +97,7 @@ fn validate_database(connection: &Connection) -> io::Result<()> {
         )
         .map_err(io::Error::other)?;
     if (application == 0 && tables != 0)
-        || (application != 0
-            && (application != APPLICATION_ID || !(1..=SCHEMA_VERSION).contains(&version)))
+        || (application != 0 && (application != APPLICATION_ID || version != SCHEMA_VERSION))
     {
         return Err(io::Error::other(
             "not a supported tend external participant database",
@@ -99,14 +120,22 @@ impl Storage {
         lock.try_lock()
             .map_err(|error| io::Error::other(format!("cannot lock external storage: {error}")))?;
         private_file(path)?;
-        let connection = Connection::open(path).map_err(io::Error::other)?;
+        let mut connection = Connection::open(path).map_err(io::Error::other)?;
         validate_database(&connection)?;
         connection
             .busy_timeout(Duration::from_secs(2))
             .map_err(io::Error::other)?;
         connection
-            .execute_batch(
-                "PRAGMA synchronous=FULL; PRAGMA application_id=0x4D584558; \
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(io::Error::other)?;
+        // Create the application id, every table and the schema version in one
+        // transaction. There is no migration path (this store has never
+        // shipped): an interrupted first initialization leaves the database
+        // empty — not a half-made one with the application id stamped but no
+        // version — so the next open creates it cleanly instead of rejecting it.
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute_batch(
+            "PRAGMA application_id=0x4D584558; PRAGMA user_version=1; \
                  CREATE TABLE IF NOT EXISTS participants (id TEXT PRIMARY KEY, \
                  name TEXT NOT NULL, kind TEXT NOT NULL, client TEXT, \
                  created_at INTEGER NOT NULL, revoked_at INTEGER); \
@@ -129,15 +158,9 @@ impl Storage {
                  CREATE TABLE IF NOT EXISTS voided_families (family BLOB PRIMARY KEY, \
                  voided_at INTEGER NOT NULL); \
                  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
-            )
-            .map_err(io::Error::other)?;
-        // A database a previous revision wrote may predate columns/tables this
-        // revision needs. Bring it up before anything reads them, then stamp
-        // the current schema version.
-        Self::migrate(&connection)?;
-        connection
-            .pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(io::Error::other)?;
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)?;
         let participants = Self::load_participants(&connection)?;
         let engagements = Self::load_engagements(&connection)?;
         let credentials = Self::load_credentials(&connection)?;
@@ -148,6 +171,10 @@ impl Storage {
                 lock,
                 #[cfg(test)]
                 fail_writes: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                fail_family_cleanup: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_mutation_delete: std::sync::atomic::AtomicBool::new(false),
             },
             Loaded {
                 participants,
@@ -162,34 +189,6 @@ impl Storage {
         self.connection
             .lock()
             .map_err(|_| io::Error::other("external storage unavailable"))
-    }
-
-    /// Bring a database an earlier revision wrote up to the current schema.
-    /// Idempotent: each step checks whether it is needed, so running it on an
-    /// already-current database is a no-op. Called under the exclusive lock at
-    /// open, before anything reads the migrated columns.
-    ///
-    /// v1 → v2: a previous revision of this PR shipped `mutation_keys` without
-    /// the `reservation` column. `CREATE TABLE IF NOT EXISTS` leaves that old
-    /// table as it is, so the load query (`SELECT … reservation …`) fails with
-    /// `no such column: reservation`. Add the column with the same default new
-    /// rows use; existing reservation rows (there can only be in-flight ones a
-    /// crash left) take generation 1, which the in-memory sequence then advances
-    /// past.
-    fn migrate(connection: &Connection) -> io::Result<()> {
-        let has_reservation = connection
-            .prepare("SELECT 1 FROM pragma_table_info('mutation_keys') WHERE name = 'reservation'")
-            .map_err(io::Error::other)?
-            .exists([])
-            .map_err(io::Error::other)?;
-        if !has_reservation {
-            connection
-                .execute_batch(
-                    "ALTER TABLE mutation_keys ADD COLUMN reservation INTEGER NOT NULL DEFAULT 1",
-                )
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
     }
 
     /// The monotonic reservation sequence's current value (0 if never set). A
@@ -269,7 +268,9 @@ impl Storage {
                 "SELECT c.token_hash, c.participant_id, c.client, c.refresh_hash, \
                  c.refresh_family, c.refresh_generation, c.refresh_issued_at, \
                  c.access_expires_at, c.created_at FROM credentials c \
-                 WHERE c.refresh_family NOT IN (SELECT family FROM voided_families)",
+                 WHERE c.refresh_family NOT IN (SELECT family FROM voided_families) \
+                 AND c.participant_id NOT IN \
+                 (SELECT id FROM participants WHERE revoked_at IS NOT NULL)",
             )
             .map_err(io::Error::other)?;
         let rows = statement
@@ -354,27 +355,43 @@ impl Storage {
         tx.commit().map_err(io::Error::other)
     }
 
-    /// Mark a participant revoked and delete its credentials (its tokens
-    /// stop working at once), in one transaction. Engagements are marked
-    /// revoked too.
-    pub(super) fn revoke_participant(&self, id: &str, at: i64) -> io::Result<()> {
+    /// Mark a participant (and its engagements) revoked, in one transaction —
+    /// the durable authority a revoke rests on. This is the single write a
+    /// revoke must land before it reports success: once `revoked_at` is set,
+    /// [`Self::load_participants`] reloads it and the in-memory checks refuse
+    /// the credential across a restart, even if the credential rows were never
+    /// deleted. Deleting the now-dead credentials and mutation keys is cleanup
+    /// ([`Self::revoke_participant_cleanup`]) that runs after and may fail
+    /// harmlessly.
+    pub(super) fn revoke_participant_mark(&self, id: &str, at: i64) -> io::Result<bool> {
         #[cfg(test)]
         self.injected_failure()?;
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(io::Error::other)?;
-        tx.execute(
-            "UPDATE participants SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
-            params![id, at],
-        )
-        .map_err(io::Error::other)?;
+        let changed = tx
+            .execute(
+                "UPDATE participants SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![id, at],
+            )
+            .map_err(io::Error::other)?;
         tx.execute(
             "UPDATE engagements SET revoked_at = ?2 WHERE participant_id = ?1 AND revoked_at IS NULL",
             params![id, at],
         )
         .map_err(io::Error::other)?;
-        tx.execute("DELETE FROM credentials WHERE participant_id = ?1", [id])
-            .map_err(io::Error::other)?;
-        tx.commit().map_err(io::Error::other)
+        tx.commit().map_err(io::Error::other)?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a revoked participant's credentials (cleanup, after the revoke
+    /// marker has committed). A failure here is harmless: the credential is
+    /// already dead to the in-memory checks and to a restart, because the
+    /// participant carries `revoked_at`.
+    pub(super) fn revoke_participant_cleanup(&self, id: &str) -> io::Result<()> {
+        self.connection()?
+            .execute("DELETE FROM credentials WHERE participant_id = ?1", [id])
+            .map(drop)
+            .map_err(io::Error::other)
     }
 
     pub(super) fn insert_engagement(&self, engagement: &Engagement) -> io::Result<()> {
@@ -402,16 +419,21 @@ impl Storage {
             .map_err(io::Error::other)
     }
 
-    pub(super) fn revoke_engagement(&self, id: &str, at: i64) -> io::Result<()> {
+    /// Mark one engagement revoked — the durable authority an engagement
+    /// revoke rests on. `true` when it transitioned (was not already revoked on
+    /// disk). No cleanup is bundled: the marker alone makes a restart refuse
+    /// the engagement; its mutation keys are purged as cleanup after.
+    pub(super) fn revoke_engagement(&self, id: &str, at: i64) -> io::Result<bool> {
         #[cfg(test)]
         self.injected_failure()?;
-        self.connection()?
+        let changed = self
+            .connection()?
             .execute(
                 "UPDATE engagements SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
                 params![id, at],
             )
-            .map(drop)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        Ok(changed > 0)
     }
 
     /// Replace a credential's tokens on rotation: delete the old row (by its
@@ -449,28 +471,38 @@ impl Storage {
         tx.commit().map_err(io::Error::other)
     }
 
-    /// Void a refresh family durably: write a tombstone and delete its
-    /// credentials in one transaction. The tombstone survives even if the
-    /// credentials row somehow lingers, and [`Self::load_credentials`] skips
-    /// any family it names — so a replayed family can never be resurrected by
-    /// a restart, closing the gap where an in-memory void outlives a failed
-    /// durable delete.
+    /// Void a refresh family durably. The tombstone is committed in its **own**
+    /// transaction first, before the credential delete runs in a second one, so
+    /// a failed delete can never roll the tombstone back. [`Self::load_credentials`]
+    /// skips any family the tombstone names — so a replayed family can never be
+    /// resurrected by a restart, even if its credential row lingers.
     pub(super) fn delete_family(&self, family: &[u8; 32], at: i64) -> io::Result<()> {
         #[cfg(test)]
         self.injected_failure()?;
-        let mut connection = self.connection()?;
-        let tx = connection.transaction().map_err(io::Error::other)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO voided_families (family, voided_at) VALUES (?1, ?2)",
-            params![family.as_slice(), at],
-        )
-        .map_err(io::Error::other)?;
-        tx.execute(
-            "DELETE FROM credentials WHERE refresh_family = ?1",
-            [family.as_slice()],
-        )
-        .map_err(io::Error::other)?;
-        tx.commit().map_err(io::Error::other)
+        let connection = self.connection()?;
+        // The tombstone, committed on its own: this is the durable authority.
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO voided_families (family, voided_at) VALUES (?1, ?2)",
+                params![family.as_slice(), at],
+            )
+            .map_err(io::Error::other)?;
+        // Cleanup: delete the now-dead credentials. A failure here is harmless
+        // — the tombstone already voids the family at load.
+        #[cfg(test)]
+        if self
+            .fail_family_cleanup
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected external family cleanup failure"));
+        }
+        connection
+            .execute(
+                "DELETE FROM credentials WHERE refresh_family = ?1",
+                [family.as_slice()],
+            )
+            .map(drop)
+            .map_err(io::Error::other)
     }
 
     /// Every mutation key kept, for loading the in-memory mirror at open. A
@@ -602,6 +634,15 @@ impl Storage {
     pub(super) fn delete_engagement_mutations(&self, engagements: &[String]) -> io::Result<()> {
         if engagements.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .fail_mutation_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other(
+                "injected external mutation delete failure",
+            ));
         }
         #[cfg(test)]
         self.injected_failure()?;

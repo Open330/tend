@@ -81,6 +81,11 @@ pub(super) trait SwapIo: Clock {
     fn file_digest(&self, path: &str) -> Option<String>;
     /// The working directory process `pid` is actually in.
     fn process_cwd(&self, pid: u32) -> Option<ShellCwd>;
+    /// Whether `check`'s account can start here ([`super::AccountCheck`]).
+    fn account_starts(&self, check: &super::AccountCheck) -> Result<(), String> {
+        let _ = check;
+        Ok(())
+    }
     /// The `TEND_SWAP_LAUNCH_ID` in process `pid`'s own environment.
     fn launch_id_of(&self, pid: u32) -> super::LaunchMark {
         let _ = pid;
@@ -280,6 +285,10 @@ impl SwapIo for LiveIo<'_> {
 
     fn launch_id_of(&self, pid: u32) -> super::LaunchMark {
         launch_id_of(&tend::accounts::process_environ(pid))
+    }
+
+    fn account_starts(&self, check: &super::AccountCheck) -> Result<(), String> {
+        check.verdict()
     }
 
     fn conversation_saved(&self, pid: u32) -> tend::agent_conversation::Saved {
