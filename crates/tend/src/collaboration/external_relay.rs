@@ -157,7 +157,9 @@ impl CollaborationStore {
             generation,
         };
         if let Some(key) = key.as_deref() {
-            let generation = staged.get(request_id).map_or(0, CollaborationRequest::generation);
+            let generation = staged
+                .get(request_id)
+                .map_or(0, CollaborationRequest::generation);
             match self.check_update_key(&endpoint, request_id, key, answer_payload(generation))? {
                 external::UpdateKeyCheck::Duplicate => {
                     let request = staged
