@@ -198,7 +198,7 @@ private struct FleetReviewKeyMonitor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        context.coordinator.install(handle: handle)
+        context.coordinator.install(view: view, handle: handle)
         return view
     }
 
@@ -217,16 +217,19 @@ private struct FleetReviewKeyMonitor: NSViewRepresentable {
         var handle: ((FleetReviewKey) -> Bool)?
         nonisolated(unsafe) private var monitor: Any?
 
-        func install(handle: @escaping (FleetReviewKey) -> Bool) {
+        func install(view: NSView, handle: @escaping (FleetReviewKey) -> Bool) {
             self.handle = handle
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
                 // Local monitors run on the main thread; say so, so the
                 // compiler lets the key window be read here.
                 let modified = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
                 let key = FleetReviewKey.from(keyCode: event.keyCode, characters: event.charactersIgnoringModifiers)
                 let used = MainActor.assumeIsolated { () -> Bool in
                     // Leave modified keys and typing in a text field alone.
-                    guard !modified, let key,
+                    // Only this window's keys, and not while a sheet (such
+                    // as Changes) is open on top of it.
+                    guard !modified, let key, let window = view?.window, event.window === window,
+                          window.attachedSheet == nil,
                           !(NSApp.keyWindow?.firstResponder is NSTextView),
                           let handle = self?.handle else { return false }
                     return handle(key)

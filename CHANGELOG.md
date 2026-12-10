@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Attaching to a remote agent with fit now lets an up-to-date host fit its own tmux window (`attach_fit_v1`) instead of the controller driving it over several SSH round trips; older hosts keep the previous path.
+- Mac: the Review sheet's J/K and arrow shortcuts no longer act on Review while a Changes sheet is open on top of it.
+
 ## [0.10.71] - 2026-12-10
 
 ### Fixed
