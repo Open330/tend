@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Automatic workspace snapshots are taken every 5 minutes (was 15) and the newest 100 of each server are kept (was 10 in all): about eight hours of history. A host that froze and rebooted lost up to 15 minutes of workspace changes; one snapshot of 97 windows and 70 agents measured 0.07–0.09 s and 87 KB, so 100 cost about 9 MB.
+- When tend's agents span several multiplexer servers, each server now gets its own automatic snapshot instead of none (one host went two days without a snapshot, 114 skips logged only as warnings). The server with the most panes is written last, so a plain `tend restore` picks it; a server that cannot be read is logged as a warning and does not stop the others.
+
+### Fixed
+- An automatic snapshot on a loaded host no longer fails on the 3 s IPC timeout while reading tendd's agent list: it waits up to 15 s and retries once. If the list still cannot be read the snapshot fails instead of being written without its agents' conversations, which would have become the newest snapshot a restore picks.
+
 ## [0.10.72] - 2026-12-10
 
 ### Fixed

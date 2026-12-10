@@ -1701,7 +1701,9 @@ impl Default for StateConfig {
 /// snapshot only helps if somebody remembered to take one. tendd takes one
 /// every `auto_interval_minutes` through `tend snapshot --auto`, which writes
 /// nothing when the workspace has not changed since the newest snapshot of
-/// its server and keeps only the newest `keep_auto` automatic snapshots.
+/// its server and keeps only the newest `keep_auto` automatic snapshots of
+/// each server. The defaults, every 5 minutes and 100 kept, hold about eight
+/// hours of history; one snapshot of ~100 windows is under 0.1 s and ~90 KB.
 /// Snapshots taken by hand, or by `tend reload`, are never pruned. Set
 /// `auto_interval_minutes = 0` to turn the automatic ones off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1709,7 +1711,7 @@ impl Default for StateConfig {
 pub struct SnapshotConfig {
     /// Minutes between automatic snapshots; `0` disables them.
     pub auto_interval_minutes: u64,
-    /// How many automatic snapshots to keep.
+    /// How many automatic snapshots of each server to keep.
     pub keep_auto: usize,
     /// How many panes a restore brings back at once (`tend restore --jobs`).
     /// Unset: one per CPU core, at most 8.
@@ -1717,11 +1719,18 @@ pub struct SnapshotConfig {
     pub restore_jobs: Option<u16>,
 }
 
+impl SnapshotConfig {
+    /// Default `auto_interval_minutes`.
+    pub const DEFAULT_INTERVAL_MINUTES: u64 = 5;
+    /// Default `keep_auto`: about eight hours at the default interval.
+    pub const DEFAULT_KEEP_AUTO: usize = 100;
+}
+
 impl Default for SnapshotConfig {
     fn default() -> Self {
         Self {
-            auto_interval_minutes: 15,
-            keep_auto: 10,
+            auto_interval_minutes: Self::DEFAULT_INTERVAL_MINUTES,
+            keep_auto: Self::DEFAULT_KEEP_AUTO,
             restore_jobs: None,
         }
     }
@@ -2941,11 +2950,11 @@ mod tests {
     fn automatic_snapshots_are_on_by_default_and_zero_turns_them_off() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.snapshot, SnapshotConfig::default());
-        assert_eq!(config.snapshot.auto_interval_minutes, 15);
-        assert_eq!(config.snapshot.keep_auto, 10);
+        assert_eq!(config.snapshot.auto_interval_minutes, 5);
+        assert_eq!(config.snapshot.keep_auto, 100);
         let off: Config = toml::from_str("[snapshot]\nauto_interval_minutes = 0\n").unwrap();
         assert_eq!(off.snapshot.auto_interval_minutes, 0);
-        assert_eq!(off.snapshot.keep_auto, 10);
+        assert_eq!(off.snapshot.keep_auto, 100);
         assert!(toml::from_str::<Config>("[snapshot]\nkeep = 3\n").is_err());
     }
 
