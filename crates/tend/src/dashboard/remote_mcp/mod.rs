@@ -135,6 +135,24 @@ struct Code {
     scope: Scope,
     created_at: i64,
     expires: Instant,
+    /// Set when the authorization was approved as an **external
+    /// participant**, not a device: the `tex_`/`ter_` pair minted at
+    /// approval, returned by the code exchange. `token`/`device_id`/`scope`
+    /// are then placeholders (no device exists); the external principal path
+    /// never touches them.
+    external: Option<ExternalCode>,
+}
+
+/// The external credential a one-time code hands back: the participant it
+/// was minted for and its token pair. `principal=external` is bound here
+/// (and in the participant's credential), so a device token never comes out
+/// of an external code and vice versa.
+struct ExternalCode {
+    participant_id: String,
+    participant_name: String,
+    access_token: String,
+    refresh_token: String,
+    expires_in: i64,
 }
 
 #[derive(Default)]
@@ -170,7 +188,9 @@ impl RemoteMcp {
         let mut gone = Vec::new();
         inner.codes.retain(|code| {
             let keep = code.expires > now;
-            if !keep {
+            // An external code holds no device: only a device code's
+            // unexchanged device is removed by the caller.
+            if !keep && code.external.is_none() {
                 gone.push(code.device_id.clone());
             }
             keep

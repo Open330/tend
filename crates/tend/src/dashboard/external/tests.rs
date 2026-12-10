@@ -1,0 +1,712 @@
+//! External participant boundaries. Stream A owns identity, engagements,
+//! credentials and mutation keys; these tests pin every security boundary
+//! the design assigns it, in both directions where it names both.
+use super::{
+    Action, External, InputLevel, ParticipantKind, DEFAULT_MAX_CONCURRENT, DEFAULT_STORAGE_BYTES,
+};
+use crate::dashboard::devices::Devices;
+
+const KEY: super::RefreshKey = [3u8; 32];
+const CLIENT: &str = "client-ref-abc";
+
+fn store() -> std::sync::Arc<External> {
+    External::memory()
+}
+
+/// Approve a participant and return `(participant_id, access_token,
+/// refresh_token)`.
+fn approve(ext: &External, name: &str) -> (String, String, String) {
+    let (participant, cred) = ext
+        .approve_participant(name, ParticipantKind::Agent, CLIENT, &KEY)
+        .expect("store ok")
+        .expect("under the participant cap");
+    (participant.id, cred.access_token, cred.refresh_token)
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+// ---- Token prefixes and the two-directional validator separation ----
+
+#[test]
+fn external_access_token_authenticates_and_carries_the_participant() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let principal = ext
+        .authenticate(Some(&bearer(&access)))
+        .expect("live token");
+    assert_eq!(principal.participant_id, id);
+    assert_eq!(principal.name, "dots");
+    assert!(access.starts_with("tex_"));
+}
+
+#[test]
+fn a_device_token_is_refused_by_the_external_validator() {
+    let ext = store();
+    approve(&ext, "dots");
+    // A device-shaped token (`tdv_`), and anything without `tex_`, is
+    // refused before any lookup: a device token can never authenticate as
+    // an external participant.
+    for token in ["tdv_deadbeef", "ter_whatever", "nonsense", "tex"] {
+        assert!(
+            ext.authenticate(Some(&bearer(token))).is_none(),
+            "{token} must not authenticate externally"
+        );
+    }
+    assert!(ext.authenticate(None).is_none());
+}
+
+#[tokio::test]
+async fn a_device_validator_refuses_an_external_token() {
+    // The other direction: the device registry never admits a `tex_` token.
+    let devices = Devices::memory();
+    let ext = store();
+    let (_, access, _) = approve(&ext, "dots");
+    assert!(
+        devices.authenticate(Some(&bearer(&access))).is_none(),
+        "an external access token must not pass the device validator"
+    );
+    // And a device refresh token is not an external one.
+    assert!(ext.authenticate(Some(&bearer("tdr_fam.0.x.tag"))).is_none());
+}
+
+// ---- engagement_for: the single gate, re-checked every call ----
+
+#[test]
+fn engagement_for_checks_participant_liveness_and_action() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let principal = ext.authenticate(Some(&bearer(&access))).unwrap();
+    let engagement = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse, Action::TextResult],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // Defaults from the owner decision (2026-12-10).
+    assert_eq!(engagement.max_concurrent, DEFAULT_MAX_CONCURRENT);
+    assert_eq!(engagement.storage_bytes, DEFAULT_STORAGE_BYTES);
+    assert_eq!(engagement.input_level, InputLevel::Excerpts);
+
+    // An allowed action resolves.
+    assert!(ext
+        .engagement_for(&principal, &engagement.id, Action::Converse)
+        .is_ok());
+    // An action the engagement does not allow is refused (403).
+    assert_eq!(
+        ext.engagement_for(&principal, &engagement.id, Action::Patch)
+            .unwrap_err(),
+        super::EngagementError::ActionNotAllowed
+    );
+    // An unknown engagement is Unknown.
+    assert_eq!(
+        ext.engagement_for(&principal, "engagement_missing", Action::Converse)
+            .unwrap_err(),
+        super::EngagementError::Unknown
+    );
+}
+
+#[test]
+fn another_participants_engagement_is_indistinguishable_from_missing() {
+    let ext = store();
+    let (a_id, a_access, _) = approve(&ext, "dots");
+    let (_b_id, b_access, _) = approve(&ext, "muse");
+    let a = ext.authenticate(Some(&bearer(&a_access))).unwrap();
+    let b = ext.authenticate(Some(&bearer(&b_access))).unwrap();
+    let e = ext
+        .open_engagement(
+            &a_id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // B cannot reach A's engagement; it looks like it does not exist.
+    assert_eq!(
+        ext.engagement_for(&b, &e.id, Action::Converse).unwrap_err(),
+        super::EngagementError::Unknown
+    );
+    assert!(ext.engagement_for(&a, &e.id, Action::Converse).is_ok());
+}
+
+#[test]
+fn a_revoked_engagement_refuses_the_next_call() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let principal = ext.authenticate(Some(&bearer(&access))).unwrap();
+    let e = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(ext
+        .engagement_for(&principal, &e.id, Action::Converse)
+        .is_ok());
+    assert!(ext.revoke_engagement(&e.id).unwrap());
+    assert_eq!(
+        ext.engagement_for(&principal, &e.id, Action::Converse)
+            .unwrap_err(),
+        super::EngagementError::Closed,
+        "a revoked engagement is closed on the next call"
+    );
+    // Revoking again is a no-op (already closed).
+    assert!(!ext.revoke_engagement(&e.id).unwrap());
+}
+
+#[test]
+fn an_expired_engagement_is_closed() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let principal = ext.authenticate(Some(&bearer(&access))).unwrap();
+    let e = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // Move its expiry into the past.
+    ext.expire_engagement(&e.id, i64::MAX);
+    assert_eq!(
+        ext.engagement_for(&principal, &e.id, Action::Converse)
+            .unwrap_err(),
+        super::EngagementError::Closed
+    );
+}
+
+// ---- Revoking a participant stops its tokens and closes engagements ----
+
+#[test]
+fn revoking_a_participant_refuses_the_next_call() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    let e = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::Converse],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // Live before revoke.
+    assert!(ext.authenticate(Some(&bearer(&access))).is_some());
+    assert!(ext.revoke_participant(&id).unwrap());
+    // Its token stops working (next call 401) and its engagement is closed.
+    assert!(
+        ext.authenticate(Some(&bearer(&access))).is_none(),
+        "a revoked participant's token stops at once"
+    );
+    assert!(ext
+        .engagements()
+        .iter()
+        .find(|g| g.id == e.id)
+        .unwrap()
+        .revoked_at
+        .is_some());
+    // A second revoke is a no-op.
+    assert!(!ext.revoke_participant(&id).unwrap());
+}
+
+// ---- Token expiry ----
+
+#[test]
+fn an_expired_access_token_no_longer_authenticates() {
+    let ext = store();
+    let (id, access, _) = approve(&ext, "dots");
+    assert!(ext.authenticate(Some(&bearer(&access))).is_some());
+    ext.age_tokens(&id, super::tokens::ACCESS_TTL + 1);
+    assert!(
+        ext.authenticate(Some(&bearer(&access))).is_none(),
+        "past its TTL the access token is refused; the client refreshes"
+    );
+}
+
+// ---- Refresh family ----
+
+#[test]
+fn a_refresh_rotates_both_tokens_and_the_old_access_token_dies() {
+    let ext = store();
+    let (_, access0, refresh0) = approve(&ext, "dots");
+    let super::Refresh::Issued {
+        access_token: access1,
+        refresh_token: refresh1,
+        ..
+    } = ext.refresh(&refresh0, CLIENT, &KEY)
+    else {
+        panic!("refresh should issue");
+    };
+    assert!(access1.starts_with("tex_") && refresh1.starts_with("ter_"));
+    // The new access token works; the old one is gone.
+    assert!(ext.authenticate(Some(&bearer(&access1))).is_some());
+    assert!(ext.authenticate(Some(&bearer(&access0))).is_none());
+}
+
+#[test]
+fn a_replayed_refresh_token_voids_the_whole_family() {
+    let ext = store();
+    let (id, _, refresh0) = approve(&ext, "dots");
+    // Rotate once.
+    let super::Refresh::Issued {
+        refresh_token: refresh1,
+        ..
+    } = ext.refresh(&refresh0, CLIENT, &KEY)
+    else {
+        panic!("first refresh issues");
+    };
+    // Age past the retry grace, then present the replaced token again: a
+    // replay. The family is voided.
+    ext.age_tokens(&id, super::tokens::REUSE_GRACE + 1);
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Reused
+    ));
+    // Even the current refresh token no longer works.
+    assert!(matches!(
+        ext.refresh(&refresh1, CLIENT, &KEY),
+        super::Refresh::Invalid
+    ));
+}
+
+#[test]
+fn a_replaced_refresh_within_the_grace_is_only_refused() {
+    let ext = store();
+    let (_, _, refresh0) = approve(&ext, "dots");
+    let super::Refresh::Issued {
+        refresh_token: refresh1,
+        ..
+    } = ext.refresh(&refresh0, CLIENT, &KEY)
+    else {
+        panic!("first refresh issues");
+    };
+    // The client's own quick retry of the replaced token (within the grace)
+    // is refused, not treated as a leak: the family survives.
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Invalid
+    ));
+    assert!(matches!(
+        ext.refresh(&refresh1, CLIENT, &KEY),
+        super::Refresh::Issued { .. }
+    ));
+}
+
+#[test]
+fn another_clients_refresh_token_is_refused() {
+    let ext = store();
+    let (_, _, refresh0) = approve(&ext, "dots");
+    assert!(matches!(
+        ext.refresh(&refresh0, "a-different-client", &KEY),
+        super::Refresh::Invalid
+    ));
+    // The right client still works.
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Issued { .. }
+    ));
+}
+
+#[test]
+fn a_revoked_participants_refresh_token_is_refused() {
+    let ext = store();
+    let (id, _, refresh0) = approve(&ext, "dots");
+    assert!(ext.revoke_participant(&id).unwrap());
+    assert!(matches!(
+        ext.refresh(&refresh0, CLIENT, &KEY),
+        super::Refresh::Invalid
+    ));
+}
+
+#[test]
+fn a_device_refresh_token_is_not_an_external_one() {
+    let ext = store();
+    approve(&ext, "dots");
+    // A `tdr_` token never parses as external, so it is Invalid, never a
+    // family match.
+    assert!(matches!(
+        ext.refresh("tdr_fam.0.secret.tag", CLIENT, &KEY),
+        super::Refresh::Invalid
+    ));
+}
+
+// ---- Mutation keys: replay / conflict ----
+
+#[test]
+fn mutation_keys_replay_same_payload_and_conflict_on_change() {
+    // Needs a durable store to record keys.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let ext = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(External::open(Some(path)))
+        .unwrap();
+    let (id, _, _) = approve(&ext, "dots");
+    let e = ext
+        .open_engagement(
+            &id,
+            "local",
+            "ws",
+            "work-1",
+            i64::MAX,
+            vec![Action::TextResult],
+            InputLevel::Excerpts,
+            "owner",
+        )
+        .unwrap()
+        .unwrap();
+    // First time: fresh. Record its result.
+    assert_eq!(
+        ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a"),
+        super::Mutation::Fresh
+    );
+    ext.record_mutation(&e.id, Action::TextResult, "k1", b"payload-a", "receipt-1")
+        .unwrap();
+    // Same key, same payload: replay the earlier result, do not rerun.
+    assert_eq!(
+        ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-a"),
+        super::Mutation::Replay("receipt-1".into())
+    );
+    // Same key, different payload: conflict.
+    assert_eq!(
+        ext.remember_mutation(&e.id, Action::TextResult, "k1", b"payload-b"),
+        super::Mutation::Conflict
+    );
+    // A different key is fresh again.
+    assert_eq!(
+        ext.remember_mutation(&e.id, Action::TextResult, "k2", b"payload-a"),
+        super::Mutation::Fresh
+    );
+}
+
+// ---- Durability ----
+
+#[test]
+fn participants_engagements_and_credentials_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (id, access, engagement_id) = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let (id, access, _) = approve(&ext, "dots");
+        let e = ext
+            .open_engagement(
+                &id,
+                "local",
+                "ws",
+                "work-1",
+                i64::MAX,
+                vec![Action::Converse],
+                InputLevel::PrivateRepo,
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        (id, access, e.id)
+    };
+    // Reopen: the credential still authenticates and the engagement is live.
+    let ext = rt.block_on(External::open(Some(path))).unwrap();
+    let principal = ext
+        .authenticate(Some(&bearer(&access)))
+        .expect("credential persisted");
+    assert_eq!(principal.participant_id, id);
+    let e = ext
+        .engagement_for(&principal, &engagement_id, Action::Converse)
+        .expect("engagement persisted");
+    assert_eq!(e.input_level, InputLevel::PrivateRepo);
+}
+
+// ---- End-to-end OAuth: approve as external, never as a device ----
+
+mod oauth_e2e {
+    use crate::dashboard::server::{router, AppState};
+    use crate::dashboard::DashboardConfig;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use axum::Router;
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "operator-token";
+    const ORIGIN: &str = "https://tend.example";
+    const REDIRECT: &str = "https://client.example/callback";
+    const VERIFIER: &str = "a-long-enough-pkce-code-verifier-0123456789-abcdefghijkl";
+
+    fn state() -> AppState {
+        let mut config = DashboardConfig::loopback_default();
+        config.token = Some(TOKEN.into());
+        config.remote_mcp_origin = Some(ORIGIN.to_owned());
+        AppState::new(
+            crate::Store::shared(),
+            Arc::new(config),
+            Arc::new(crate::tmux::scanner::PaneCache::new(Duration::from_secs(
+                60,
+            ))),
+            crate::session::PtySessionBackend::shared(),
+        )
+    }
+
+    struct Reply {
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
+        text: String,
+    }
+    impl Reply {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.text).unwrap_or(Value::Null)
+        }
+        fn location(&self) -> url::Url {
+            url::Url::parse(self.headers[header::LOCATION].to_str().unwrap()).unwrap()
+        }
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> Reply {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        Reply {
+            status,
+            headers,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+    async fn get(app: &Router, uri: &str) -> Reply {
+        send(app, Request::get(uri).body(Body::empty()).unwrap()).await
+    }
+    async fn post_json(app: &Router, uri: &str, bearer: Option<&str>, body: &Value) -> Reply {
+        let mut request = Request::post(uri).header(header::CONTENT_TYPE, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        send(app, request.body(Body::from(body.to_string())).unwrap()).await
+    }
+    async fn token_form(app: &Router, form: &[(&str, &str)]) -> Reply {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        send(
+            app,
+            Request::post("/oauth/token")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+    }
+    fn challenge(verifier: &str) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    }
+    async fn register(app: &Router) -> String {
+        let reply = post_json(
+            app,
+            "/oauth/register",
+            None,
+            &json!({
+                "client_name": "Dots",
+                "redirect_uris": [REDIRECT],
+                "grant_types": ["authorization_code", "refresh_token"],
+            }),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+        reply.json()["client_id"].as_str().unwrap().to_owned()
+    }
+    fn authorize_uri(client_id: &str) -> String {
+        // No `scope`: the device path would default to Operate. The external
+        // path must not — external authority is engagement-scoped.
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("response_type", "code"),
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("code_challenge", &challenge(VERIFIER)),
+                ("code_challenge_method", "S256"),
+                ("state", "xyz"),
+                ("resource", &format!("{ORIGIN}/mcp")),
+            ])
+            .finish();
+        format!("/oauth/authorize?{query}")
+    }
+    fn waiting(reply: &Reply) -> (String, String) {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        let start = reply.text.find("url=").unwrap() + 4;
+        let end = start + reply.text[start..].find('"').unwrap();
+        let wait = reply.text[start..end].to_owned();
+        let start = reply.text.find("class=\"code\">").unwrap() + 13;
+        let code = reply.text[start..start + 9].to_owned();
+        (wait, code)
+    }
+
+    #[tokio::test]
+    async fn approving_as_external_issues_tex_tokens_and_creates_no_device() {
+        let st = state();
+        let app = router(st.clone());
+        let client_id = register(&app).await;
+        let (wait, user_code) = waiting(&get(&app, &authorize_uri(&client_id)).await);
+        // The lookup tells the operator this request may become external.
+        let looked = post_json(
+            &app,
+            "/api/devices/lookup",
+            Some(TOKEN),
+            &json!({ "user_code": user_code }),
+        )
+        .await;
+        assert_eq!(looked.status, StatusCode::OK, "{}", looked.text);
+        assert_eq!(looked.json()["request"]["external_eligible"], true);
+        // The owner approves as an external participant named `dots`.
+        let approved = post_json(
+            &app,
+            "/api/devices/approve",
+            Some(TOKEN),
+            &json!({
+                "user_code": user_code,
+                "external": true,
+                "external_name": "dots",
+                "external_kind": "agent",
+            }),
+        )
+        .await;
+        assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+        assert_eq!(approved.json()["approved"]["principal"], "external");
+        // The waiting page redirects back with a code.
+        let back = get(&app, &wait).await;
+        assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", back.text);
+        let code = back
+            .location()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        // No device was created: this is an external principal, not a device.
+        assert!(
+            st.devices.list().is_empty(),
+            "an external approval must create no device"
+        );
+        // Exchange the code: a `tex_` access token and a `ter_` refresh
+        // token, and NO scope (no Operate default on the external path).
+        let tokens = token_form(
+            &app,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                ("client_id", &client_id),
+                ("redirect_uri", REDIRECT),
+            ],
+        )
+        .await;
+        assert_eq!(tokens.status, StatusCode::OK, "{}", tokens.text);
+        let body = tokens.json();
+        let access = body["access_token"].as_str().unwrap();
+        let refresh = body["refresh_token"].as_str().unwrap();
+        assert!(access.starts_with("tex_"), "access token is external");
+        assert!(refresh.starts_with("ter_"), "refresh token is external");
+        assert!(
+            body["scope"].is_null(),
+            "the external path grants no scope (no Operate default)"
+        );
+        // The access token authenticates as an external participant...
+        let principal = st
+            .external
+            .authenticate(Some(&format!("Bearer {access}")))
+            .expect("external token authenticates");
+        assert_eq!(principal.name, "dots");
+        // ...and never as a device.
+        assert!(
+            st.devices
+                .authenticate(Some(&format!("Bearer {access}")))
+                .is_none(),
+            "the external token must not pass the device validator"
+        );
+        // The refresh token rotates in the external store.
+        let rotated = token_form(
+            &app,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", &client_id),
+            ],
+        )
+        .await;
+        assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text);
+        assert!(rotated.json()["access_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("tex_"));
+    }
+
+    #[tokio::test]
+    async fn approving_as_a_device_still_issues_a_device_token() {
+        // The default (no external flag) is unchanged: a device token.
+        let st = state();
+        let app = router(st.clone());
+        let client_id = register(&app).await;
+        let (wait, user_code) = waiting(&get(&app, &authorize_uri(&client_id)).await);
+        post_json(
+            &app,
+            "/api/devices/approve",
+            Some(TOKEN),
+            &json!({ "user_code": user_code, "scope": "decide" }),
+        )
+        .await;
+        let back = get(&app, &wait).await;
+        let code = back
+            .location()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let tokens = token_form(
+            &app,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                ("client_id", &client_id),
+                ("redirect_uri", REDIRECT),
+            ],
+        )
+        .await;
+        let access = tokens.json()["access_token"].as_str().unwrap().to_owned();
+        assert!(access.starts_with("tdv_"), "a device gets a device token");
+        assert_eq!(st.devices.list().len(), 1);
+        assert!(st.external.participants().is_empty());
+    }
+}
