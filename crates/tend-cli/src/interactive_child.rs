@@ -52,6 +52,23 @@ fn pending_signal() -> &'static Arc<AtomicUsize> {
     })
 }
 
+/// Start recording SIGHUP/SIGTERM now, before any state a guard must restore
+/// is changed: a hang-up that arrives while that state is being set up is
+/// then forwarded to the child and the guard still runs, instead of the
+/// default disposition ending the process first.
+pub(crate) fn capture_hangups() {
+    #[cfg(unix)]
+    {
+        pending_signal().store(0, Ordering::SeqCst);
+        KEEP_PENDING.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Set by [`capture_hangups`]: the next wait keeps a signal recorded since
+/// then instead of clearing it as stale.
+#[cfg(unix)]
+static KEEP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `Child::wait` would block straight through the signal, so the wait polls
 /// `try_wait` at this interval and checks for a recorded signal in between.
 #[cfg(unix)]
@@ -92,7 +109,9 @@ pub(crate) fn wait_forwarding_hangup(mut child: Child) -> std::io::Result<Intera
 #[cfg(unix)]
 pub(crate) fn wait_forwarding_hangup(mut child: Child) -> std::io::Result<InteractiveExit> {
     let pending = pending_signal();
-    pending.store(0, Ordering::SeqCst);
+    if !KEEP_PENDING.swap(false, Ordering::SeqCst) {
+        pending.store(0, Ordering::SeqCst);
+    }
     let mut forwarded_signal = None;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -124,8 +143,14 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
 
+    /// The recorded signal is process-wide: one test at a time.
+    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn hangup_is_forwarded_to_the_child_and_the_wait_returns() {
+        let _one = SIGNALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let child = Command::new("/bin/sleep")
             .arg("30")
             .spawn()
@@ -147,8 +172,29 @@ mod tests {
 
     #[test]
     fn normal_exit_reports_no_forwarded_signal() {
+        let _one = SIGNALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let exit = run_interactive(&mut Command::new("/usr/bin/true")).expect("run true");
         assert!(exit.status.success());
         assert_eq!(exit.forwarded_signal, None);
+    }
+
+    /// A hang-up that arrives after `capture_hangups` but before the attach
+    /// client starts is still handed to that client, so the fit guard runs.
+    #[test]
+    fn hangup_during_setup_reaches_the_next_child() {
+        let _one = SIGNALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        capture_hangups();
+        signal_hook::low_level::raise(SIGHUP).expect("raise SIGHUP");
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let exit = wait_forwarding_hangup(child).expect("wait");
+        assert_eq!(exit.forwarded_signal, Some(Signal::SIGHUP));
+        assert_eq!(exit.status.signal(), Some(SIGHUP));
     }
 }

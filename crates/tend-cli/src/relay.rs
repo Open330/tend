@@ -1119,6 +1119,8 @@ struct TmuxFitGuard {
     previous_dimensions: Option<(String, String)>,
     previous_window_size: Option<String>,
     zoomed_by_us: bool,
+    /// The window was zoomed on another pane; selecting ours cleared it.
+    rezoom_previous: bool,
 }
 
 impl TmuxFitGuard {
@@ -1168,18 +1170,7 @@ impl TmuxFitGuard {
             .next()
             .zip(dimensions.next())
             .map(|(width, height)| (width.to_string(), height.to_string()));
-        let was_zoomed = tend::tmux::capture_control_on(
-            Some(&socket),
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                &pane.pane_id,
-                "#{window_zoomed_flag}",
-            ],
-        )?
-        .trim()
-            == "1";
+        let was_zoomed = window_zoomed(&socket, &pane.pane_id)?;
         let mut guard = Self {
             socket,
             window_target,
@@ -1188,6 +1179,7 @@ impl TmuxFitGuard {
             previous_dimensions,
             previous_window_size,
             zoomed_by_us: false,
+            rezoom_previous: false,
         };
         tend::tmux::run_control_on(
             Some(&guard.socket),
@@ -1201,7 +1193,18 @@ impl TmuxFitGuard {
             ],
         )?;
         tend::tmux::run_control_on(Some(&guard.socket), &["select-pane", "-t", &guard.pane])?;
-        if !was_zoomed {
+        // Selecting another pane unzooms the window: mark the earlier pane's
+        // zoom for restoring before anything else can fail, then read it
+        // again.
+        guard.rezoom_previous = was_zoomed && guard.previous_pane != guard.pane;
+        // A failed read falls back to what select-pane does: selecting the
+        // active pane keeps its zoom, selecting another clears it.
+        let zoomed_now = window_zoomed(&guard.socket, &guard.pane)
+            .unwrap_or(was_zoomed && guard.previous_pane == guard.pane);
+        if zoomed_now {
+            guard.rezoom_previous = false;
+        }
+        if !zoomed_now {
             tend::tmux::run_control_on(
                 Some(&guard.socket),
                 &["resize-pane", "-Z", "-t", &guard.pane],
@@ -1210,6 +1213,16 @@ impl TmuxFitGuard {
         }
         Ok(Some(guard))
     }
+}
+
+/// Whether the window holding `pane` is zoomed.
+fn window_zoomed(socket: &str, pane: &str) -> Result<bool> {
+    Ok(tend::tmux::capture_control_on(
+        Some(socket),
+        &["display-message", "-p", "-t", pane, "#{window_zoomed_flag}"],
+    )?
+    .trim()
+        == "1")
 }
 
 impl Drop for TmuxFitGuard {
@@ -1225,6 +1238,12 @@ impl Drop for TmuxFitGuard {
                 Some(&self.socket),
                 &["select-pane", "-t", &self.previous_pane],
             );
+            if self.rezoom_previous {
+                let _ = tend::tmux::run_control_on(
+                    Some(&self.socket),
+                    &["resize-pane", "-Z", "-t", &self.previous_pane],
+                );
+            }
         }
         if let Some((width, height)) = self.previous_dimensions.as_ref() {
             let _ = tend::tmux::run_control_on(
@@ -1289,6 +1308,9 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
         .any(|pane| PaneKey::from_pane(backend.kind(), pane) == target.pane)
     {
         bail!("exact pane target is stale or no longer exists");
+    }
+    if fit {
+        crate::interactive_child::capture_hangups();
     }
     let _fit_guard = fit
         .then(|| TmuxFitGuard::begin(&target.pane))
