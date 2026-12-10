@@ -473,7 +473,7 @@ async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         .devices
         .approve_as(&body.user_code, by.clone(), grant, principal)
     {
-        Some(view) => {
+        super::Approval::Approved(view) => {
             let external = body.external && view.external_eligible;
             audit(
                 &state,
@@ -493,7 +493,24 @@ async fn approve(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
             }))
             .into_response()
         }
-        None => error(
+        super::Approval::NotExternalEligible => {
+            // Asked to approve a phone pairing as external: refuse, never a
+            // device. The owner was handed a non-MCP code by mistake (or a
+            // fail-open attempt).
+            audit(
+                &state,
+                json!({
+                    "by": by, "action": "external_approve_refused",
+                    "reason": "not_external_eligible", "status": 409,
+                }),
+            )
+            .await;
+            error(
+                StatusCode::CONFLICT,
+                "that pairing request is not a remote MCP authorization; it cannot be approved as an external participant",
+            )
+        }
+        super::Approval::Unknown => error(
             StatusCode::NOT_FOUND,
             "no device is waiting with that code; check it on the device",
         ),

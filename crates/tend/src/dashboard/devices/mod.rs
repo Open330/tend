@@ -220,6 +220,21 @@ pub(in crate::dashboard) struct DeviceAuth {
     pub client: Option<String>,
 }
 
+/// What approving a pending request came to ([`Devices::approve_as`]).
+#[derive(Debug)]
+pub(in crate::dashboard) enum Approval {
+    /// Approved: the request as granted.
+    Approved(RequestView),
+    /// `Principal::External` was asked for a request that is not a remote
+    /// MCP authorization (it carries no client — a phone pairing). Refused
+    /// outright: a non-external request is never silently approved as a
+    /// device when external was asked, so a phone cannot be handed off as an
+    /// "external participant" and quietly become a decide-capable device.
+    NotExternalEligible,
+    /// No pending request with that user code (or it was approved already).
+    Unknown,
+}
+
 /// A pending request as an operator sees it before approving: nothing is
 /// granted by looking.
 #[derive(Debug, Clone, Serialize)]
@@ -640,36 +655,44 @@ impl Devices {
         by: ApprovedBy,
         grant: Scope,
     ) -> Option<RequestView> {
-        self.approve_as(user_code, by, grant, Principal::Device)
+        match self.approve_as(user_code, by, grant, Principal::Device) {
+            Approval::Approved(view) => Some(view),
+            _ => None,
+        }
     }
 
     /// [`Self::approve`] choosing the principal. `Principal::External` is
-    /// accepted only for a request that carries a client (a remote MCP
-    /// authorization); on a device-only request it falls back to a device.
+    /// accepted **only** for a request that carries a client (a remote MCP
+    /// authorization); asked for any other request it is
+    /// [`Approval::NotExternalEligible`] and nothing is approved — a phone
+    /// pairing is never silently turned into a device when external was
+    /// requested.
     pub(in crate::dashboard) fn approve_as(
         &self,
         user_code: &str,
         by: ApprovedBy,
         grant: Scope,
         principal: Principal,
-    ) -> Option<RequestView> {
+    ) -> Approval {
         let code = normalize_user_code(user_code);
         let mut registry = self.pruned();
-        let request = registry
+        let Some(request) = registry
             .requests
             .iter_mut()
-            .find(|request| request.user_code == code && request.approved_by.is_none())?;
-        // External is only for a remote MCP authorization (it carries a
-        // client); anything else stays a device, never minting an external
-        // credential by mistake.
-        let principal = match principal {
-            Principal::External { .. } if request.client.is_some() => principal,
-            _ => Principal::Device,
+            .find(|request| request.user_code == code && request.approved_by.is_none())
+        else {
+            return Approval::Unknown;
         };
+        // External is only for a remote MCP authorization (it carries a
+        // client). Asked for anything else, refuse outright rather than fall
+        // back to a device (which would be a silent privilege grant).
+        if matches!(principal, Principal::External { .. }) && request.client.is_none() {
+            return Approval::NotExternalEligible;
+        }
         request.granted = grant.min(request.requested);
         request.approved_by = Some(by);
         request.principal = principal;
-        Some(RequestView {
+        Approval::Approved(RequestView {
             name: request.name.clone(),
             platform: request.platform.clone(),
             scope: request.granted,

@@ -967,9 +967,11 @@ fn redirect_with_code(state: &AppState, claimed: &Claimed, code: &str) -> Respon
     Redirect::to(url.as_str()).into_response()
 }
 
-/// Remove the devices of codes that expired unexchanged.
+/// Remove the devices, and revoke the external participants, of codes that
+/// expired unexchanged — neither was ever handed to a client.
 async fn remove_expired(state: &AppState) {
-    for id in state.remote_mcp.prune() {
+    let pruned = state.remote_mcp.prune();
+    for id in pruned.devices {
         if let Err(error) = state.devices.remove(&id) {
             tracing::warn!(%error, device = %id, "could not remove an unexchanged MCP device");
             continue;
@@ -981,6 +983,23 @@ async fn remove_expired(state: &AppState) {
             }),
         )
         .await;
+    }
+    for participant in pruned.external_participants {
+        match state.external.revoke_participant(&participant) {
+            Ok(_) => {
+                audit(
+                    state,
+                    json!({
+                        "by": "remote_mcp", "action": "external_code_expired",
+                        "participant": participant, "principal": "external", "status": 410,
+                    }),
+                )
+                .await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, %participant, "could not revoke an unexchanged external participant");
+            }
+        }
     }
 }
 
@@ -1465,6 +1484,16 @@ async fn external_refresh_grant(
     client_id: &str,
     known: Option<&Known>,
 ) -> Response {
+    // Like the device path: only a client this dashboard still knows and
+    // that registered for the refresh grant may refresh. A client that
+    // dropped refresh (or an unknown id) is refused before the store.
+    if !known.is_some_and(|known| known.client.refresh) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "this client is no longer registered here; connect again",
+        );
+    }
     let Some(key) = external_refresh_key(state) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,

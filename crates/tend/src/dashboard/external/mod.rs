@@ -54,12 +54,45 @@ pub(in crate::dashboard) const DEFAULT_STORAGE_BYTES: i64 = 50 * 1024 * 1024;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_PARTICIPANTS: usize = 64;
 
+/// A credential family stops working this long after it was first issued,
+/// even if refreshed the whole time — the same cap devices use, so a leaked
+/// `ter_` cannot outlive its participant forever. The owner revoking the
+/// participant ends it sooner.
+const MAX_LIFETIME: i64 = 90 * 24 * 3600;
+/// A credential family stops working after this long without a refresh.
+const IDLE_EXPIRY: i64 = 30 * 24 * 3600;
+/// The longest an engagement may be opened for (its expiry is clamped to
+/// now + this), and it must be in the future.
+pub(in crate::dashboard) const MAX_ENGAGEMENT_SECONDS: i64 = 90 * 24 * 3600;
+/// A mutation key's longest accepted length (bytes).
+pub(in crate::dashboard) const MAX_MUTATION_KEY_LEN: usize = 256;
+/// A mutation result's longest accepted length (bytes); a `/mcp` body is
+/// capped at 64 KiB upstream, so a recorded inline result cannot exceed it.
+pub(in crate::dashboard) const MAX_MUTATION_RESULT_BYTES: usize = 64 * 1024;
+/// At most this many mutation keys per engagement, so a participant cannot
+/// grow the table without bound; keys are purged when the engagement closes.
+const MAX_MUTATIONS_PER_ENGAGEMENT: usize = 10_000;
+/// How long a mutation reservation (a key reserved but whose result was never
+/// recorded) blocks a retry before it is treated as abandoned. The op that
+/// reserved it crashed between reserve and record; past this the next caller
+/// re-reserves atomically (one fresh reservation replaces the stale one), so a
+/// crash never wedges a key forever. Longer than any single op should run.
+const RESERVATION_TTL: i64 = 10 * 60;
+
 fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}{}", uuid::Uuid::new_v4().simple())
+}
+
+/// When an access token minted at `at` for a family first issued at
+/// `created_at` stops working: one [`tokens::ACCESS_TTL`], or less when the
+/// family's [`MAX_LIFETIME`] ends sooner. The token never outlives the
+/// family.
+fn access_until(at: i64, created_at: i64) -> i64 {
+    (at + tokens::ACCESS_TTL).min(created_at.saturating_add(MAX_LIFETIME))
 }
 
 /// A participant's kind: an agent in its own VM, or an invited person.
@@ -251,17 +284,37 @@ pub(in crate::dashboard) enum EngagementError {
     ActionNotAllowed,
 }
 
+/// A recorded mutation key, mirrored in memory and persisted. `result` is
+/// `None` while the op that reserved it is still running (a reservation), so
+/// a concurrent retry sees it in flight instead of running a second time.
+#[derive(Debug, Clone)]
+struct MutationRow {
+    engagement: String,
+    op: String,
+    key: String,
+    payload_sha256: [u8; 32],
+    result: Option<String>,
+    created_at: i64,
+}
+
 /// What [`External::remember_mutation`] decided for a (engagement, op, key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::dashboard) enum Mutation {
-    /// First time for this key: go ahead, then record the result with
-    /// [`External::record_mutation`].
+    /// First time for this key: it is reserved now; go ahead, then record
+    /// the result with [`External::record_mutation`].
     Fresh,
-    /// The same key with the same payload: the earlier result to return,
+    /// The same key and payload, but the earlier call is still running (its
+    /// result is not recorded yet): the caller retries later rather than
+    /// running the op a second time.
+    InFlight,
+    /// The same key with the same payload and a recorded result: return it,
     /// without doing the work again.
     Replay(String),
     /// The same key with a different payload: refuse.
     Conflict,
+    /// The key is longer than [`MAX_MUTATION_KEY_LEN`], or the engagement
+    /// already holds [`MAX_MUTATIONS_PER_ENGAGEMENT`] keys.
+    Rejected,
 }
 
 /// Minting a credential for a just-approved participant: the tokens and
@@ -271,6 +324,15 @@ pub(in crate::dashboard) struct IssuedCredential {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_in: i64,
+}
+
+/// What [`External::resolve_participant`] found for an id or name.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) enum ParticipantResolve {
+    One(Participant),
+    /// A name that matches more than one live participant.
+    Ambiguous,
+    None,
 }
 
 /// What a refresh came to.
@@ -296,6 +358,7 @@ struct Registry {
     participants: Vec<Participant>,
     engagements: Vec<Engagement>,
     credentials: Vec<Credential>,
+    mutations: Vec<MutationRow>,
 }
 
 /// The external participant store and registry. One per dashboard.
@@ -361,6 +424,7 @@ impl External {
             registry.participants = loaded.participants;
             registry.engagements = loaded.engagements;
             registry.credentials = loaded.credentials;
+            registry.mutations = loaded.mutations;
         }
         Ok(external)
     }
@@ -419,6 +483,10 @@ impl External {
         if at >= credential.access_expires_at {
             return None;
         }
+        // A family past its lifetime no longer authenticates, even mid-token.
+        if at >= credential.created_at.saturating_add(MAX_LIFETIME) {
+            return None;
+        }
         let participant = registry
             .participants
             .iter()
@@ -433,15 +501,22 @@ impl External {
     }
 
     /// The engagement `engagement_id` names, if it belongs to `principal`,
-    /// is live, and allows `op`. Every external action calls this; a revoked
-    /// or expired engagement is [`EngagementError::Closed`] (the next call is
+    /// is bound to the host and Work the action targets, is live, and allows
+    /// `op`. Every external action calls this single gate; a revoked or
+    /// expired engagement is [`EngagementError::Closed`] (the next call is
     /// refused), and an action the engagement does not allow is
-    /// [`EngagementError::ActionNotAllowed`].
+    /// [`EngagementError::ActionNotAllowed`]. The host/Work binding stops a
+    /// participant from using an engagement opened for Work A to act on
+    /// Work B: a mismatch is [`EngagementError::Unknown`] (indistinguishable
+    /// from a missing engagement), so it leaks nothing.
     pub(in crate::dashboard) fn engagement_for(
         &self,
         principal: &ExternalPrincipal,
         engagement_id: &str,
         op: Action,
+        expected_host: &str,
+        expected_workspace: &str,
+        expected_work: &str,
     ) -> Result<Engagement, EngagementError> {
         let at = now_unix();
         let registry = self.registry();
@@ -455,6 +530,14 @@ impl External {
             // that does not exist, so it leaks nothing.
             return Err(EngagementError::Unknown);
         }
+        // The engagement is pinned to one host and one Work; an action for
+        // any other target does not belong to it.
+        if engagement.host_node != expected_host
+            || engagement.workspace_id != expected_workspace
+            || engagement.work_id != expected_work
+        {
+            return Err(EngagementError::Unknown);
+        }
         if !engagement.live(at) {
             return Err(EngagementError::Closed);
         }
@@ -464,12 +547,21 @@ impl External {
         Ok(engagement.clone())
     }
 
-    /// Decide what to do with a mutation key before acting on it:
-    /// [`Mutation::Fresh`] the first time, [`Mutation::Replay`] with the
-    /// earlier result when the same key comes back with the same payload,
-    /// and [`Mutation::Conflict`] when the payload differs. The engagement
-    /// must be known; on a store error the op is refused as a conflict so
-    /// nothing runs twice.
+    /// Decide what to do with a mutation key before acting on it, and
+    /// **reserve it atomically** so a concurrent same-key call cannot also
+    /// run: [`Mutation::Fresh`] to the first caller only (a reservation is
+    /// written before this returns), [`Mutation::InFlight`] while that first
+    /// call is still running, [`Mutation::Replay`] with the earlier result
+    /// once it has recorded one, and [`Mutation::Conflict`] when the same key
+    /// comes back with a different payload. The whole check-then-reserve runs
+    /// under the transition lock, so two callers in this one daemon can never
+    /// both get `Fresh` for one key. On a store error the op is refused
+    /// (`Conflict`) so nothing runs without a durable reservation. A pending
+    /// reservation whose result is never recorded (the op crashed between
+    /// reserve and record) blocks retries only until [`RESERVATION_TTL`];
+    /// after that the next caller re-reserves it (`Fresh`), so a crash never
+    /// wedges a key forever. Works the same in memory (the mirror dedupes) and
+    /// on disk (the mirror is persisted).
     pub(in crate::dashboard) fn remember_mutation(
         &self,
         engagement_id: &str,
@@ -477,55 +569,139 @@ impl External {
         key: &str,
         payload: &[u8],
     ) -> Mutation {
-        let payload_sha256 = tokens::sha256_bytes(payload);
-        let _transition = self.transition();
-        let stored = match self.storage() {
-            Ok(Some(storage)) => storage.mutation(engagement_id, op.as_str(), key),
-            // In-memory (no store): only the durable path records keys, so a
-            // memory registry treats every key as fresh.
-            Ok(None) => Ok(None),
-            Err(error) => {
-                tracing::warn!(%error, "external mutation store failed");
-                return Mutation::Conflict;
-            }
-        };
-        match stored {
-            Ok(None) => Mutation::Fresh,
-            Ok(Some((seen, result))) => {
-                if tokens::same(&seen, &payload_sha256) {
-                    Mutation::Replay(result)
-                } else {
-                    Mutation::Conflict
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "external mutation read failed");
-                Mutation::Conflict
-            }
-        }
+        self.remember_mutation_at(engagement_id, op, key, payload, now_unix())
     }
 
-    /// Record a fresh mutation's result, so a later retry with the same key
-    /// and payload replays it. Call only after [`Mutation::Fresh`].
-    pub(in crate::dashboard) fn record_mutation(
+    /// [`Self::remember_mutation`] with the clock passed in, so a test can
+    /// place a reservation in the past and prove the TTL re-reserve without
+    /// sleeping. A pending reservation (`result` still `None`) older than
+    /// [`RESERVATION_TTL`] is abandoned: the op that reserved it crashed
+    /// between reserve and record, so the next caller re-reserves it
+    /// atomically and gets `Fresh` — still exactly one `Fresh` per *live*
+    /// reservation, since the whole check-then-reserve holds the transition
+    /// lock.
+    fn remember_mutation_at(
         &self,
         engagement_id: &str,
         op: Action,
         key: &str,
         payload: &[u8],
-        result: &str,
-    ) -> std::io::Result<()> {
+        at: i64,
+    ) -> Mutation {
+        if key.len() > MAX_MUTATION_KEY_LEN {
+            return Mutation::Rejected;
+        }
         let payload_sha256 = tokens::sha256_bytes(payload);
         let _transition = self.transition();
+        // Classify against the authoritative in-memory mirror.
+        {
+            let registry = self.registry();
+            if let Some(row) = registry
+                .mutations
+                .iter()
+                .find(|m| m.engagement == engagement_id && m.op == op.as_str() && m.key == key)
+            {
+                match &row.result {
+                    // A recorded result replays (same payload) or conflicts.
+                    Some(result) => {
+                        if tokens::same(&row.payload_sha256, &payload_sha256) {
+                            return Mutation::Replay(result.clone());
+                        }
+                        return Mutation::Conflict;
+                    }
+                    // A pending reservation. While it is live (within the
+                    // TTL) a different payload is a real conflict — two
+                    // operations are claiming one idempotency key at once —
+                    // and the same payload is in flight. Past the TTL it is
+                    // abandoned (the op that reserved it crashed before
+                    // recording), and this caller re-reserves it below,
+                    // whatever the payload.
+                    None => {
+                        if at - row.created_at < RESERVATION_TTL {
+                            if tokens::same(&row.payload_sha256, &payload_sha256) {
+                                return Mutation::InFlight;
+                            }
+                            return Mutation::Conflict;
+                        }
+                    }
+                }
+            } else if registry
+                .mutations
+                .iter()
+                .filter(|m| m.engagement == engagement_id)
+                .count()
+                >= MAX_MUTATIONS_PER_ENGAGEMENT
+            {
+                return Mutation::Rejected;
+            }
+        }
+        // Reserve durably, then mirror: the reservation exists before Fresh
+        // is returned, so the next caller sees InFlight or the result. A
+        // re-reserve of an abandoned key overwrites it (same primary key).
+        let storage = match self.storage() {
+            Ok(storage) => storage,
+            Err(error) => {
+                tracing::warn!(%error, "external mutation store failed");
+                return Mutation::Conflict;
+            }
+        };
+        if let Some(storage) = &storage {
+            if let Err(error) =
+                storage.reserve_mutation(engagement_id, op.as_str(), key, &payload_sha256, at)
+            {
+                tracing::warn!(%error, "external mutation reserve failed");
+                return Mutation::Conflict;
+            }
+        }
+        {
+            let mut registry = self.registry();
+            if let Some(row) = registry
+                .mutations
+                .iter_mut()
+                .find(|m| m.engagement == engagement_id && m.op == op.as_str() && m.key == key)
+            {
+                // Take over the abandoned reservation in place.
+                row.payload_sha256 = payload_sha256;
+                row.result = None;
+                row.created_at = at;
+            } else {
+                registry.mutations.push(MutationRow {
+                    engagement: engagement_id.to_owned(),
+                    op: op.as_str().to_owned(),
+                    key: key.to_owned(),
+                    payload_sha256,
+                    result: None,
+                    created_at: at,
+                });
+            }
+        }
+        Mutation::Fresh
+    }
+
+    /// Record a reserved mutation's result, so a later retry with the same
+    /// key replays it. Call only after [`Mutation::Fresh`]. A result over
+    /// [`MAX_MUTATION_RESULT_BYTES`] is refused.
+    pub(in crate::dashboard) fn record_mutation(
+        &self,
+        engagement_id: &str,
+        op: Action,
+        key: &str,
+        result: &str,
+    ) -> std::io::Result<()> {
+        if result.len() > MAX_MUTATION_RESULT_BYTES {
+            return Err(std::io::Error::other("external mutation result too large"));
+        }
+        let _transition = self.transition();
         if let Some(storage) = self.storage()? {
-            storage.insert_mutation(
-                engagement_id,
-                op.as_str(),
-                key,
-                &payload_sha256,
-                result,
-                now_unix(),
-            )?;
+            storage.record_mutation(engagement_id, op.as_str(), key, result)?;
+        }
+        if let Some(row) = self
+            .registry()
+            .mutations
+            .iter_mut()
+            .find(|m| m.engagement == engagement_id && m.op == op.as_str() && m.key == key)
+        {
+            row.result = Some(result.to_owned());
         }
         Ok(())
     }
@@ -565,18 +741,18 @@ impl External {
         };
         let (access_token, token_hash) = tokens::mint_access();
         let (refresh_token, refresh) = tokens::start_family(refresh_key, at);
-        let access_expires_at = at + tokens::ACCESS_TTL;
         let credential = Credential {
             token_hash,
             participant_id: participant.id.clone(),
             client: client.to_owned(),
             refresh,
-            access_expires_at,
+            access_expires_at: access_until(at, at),
             created_at: at,
         };
+        // One transaction: a participant row never outlives a failed
+        // credential write, and vice versa.
         if let Some(storage) = self.storage()? {
-            storage.insert_participant(&participant)?;
-            storage.insert_credential(&credential)?;
+            storage.insert_participant_and_credential(&participant, &credential)?;
         }
         self.registry().participants.push(participant.clone());
         self.registry().credentials.push(credential);
@@ -628,16 +804,33 @@ impl External {
         if revoked {
             return Refresh::Invalid;
         }
+        // A family past its lifetime, or idle too long, no longer refreshes.
+        if at >= credential.created_at.saturating_add(MAX_LIFETIME)
+            || at - credential.refresh.issued_at >= IDLE_EXPIRY
+        {
+            return Refresh::Invalid;
+        }
         if generation < credential.refresh.generation {
             let retry = generation + 1 == credential.refresh.generation
                 && at - credential.refresh.issued_at < tokens::REUSE_GRACE;
             if retry {
                 return Refresh::Invalid;
             }
-            // A replay: void the whole family.
-            if let Ok(Some(storage)) = self.storage() {
-                if let Err(error) = storage.delete_family(&family_hash) {
-                    tracing::warn!(%error, "could not void a reused external family");
+            // A replay: void the whole family. The deletion must be durable
+            // before we treat the family as gone — if the store write fails
+            // we fail closed (deny this call, keep the row), so a restart
+            // never resurrects a family we only dropped in memory.
+            match self.storage() {
+                Ok(Some(storage)) => {
+                    if let Err(error) = storage.delete_family(&family_hash) {
+                        tracing::warn!(%error, "could not void a reused external family");
+                        return Refresh::Storage(error.to_string());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "external participant store failed");
+                    return Refresh::Storage(error.to_string());
                 }
             }
             self.registry()
@@ -654,7 +847,7 @@ impl External {
         let (access_token, token_hash) = tokens::mint_access();
         let (refresh_token_new, next) =
             tokens::mint_refresh(key, family, credential.refresh.generation + 1, at);
-        let access_expires_at = at + tokens::ACCESS_TTL;
+        let access_expires_at = access_until(at, credential.created_at);
         let participant_id = credential.participant_id.clone();
         credential.token_hash = token_hash;
         credential.refresh = next;
@@ -690,21 +883,28 @@ impl External {
         self.registry().participants.clone()
     }
 
-    /// The participant with this id or name (a live one preferred).
-    pub(in crate::dashboard) fn find_participant(&self, id_or_name: &str) -> Option<Participant> {
+    /// Resolve an id or name to one live participant. An exact id match wins
+    /// (ids are unique). A name that matches more than one live participant
+    /// is [`ParticipantResolve::Ambiguous`] — never silently the oldest, so a
+    /// stale or orphaned duplicate can't be engaged or revoked by mistake.
+    pub(in crate::dashboard) fn resolve_participant(&self, id_or_name: &str) -> ParticipantResolve {
         let registry = self.registry();
-        registry
+        if let Some(p) = registry
             .participants
             .iter()
             .find(|p| p.id == id_or_name && p.revoked_at.is_none())
-            .or_else(|| {
-                registry
-                    .participants
-                    .iter()
-                    .find(|p| p.name == id_or_name && p.revoked_at.is_none())
-            })
-            .or_else(|| registry.participants.iter().find(|p| p.id == id_or_name))
-            .cloned()
+        {
+            return ParticipantResolve::One(p.clone());
+        }
+        let mut named = registry
+            .participants
+            .iter()
+            .filter(|p| p.name == id_or_name && p.revoked_at.is_none());
+        match (named.next(), named.next()) {
+            (Some(p), None) => ParticipantResolve::One(p.clone()),
+            (Some(_), Some(_)) => ParticipantResolve::Ambiguous,
+            _ => ParticipantResolve::None,
+        }
     }
 
     /// Revoke a participant: its credentials are deleted (the next call is
@@ -721,8 +921,17 @@ impl External {
         if !known {
             return Ok(false);
         }
+        // The engagements this revoke closes; their mutation keys are purged.
+        let closed: Vec<String> = self
+            .registry()
+            .engagements
+            .iter()
+            .filter(|e| e.participant_id == id)
+            .map(|e| e.id.clone())
+            .collect();
         if let Some(storage) = self.storage()? {
             storage.revoke_participant(id, at)?;
+            storage.delete_engagement_mutations(&closed)?;
         }
         {
             let mut registry = self.registry();
@@ -737,6 +946,9 @@ impl External {
                 e.revoked_at = Some(at);
             }
             registry.credentials.retain(|c| c.participant_id != id);
+            registry
+                .mutations
+                .retain(|m| !closed.contains(&m.engagement));
         }
         Ok(true)
     }
@@ -805,9 +1017,14 @@ impl External {
         }
         if let Some(storage) = self.storage()? {
             storage.revoke_engagement(id, at)?;
+            storage.delete_engagement_mutations(&[id.to_owned()])?;
         }
-        if let Some(e) = self.registry().engagements.iter_mut().find(|e| e.id == id) {
-            e.revoked_at = Some(at);
+        {
+            let mut registry = self.registry();
+            if let Some(e) = registry.engagements.iter_mut().find(|e| e.id == id) {
+                e.revoked_at = Some(at);
+            }
+            registry.mutations.retain(|m| m.engagement != id);
         }
         Ok(true)
     }
@@ -825,10 +1042,38 @@ impl External {
         }
     }
 
+    /// Pretend the family was first issued `seconds` ago (ages `created_at`
+    /// only), to reach the max-lifetime cap without touching the idle clock.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn age_created(&self, participant_id: &str, seconds: i64) {
+        for c in self
+            .registry()
+            .credentials
+            .iter_mut()
+            .filter(|c| c.participant_id == participant_id)
+        {
+            c.created_at -= seconds;
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::dashboard) fn expire_engagement(&self, id: &str, seconds: i64) {
         if let Some(e) = self.registry().engagements.iter_mut().find(|e| e.id == id) {
             e.expires_at -= seconds;
         }
+    }
+
+    /// [`Self::remember_mutation`] at an explicit clock, for a deterministic
+    /// TTL test (reserve in the past, prove the re-reserve) without sleeping.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn remember_mutation_at_test(
+        &self,
+        engagement_id: &str,
+        op: Action,
+        key: &str,
+        payload: &[u8],
+        at: i64,
+    ) -> Mutation {
+        self.remember_mutation_at(engagement_id, op, key, payload, at)
     }
 }
