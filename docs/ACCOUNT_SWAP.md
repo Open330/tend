@@ -688,6 +688,20 @@ resolved by that shell, in a context tend does not reproduce: it is recorded
 as `unknown`, not certified, and the swap goes on as before. Passing these
 checks is not a promise the launch works.
 
+Through `aas`, the account each target moves to is also checked once, while
+the swap is planned and before any agent is stopped: `aas e <account> --
+--version` (with the `aas` the relaunch line names by path, else `[swap]
+aas`) refreshes the credential only if it has expired, as the relaunch's
+own `aas e` would, and runs the provider's `--version`. An account `aas`
+cannot start (an expired token it cannot renew, an unknown account) fails
+every target moving onto it with `account_unusable: <account> cannot start
+here (<what aas said>); nothing was done to the agent`. A dry run skips the
+check.
+
+A respawned pane stays open (`remain-on-exit`) until the relaunched agent's
+conversation is ready: one that exits before that leaves the pane, and what
+it printed, in place.
+
 ## Codex hook trust across accounts
 
 Codex asks to review hooks that are new or changed, and records the answer
@@ -767,6 +781,15 @@ like every guarded delivery, so its hook comes back as tend's receipt.
   when its state reads idle (a long tool call shows no transition), so it is
   skipped without `--force`. A capped agent is exempt: its last activity is
   the cap.
+- Codex fires no hook when a turn ends on its usage limit, so its row can
+  stay `working`. Before choosing, a swap reads the pane of each Claude or
+  Codex agent its hooks call working, recently active or idle: a screen
+  whose last lines show the limit banner (`You've hit your usage limit`,
+  `You've hit your weekly limit`, …) over the agent's own empty prompt, with
+  no interrupt hint or spinner and no dialog, counts as capped, so the agent
+  moves without `--force`, is in `--limited`, and is sent the follow-up. A
+  Codex `Goal stalled (/goal resume)` there counts as idle; the relaunch's
+  "Resume goal" dialog resumes it.
 - What was half-typed into the agent's prompt is typed back after the
   resume (after the follow-up, so the two are not sent as one prompt).
 - After the follow-up, tend waits up to 20 seconds for the agent to show a

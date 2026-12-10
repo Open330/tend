@@ -32,6 +32,8 @@ struct FakeIo {
     dies_at: RefCell<HashMap<u32, Duration>>,
     /// When the relaunched agent shows up in the pane.
     agent_from: Cell<Option<Duration>>,
+    /// When the relaunched agent exits again (absent: it keeps running).
+    agent_until: Cell<Option<Duration>>,
     pane_pid: Cell<Option<u32>>,
     remain_ok: Cell<bool>,
     respawn_ok: Cell<bool>,
@@ -86,6 +88,7 @@ impl FakeIo {
             screen: RefCell::new(screen.to_owned()),
             dies_at: RefCell::new(HashMap::new()),
             agent_from: Cell::new(None),
+            agent_until: Cell::new(None),
             pane_pid: Cell::new(Some(200)),
             remain_ok: Cell::new(true),
             respawn_ok: Cell::new(true),
@@ -242,6 +245,10 @@ impl SwapIo for FakeIo {
         self.agent_from
             .get()
             .is_some_and(|from| self.now.get() >= from)
+            && self
+                .agent_until
+                .get()
+                .is_none_or(|until| self.now.get() < until)
     }
 
     fn prompt_cursor(&self) -> Option<u64> {
@@ -1994,6 +2001,46 @@ fn a_shell_pane_is_respawned_with_its_launch_id_when_asked() {
         io.respawned.borrow().as_slice(),
         ["env TEND_SWAP_LAUNCH_ID=L-1 /bin/sh -lic 'RELAUNCH; exec /bin/sh -l'"]
     );
+}
+
+/// A respawned pane whose relaunch exits before its conversation is ready
+/// (seen live: `aas e` refused an expired credential) keeps its pane open
+/// with what it printed, rather than closing it with the agent.
+#[test]
+fn a_relaunch_that_exits_during_readiness_keeps_its_pane() {
+    let io = FakeIo::new(
+        CODEX_IDLE,
+        Box::new(|io: &FakeIo, line: &str| {
+            if line.starts_with("signal TERM") {
+                io.kill(AGENT);
+            }
+            if line == "respawn" {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.agent_until
+                    .set(Some(io.now.get() + Duration::from_secs(2)));
+                io.show("✗ Cannot run e-effie@codex: access token is still expired\n");
+            }
+        }),
+    );
+    let (result, _, _) = run(
+        &io,
+        &target(AgentKind::Codex, true, false),
+        &launch(),
+        Some("continue"),
+        &mut NoObserver,
+    );
+    let Err(Refusal::Failed(note)) = result else {
+        panic!("a relaunch that exits must fail");
+    };
+    assert!(
+        note.contains("exited before its conversation was ready"),
+        "{note}"
+    );
+    assert!(
+        note.ends_with("the pane is kept open so its output can be read"),
+        "{note}"
+    );
+    assert_eq!(io.sent(), ["remain true", "signal TERM [10]", "respawn"]);
 }
 
 /// A respawned shell pane whose agent never starts is kept open with its

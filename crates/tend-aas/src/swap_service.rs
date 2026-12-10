@@ -2646,6 +2646,9 @@ fn reason_code(outcome: &SwapOutcome) -> &'static str {
         ("not in a multiplexer pane", "no_pane"),
     ];
     if outcome.status == SwapStatus::Failed {
+        if outcome.note.starts_with("account_unusable:") {
+            return "account_unusable";
+        }
         return "candidates_unavailable";
     }
     CODES

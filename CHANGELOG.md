@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `tend swap` no longer skips a Codex agent stopped by its usage limit as "mid-turn". Codex fires no hook when a turn ends on the limit, so its row stayed `working` while the pane showed `■ You've hit your usage limit …` over an empty `›`. A swap now reads the pane of each agent it would skip as busy: the limit banner over the agent's own empty prompt, with no interrupt hint, spinner or dialog, counts as capped, so the agent moves without `--force` and gets the follow-up; a Codex `Goal stalled (/goal resume)` counts as idle (the relaunch's "Resume goal" dialog resumes it). An idle Claude whose last turn shows the limit (resumed by hand after a failed swap) is also sent the follow-up.
+- A swap checks that each target account can start before stopping anything: `aas e <account> -- --version` once per account. An account `aas` cannot start fails its targets with `account_unusable: …; nothing was done to the agent`, instead of stopping every agent and leaving its pane at the shell (13 panes on one host when the target's token had expired).
+- A respawned pane whose relaunch exits before its conversation is ready is kept open with what it printed, instead of closing with the agent.
+
 ## [0.10.73] - 2026-12-10
 
 ### Changed

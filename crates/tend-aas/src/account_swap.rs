@@ -1287,21 +1287,46 @@ pub fn query_candidates_within(
     provider: &str,
     timeout: Duration,
 ) -> Result<Vec<Candidate>, String> {
+    let (status, stdout, stderr) = run_within(
+        program,
+        &["candidates", "--json", "--provider", provider],
+        "candidates",
+        timeout,
+    )?;
+    if !status.success() {
+        return Err(format!(
+            "`{program} candidates` failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    parse_candidates(&String::from_utf8_lossy(&stdout))
+}
+
+/// Run `program args`, stdin closed, given up on once `timeout` passes so a
+/// hung `aas` cannot hold a caller: its status, stdout and stderr. The
+/// deadline covers reading its output too: a helper it left behind can hold
+/// the pipes open after `aas` itself exits. `what` names it in errors.
+fn run_within(
+    program: &str,
+    args: &[&str],
+    what: &str,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     use std::io::Read;
     let deadline = Instant::now() + timeout;
     let late = || {
         format!(
-            "`{program} candidates` did not answer within {}s",
+            "`{program} {what}` did not answer within {}s",
             timeout.as_secs()
         )
     };
     let mut child = std::process::Command::new(program)
-        .args(["candidates", "--json", "--provider", provider])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|error| format!("could not run `{program} candidates`: {error}"))?;
+        .map_err(|error| format!("could not run `{program} {what}`: {error}"))?;
     // Drained on their own threads so a full pipe cannot stall the child.
     // A reader still blocked at the deadline is abandoned, not joined.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
@@ -1327,7 +1352,7 @@ pub fn query_candidates_within(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(match outcome {
-                    Err(error) => format!("`{program} candidates` failed: {error}"),
+                    Err(error) => format!("`{program} {what}` failed: {error}"),
                     _ => late(),
                 });
             }
@@ -1340,13 +1365,41 @@ pub fn query_candidates_within(
     };
     let stdout = collect(stdout)?;
     let stderr = collect(stderr)?;
-    if !status.success() {
-        return Err(format!(
-            "`{program} candidates` failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        ));
+    Ok((status, stdout, stderr))
+}
+
+/// How long an account's start check (`aas e <account> -- --version`)
+/// gets: it may refresh an expired credential over the network first.
+const ACCOUNT_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether `account` can start here, asked of `aas` the way the relaunch
+/// will use it: `aas e <account> -- --version` refreshes the credential
+/// only if it has expired (what the relaunch's own `aas e` would do) and
+/// then runs the provider's `--version`, so no conversation is started. A
+/// credential `aas` cannot renew fails here, before any agent is stopped.
+pub fn account_starts(program: &str, account: &str) -> Result<(), String> {
+    let (status, stdout, stderr) = run_within(
+        program,
+        &["e", account, "--", "--version"],
+        &format!("e {account}"),
+        ACCOUNT_CHECK_TIMEOUT,
+    )?;
+    if status.success() {
+        return Ok(());
     }
-    parse_candidates(&String::from_utf8_lossy(&stdout))
+    let said = [stderr, stdout]
+        .iter()
+        .map(|bytes| tend::screen::strip_ansi(&String::from_utf8_lossy(bytes)))
+        .flat_map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .find(|line| !line.starts_with("aas: "))
+        .unwrap_or_else(|| format!("it exited with {status}"));
+    Err(said)
 }
 
 /// Where the configured `aas` is: a path as given, a bare name looked up
@@ -2192,6 +2245,7 @@ pub(crate) fn prepare(
     accounts: &tend::accounts::AccountsConfig,
 ) -> (SwapRequest, Vec<Step>) {
     let (resolved, agents, outcomes) = scoped(request, agents, backends);
+    let agents = settled_on_screen(agents, &resolved, backends, time::OffsetDateTime::now_utc());
     let mut steps: Vec<Step> = outcomes.into_iter().map(Step::Done).collect();
     let (mut chosen, skipped) = select(&agents, &resolved);
     steps.extend(skipped.into_iter().map(Step::Done));
@@ -2231,6 +2285,134 @@ pub(crate) fn execute_target(
         outcome.from.clone_from(&target.profile_from);
     }
     outcome
+}
+
+/// What a pane's screen shows an agent whose hooks still call it busy
+/// actually doing: stopped, its composer empty, no turn running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenStop {
+    /// Stopped by the provider's usage limit. Codex fires no hook when a
+    /// turn ends on its usage limit, so its row stays `working` while the
+    /// pane sits on `■ You've hit your usage limit …` and an empty `›`.
+    Limited,
+    /// Codex's goal runner gave up (`Goal stalled (/goal resume)`); the
+    /// relaunch's "Resume goal" dialog picks it up again.
+    GoalStalled,
+}
+
+/// How many non-blank lines at the bottom of the screen are read for a
+/// stop: the banner sits just above the composer and its footer.
+const STOP_TAIL_LINES: usize = 12;
+
+/// Whether `screen` shows an agent stopped at its own empty prompt by a
+/// usage limit or a stalled goal. Nothing counts while a turn runs (an
+/// interrupt hint or a spinner on the last lines), a dialog is open, or the
+/// agent's own prompt is not drawn: the banner must be among the last
+/// things on screen, not a quote further up the conversation.
+fn stopped_on_screen(screen: &str) -> Option<ScreenStop> {
+    let tail = screen_tail(screen, STOP_TAIL_LINES);
+    let lower = tail.to_lowercase();
+    if lower.contains("esc to interrupt")
+        || turn_running(screen)
+        || open_question(screen).is_some()
+        || !tend::agent_tui::agent_prompt_visible(screen)
+    {
+        return None;
+    }
+    let limited = lower.lines().any(|line| {
+        let line = line.replace('’', "'");
+        (line.contains("you've hit your") && line.contains("limit"))
+            || line.contains("usage limit reached")
+    });
+    if limited {
+        return Some(ScreenStop::Limited);
+    }
+    lower
+        .contains("goal stalled")
+        .then_some(ScreenStop::GoalStalled)
+}
+
+/// The agents, with each one its hooks call busy (or just active) checked
+/// against its pane: one the screen shows stopped by a usage limit is
+/// taken as capped (`rate_limited`, so it moves without `--force` and is
+/// sent the follow-up), and one on a stalled goal as idle. Only hook-fed
+/// Claude and Codex rows in one readable pane are read; any other row, or
+/// a screen that shows a turn running, is left as it was.
+fn settled_on_screen(
+    agents: Vec<Agent>,
+    request: &SwapRequest,
+    backends: &[SharedBackend],
+    now: time::OffsetDateTime,
+) -> Vec<Agent> {
+    // Each backend's panes, listed once, the first time one is needed.
+    let mut listed: Vec<Option<Vec<tend::tmux::PaneInfo>>> = vec![None; backends.len()];
+    agents
+        .into_iter()
+        .map(|agent| {
+            // An idle row is read too: a conversation resumed by hand after
+            // a cap (its relaunch stopped at a dialog) is idle, its last
+            // turn the limit banner, and still owed the follow-up.
+            // Only a pane the request could take is read.
+            let in_scope = match &request.scope {
+                SwapScope::Targets(targets) => targets.iter().any(|target| {
+                    agent.pane.as_deref() == Some(target.as_str()) || agent.session_id == *target
+                }),
+                SwapScope::Limited | SwapScope::All => true,
+            };
+            let candidate = in_scope
+                && request.provider.is_none_or(|kind| kind == agent.kind)
+                && resumable_id(&agent.session_id)
+                && provider_name(agent.kind).is_some()
+                && !is_rate_limited(&agent)
+                && (is_busy(&agent)
+                    || agent.state == AgentState::Idle
+                    || recently_active(&agent, now));
+            let Some(pane_id) = agent.pane.clone().filter(|_| candidate) else {
+                return agent;
+            };
+            // The pane the swap would act on, found the way [`locate`]
+            // finds it: its namespace's backend, the row's server.
+            let Some(index) = tend::backend::pane_id_host_kind(&pane_id)
+                .and_then(|host| backends.iter().position(|backend| backend.kind() == host))
+            else {
+                return agent;
+            };
+            let backend = &backends[index];
+            let panes = listed[index].get_or_insert_with(|| backend.list_panes());
+            let Some(pane) = panes.iter().find(|pane| {
+                pane.pane_id == pane_id
+                    && agent
+                        .tmux_socket
+                        .as_deref()
+                        .is_none_or(|socket| pane.socket.as_deref().is_none_or(|s| s == socket))
+            }) else {
+                return agent;
+            };
+            let screen = backend
+                .capture_pane_on(target_socket(pane, &agent).as_deref(), &pane.pane_id)
+                .map(|screen| tend::screen::strip_ansi(&screen));
+            settle(agent, screen.as_deref().and_then(stopped_on_screen))
+        })
+        .collect()
+}
+
+/// `agent` as the screen shows it: capped for [`ScreenStop::Limited`],
+/// idle for [`ScreenStop::GoalStalled`]. An idle row is only ever made
+/// capped: idle is already what a stalled goal is taken for.
+fn settle(mut agent: Agent, stop: Option<ScreenStop>) -> Agent {
+    match stop {
+        Some(ScreenStop::Limited) => {
+            agent.state = AgentState::Error;
+            agent.rate_limit_scope = Some(tend::event::RateLimitScope::Unknown);
+        }
+        Some(ScreenStop::GoalStalled) if agent.state != AgentState::Idle => {
+            agent.state = AgentState::Idle;
+            // Its last activity is the stall, not a turn in progress.
+            agent.last_activity_at = time::OffsetDateTime::UNIX_EPOCH;
+        }
+        Some(ScreenStop::GoalStalled) | None => {}
+    }
+    agent
 }
 
 /// The request with its named targets and excludes resolved to live panes,
@@ -2398,6 +2580,10 @@ fn assign_accounts(
             })
             .filter_map(Option::take)
             .collect();
+        let aas_program = match &backend {
+            Backend::Aas(aas) => Some(find_aas(aas).unwrap_or_else(|| aas.clone())),
+            _ => None,
+        };
         let candidates = match backend {
             Backend::Accounts(profiles) => {
                 steps.extend(profile_steps(request, group, &profiles, provider));
@@ -2445,6 +2631,7 @@ fn assign_accounts(
         let (group, current) = from_filter(request, group, current, &bound, provider, &mut steps);
         let assigned = assign(&current, &candidates, &request.to);
         let candidates = Arc::new(candidates);
+        let mut runs = Vec::new();
         for (planned, account) in group.into_iter().zip(assigned) {
             if request.to == AccountChoice::Same {
                 if let Err(note) = &account {
@@ -2456,7 +2643,7 @@ fn assign_accounts(
                     continue;
                 }
             }
-            steps.push(Step::Run(Box::new(PreparedTarget {
+            runs.push(Step::Run(Box::new(PreparedTarget {
                 planned,
                 account,
                 candidates: Arc::clone(&candidates),
@@ -2464,8 +2651,71 @@ fn assign_accounts(
                 profile_from: None,
             })));
         }
+        // A dry run starts nothing, not even the check (it can refresh an
+        // expired credential).
+        match aas_program.filter(|_| !request.dry_run) {
+            Some(program) => steps.extend(gate_accounts(runs, &program, &account_starts)),
+            None => steps.extend(runs),
+        }
     }
     steps
+}
+
+/// The `aas` a target's relaunch runs: the wrapper its own line names by
+/// absolute path, else `aas` (the configured one, `default`).
+fn relaunch_aas<'a>(line: &'a LaunchLine, default: &'a str) -> &'a str {
+    line.account_at
+        .and_then(|_| line.tokens.first())
+        .map(String::as_str)
+        .filter(|word| std::path::Path::new(word).is_absolute())
+        .unwrap_or(default)
+}
+
+/// The targets, each whose account `starts` (given the `aas` its relaunch
+/// runs, see [`relaunch_aas`]) says cannot start here turned into a failed
+/// row before anything is done to its agent: a relaunch on such an account
+/// would stop the agent and leave its pane at the shell. Each account is
+/// asked once per `aas`, however many targets move onto it.
+fn gate_accounts(
+    steps: Vec<Step>,
+    default_aas: &str,
+    starts: &dyn Fn(&str, &str) -> Result<(), String>,
+) -> Vec<Step> {
+    let mut asked: Vec<((String, String), Result<(), String>)> = Vec::new();
+    steps
+        .into_iter()
+        .map(|step| {
+            let Step::Run(target) = step else {
+                return step;
+            };
+            let Ok(account) = &target.account else {
+                return Step::Run(target);
+            };
+            let key = (
+                relaunch_aas(&target.planned.launch.line, default_aas).to_owned(),
+                account.clone(),
+            );
+            if !asked.iter().any(|(asked, _)| *asked == key) {
+                let verdict = starts(&key.0, account);
+                asked.push((key.clone(), verdict));
+            }
+            match asked.iter().find(|(asked, _)| *asked == key) {
+                Some((_, Err(why))) => {
+                    let mut outcome = SwapOutcome::new(
+                        &target.planned.agent,
+                        SwapStatus::Failed,
+                        format!(
+                            "account_unusable: {account} cannot start here ({why}); nothing was \
+                             done to the agent"
+                        ),
+                    );
+                    outcome.to = Some(account.clone());
+                    Step::Done(outcome)
+                }
+                _ => Step::Run(target),
+            }
+        })
+        .collect()
 }
 
 /// With `--from`, keep only the planned agents whose process-bound account
@@ -3740,13 +3990,24 @@ fn execute(
         }
         .into());
     }
-    if target.respawns() {
-        // Running again: the pane may close with its agent as before.
-        runner.set_remain_on_exit(Purpose::ReleasePane, false);
-    }
     let ready = await_ready(runner, target, &mut answered);
     target.homes.booted("readiness ended");
-    ready?;
+    // Kept open through readiness: a relaunch that exits before its
+    // conversation is ready (a credential it cannot use, a startup error)
+    // would otherwise take the pane, and what it printed, with it. Once
+    // readiness ends with the agent still running, the pane may close with
+    // its agent as before.
+    if target.respawns() && io.agent_running(target.pane_pid.get()) {
+        runner.set_remain_on_exit(Purpose::ReleasePane, false);
+    }
+    ready.map_err(|refusal| match refusal {
+        Refusal::Failed(note) if target.respawns() && !io.agent_running(target.pane_pid.get()) => {
+            Refusal::Failed(format!(
+                "{note}; the pane is kept open so its output can be read"
+            ))
+        }
+        other => other,
+    })?;
     let binding = launch_vetoed(
         target_binding(io, target),
         target.launch_id.as_deref(),
@@ -6871,6 +7132,222 @@ pub(crate) mod tests {
         );
         req.force = true;
         assert_eq!(select_at(&agents, &req, now).0.len(), 2);
+    }
+
+    /// Captured on jiun-mini (%22) during the 2026-12-10 batch swap: Codex's
+    /// turn ended on its usage limit, no hook fired, so its row still said
+    /// `working` and the swap skipped it as mid-turn.
+    const CODEX_LIMITED: &str = "\
+• Ran cargo test -p tend-aas
+  └ test result: ok. 412 passed
+
+■ You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit
+https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 4:32 PM.
+
+
+›
+
+
+  ? for shortcuts                                                      61% context left
+";
+
+    #[test]
+    fn a_limit_banner_over_an_empty_prompt_is_a_stop_not_a_turn() {
+        assert_eq!(stopped_on_screen(CODEX_LIMITED), Some(ScreenStop::Limited));
+        let stalled = CODEX_LIMITED.replace("\n\n›", "\n\n  Goal stalled (/goal resume)\n\n›");
+        assert_eq!(stopped_on_screen(&stalled), Some(ScreenStop::Limited));
+        let stalled_only = "• Goal stalled (/goal resume)\n\n›\n\n  ? for shortcuts\n";
+        assert_eq!(
+            stopped_on_screen(stalled_only),
+            Some(ScreenStop::GoalStalled)
+        );
+        let claude =
+            "⏺ Running the suite.\n  ⎿  You've hit your weekly limit · resets 4pm (Asia/Seoul)\n\
+            ────────\n❯ \n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert_eq!(stopped_on_screen(claude), Some(ScreenStop::Limited));
+    }
+
+    #[test]
+    fn a_running_turn_a_dialog_or_an_old_banner_is_not_a_stop() {
+        // A turn under way: the interrupt hint, in either case.
+        for hint in ["• Working (12s • esc to interrupt)", "  Esc to interrupt"] {
+            let working = CODEX_LIMITED.replace("\n\n›", &format!("\n\n{hint}\n›"));
+            assert_eq!(stopped_on_screen(&working), None, "{hint}");
+        }
+        // The banner scrolled up past the last lines: an earlier cap, since
+        // answered by a new turn.
+        let later = format!(
+            "{CODEX_LIMITED}{}\n›\n\n  ? for shortcuts\n",
+            "• did more work\n".repeat(STOP_TAIL_LINES)
+        );
+        assert_eq!(stopped_on_screen(&later), None);
+        // No agent prompt drawn (the shell, a dialog).
+        assert_eq!(
+            stopped_on_screen("■ You've hit your usage limit.\n~ ❯ \n"),
+            None
+        );
+        assert_eq!(
+            stopped_on_screen(
+                "■ You've hit your usage limit.\n › 1. Yes, continue\n   2. No, quit\n Press enter to continue\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_limit_stopped_agent_moves_without_force_and_is_continued() {
+        let now = time::OffsetDateTime::now_utc();
+        let mut stuck = agent("%22", "s22", AgentKind::Codex, AgentState::Working);
+        stuck.last_activity_at = now;
+        let mut stalled = agent("%25", "s25", AgentKind::Codex, AgentState::Working);
+        stalled.last_activity_at = now;
+        let req = request(SwapScope::All);
+        let before = [stuck.clone(), stalled.clone()];
+        let (chosen, skipped) = select_at(&before, &req, now);
+        assert!(chosen.is_empty(), "busy by its hooks: {skipped:?}");
+
+        let after = [
+            settle(stuck, Some(ScreenStop::Limited)),
+            settle(stalled, Some(ScreenStop::GoalStalled)),
+        ];
+        let (chosen, skipped) = select_at(&after, &req, now);
+        assert_eq!(chosen.len(), 2, "{skipped:?}");
+        assert!(is_rate_limited(&after[0]));
+        let mut limited_scope = request(SwapScope::Limited);
+        limited_scope.continue_when = ContinueWhen::Limited;
+        limited_scope.continue_text = Some("continue".into());
+        assert_eq!(select_at(&after, &limited_scope, now).0.len(), 1);
+        assert_eq!(
+            follow_up(&limited_scope, &after[0]).map(|(_, reason)| reason),
+            Some(ContinueReason::RateLimited)
+        );
+        // A stalled goal is resumed by the relaunch's own "Resume goal"
+        // dialog, not by a typed follow-up.
+        assert_eq!(follow_up(&limited_scope, &after[1]), None);
+        // An idle row the screen shows capped is owed the follow-up too.
+        let idle = agent("%282", "s282", AgentKind::ClaudeCode, AgentState::Idle);
+        assert!(is_rate_limited(&settle(idle, Some(ScreenStop::Limited))));
+        let idle = agent("%9", "s9", AgentKind::Codex, AgentState::Idle);
+        assert_eq!(
+            settle(idle.clone(), Some(ScreenStop::GoalStalled)).last_activity_at,
+            idle.last_activity_at
+        );
+    }
+
+    #[test]
+    fn an_account_that_cannot_start_fails_its_targets_before_any_stop() {
+        let target = |pane: &str, account: &str| {
+            Step::Run(Box::new(PreparedTarget {
+                planned: Planned {
+                    agent: agent(
+                        pane,
+                        &format!("sid-{pane}"),
+                        AgentKind::Codex,
+                        AgentState::Idle,
+                    ),
+                    session_id: format!("sid-{pane}"),
+                    source: SessionIdSource::Registry,
+                    verified: false,
+                    unverified_reason: None,
+                    fresh: false,
+                    saved_roots: Vec::new(),
+                    process_start: None,
+                    launch: PaneLaunch {
+                        agent_pid: 71,
+                        top_pid: 71,
+                        line: LaunchLine::from_aas("aas e e-ed@codex").unwrap(),
+                        resumed_id: None,
+                        bound: None,
+                    },
+                    pane: test_pane(pane),
+                    backend: tend::backend::default_backend(),
+                    shell: Some(true),
+                },
+                account: Ok(account.to_owned()),
+                candidates: Arc::new(Vec::new()),
+                profiles: None,
+                profile_from: None,
+            }))
+        };
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let steps = gate_accounts(
+            vec![
+                target("%1", "e-effie@codex"),
+                target("%2", "spare@codex"),
+                target("%3", "e-effie@codex"),
+            ],
+            "/opt/bin/aas",
+            &|aas, account| {
+                assert_eq!(aas, "/opt/bin/aas", "the line names `aas` bare");
+                asked.borrow_mut().push(account.to_owned());
+                if account == "e-effie@codex" {
+                    Err("✗ Cannot run e-effie@codex: access token is still expired".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            *asked.borrow(),
+            ["e-effie@codex", "spare@codex"],
+            "once each"
+        );
+        let shape: Vec<String> = steps
+            .iter()
+            .map(|step| match step {
+                Step::Done(outcome) => format!("done {:?} {}", outcome.status, outcome.note),
+                Step::Run(target) => format!("run {:?}", target.planned.agent.pane),
+            })
+            .collect();
+        assert!(
+            shape[0].starts_with("done Failed account_unusable: e-effie@codex cannot start"),
+            "{shape:?}"
+        );
+        assert!(
+            shape[0].ends_with("nothing was done to the agent"),
+            "{shape:?}"
+        );
+        assert_eq!(shape[1], "run Some(\"%2\")");
+        assert!(
+            shape[2].starts_with("done Failed account_unusable"),
+            "{shape:?}"
+        );
+        // The wrapper a line names by path is the one asked.
+        let line = LaunchLine::from_aas("/tmp/x/aas e e-ed@codex").unwrap();
+        assert_eq!(relaunch_aas(&line, "/opt/bin/aas"), "/tmp/x/aas");
+        assert_eq!(
+            relaunch_aas(&LaunchLine::bare("codex"), "/opt/bin/aas"),
+            "/opt/bin/aas"
+        );
+    }
+
+    /// The check runs the real `aas e <account> -- --version` shape and
+    /// reads `aas`'s own complaint, past its informational `aas:` lines.
+    #[cfg(unix)]
+    #[test]
+    fn the_account_check_reads_aas_own_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let aas = dir.path().join("aas");
+        std::fs::write(
+            &aas,
+            "#!/bin/sh\n[ \"$1 $3 $4\" = 'e -- --version' ] || exit 9\n\
+             case \"$2\" in good@codex) echo 'codex-cli 0.173.0'; exit 0 ;; esac\n\
+             echo \"aas: Codex's daemon socket path exceeds the Unix limit\" >&2\n\
+             echo \"✗ Cannot run $2: access token is still expired after native Codex refresh\" >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&aas, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let aas = aas.to_str().unwrap();
+        assert_eq!(account_starts(aas, "good@codex"), Ok(()));
+        assert_eq!(
+            account_starts(aas, "e-effie@codex"),
+            Err(
+                "✗ Cannot run e-effie@codex: access token is still expired after native Codex refresh"
+                    .into()
+            )
+        );
     }
 
     #[test]

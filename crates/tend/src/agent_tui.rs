@@ -1301,6 +1301,37 @@ mod tests {
         );
     }
 
+    /// The whole prompt a swap met on 2026-12-10 (11 panes on three hosts):
+    /// a profile resuming a conversation in a folder another profile had
+    /// trusted. Answered "Yes, I trust this folder", Down then Enter.
+    #[test]
+    fn a_swap_answers_claude_2_1_341_folder_trust() {
+        let screen = "\
+────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /Users/june/personal/tend
+
+ Quick safety check: Is this a project you created or one you
+ trust? (Like your own code, a well-known open source project, or
+ work from your team). If not, take a moment to review what's in
+ this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+";
+        let dialog = pending_dialog(screen, STARTUP_DIALOGS, &[]).expect("a known dialog");
+        assert_eq!(dialog.label, "trusted the folder");
+        assert_eq!(dialog.keys_on(screen), Some(vec![DOWN, ENTER]));
+        assert_eq!(dialog.consent, Consent::None);
+    }
+
     #[test]
     fn a_quiet_screen_before_the_agent_draws_is_not_ready() {
         // Seen live: `aas e …` printed nothing for seconds, the swap took the
