@@ -5980,7 +5980,13 @@ fn request_outcome(request: &CollaborationRequest) -> Value {
 
 fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
     if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
-        json!(request)
+        let mut value = json!(request);
+        // `full` serializes the stored reply + late replies directly; route an
+        // external assignment's (untrusted) replies through the sanitizing,
+        // source-marking renderer so a `tend_peer_report full=true` read never
+        // hands a model raw external text.
+        crate::collaboration_output::mark_external_replies(&mut value, request);
+        value
     } else {
         request_outcome(request)
     }
@@ -7391,6 +7397,58 @@ mod tests {
         let full = message_view(&request, &json!({"full": true}));
         assert_eq!(full["reply"]["untrusted"], json!(true));
         assert_eq!(full["late_replies"][0]["untrusted"], json!(true));
+    }
+
+    #[test]
+    fn peer_report_full_marks_external_reply_and_late_replies_untrusted() {
+        // Finding 5 (round 5): `tend_peer_report full=true` serialized the stored
+        // reply and late replies directly; it must route an external assignment's
+        // through the sanitizing untrusted renderer too.
+        use tend::collaboration::CollaborationReply;
+        let mut request = crate::collaboration_output::fixture();
+        request.to = tend::collaboration::Participant::external("dots", "eng-1");
+        request.status = RequestStatus::Completed;
+        request.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "done\u{1b}[2Jwiped".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        request.late_replies = vec![CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "late\u{7}bell".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        }];
+        let full = report_view(&request, &json!({"full": true}));
+        assert_eq!(full["reply"]["untrusted"], json!(true));
+        assert_eq!(full["reply"]["source"], json!("external"));
+        assert!(!full["reply"]["body"].as_str().unwrap().contains('\u{1b}'));
+        assert_eq!(full["late_replies"][0]["untrusted"], json!(true));
+        assert!(!full["late_replies"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains('\u{7}'));
+        // A local assignment's report is left unmarked.
+        let mut local = crate::collaboration_output::fixture();
+        local.status = RequestStatus::Completed;
+        local.reply = Some(CollaborationReply {
+            submission: None,
+            operator_approval: None,
+            report: None,
+            status: RequestStatus::Completed,
+            body: "trusted".into(),
+            artifacts: vec![],
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        });
+        let local_full = report_view(&local, &json!({"full": true}));
+        assert!(local_full["reply"].get("untrusted").is_none());
     }
 
     #[test]

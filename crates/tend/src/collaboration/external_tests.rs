@@ -1382,7 +1382,8 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
         .await
         .is_empty());
     // The owner approves an answer authored by the console relay, bound to the
-    // approved endpoint and the question's sequence (1) with an idempotency key.
+    // approved endpoint and the question's sequence (1). No idempotency key —
+    // identity is (request, question seq).
     let answered = store
         .external_owner_answer(
             &console,
@@ -1390,7 +1391,6 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
             &request.id,
             "use config.toml".into(),
             1,
-            Some("a1".into()),
         )
         .await
         .unwrap();
@@ -1433,14 +1433,14 @@ async fn owner_answer_appends_as_local_author_into_external_thread() {
     // A pane author (not the console relay) is refused by the owner-answer path.
     assert!(matches!(
         store
-            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1, None)
+            .external_owner_answer(&sender, &endpoint, &request.id, "nope".into(), 1)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
     // The external endpoint itself is refused too.
     assert!(matches!(
         store
-            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1, None)
+            .external_owner_answer(&endpoint, &endpoint, &request.id, "nope".into(), 1)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -1697,42 +1697,21 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     // seq 0 is refused (no question at 0).
     assert!(matches!(
         store
-            .external_owner_answer(
-                &console,
-                &endpoint,
-                &request.id,
-                "a".into(),
-                0,
-                Some("k0".into())
-            )
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 0)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A non-question sequence (the progress update at 1) is refused.
     assert!(matches!(
         store
-            .external_owner_answer(
-                &console,
-                &endpoint,
-                &request.id,
-                "a".into(),
-                1,
-                Some("k1".into())
-            )
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 1)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
     // A future sequence is refused.
     assert!(matches!(
         store
-            .external_owner_answer(
-                &console,
-                &endpoint,
-                &request.id,
-                "a".into(),
-                9,
-                Some("k9".into())
-            )
+            .external_owner_answer(&console, &endpoint, &request.id, "a".into(), 9)
             .await,
         Err(CollaborationError::Changed { .. })
     ));
@@ -1740,14 +1719,7 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     let other = Participant::external("dots", "eng-OTHER");
     assert!(matches!(
         store
-            .external_owner_answer(
-                &console,
-                &other,
-                &request.id,
-                "a".into(),
-                2,
-                Some("ko".into())
-            )
+            .external_owner_answer(&console, &other, &request.id, "a".into(), 2)
             .await,
         Err(CollaborationError::NotParticipant(_))
     ));
@@ -1755,35 +1727,49 @@ async fn owner_answer_is_bound_to_the_approved_endpoint_and_pending_question() {
     // approved endpoint, appends the answer, records `answers`, and clears the
     // nudge.
     let answered = store
-        .external_owner_answer(
-            &console,
-            &endpoint,
-            &request.id,
-            "answer to q2".into(),
-            2,
-            Some("a2".into()),
-        )
+        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
         .await
         .unwrap();
     assert_eq!(answered.updates.last().unwrap().answers, Some(2));
     assert!(!answered.external_question_wake_owed());
-    // Idempotent retry of the same answer (same key) appends nothing.
-    let len_before = answered.updates.len();
+    let len_after_answer = answered.updates.len();
+    // At most ONE answer per question: a SECOND answer to seq 2 is an idempotent
+    // retry (returns the row, appends nothing) even though no caller key is given.
     let retry = store
-        .external_owner_answer(
-            &console,
-            &endpoint,
-            &request.id,
-            "answer to q2".into(),
-            2,
-            Some("a2".into()),
-        )
+        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
         .await
         .unwrap();
     assert_eq!(
         retry.updates.len(),
-        len_before,
-        "a keyed retry of the owner answer is idempotent"
+        len_after_answer,
+        "a second answer to the same question appends nothing (at most one answer)"
+    );
+    // The retry is recognised even after a NEWER question arrives (the durable
+    // owner-answer marker is checked before the pending-question fence).
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            retry.generation(),
+            "q4".into(),
+            Some("q4".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    let retry_after_newer = store
+        .external_owner_answer(&console, &endpoint, &request.id, "answer to q2".into(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        retry_after_newer
+            .updates
+            .iter()
+            .filter(|u| u.answers == Some(2))
+            .count(),
+        1,
+        "the seq-2 answer stays unique even after a newer question arrived"
     );
 }
 
@@ -1824,10 +1810,10 @@ async fn cursor_zero_resnapshots_once_the_first_event_aged_out() {
     );
 }
 
-/// Finding 5: an external update and an owner answer that happen to share the
-/// same caller-supplied idempotency key string must NOT collide — they live in
-/// separate key namespaces. The update commits its key verbatim; the answer
-/// commits it `answer:`-prefixed, so neither blocks the other.
+/// Finding 5: an external-update key and an owner answer never collide, because
+/// they live in disjoint key *kinds* (not a forgeable string prefix). Even an
+/// external update whose key is literally `owner-answer:1` or `1` cannot block an
+/// owner answer to question 1, since the owner-answer marker is a separate kind.
 #[tokio::test]
 async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
@@ -1843,7 +1829,9 @@ async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
         .external_claim(&endpoint, &request.id, &attempt)
         .await
         .unwrap();
-    // The endpoint posts a question under the key "shared".
+    // The endpoint posts a question (seq 1) under an update key that deliberately
+    // mimics what an owner-answer marker might look like, to prove the kind — not
+    // a string prefix — is what separates the spaces.
     store
         .external_update(
             &endpoint,
@@ -1851,28 +1839,69 @@ async fn external_update_and_owner_answer_keys_do_not_share_a_namespace() {
             &attempt,
             0,
             "a question".into(),
-            Some("shared".into()),
+            Some("1".into()),
             true,
         )
         .await
         .unwrap();
-    // The owner answers the question (seq 1) under the SAME key string "shared".
-    // Because the namespaces differ, this is accepted, not a conflict.
+    // The owner answers question seq 1. The update key "1" (kind=update) does not
+    // block the owner-answer marker (kind=owner-answer, key="1"): accepted.
     let answered = store
-        .external_owner_answer(
-            &console,
-            &endpoint,
-            &request.id,
-            "the answer".into(),
-            1,
-            Some("shared".into()),
-        )
+        .external_owner_answer(&console, &endpoint, &request.id, "the answer".into(), 1)
         .await
         .unwrap();
     assert_eq!(answered.updates.last().unwrap().body, "the answer");
     assert_eq!(
         answered.updates.last().unwrap().answers,
         Some(1),
-        "the answer under a shared key string still commits in its own namespace"
+        "the owner-answer commits under its own kind despite the colliding update key"
     );
+}
+
+/// Finding 2: revoking an engagement must fence an already-approved answer.
+/// `close_external_endpoint` terminally cancels the endpoint's open requests, so
+/// the owner-answer path (which refuses a non-open request) can no longer land on
+/// a revoked engagement.
+#[tokio::test]
+async fn closing_an_endpoint_fences_a_later_owner_answer() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input())
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt)
+        .await
+        .unwrap();
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            0,
+            "which config?".into(),
+            Some("q1".into()),
+            true,
+        )
+        .await
+        .unwrap();
+    // The engagement is revoked: its open requests are terminally closed.
+    let closed = store
+        .close_external_endpoint(&endpoint, "engagement revoked")
+        .await
+        .unwrap();
+    assert_eq!(closed, vec![request.id.clone()]);
+    let row = store.row_for_test(&request.id).await.unwrap();
+    assert!(row.status.is_terminal(), "the request is closed");
+    // An approval that was in flight now refuses: the request is not open.
+    assert!(matches!(
+        store
+            .external_owner_answer(&console, &endpoint, &request.id, "too late".into(), 1)
+            .await,
+        Err(CollaborationError::AlreadyTerminal(_))
+    ));
 }
