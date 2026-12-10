@@ -2463,10 +2463,11 @@ async fn retention_keeps_an_answer_but_refuses_an_overflowing_question() {
     );
     assert!(last_answer_seq > 0, "answers advanced the generation");
 
-    // Now pile up pending (unanswered) questions until they alone exceed the
-    // byte cap: four 8 KiB questions (32 KiB) fit exactly; a fifth would overflow
-    // and is refused rather than evicting one of the pending questions.
-    for i in 0..4u64 {
+    // Now pile up pending (unanswered) questions until they alone would leave
+    // no room for an answer: three 8 KiB questions (24 KiB) fit; a fourth would
+    // leave less than one maximal answer of room and is refused rather than
+    // evicting one of the pending questions.
+    for i in 0..3u64 {
         let gen = store.row_for_test(&request.id).await.unwrap().generation();
         store
             .external_update(
@@ -2548,15 +2549,12 @@ async fn closing_an_endpoint_feeds_the_in_memory_mirror() {
     );
 }
 
-/// Round 8, finding 2: a *progress* update (not only a question) that cannot fit
-/// within the caps after evicting every evictable entry is refused with
-/// `HistoryFull`; the persisted history never exceeds either cap. Four pending
-/// 8 KiB questions fill the byte cap exactly (32 KiB); a further one-byte
-/// progress update would leave 32,769 bytes, which is over cap and cannot be made
-/// to fit (the four questions are pending and protected), so it is refused and
-/// nothing is recorded.
+/// Round 8, finding 2: the persisted history never exceeds either cap. Pending
+/// questions are held to the caps minus one answer's room, and every other
+/// update is evictable, so a progress update behind a full question backlog is
+/// admitted and the history still fits both caps.
 #[tokio::test]
-async fn retention_refuses_a_progress_update_that_cannot_fit() {
+async fn progress_behind_a_full_question_backlog_stays_within_the_caps() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let sender = pane("%1", "owner");
     let endpoint = Participant::external("dots", "eng-1");
@@ -2569,10 +2567,8 @@ async fn retention_refuses_a_progress_update_that_cannot_fit() {
         .external_claim(&endpoint, &request.id, &attempt, None)
         .await
         .unwrap();
-
-    // Four pending 8 KiB questions = exactly the 32 KiB byte cap.
     let big = "x".repeat(8 * 1024);
-    for i in 0..4u64 {
+    for i in 0..3u64 {
         let gen = store.row_for_test(&request.id).await.unwrap().generation();
         store
             .external_update(
@@ -2588,40 +2584,28 @@ async fn retention_refuses_a_progress_update_that_cannot_fit() {
             .await
             .unwrap();
     }
-    let gen = store.row_for_test(&request.id).await.unwrap().generation();
-
-    // A one-byte PROGRESS update (not a question) cannot fit: the only entries
-    // are pending questions (protected) and this just-appended one, so eviction
-    // frees nothing. It is refused rather than committed over the byte cap.
-    assert!(
-        matches!(
-            store
-                .external_update(
-                    &endpoint,
-                    &request.id,
-                    &attempt,
-                    gen,
-                    "z".into(),
-                    Some("p-overflow".into()),
-                    false,
-                    None,
-                )
-                .await,
-            Err(CollaborationError::HistoryFull)
-        ),
-        "a progress update that cannot fit is refused"
-    );
-
-    // Nothing was recorded, and the persisted history is within both caps.
-    let row = store.row_for_test(&request.id).await.unwrap();
-    assert_eq!(row.generation(), gen, "the refused progress left no trace");
-    assert!(
-        row.updates.len() <= 32,
-        "count cap held: {}",
-        row.updates.len()
-    );
-    let bytes: usize = row.updates.iter().map(|u| u.body.len()).sum();
-    assert!(bytes <= 32768, "byte cap held: {bytes}");
+    for i in 0..3u64 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        let row = store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                big.clone(),
+                Some(format!("p{i}")),
+                false,
+                None,
+            )
+            .await
+            .expect("progress is admitted");
+        let bytes: usize = row.updates.iter().map(|u| u.body.len()).sum();
+        assert!(
+            bytes <= 32 * 1024 && row.updates.len() <= 32,
+            "round {i}: {bytes} bytes"
+        );
+        assert_eq!(row.updates.iter().filter(|u| u.question).count(), 3);
+    }
 }
 
 /// Round 8, finding 1: the engagement deadline is rechecked UNDER the store
@@ -2701,4 +2685,96 @@ async fn external_writes_recheck_expiry_at_the_persistence_boundary() {
         gen,
         "the expired update persisted nothing"
     );
+}
+
+/// Questions leave room for one answer: with pending questions filling every
+/// byte a question may take, a further question is refused, and the owner can
+/// still answer the latest one with a maximal answer without the history going
+/// over either cap.
+#[tokio::test]
+async fn a_full_question_backlog_still_admits_a_maximal_answer() {
+    let store = CollaborationStore::in_memory(CollaborationOptions {
+        max_message_bytes: 64 * 1024,
+        ..CollaborationOptions::default()
+    });
+    let sender = pane("%1", "owner");
+    let endpoint = Participant::external("dots", "eng-1");
+    let console = Participant::console(sender.room.clone());
+    let request = store
+        .external_dispatch(sender.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap();
+    let attempt = request.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &request.id, &attempt, None)
+        .await
+        .unwrap();
+    // 24 KiB of pending questions: exactly the room questions may take.
+    let mut last_question = 0;
+    for i in 0..3u64 {
+        let gen = store.row_for_test(&request.id).await.unwrap().generation();
+        let asked = store
+            .external_update(
+                &endpoint,
+                &request.id,
+                &attempt,
+                gen,
+                "q".repeat(8 * 1024),
+                Some(format!("q{i}")),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        last_question = asked.updates.last().unwrap().sequence;
+    }
+    let gen = store.row_for_test(&request.id).await.unwrap().generation();
+    let overflow = store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            gen,
+            "q".to_owned(),
+            Some("q-over".to_owned()),
+            true,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(overflow, Err(CollaborationError::HistoryFull)),
+        "a question past the question room is refused: {overflow:?}"
+    );
+    // Progress still fits: it is evictable, so it never blocks an answer.
+    let gen = store.row_for_test(&request.id).await.unwrap().generation();
+    store
+        .external_update(
+            &endpoint,
+            &request.id,
+            &attempt,
+            gen,
+            "p".repeat(8 * 1024),
+            Some("progress".to_owned()),
+            false,
+            None,
+        )
+        .await
+        .expect("progress is admitted");
+    let answered = store
+        .external_owner_answer(
+            &console,
+            &endpoint,
+            &request.id,
+            "a".repeat(8 * 1024),
+            last_question,
+            None,
+        )
+        .await
+        .expect("a maximal answer always fits");
+    assert_eq!(
+        answered.updates.last().unwrap().answers,
+        Some(last_question)
+    );
+    let bytes: usize = answered.updates.iter().map(|u| u.body.len()).sum();
+    assert!(bytes <= 32 * 1024 && answered.updates.len() <= 32);
 }

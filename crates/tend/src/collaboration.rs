@@ -93,10 +93,13 @@ const MAX_QUERY_LIMIT: usize = 500;
 const EXTERNAL_EVENT_MIRROR_CAP: usize = 4096;
 /// Update-history caps per request: at most this many updates, and at most this
 /// many total body bytes. Beyond either, the oldest non-protected update is
-/// evicted (see `evict_updates_over_cap`); a NEW question that cannot fit under
+/// evicted (see `evict_updates_over`); a NEW question that cannot fit under
 /// the caps without evicting a pending question is refused (`HistoryFull`).
 const UPDATE_HISTORY_MAX_COUNT: usize = 32;
 const UPDATE_HISTORY_MAX_BYTES: usize = 32768;
+/// The largest owner answer body; questions and progress leave this much room
+/// (and one entry) so a pending question can always be answered.
+const OWNER_ANSWER_MAX_BYTES: usize = 8192;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
@@ -1383,7 +1386,28 @@ impl CollaborationRequest {
             question,
             answers,
         });
-        self.evict_updates_over_cap();
+        // Pending questions are never evicted, so together they must leave room
+        // for one answer (at most OWNER_ANSWER_MAX_BYTES, one entry): then a
+        // pending question can always be answered without the history going
+        // over a cap. Everything else is evictable and makes room by itself.
+        if question {
+            let answered: std::collections::HashSet<u64> =
+                self.updates.iter().filter_map(|u| u.answers).collect();
+            let pending: Vec<&CollaborationUpdate> = self
+                .updates
+                .iter()
+                .filter(|u| u.question && !answered.contains(&u.sequence))
+                .collect();
+            let pending_bytes: usize = pending.iter().map(|u| u.body.len()).sum();
+            if pending.len() > UPDATE_HISTORY_MAX_COUNT - 1
+                || pending_bytes > UPDATE_HISTORY_MAX_BYTES - OWNER_ANSWER_MAX_BYTES
+            {
+                self.updates.retain(|u| u.sequence != sequence);
+                return Err(CollaborationError::HistoryFull);
+            }
+        }
+        let (max_count, max_bytes) = (UPDATE_HISTORY_MAX_COUNT, UPDATE_HISTORY_MAX_BYTES);
+        self.evict_updates_over(max_count, max_bytes);
         // After evicting every evictable entry (everything that is neither a
         // pending question nor this just-appended update), the history must fit
         // under both caps. If it still does not, this append cannot be accepted
@@ -1394,7 +1418,7 @@ impl CollaborationRequest {
         // this: appending it makes its question evictable, so eviction frees that
         // question's bytes first.
         if self.updates.last().is_some_and(|u| u.sequence == sequence)
-            && Self::updates_over_cap(&self.updates)
+            && Self::updates_over(&self.updates, max_count, max_bytes)
         {
             self.updates.retain(|u| u.sequence != sequence);
             return Err(CollaborationError::HistoryFull);
@@ -1402,10 +1426,9 @@ impl CollaborationRequest {
         Ok(())
     }
 
-    /// Whether `updates` exceeds either the count or the byte cap.
-    fn updates_over_cap(updates: &[CollaborationUpdate]) -> bool {
-        updates.len() > UPDATE_HISTORY_MAX_COUNT
-            || updates.iter().map(|u| u.body.len()).sum::<usize>() > UPDATE_HISTORY_MAX_BYTES
+    /// Whether `updates` exceeds `max_count` entries or `max_bytes` of bodies.
+    fn updates_over(updates: &[CollaborationUpdate], max_count: usize, max_bytes: usize) -> bool {
+        updates.len() > max_count || updates.iter().map(|u| u.body.len()).sum::<usize>() > max_bytes
     }
 
     /// Trim the update history to the count/byte cap, evicting the **oldest
@@ -1418,11 +1441,11 @@ impl CollaborationRequest {
     /// protected updates remain, they are kept even above the cap — the caller
     /// then refuses the just-appended update that overflowed (see
     /// [`Self::append_update_full`]).
-    fn evict_updates_over_cap(&mut self) {
+    fn evict_updates_over(&mut self, max_count: usize, max_bytes: usize) {
         // The last update is the one this write just appended; it is never a
         // victim, so an answer is never dropped before it commits.
         let just_appended = self.updates.last().map(|u| u.sequence);
-        while Self::updates_over_cap(&self.updates) {
+        while Self::updates_over(&self.updates, max_count, max_bytes) {
             let answered: std::collections::HashSet<u64> =
                 self.updates.iter().filter_map(|u| u.answers).collect();
             let is_protected = |u: &CollaborationUpdate| {
@@ -3865,6 +3888,8 @@ impl CollaborationStore {
         if let Some(external) = to.external.as_ref() {
             self.ensure_endpoint_live(external, input.external_expires_at)?;
         }
+        // Rechecked at the write boundary too: staging awaits after this.
+        let external_deadline = input.external_expires_at;
         let now = OffsetDateTime::now_utc();
         let id = dispatch_request_id(&input, now)?;
         {
@@ -4085,7 +4110,8 @@ impl CollaborationStore {
             changed.push(request.clone());
             changed
         };
-        self.commit_request_rows(&changed).await?;
+        self.commit_request_rows_keyed(&changed, &[], external_deadline)
+            .await?;
         self.publish_change();
         Ok(request)
     }
@@ -5635,7 +5661,7 @@ impl CollaborationStore {
         if body.is_empty() {
             return Err(CollaborationError::EmptyMessage);
         }
-        let limit = self.opts.max_message_bytes.min(8192);
+        let limit = self.opts.max_message_bytes.min(OWNER_ANSWER_MAX_BYTES);
         if body.len() > limit {
             return Err(CollaborationError::MessageTooLarge(limit));
         }
