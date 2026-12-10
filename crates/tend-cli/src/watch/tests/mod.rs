@@ -251,7 +251,6 @@ pub(super) fn fake_collaboration_participant(
     alias: Option<&str>,
 ) -> Participant {
     Participant {
-        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
@@ -924,7 +923,6 @@ pub(super) fn app_with_paneless_and_pane() -> App {
 
 pub(super) fn collab_participant(pane: &str, session: &str, window: &str) -> Participant {
     Participant {
-        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,

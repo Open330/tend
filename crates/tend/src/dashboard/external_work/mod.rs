@@ -98,6 +98,44 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
+/// True when `component` names `.git` by any spelling a filesystem might fold
+/// to it: case (`.GIT`, `.Git`), or trailing dots/spaces (`.git.`, `.git `,
+/// which a Windows-style open strips). `.git` is pure ASCII, so its NFC and
+/// NFD normal forms are byte-identical to the input — a decomposed look-alike
+/// cannot *become* `.git` without already being these exact bytes — so an
+/// ASCII case-fold after trimming the trailing punctuation is normalization-
+/// safe here without pulling in a Unicode table. Used on both the caller's
+/// path string *and* the canonicalized on-disk path, so a symlink that points
+/// into `.git` is refused after resolution too.
+fn is_git_component(component: &str) -> bool {
+    // Strip the trailing dots and spaces a Windows-style open would ignore,
+    // then fold ASCII case; `.git` has no non-ASCII scalars (see above).
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    trimmed.eq_ignore_ascii_case(".git")
+}
+
+/// Reject a checkout-relative path with any `..`, any absolute root, or any
+/// `.git` component (see [`is_git_component`]), splitting on both `/` and `\`
+/// so a backslash path cannot hide a component. Shared by [`Input::validate`]
+/// and the post-canonicalize recheck in [`read_excerpt`].
+fn reject_unsafe_excerpt_path(path: &str) -> Result<(), String> {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(
+            "an excerpt path is relative to the Work's checkout, without .. or .git".into(),
+        );
+    }
+    for part in path.split(['/', '\\']) {
+        // `..` is matched on the raw component (trimming trailing dots would
+        // erase it); `.git` is matched normalization-safe by is_git_component.
+        if part == ".." || is_git_component(part) {
+            return Err(
+                "an excerpt path is relative to the Work's checkout, without .. or .git".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// One input an assignment carries out of the Fleet. The kind decides the
 /// engagement `input_level` it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,14 +206,7 @@ impl Input {
             }
             Self::Excerpt { path, lines, text } => {
                 let path = clean(path, 512, "an excerpt path")?;
-                if path.starts_with('/')
-                    || path.split('/').any(|part| part == ".." || part == ".git")
-                {
-                    return Err(
-                        "an excerpt path is relative to the Work's checkout, without .. or .git"
-                            .into(),
-                    );
-                }
+                reject_unsafe_excerpt_path(&path)?;
                 if let Some(lines) = lines {
                     parse_lines(lines)?;
                 }
@@ -1524,6 +1555,19 @@ pub(in crate::dashboard) fn read_excerpt(
         .map_err(|_| format!("excerpt {path}: no such file"))?;
     if !file.starts_with(&root) || !file.is_file() {
         return Err(format!("excerpt {path}: not a file inside the checkout"));
+    }
+    // The input string was checked for a `.git` component, but canonicalize
+    // follows symlinks: a link inside the checkout can resolve to a path that
+    // re-enters `.git` while still living under `root`. Recheck the resolved
+    // path's components past `root` so a symlink cannot read repo internals.
+    if let Ok(rel) = file.strip_prefix(&root) {
+        for part in rel.components() {
+            if let std::path::Component::Normal(name) = part {
+                if is_git_component(&name.to_string_lossy()) {
+                    return Err(format!("excerpt {path}: resolves into a .git directory"));
+                }
+            }
+        }
     }
     let meta = std::fs::metadata(&file).map_err(|e| e.to_string())?;
     if meta.len() > 4 * 1024 * 1024 {

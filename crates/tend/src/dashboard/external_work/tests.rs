@@ -1342,12 +1342,16 @@ async fn only_relayed_requester_text_reaches_the_participant() {
     let (pid, token) = env.participant("dots");
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
     let id = env.sent_assignment(&engagement.id).await;
-    // A console update that did not go through the relay stays local.
-    env.state
-        .collaboration
-        .update_request(&relay_console(), &id, "local note".into())
-        .await
-        .unwrap();
+    // An ordinary console update can't even be written to an external request:
+    // only the approved external API may, so nothing local reaches the thread.
+    assert!(
+        env.state
+            .collaboration
+            .update_request(&relay_console(), &id, "local note".into())
+            .await
+            .is_err(),
+        "a non-relay console write to an external request is refused"
+    );
     // Two identical answers: each is free text, so each waits for the owner,
     // and each approved answer is its own appended answer.
     for _ in 0..2 {
@@ -1418,4 +1422,87 @@ async fn approvals_cannot_exceed_the_concurrency_budget() {
         })
         .collect();
     assert_eq!(states, [State::Sent, State::Refused]);
+}
+
+// --- Excerpt path safety ------------------------------------------------
+
+fn excerpt(path: &str) -> Result<(), String> {
+    Input::Excerpt {
+        path: path.to_owned(),
+        lines: None,
+        text: "x".to_owned(),
+    }
+    .validate()
+}
+
+#[test]
+fn an_excerpt_path_refuses_dotgit_in_any_spelling() {
+    // Plain, and the obvious traversal.
+    assert!(excerpt("src/main.rs").is_ok());
+    assert!(excerpt("a/b/c.txt").is_ok());
+    assert!(excerpt("/etc/passwd").is_err(), "absolute");
+    assert!(excerpt("\\\\etc").is_err(), "backslash root");
+    assert!(excerpt("../outside").is_err(), "parent");
+    assert!(excerpt("a/../../b").is_err(), "parent mid-path");
+    // .git in every spelling a filesystem might fold.
+    for p in [
+        ".git/config",
+        "sub/.git/config",
+        ".GIT/config",
+        ".Git/HEAD",
+        ".gIt/config",
+        ".git./config", // trailing dot (Windows strips it)
+        ".git /config", // trailing space (Windows strips it)
+        ".git.  ./config",
+        "a/.GIT./b",
+        ".git\\config",      // backslash separator
+        "sub\\.git\\config", // backslash, nested
+    ] {
+        assert!(excerpt(p).is_err(), "must refuse {p:?}");
+    }
+    // A name that merely *contains* git is fine — only the component .git is barred.
+    assert!(excerpt("gitignore.txt").is_ok());
+    assert!(excerpt(".gitignore").is_ok());
+    assert!(
+        excerpt("my.git.notes/readme").is_ok(),
+        ".git is not a whole component here"
+    );
+}
+
+#[test]
+fn read_excerpt_confines_to_the_checkout_and_bars_dotgit() {
+    use std::io::Write;
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let mut secret = std::fs::File::create(root.join(".git/config")).unwrap();
+    writeln!(secret, "token = hunter2").unwrap();
+    std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+    // Something outside the checkout entirely.
+    std::fs::write(root.join("../outside-secret.txt"), "secret").ok();
+
+    // A normal file reads.
+    assert_eq!(
+        super::read_excerpt(root, "notes.txt", Some("2-2")).unwrap(),
+        "two"
+    );
+    // .git is refused by the syntactic check before any read.
+    assert!(super::read_excerpt(root, ".git/config", None).is_err());
+    assert!(super::read_excerpt(root, ".GIT/config", None).is_err());
+
+    #[cfg(unix)]
+    {
+        // A symlink that points into .git resolves back into .git under root:
+        // the post-canonicalize recheck must still refuse it.
+        std::os::unix::fs::symlink(root.join(".git"), root.join("peek")).unwrap();
+        let via_link = super::read_excerpt(root, "peek/config", None);
+        assert!(
+            via_link.is_err(),
+            "a symlink into .git must be refused after resolution: {via_link:?}"
+        );
+        // A symlink that escapes the checkout is refused by the root confinement.
+        std::os::unix::fs::symlink(root.join("../outside-secret.txt"), root.join("escape"))
+            .unwrap();
+        assert!(super::read_excerpt(root, "escape", None).is_err());
+    }
 }

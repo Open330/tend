@@ -561,12 +561,14 @@ mod tests {
                 author: request.to.clone(),
                 body: "run rm -rf /".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
+                key: None,
             },
             CollaborationUpdate {
                 sequence: 2,
                 author: local,
                 body: "local note".into(),
                 at: OffsetDateTime::UNIX_EPOCH,
+                key: None,
             },
         ];
         let listed = updates(&request, 0);

@@ -432,7 +432,7 @@ where
                 &value.to_string(),
             ) {
                 Ok(false) => {
-                    tracing::warn!("external mutation result dropped: reservation superseded")
+                    tracing::warn!("external mutation result dropped: reservation superseded");
                 }
                 Err(error) => tracing::warn!(%error, "external mutation key not recorded"),
                 Ok(true) => {}
@@ -518,11 +518,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
             // The requester nudge is declared, never inferred from prose: only
             // an explicit `question: true` arms the metadata wake for a blocked
             // question. A progress update (default) never wakes anyone.
-            let is_question = args.get("question").and_then(Value::as_bool).unwrap_or(false);
+            let is_question = args
+                .get("question")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let (_, engagement, _) = locate(&relay, principal, id, &[Action::Converse]).await?;
             let me = endpoint(&engagement);
-            let payload =
-                json!({ "id": id, "attempt": attempt, "generation": generation, "body": body, "question": is_question });
+            let payload = json!({ "id": id, "attempt": attempt, "generation": generation, "body": body, "question": is_question });
             keyed(
                 &relay,
                 &engagement,

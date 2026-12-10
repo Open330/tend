@@ -149,12 +149,7 @@ impl CollaborationStore {
                 if request.status.is_terminal() {
                     return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
                 }
-                request.append_update_keyed(
-                    relay.clone(),
-                    body,
-                    OffsetDateTime::now_utc(),
-                    key,
-                );
+                request.append_update_keyed(relay.clone(), body, OffsetDateTime::now_utc(), key);
                 (request.clone(), false)
             }
         };
