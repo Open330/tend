@@ -7,6 +7,7 @@ struct MessageRow: View, Equatable {
     /// (The room around it is redrawn when any helper changes.)
     nonisolated static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message && lhs.inThread == rhs.inThread && lhs.namesSpeakers == rhs.namesSpeakers
+            && lhs.readOnly == rhs.readOnly
     }
 
     let message: ChatMessage
@@ -15,6 +16,9 @@ struct MessageRow: View, Equatable {
     /// In a room with several helpers: who said it and who it went to
     /// still show.
     var namesSpeakers = false
+    /// In a session that ended: nothing here answers or sends again
+    /// (its helper may be somewhere else now); attachments still open.
+    var readOnly = false
     var onReply: (String) -> Void = { _ in }
     var onOpen: (String) -> Void = { _ in }
 
@@ -72,7 +76,7 @@ struct MessageRow: View, Equatable {
                 .font(.caption2)
                 .foregroundStyle(deliveryFailed ? Color.red : deliveredAll ? Theme.accent : Color.secondary)
                 .animation(.snappy, value: deliveryLine)
-                if deliveryFailed {
+                if deliveryFailed, !readOnly {
                     Button { store.retry(message.id) } label: { Label("Try Again", systemImage: "arrow.clockwise") }
                         .font(.rounded(.caption, weight: .semibold))
                         .buttonStyle(Squishy())
@@ -215,6 +219,7 @@ struct MessageRow: View, Equatable {
             RosterCard(helperIDs: ids, open: onOpen, limit: 4)
         case .question(let options) where !options.isEmpty:
             ChoiceChips(options: options, chosen: message.answered) { store.answer($0, to: message.id) }
+                .disabled(readOnly)
         case .chooseWhere(_, let computers):
             ChoiceChips(options: computers, chosen: message.answered, symbol: "desktopcomputer") { store.choose($0, for: message.id) }
         case .chooseProject(_, _, let projects):

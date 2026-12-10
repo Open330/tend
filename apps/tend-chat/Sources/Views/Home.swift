@@ -649,6 +649,13 @@ final class EndInView {
     var reported: Int?
 }
 
+/// Where a room's end marker is, with the last message above it, from
+/// one layout: a new message is never read by where the old end was.
+struct EndMark: Equatable {
+    var y: CGFloat
+    var last: Int?
+}
+
 /// One room on screen: its header, the conversation, the composer, and the
 /// side panel beside it.
 struct RoomScreen: View {

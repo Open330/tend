@@ -44,7 +44,9 @@ struct TendRoom: View {
                         }
                         typing.id("typing")
                         Color.clear.frame(height: 1)
-                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0; checkEnd() }
+                            .onGeometryChange(for: EndMark.self) { EndMark(y: $0.frame(in: .global).minY, last: main.last?.seq) } action: { mark in
+                                endY = mark.y; endShown.last = mark.last; checkEnd()
+                            }
                             .onDisappear { endY = .infinity; checkEnd() }
                     }
                     .padding(.horizontal, 16)
@@ -63,12 +65,6 @@ struct TendRoom: View {
                 if nearEnd || main.last?.author == .me { scrollToEnd(proxy) }
             }
             .onChange(of: store.tendTyping) { _, _ in if nearEnd { scrollToEnd(proxy) } }
-            // A new last message: checked once laid out (one near the end
-            // scrolls into view, see above).
-            .onChange(of: main.last?.seq, initial: true) { _, seq in
-                endShown.last = seq
-                Task { @MainActor in await Task.yield(); checkEnd() }
-            }
             .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
@@ -147,10 +143,11 @@ private struct Receipt: View {
         let tint = single.map { Theme.tint($0.look) } ?? Theme.accent
         HStack {
             Spacer(minLength: 48)
-            // To the room it was said in, while that room is there (its
-            // helper may have left it); else to wherever its helper is now.
+            // To the room it was said in (open, or ended and kept to read),
+            // else to wherever its helper is now; the window decides what
+            // can open.
             Button {
-                if let room = store.room(of: message), store.crew(room) != nil { go(room) } else if let single { go(single.id) }
+                if let room = store.room(of: message) { go(room) } else if let single { go(single.id) }
             } label: {
                 HStack(spacing: 6) {
                     HStack(spacing: -6) {

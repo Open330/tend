@@ -45,7 +45,7 @@ struct CrewRoom: View {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(thread) { message in
                             if message.id == unreadFrom { UnreadLine() }
-                            MessageRow(message: message, inThread: true, namesSpeakers: several, onOpen: go)
+                            MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
                                 .equatable()
                                 .id(message.id)
                                 .transition(.messageArrival(mine: message.author == .me))
@@ -61,7 +61,9 @@ struct CrewRoom: View {
                             .transition(.messageArrival(mine: false))
                         }
                         Color.clear.frame(height: 1).id("end")
-                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { endY = $0; checkEnd() }
+                            .onGeometryChange(for: EndMark.self) { EndMark(y: $0.frame(in: .global).minY, last: thread.last?.seq) } action: { mark in
+                                endY = mark.y; endShown.last = mark.last; checkEnd()
+                            }
                             .onDisappear { endY = .infinity; checkEnd() }
                     }
                     .padding(.horizontal, 16)
@@ -81,10 +83,6 @@ struct CrewRoom: View {
                 withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { proxy.scrollTo("end", anchor: .bottom) }
             }
             .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
-            .onChange(of: thread.last?.seq, initial: true) { _, seq in
-                endShown.last = seq
-                Task { @MainActor in await Task.yield(); checkEnd() }
-            }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
