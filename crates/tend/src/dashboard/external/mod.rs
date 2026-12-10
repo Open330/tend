@@ -409,6 +409,16 @@ struct Registry {
     /// family also stops authenticating at once (fail closed). Entries are
     /// dropped once the tombstone commits.
     denied_families: std::collections::HashSet<[u8; 32]>,
+    /// Engagement ids whose revoke marker is **durably committed** (loaded with
+    /// `revoked_at` from disk, or marked here after a successful marker write).
+    /// Only these — plus engagements expired by time (`expires_at`, itself
+    /// durable) — may have their mutation records deleted by the sweep or
+    /// cleanup. An engagement revoked only *in memory* (its marker write
+    /// failed) is denied in memory but is **not** here, so its durable replay
+    /// protection is never erased while the grant is still active on disk: a
+    /// restart before a successful retry reloads the grant *and* its idempotency
+    /// records, so a retried mutation still replays instead of running again.
+    durable_revoked_engagements: std::collections::HashSet<String>,
 }
 
 /// The external participant store and registry. One per dashboard.
@@ -487,6 +497,15 @@ impl External {
                 .max()
                 .unwrap_or(0);
             registry.reservation_seq = seq.max(loaded_max);
+            // Any engagement loaded with `revoked_at` set was marked revoked on
+            // disk, so its revoke is durably committed: it is eligible for
+            // mutation-record cleanup.
+            registry.durable_revoked_engagements = registry
+                .engagements
+                .iter()
+                .filter(|e| e.revoked_at.is_some())
+                .map(|e| e.id.clone())
+                .collect();
         }
         // A startup sweep: an engagement that expired while the daemon was
         // down leaves its mutation keys and results behind, which this drops
@@ -664,19 +683,29 @@ impl External {
     pub(in crate::dashboard) fn sweep_expired_mutations(&self) -> usize {
         let _transition = self.transition();
         let at = now_unix();
-        // Engagements that are not live but still have mutation rows.
+        // Engagements eligible for mutation-record cleanup: those expired by
+        // time (`expires_at`, durable) OR durably revoked. An engagement
+        // revoked only in memory (its marker write failed) is deliberately
+        // EXCLUDED — deleting its durable replay records while the grant is
+        // still active on disk would let a restart reload the grant without its
+        // idempotency protection, so a retried completed mutation would run
+        // again. Such an engagement's records wait until the revoke retry
+        // commits the marker (which adds it to `durable_revoked_engagements`).
         let stale: Vec<String> = {
             let registry = self.registry();
-            let live: std::collections::HashSet<&str> = registry
+            let cleanable = |id: &str, expires_at: i64| {
+                expires_at <= at || registry.durable_revoked_engagements.contains(id)
+            };
+            let cleanable_ids: std::collections::HashSet<&str> = registry
                 .engagements
                 .iter()
-                .filter(|e| e.live(at))
+                .filter(|e| cleanable(&e.id, e.expires_at))
                 .map(|e| e.id.as_str())
                 .collect();
             let mut ids: Vec<String> = registry
                 .mutations
                 .iter()
-                .filter(|m| !live.contains(m.engagement.as_str()))
+                .filter(|m| cleanable_ids.contains(m.engagement.as_str()))
                 .map(|m| m.engagement.clone())
                 .collect();
             ids.sort();
@@ -1301,7 +1330,19 @@ impl External {
             registry.credentials.retain(|c| c.participant_id != id);
         }
         let marked = marked?;
-        // The marker is durable now (or this is a cleanup-only repeat revoke).
+        // The marker is durable now (either it committed this call, or this is
+        // a repeat revoke on a grant already revoked on disk). Record every one
+        // of this participant's engagements as durably revoked, so a later
+        // sweep may clean their mutation records if the in-process delete below
+        // fails. (If the marker write had failed, `marked?` returned above and
+        // we never get here — the engagement stays deny-in-memory only, with no
+        // cleanup eligibility.)
+        {
+            let mut registry = self.registry();
+            for id in &closed {
+                registry.durable_revoked_engagements.insert(id.clone());
+            }
+        }
         // Delete the dead credentials and mutation keys; keep the in-memory
         // mutation rows if the durable delete fails, so the sweep retries.
         if let Ok(Some(storage)) = self.storage() {
@@ -1421,6 +1462,12 @@ impl External {
             }
         }
         let marked = marked?;
+        // The marker is durable now (committed this call or already on disk):
+        // the engagement is cleanup-eligible. If the marker write had failed,
+        // `marked?` returned above and it stays deny-in-memory only.
+        self.registry()
+            .durable_revoked_engagements
+            .insert(id.to_owned());
         if let Ok(Some(storage)) = self.storage() {
             match storage.delete_engagement_mutations(&closed) {
                 Ok(()) => {

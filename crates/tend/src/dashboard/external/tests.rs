@@ -986,6 +986,67 @@ fn a_repeat_revoke_reruns_a_failed_cleanup() {
 }
 
 #[test]
+fn the_sweep_keeps_records_of_an_in_memory_only_revoke_until_it_is_durable() {
+    // Round-5 finding: a revoke whose marker write fails marks the engagement
+    // revoked *in memory* only. The sweep must NOT use that in-memory flag to
+    // delete the engagement's durable idempotency records — if it did, a
+    // restart before a successful retry would reload the (still-active-on-disk)
+    // grant *without* its replay protection, and a retried completed mutation
+    // would get Fresh and run again.
+    let (dir, rt, ext) = durable();
+    let (id, _, _) = approve(&ext, "dots");
+    let eid = engage(&ext, &id);
+    let token = fresh_token(ext.remember_mutation(&eid, Action::TextResult, "k1", b"p"));
+    assert!(ext
+        .record_mutation(&eid, Action::TextResult, "k1", token, "r1")
+        .unwrap());
+    // The revoke marker write fails: deny-in-memory, 503 to the owner, nothing
+    // durable. (fail_next_writes fails the very first durable write — the
+    // marker — so the engagement is revoked only in memory.)
+    ext.fail_next_writes_for_test(1);
+    assert!(
+        ext.revoke_engagement(&eid).is_err(),
+        "a failed marker write surfaces the store error"
+    );
+    // Storage has recovered (the injected failure is spent). The sweep runs but
+    // must find nothing to clean: the engagement is not durably revoked and has
+    // not expired, so its records stay on disk.
+    assert_eq!(
+        ext.sweep_expired_mutations(),
+        0,
+        "the sweep leaves an in-memory-only revoke's records in place"
+    );
+    assert_eq!(
+        ext.engagement_result_bytes(&eid),
+        2,
+        "the durable idempotency record survives the sweep"
+    );
+    // A restart before a successful revoke retry reloads the grant from disk,
+    // where its marker never committed — so the engagement is live again. Its
+    // idempotency record must still be there, so a retry of the completed
+    // mutation replays instead of receiving Fresh and running a second time.
+    let path = dir.path().join("external.sqlite3");
+    drop(ext);
+    let reopened = rt.block_on(External::open(Some(path.clone()))).unwrap();
+    assert_eq!(
+        reopened.remember_mutation(&eid, Action::TextResult, "k1", b"p"),
+        super::Mutation::Replay("r1".to_owned()),
+        "after a restart the reloaded grant still replays its completed mutation, never Fresh"
+    );
+    // Now the owner's revoke retry lands the durable marker: the engagement is
+    // durably revoked, so cleanup (and the sweep) may remove its records.
+    assert!(
+        reopened.revoke_engagement(&eid).unwrap(),
+        "the retry commits the durable marker"
+    );
+    assert_eq!(
+        reopened.engagement_result_bytes(&eid),
+        0,
+        "once durably revoked, the records are cleaned"
+    );
+}
+
+#[test]
 fn a_failed_expiry_sweep_keeps_the_rows_for_the_next_sweep() {
     // The expiry sweep deletes durably first and keeps the in-memory rows
     // of any engagement whose durable delete failed, so a later sweep retries

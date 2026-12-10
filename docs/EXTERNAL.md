@@ -63,3 +63,23 @@ but it must not leave result data on disk for the rest of the daemon's uptime:
   expiry sweep finds it and retries the delete.
 - A repeat revoke on an already-marked grant re-runs the cleanup rather than
   skipping it as a no-op.
+
+### Cleanup eligibility: durable revoke, never in-memory deny
+
+The sweep and cleanup may delete an engagement's mutation (idempotency) records
+**only** when that engagement is cleanup-eligible:
+
+- it has **expired by time** (`expires_at`, which lives on disk), or
+- its revoke marker is **durably committed** (tracked separately from the
+  in-memory deny; an engagement loaded with `revoked_at` from disk, or one whose
+  marker write just committed, qualifies).
+
+An engagement revoked **only in memory** (its marker write failed) is denied in
+memory but is *not* cleanup-eligible. This matters because the mutation records
+are the durable replay protection: if the sweep deleted them off the in-memory
+deny flag alone, a restart before a successful revoke retry would reload the
+still-active-on-disk grant **without** its idempotency records, and a retry of
+an already-completed mutation would get `Fresh` and run a second time. Gating
+cleanup on durable revoke (or time expiry) keeps the records until the revoke is
+actually persisted.
+
