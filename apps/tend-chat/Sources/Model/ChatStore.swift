@@ -576,6 +576,7 @@ final class ChatStore {
         let stripped = text.isEmpty ? "" : Self.stripAddress(text, handles: ids.compactMap { byID[$0]?.handle })
         let sent = AttachedFile.compose(stripped, files: files)
         var message = ChatMessage(id: id, author: .me, text: AttachedFile.compose(text, files: files), at: now, thread: ids.count == 1 ? ids[0] : nil, recipients: ids, replyTo: replyTo, inMain: fromThread == nil)
+        message.payload = sent
         for helperID in ids {
             message.delivery[helperID] = .sending
             sentTexts[helperID, default: []].insert(sent)
@@ -739,7 +740,7 @@ final class ChatStore {
         let failed = message.delivery.compactMap { id, delivery -> String? in
             if case .failed = delivery { return id } else { return nil }
         }
-        let sent = Self.stripAddress(message.text, handles: message.recipients.compactMap { helper($0)?.handle })
+        let sent = message.payload ?? Self.stripAddress(message.text, handles: message.recipients.compactMap { helper($0)?.handle })
         for helperID in failed {
             guard let helper = byID[helperID] else {
                 messages[index].delivery[helperID] = .failed(String(localized: "this helper has left"))

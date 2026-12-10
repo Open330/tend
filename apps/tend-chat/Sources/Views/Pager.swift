@@ -91,7 +91,9 @@ struct ChatPager: View {
         }
         .onChange(of: current) { old, new in
             // A reply being written in Tend's room keeps its helper.
-            if old == Self.tend, store.drafts[old]?.isEmpty == false || store.replyTarget != nil {
+            // (Saved every time, nil included: a reply you cancelled stays
+            // cancelled.)
+            if old == Self.tend {
                 store.drafts[old, default: Draft()].replyTo = store.replyTarget
             }
             store.replyTarget = new == Self.tend ? store.drafts[new]?.replyTo : nil

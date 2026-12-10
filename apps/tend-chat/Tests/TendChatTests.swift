@@ -346,4 +346,14 @@ private final class Marker {}
         #expect(store.messages.last?.recipients.isEmpty == true)
         #expect(store.replyTarget == cache.id)
     }
+
+    @Test func tryAgainSendsWhatWasFirstSent() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.send("@\(cache.handle) see this", files: [AttachedFile(name: "plan.txt", text: "Send this to @everyone later.")])
+        let sent = store.messages.last { $0.author == .me }!
+        #expect(sent.payload?.contains("@everyone later") == true)
+        #expect(sent.payload?.hasPrefix("see this") == true)
+    }
 }

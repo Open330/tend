@@ -206,6 +206,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// Mine, to a helper, sent from the main chat: once delivered on its
     /// way, the bubble leaves for that helper's room and a receipt stays.
     var settled: Bool?
+    /// Exactly what went to the helpers (address off, files on), so Try
+    /// Again sends the same thing.
+    var payload: String?
 }
 
 extension String {
