@@ -1382,7 +1382,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
                 line_of(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
-        // The host's own overlap refusal: definite, nothing was created.
+        // The host's own reservation refusal: definite, nothing was created.
         Err(error) if is_overlap_refusal(&error) => followup.fail(
             Reason::HostRefused,
             format!(
@@ -1400,13 +1400,19 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
     }
 }
 
-/// The start of the store's `PathOverlap` refusal as it reaches the
-/// dashboard through Fleet (`CollaborationError`'s message). The store
-/// refuses before it creates the request, so this outcome is definite.
-const OVERLAP_REFUSAL: &str = "execute paths overlap open execute request ";
+/// The store's execute-reservation refusals as they reach the dashboard
+/// through Fleet (`CollaborationError::PathOverlap` and
+/// `ExecuteUnreserved` messages). The store refuses before it creates the
+/// request, so these outcomes are definite.
+const RESERVATION_REFUSALS: [&str; 2] = [
+    "execute paths overlap open execute request ",
+    "execute request refused: ",
+];
 
 fn is_overlap_refusal(error: &str) -> bool {
-    error.contains(OVERLAP_REFUSAL)
+    RESERVATION_REFUSALS
+        .iter()
+        .any(|refusal| error.contains(refusal))
 }
 
 /// A Fleet command for this follow-up's host, on the machine it was
@@ -1663,6 +1669,12 @@ mod request_contract {
         };
         assert!(super::is_overlap_refusal(&format!(
             "collaboration request failed: {refusal}"
+        )));
+        let unreserved = crate::collaboration::CollaborationError::ExecuteUnreserved(
+            "the recipient has no known working directory".into(),
+        );
+        assert!(super::is_overlap_refusal(&format!(
+            "sending collaboration request: {unreserved}"
         )));
         assert!(!super::is_overlap_refusal("timed out waiting for the host"));
     }
