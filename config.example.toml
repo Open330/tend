@@ -260,11 +260,11 @@
 
 # Workspace snapshots. tendd takes an automatic one every
 # `auto_interval_minutes` when the workspace changed since the last snapshot
-# of its server, and keeps the newest `keep_auto` of them. Snapshots taken by
+# of its server, and keeps the newest `keep_auto` of each server's. Snapshots taken by
 # hand (`tend snapshot`, Tend.app) or by `tend reload` are never pruned.
 [snapshot]
-# auto_interval_minutes = 15         # 0 turns automatic snapshots off
-# keep_auto             = 10
+# auto_interval_minutes = 5          # 0 turns automatic snapshots off
+# keep_auto             = 100        # per server; ~8 hours at 5 minutes
 # restore_jobs          = 8          # panes a restore launches at once (default: CPU cores, at most 8)
 
 # tmux session foreground-time tracker. A session counts as active while an

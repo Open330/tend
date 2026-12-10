@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - External participants (P1): an owner can approve a remote MCP authorization as an *external participant* (an agent or person from outside the Fleet) rather than a device. External credentials use their own namespace (`tex_` access, `ter_` refresh) and their own validator — never the device validator, in either direction — with no `operate` default, and authority comes only from an engagement (one participant × one Work × one host × expiry × allowed actions × input level, with budgets) that is re-checked on every call and refuses the next call once revoked or expired. Owner CLI `tend external list|approve|revoke|engage|engagements|disengage` and a new owner-only dashboard admin API (`/api/external/participants`, `/api/external/engagements`) behind the operator write gate manage them. The participant and its credential are minted only when the client exchanges its one-time code (an unexchanged approval leaves nothing behind), the browser pairing dialog makes the device-vs-external choice explicit for an eligible request, and the owner CLI talks to the dashboard over loopback only, never through a proxy.
 
+## [0.10.73] - 2026-12-10
+
+### Changed
+- Automatic workspace snapshots are taken every 5 minutes (was 15) and the newest 100 of each server are kept (was 10 in all): about eight hours of history. A host that froze and rebooted lost up to 15 minutes of workspace changes; one snapshot of 97 windows and 70 agents measured 0.07–0.09 s and 87 KB, so 100 cost about 9 MB.
+- When tend's agents span several multiplexer servers, each server now gets its own automatic snapshot instead of none (one host went two days without a snapshot, 114 skips logged only as warnings). The server with the most panes is written last, so a plain `tend restore` picks it; a server that cannot be read is logged as a warning and does not stop the others.
+
+### Fixed
+- An automatic snapshot on a loaded host no longer fails on the 3 s IPC timeout while reading tendd's agent list: it waits up to 15 s and retries once. If the list still cannot be read the snapshot fails instead of being written without its agents' conversations, which would have become the newest snapshot a restore picks.
+- `tend restore` and account swaps get Claude Code 2.1.341+ past its folder-trust prompt again. Claude now prints the footer in lowercase (`enter to confirm · esc to cancel`) and a 66-column pane wraps the safety question; both kept the prompt from being recognized, so restored panes whose profile had lost its trust records sat on "No, exit" until answered by hand.
+
 ## [0.10.72] - 2026-12-10
 
 ### Fixed
