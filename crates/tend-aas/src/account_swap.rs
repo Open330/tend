@@ -1295,7 +1295,7 @@ pub fn query_candidates_within(
         program,
         &["candidates", "--json", "--provider", provider],
         "candidates",
-        None,
+        Context::default(),
         timeout,
         true,
     )?;
@@ -1312,11 +1312,19 @@ pub fn query_candidates_within(
 /// hung `aas` cannot hold a caller: its status, stdout and stderr. The
 /// deadline covers reading its output too: a helper it left behind can hold
 /// the pipes open after `aas` itself exits. `what` names it in errors.
+/// Where [`run_within`] runs its program: an environment in place of the
+/// daemon's, a working directory (one that is gone is not used).
+#[derive(Default)]
+struct Context<'a> {
+    env: Option<&'a [(String, String)]>,
+    cwd: Option<&'a str>,
+}
+
 fn run_within(
     program: &str,
     args: &[&str],
     what: &str,
-    env: Option<&[(String, String)]>,
+    context: Context<'_>,
     timeout: Duration,
     kill_late: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
@@ -1329,10 +1337,13 @@ fn run_within(
         )
     };
     let mut command = std::process::Command::new(program);
-    if let Some(env) = env {
+    if let Some(env) = context.env {
         command
             .env_clear()
             .envs(env.iter().map(|(key, value)| (key, value)));
+    }
+    if let Some(cwd) = context.cwd.filter(|cwd| std::path::Path::new(cwd).is_dir()) {
+        command.current_dir(cwd);
     }
     let mut child = command
         .args(args)
@@ -1413,6 +1424,8 @@ pub(crate) struct AccountCheck {
     /// The environment the agent was started in (empty: unreadable, the
     /// daemon's own is used).
     pub(crate) env: Vec<(String, String)>,
+    /// Where the relaunch starts.
+    pub(crate) cwd: Option<String>,
 }
 
 impl AccountCheck {
@@ -1420,11 +1433,22 @@ impl AccountCheck {
     /// launch line). The binary is the one the wrapper process `pid` runs,
     /// else what the line names by absolute path, else `fallback` (the
     /// configured `aas`, for an agent started bare).
-    fn new(line: &LaunchLine, account: &str, pid: Option<u32>, fallback: &str) -> Self {
-        // The environment the agent was started in (the wrapper's, or a
-        // bare agent's own): its PATH finds `aas`, its CODEX_HOME or
-        // CLAUDE_CONFIG_DIR picks the native store `aas` checks.
-        let env = pid.map(tend::accounts::process_environ).unwrap_or_default();
+    fn new(
+        line: &LaunchLine,
+        account: &str,
+        pid: Option<u32>,
+        env_pid: Option<u32>,
+        cwd: Option<String>,
+        fallback: &str,
+    ) -> Self {
+        // The environment the relaunch starts in: the pane's shell, else
+        // (a pane that runs its agent directly) the wrapper's. Its PATH
+        // finds `aas`; its CODEX_HOME, CLAUDE_CONFIG_DIR or AAS_* picks the
+        // stores `aas` checks.
+        let env = env_pid
+            .or(pid)
+            .map(tend::accounts::process_environ)
+            .unwrap_or_default();
         let named = line
             .account_at
             .and_then(|_| line.tokens.first())
@@ -1447,17 +1471,28 @@ impl AccountCheck {
                     .then(|| named.to_owned())
             })
             .unwrap_or_else(|| find_aas(fallback).unwrap_or_else(|| fallback.to_owned()));
-        let mut args = vec!["e".to_owned(), account.to_owned()];
-        // `aas e <name> claude …` runs another provider's UI, which the
-        // relaunch keeps ([`relaunch_line`]): the same here.
-        if let Some(at) = line.account_at {
-            if let Some(frontend) = line
-                .tokens
-                .get(at + 1)
-                .filter(|word| matches!(word.as_str(), "claude" | "codex"))
-            {
-                args.push(frontend.clone());
+        // The relaunch's own words up to the agent's ([`relaunch_line`]):
+        // `aas`'s subcommand and options before the account, the account,
+        // a frontend, and `aas`'s options before a `--`; then the provider's
+        // `--version` in place of the agent's arguments.
+        let mut args: Vec<String> = Vec::new();
+        match line.account_at {
+            Some(at) => {
+                args.extend(line.tokens[1..at].iter().cloned());
+                args.push(account.to_owned());
+                let mut rest = &line.tokens[at + 1..];
+                if let Some(frontend) = rest
+                    .first()
+                    .filter(|word| matches!(word.as_str(), "claude" | "codex"))
+                {
+                    args.push(frontend.clone());
+                    rest = &rest[1..];
+                }
+                if let Some(end) = rest.iter().position(|word| word == "--") {
+                    args.extend(rest[..end].iter().cloned());
+                }
             }
+            None => args.extend(["e".to_owned(), account.to_owned()]),
         }
         args.extend(["--".to_owned(), "--version".to_owned()]);
         Self {
@@ -1465,6 +1500,7 @@ impl AccountCheck {
             program,
             args,
             env,
+            cwd,
         }
     }
 
@@ -1499,7 +1535,10 @@ impl AccountCheck {
             &self.program,
             &args,
             &what,
-            (!self.env.is_empty()).then_some(self.env.as_slice()),
+            Context {
+                env: (!self.env.is_empty()).then_some(self.env.as_slice()),
+                cwd: self.cwd.as_deref(),
+            },
             ACCOUNT_CHECK_TIMEOUT,
             false,
         )?;
@@ -2435,6 +2474,7 @@ pub(crate) fn prepare(
     let (resolved, agents, outcomes) = scoped(request, agents, backends);
     let (agents, settled) =
         settled_on_screen(agents, &resolved, backends, time::OffsetDateTime::now_utc());
+    let resolved = promoted_scope(resolved, &agents, &settled);
     let mut steps: Vec<Step> = outcomes.into_iter().map(Step::Done).collect();
     let (mut chosen, skipped) = select(&agents, &resolved);
     steps.extend(skipped.into_iter().map(Step::Done));
@@ -2658,12 +2698,37 @@ fn basis_holds(kind: AgentKind, basis: ScreenBasis, screen: &str) -> bool {
     }
 }
 
+/// `request` with each target naming a screen-detected row its promotion
+/// renamed (to the conversation it resumes) naming that conversation, so
+/// the promoted row is still the one asked for.
+fn promoted_scope(mut request: SwapRequest, agents: &[Agent], settled: &[Settled]) -> SwapRequest {
+    if let SwapScope::Targets(targets) = &mut request.scope {
+        for target in targets {
+            let promoted = settled
+                .iter()
+                .filter(|settled| settled.was.as_deref() == Some(target.as_str()))
+                .find_map(|settled| {
+                    agents.iter().find(|agent| {
+                        agent.pane.as_deref() == Some(settled.pane.as_str())
+                            && agent.tmux_socket == settled.socket
+                    })
+                });
+            if let Some(agent) = promoted {
+                target.clone_from(&agent.session_id);
+            }
+        }
+    }
+    request
+}
+
 /// A row read from its screen: its pane (and server) and what was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settled {
     pane: String,
     socket: Option<String>,
     basis: ScreenBasis,
+    /// The screen-detected row's id a promoted row was found under.
+    was: Option<String>,
 }
 
 /// The agents, with each one its hooks call busy, just active or idle
@@ -2739,6 +2804,7 @@ fn settled_on_screen(
             else {
                 return agent;
             };
+            let was = agent.session_id.clone();
             let (agent, basis) = if hooked {
                 let stop = stopped_on_screen(agent.kind, &screen);
                 let basis = match stop {
@@ -2775,6 +2841,7 @@ fn settled_on_screen(
                     pane: pane.pane_id.clone(),
                     socket: agent.tmux_socket.clone(),
                     basis,
+                    was: (agent.session_id != was).then_some(was),
                 });
             }
             agent
@@ -3288,6 +3355,11 @@ fn swap_one(
     // Through `aas`: the account is asked whether it can start, right
     // before the stop, by the `aas` this pane's own wrapper runs.
     if profiles.is_none() {
+        let cwd = agent
+            .cwd
+            .clone()
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| pane.current_path.clone());
         prerequisites.account = Some(AccountCheck::new(
             &launch.line,
             &account,
@@ -3297,6 +3369,8 @@ fn swap_one(
                     .as_ref()
                     .map_or(launch.top_pid, |bound| bound.line_pid),
             ),
+            (planned.shell == Some(true)).then_some(pane.pane_pid),
+            Some(cwd),
             &request.aas,
         ));
     }
@@ -3371,6 +3445,7 @@ fn swap_one(
         launched_fresh: std::cell::Cell::new(false),
         process_start: planned.process_start.clone(),
         busy: agent.state == AgentState::Working,
+        force: request.force,
         conversation_verified: *verified,
         evidence: request.continue_evidence,
         restore_draft: request.restore_draft,
@@ -4207,6 +4282,8 @@ struct Target {
     process_start: Option<String>,
     /// Mid-turn when the swap began (`--force`).
     busy: bool,
+    /// Whether the swap was asked to take the agent whatever it is doing.
+    force: bool,
     /// The conversation was read from the stopped process itself.
     conversation_verified: bool,
     /// What the relaunch must show before a follow-up.
@@ -4363,12 +4440,14 @@ fn execute(
     // started a turn since (a prompt typed meanwhile) is left alone, as
     // the plan would have left it without `--force`.
     if target.prerequisites.account.is_some()
-        && !target.busy
-        && io.capture().is_some_and(|screen| turn_on_screen(&screen))
+        && !target.force
+        && !io
+            .capture()
+            .is_some_and(|screen| !turn_on_screen(&screen) && open_question(&screen).is_none())
     {
         return Err(Refusal::Kept(
-            "turn_started: the agent started a turn while its account was checked; left alone, \
-             swap it again"
+            "turn_started: the agent's screen shows a turn or a question (or cannot be read) \
+             once its account was checked; left alone, swap it again"
                 .into(),
         ));
     }
@@ -7827,6 +7906,29 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
     }
 
     #[test]
+    fn a_target_named_by_its_screen_row_is_still_named_once_promoted() {
+        const A: &str = "01a21c3d-0000-7000-8000-000000000001";
+        let mut promoted = agent("%67", A, AgentKind::Codex, AgentState::Idle);
+        promoted.tmux_socket = Some("default".into());
+        let settled = [Settled {
+            pane: "%67".into(),
+            socket: Some("default".into()),
+            basis: ScreenBasis::Idle,
+            was: Some("synthetic-7:default:%67".into()),
+        }];
+        let asked = request(SwapScope::Targets(vec![
+            "synthetic-7:default:%67".into(),
+            "%9".into(),
+        ]));
+        let scope = promoted_scope(asked, std::slice::from_ref(&promoted), &settled).scope;
+        assert_eq!(scope, SwapScope::Targets(vec![A.into(), "%9".into()]));
+        let agents = [promoted];
+        let scoped = request(scope);
+        let (chosen, _) = select_at(&agents, &scoped, time::OffsetDateTime::now_utc());
+        assert_eq!(chosen.len(), 1);
+    }
+
+    #[test]
     fn what_a_swap_planned_on_must_still_be_on_screen() {
         let codex = AgentKind::Codex;
         let limited = ScreenBasis::Stop(ScreenStop::Limited);
@@ -7887,15 +7989,23 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
     fn the_account_check_asks_the_relaunch_s_own_aas() {
         // Bare `aas`, no readable wrapper process: the configured one.
         let line = LaunchLine::from_aas("aas e e-ed@codex --yolo").unwrap();
-        let check = AccountCheck::new(&line, "e-effie@codex", None, "/opt/bin/aas");
+        let check = AccountCheck::new(&line, "e-effie@codex", None, None, None, "/opt/bin/aas");
         assert_eq!(check.args, ["e", "e-effie@codex", "--", "--version"]);
         assert!(check.env.is_empty());
         // A wrapper named by path is the one asked; a frontend word is kept,
         // as the relaunch keeps it.
         let line = LaunchLine::from_aas("/tmp/x/aas e a@zai claude --verbose").unwrap();
-        let check = AccountCheck::new(&line, "b@zai", None, "/opt/bin/aas");
+        let check = AccountCheck::new(&line, "b@zai", None, None, None, "/opt/bin/aas");
         assert_eq!(check.program, "/tmp/x/aas");
         assert_eq!(check.args, ["e", "b@zai", "claude", "--", "--version"]);
+        // `aas`'s own options are asked about too (a fallback, a store), the
+        // agent's arguments are not.
+        let line = LaunchLine::from_aas("aas e old --fallback=spare -- resume 01a2").unwrap();
+        let check = AccountCheck::new(&line, "spare", None, None, None, "/opt/bin/aas");
+        assert_eq!(
+            check.args,
+            ["e", "spare", "--fallback=spare", "--", "--version"]
+        );
     }
 
     /// The check runs the real `aas e <account> -- --version` shape and
@@ -7928,6 +8038,7 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("AAS_PROBE".into(), "on".into()),
             ],
+            cwd: Some(dir.path().to_str().unwrap().into()),
         };
         assert_eq!(check("good@codex").run(), Ok(()));
         assert_eq!(

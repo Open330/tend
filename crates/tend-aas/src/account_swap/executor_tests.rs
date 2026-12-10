@@ -342,6 +342,7 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         launched_fresh: Cell::new(false),
         process_start: Some("start".into()),
         busy,
+        force: busy,
         conversation_verified: true,
         evidence: super::ContinueEvidence::Binding,
         restore_draft: true,
@@ -2693,6 +2694,7 @@ fn account_check(account: &str) -> super::AccountCheck {
         program: "/opt/bin/aas".into(),
         args: vec![],
         env: vec![],
+        cwd: None,
     }
 }
 
@@ -2809,9 +2811,21 @@ fn a_turn_started_during_the_account_check_is_left_alone() {
     };
     assert!(note.starts_with("turn_started:"), "{note}");
     assert_eq!(io.sent(), ["account e-effie@codex"]);
-    // `--force` took it mid-turn on purpose.
+    // A screen it cannot read, or a question on it, is no evidence of rest.
+    let question = "Would you like to run the following command?\n\n  $ ls\n\n› 1. Yes, proceed\n  2. No\n\n  Press enter to confirm or esc to cancel\n";
+    for (screen, blind) in [(CODEX_IDLE, 1), (question, 0)] {
+        let io = FakeIo::new(screen, codex_agent());
+        io.blind.set(blind);
+        let (result, _, _) = run(&io, &target, &launch(), None, &mut NoObserver);
+        assert!(
+            matches!(&result, Err(Refusal::Kept(note)) if note.starts_with("turn_started")),
+            "{result:?}"
+        );
+    }
+    // `--force` takes it whatever it is doing, planned idle or not.
     let io = FakeIo::new(CODEX_WORKING, codex_agent());
-    let mut forced = super::executor_tests::target(AgentKind::Codex, false, true);
+    let mut forced = super::executor_tests::target(AgentKind::Codex, false, false);
+    forced.force = true;
     forced.prerequisites.account = Some(account_check("e-effie@codex"));
     let (result, _, _) = run(&io, &forced, &launch(), None, &mut NoObserver);
     assert!(
