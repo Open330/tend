@@ -2042,6 +2042,8 @@ async fn the_worker_recovers_a_row_with_no_linked_card() {
         created_at: at,
         updated_at: at,
         dispatch_id: None,
+        approval_reason: Some("needs the owner".into()),
+        card_body: Some("Send to external participant @dots? (frozen card)".into()),
     };
     env.state.outbound.insert(&row).unwrap();
     // The worker recovers it: the row now has a linked card.
@@ -2118,6 +2120,8 @@ async fn the_outbound_store_opens_with_one_schema() {
         created_at: at,
         updated_at: at,
         dispatch_id: Some("d1".into()),
+        approval_reason: None,
+        card_body: None,
     };
     let (_, fresh) = store.insert_deduped(&row).unwrap();
     assert!(fresh);
@@ -2442,6 +2446,8 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
         created_at: at,
         updated_at: at,
         dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
     };
     env.state.outbound.insert(&row).unwrap();
     // First send succeeds and dispatches the request.
@@ -2528,6 +2534,8 @@ async fn two_concurrent_card_creators_make_one_card() {
         created_at: at,
         updated_at: at,
         dispatch_id: None,
+        approval_reason: Some("needs the owner".into()),
+        card_body: Some("Send to external participant @dots? (frozen card)".into()),
     };
     env.state.outbound.insert(&row).unwrap();
     // Two concurrent recovery passes race to card the same row.
@@ -2624,6 +2632,8 @@ async fn recovery_on_a_dead_engagement_marks_the_row_failed() {
         created_at: at,
         updated_at: at,
         dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
     };
     env.state.outbound.insert(&row).unwrap();
     // The engagement expires before the sweep runs.
@@ -2664,4 +2674,232 @@ async fn a_disabled_mailbox_does_not_block_a_revoke() {
         .unwrap()
         .revoked_at
         .is_some());
+}
+
+/// Round-7 finding 1: an interrupted UNBOUND proposal (card frozen at insert but
+/// never created/linked) is recovered by the sweep — it gets a linked card
+/// rather than being stuck "waiting" with a null approval id.
+#[tokio::test]
+async fn an_interrupted_unbound_proposal_is_recovered_by_the_sweep() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    // An unbound row (no engagement) with a frozen card body, no linked card:
+    // the crash window between insert and card create/link.
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: String::new(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("@name has no open engagement on this Work".into()),
+        card_body: Some("Open an engagement for @dots and send this? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    env.relay().process_approvals().await;
+    let recovered = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert!(
+        recovered.approval_request_id.is_some(),
+        "the sweep must create and link the card for an unbound row: {recovered:?}"
+    );
+}
+
+/// Round-7 finding 2: recovery after another proposal completed the engagement's
+/// first send still links the ORIGINAL frozen card — the body is frozen at
+/// insert, so re-rendering never produces a different body and the mailbox never
+/// refuses it with `DispatchConflict`. Two recovery passes link exactly once.
+#[tokio::test]
+async fn recovery_links_the_frozen_card_even_after_the_first_send() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let frozen = "Send to external participant @dots? (FROZEN body)".to_owned();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some(frozen.clone()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // Another proposal completes the engagement's first send: now has_sent is
+    // true and the inputs are fixed, so a RE-rendered card would read
+    // differently — but the frozen body must be used, not re-rendered.
+    env.state
+        .outbound
+        .fix_inputs(&engagement.id, &["repo:https://example.test/r".into()], at)
+        .unwrap();
+    env.state
+        .outbound
+        .approve_payload(&engagement.id, &row.payload.approval_hash(), at)
+        .unwrap();
+    // Two recovery passes: one card, linked, with the frozen body.
+    let relay = env.relay();
+    relay.recover_unlinked(&row).await;
+    relay.recover_unlinked(&row).await;
+    let linked = env
+        .state
+        .outbound
+        .get(&row.id)
+        .unwrap()
+        .unwrap()
+        .approval_request_id
+        .expect("linked to a card");
+    let cards = env
+        .state
+        .collaboration
+        .list_for(
+            &relay_console(),
+            crate::collaboration::RequestMailbox::Incoming,
+            crate::collaboration::MailboxScope::Caller,
+        )
+        .await
+        .unwrap();
+    let approvals: Vec<_> = cards.iter().filter(|c| c.human_action.is_some()).collect();
+    assert_eq!(approvals.len(), 1, "exactly one card: {approvals:?}");
+    assert_eq!(approvals[0].id, linked);
+    assert_eq!(approvals[0].body, frozen, "the card uses the frozen body");
+}
+
+/// Round-7 finding 3: the periodic sweep closes the mailbox endpoint of a
+/// REVOKED engagement (not only time-expired), so a revoke committed while
+/// collaboration was disabled is fenced once the mailbox is back.
+#[tokio::test]
+async fn the_sweep_closes_a_revoked_engagements_open_request() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    assert!(!env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .status
+        .is_terminal());
+    // The engagement is revoked in the registry WITHOUT closing the endpoint
+    // (as a revoke committed while the mailbox was disabled would leave it).
+    env.external.revoke_engagement(&engagement.id).unwrap();
+    // The request is still open — the revoke did not fence it.
+    assert!(!env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .status
+        .is_terminal());
+    // The sweep reports the revoked engagement's endpoint and the caller closes
+    // it (what `spawn_sweep` does each tick).
+    for endpoint in env.external.expired_endpoints() {
+        env.state
+            .collaboration
+            .close_external_endpoint(&endpoint, "engagement revoked")
+            .await
+            .unwrap();
+    }
+    assert!(
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &id)
+            .await
+            .unwrap()
+            .status
+            .is_terminal(),
+        "the sweep must close a revoked engagement's open request"
+    );
+}
+
+/// Round-7 finding 4: the foreground receipt is computed only from the row's
+/// reloaded state — a decision the worker recorded before the reload is
+/// reflected honestly, never masked by which path ran.
+#[tokio::test]
+async fn the_receipt_reflects_a_decision_made_before_reload() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let base = |id: &str, state: State, request_id: Option<String>| super::store::Row {
+        id: id.to_owned(),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![],
+            brief: None,
+        },
+        state,
+        approval_request_id: None,
+        request_id,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
+    };
+    // Declined before reload: the receipt says declined, not queued.
+    let declined = base("xo_declined", State::Declined, None);
+    let receipt = super::receipt_for(&declined).unwrap();
+    assert_eq!(receipt["state"], "declined", "{receipt}");
+    assert!(
+        receipt["message"].as_str().unwrap().contains("declined"),
+        "{receipt}"
+    );
+    // Sent (with a request id) before reload: "sent", not "no approval needed".
+    let sent = base("xo_sent", State::Sent, Some("req-1".into()));
+    let receipt = super::receipt_for(&sent).unwrap();
+    assert_eq!(receipt["state"], "sent", "{receipt}");
+    assert_eq!(receipt["request_id"], "req-1", "{receipt}");
+    // Sent but no request id yet: reported as queued, never as sent.
+    let half = base("xo_half", State::Sent, None);
+    let receipt = super::receipt_for(&half).unwrap();
+    assert!(
+        receipt["message"].as_str().unwrap().contains("queued"),
+        "a sent row with no request id must read as queued: {receipt}"
+    );
 }

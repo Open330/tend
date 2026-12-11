@@ -16,7 +16,7 @@ const APPLICATION_ID: i64 = 0x4D58_454F;
 /// an open against any *other* version simply drops and recreates the tables in
 /// one transaction (see [`Store::open`]); there is no migration to preserve the
 /// old rows. Bump this whenever a column, index, or table shape changes.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// The whole schema, created in one batch after any version reset.
 const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS outbound (id TEXT PRIMARY KEY, kind TEXT NOT NULL, \
@@ -25,7 +25,7 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
       workspace_id TEXT NOT NULL, work_id TEXT NOT NULL, payload TEXT NOT NULL, \
       state TEXT NOT NULL, approval_request_id TEXT, request_id TEXT, \
       note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-      dispatch_id TEXT); \
+      dispatch_id TEXT, approval_reason TEXT, card_body TEXT); \
     CREATE INDEX IF NOT EXISTS outbound_request ON outbound(request_id); \
     CREATE UNIQUE INDEX IF NOT EXISTS outbound_dispatch \
       ON outbound(participant_id, dispatch_id) WHERE dispatch_id IS NOT NULL; \
@@ -84,6 +84,17 @@ impl State {
             _ => Self::Refused,
         }
     }
+
+    /// A stable audit verb for the row's current state.
+    pub(in crate::dashboard) fn as_audit(self) -> &'static str {
+        match self {
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Sent => "sent",
+            Self::Declined => "declined",
+            Self::Refused => "refused",
+            Self::Inbound => "inbound",
+        }
+    }
 }
 
 /// One outbound (or inbound message) row.
@@ -115,6 +126,17 @@ pub(in crate::dashboard) struct Row {
     /// retry reuses the existing proposal instead of creating a second.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatch_id: Option<String>,
+    /// The approval reason frozen at insert: `Some` when the proposal needs the
+    /// owner, `None` for a direct send within the fixed set. Computed once under
+    /// the store lock so every later card create is byte-identical.
+    #[serde(skip)]
+    pub approval_reason: Option<String>,
+    /// The exact approval card body, rendered and frozen at insert (for a row
+    /// that needs approval). Card creation anywhere reuses this verbatim with the
+    /// deterministic dispatch id, so a re-create dedupes to the same card instead
+    /// of a `DispatchConflict` on a differently-rendered body.
+    #[serde(skip)]
+    pub card_body: Option<String>,
 }
 
 pub(in crate::dashboard) struct Store {
@@ -217,8 +239,8 @@ impl Store {
             .execute(
                 "INSERT INTO outbound (id, kind, engagement_id, participant_id, participant_name, \
                  proposer, workspace_id, work_id, payload, state, approval_request_id, request_id, \
-                 note, created_at, updated_at, dispatch_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 note, created_at, updated_at, dispatch_id, approval_reason, card_body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     row.id,
                     row.payload.kind(),
@@ -236,6 +258,8 @@ impl Store {
                     row.created_at,
                     row.updated_at,
                     row.dispatch_id,
+                    row.approval_reason,
+                    row.card_body,
                 ],
             )
             .map(|_| ())
@@ -377,7 +401,8 @@ impl Store {
             .prepare(&format!(
                 "SELECT id, engagement_id, participant_id, participant_name, proposer, \
                  workspace_id, work_id, payload, state, approval_request_id, request_id, note, \
-                 created_at, updated_at, dispatch_id FROM outbound WHERE {filter} ORDER BY created_at, id"
+                 created_at, updated_at, dispatch_id, approval_reason, card_body \
+                 FROM outbound WHERE {filter} ORDER BY created_at, id"
             ))
             .map_err(io::Error::other)?;
         let rows = statement
@@ -403,6 +428,8 @@ impl Store {
                         created_at: row.get(12)?,
                         updated_at: row.get(13)?,
                         dispatch_id: row.get(14)?,
+                        approval_reason: row.get(15)?,
+                        card_body: row.get(16)?,
                     },
                     row.get::<_, String>(7)?,
                 ))

@@ -772,18 +772,20 @@ impl External {
         purged.len()
     }
 
-    /// The mailbox endpoints of engagements that have **expired by time**. The
-    /// periodic sweep closes their open mailbox requests through the
-    /// collaboration store, so an expired engagement can no longer receive an
-    /// already-approved owner answer (the owner-answer path refuses a non-open
-    /// request). Only time-expiry is reported here; revocation closes the
-    /// endpoints at the revoke site, which holds the collaboration store.
+    /// The mailbox endpoints of engagements that are no longer live — **expired
+    /// by time OR revoked**. The periodic sweep closes their open mailbox
+    /// requests through the collaboration store, so a dead engagement can no
+    /// longer receive an already-approved owner answer (the owner-answer path
+    /// refuses a non-open request). Revocation normally fences the endpoint at
+    /// the revoke site, but a revoke committed while collaboration was disabled
+    /// could not — this sweep closes those requests once the mailbox is back,
+    /// idempotently (a close is a no-op once the requests are terminal).
     pub(in crate::dashboard) fn expired_endpoints(&self) -> Vec<crate::collaboration::Participant> {
         let at = now_unix();
         self.registry()
             .engagements
             .iter()
-            .filter(|e| e.expires_at <= at)
+            .filter(|e| e.expires_at <= at || e.revoked_at.is_some())
             .map(|e| crate::collaboration::Participant::external(&e.participant_id, &e.id))
             .collect()
     }

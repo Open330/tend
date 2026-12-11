@@ -97,6 +97,24 @@ fn card_dispatch_id(row_id: &str) -> String {
         .to_string()
 }
 
+/// Build the approval-card request from a row's FROZEN body (rendered once at
+/// insert). `None` for a row that needs no approval (`card_body` is `None`). The
+/// body and the deterministic dispatch id are fixed, so every create of this
+/// card is byte-identical — the mailbox dedupes a re-create to the one card.
+fn card_request(row: &Row) -> Option<NewRequest> {
+    let body = row.card_body.clone()?;
+    Some(NewRequest {
+        human_action: Some(collaboration::HumanAction::Approval),
+        kind: RequestKind::Question,
+        body,
+        expects_reply: true,
+        workspace_id: Some(row.workspace_id.clone()),
+        work_id: Some(row.work_id.clone()),
+        dispatch_id: Some(card_dispatch_id(&row.id)),
+        ..NewRequest::default()
+    })
+}
+
 fn clean(text: &str, max: usize, what: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -494,6 +512,38 @@ fn receipt(row: &Row, message: &str) -> Value {
     })
 }
 
+/// The receipt for a proposal, computed SOLELY from its reloaded state —
+/// never from which path ran or whether approval was intended. So a decision
+/// the worker already recorded (declined, or sent after approval) before the
+/// foreground reloads is reflected honestly. `Err` only when the row failed.
+fn receipt_for(row: &Row) -> Result<Value, String> {
+    match row.state {
+        State::Refused => Err(row
+            .note
+            .clone()
+            .unwrap_or_else(|| "the relay could not send it".into())),
+        State::Declined => Ok(receipt(row, "the owner declined; nothing was sent")),
+        State::Sent if row.request_id.is_some() => {
+            Ok(receipt(row, "sent to the external participant"))
+        }
+        State::AwaitingApproval if row.approval_request_id.is_some() => Ok(receipt(
+            row,
+            &format!(
+                "waiting for the owner's approval ({}); nothing was sent yet",
+                row.approval_reason
+                    .as_deref()
+                    .unwrap_or("owner approval required")
+            ),
+        )),
+        // Sent with no request id yet, or awaiting with no card yet: the
+        // worker has more to do. Report it as queued, never as sent.
+        _ => Ok(receipt(
+            row,
+            "queued for the relay; nothing has been sent yet",
+        )),
+    }
+}
+
 impl Relay {
     pub(in crate::dashboard) fn from_state(state: &crate::dashboard::server::AppState) -> Self {
         Self {
@@ -789,7 +839,8 @@ impl Relay {
         }
         let proposer_json = serde_json::to_string(proposer).map_err(|e| e.to_string())?;
         let at = now_unix();
-        let row = Row {
+        let reason = self.approval_reason(&engagement.id, &payload)?;
+        let mut row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
             engagement_id: engagement.id.clone(),
             participant_id: engagement.participant_id.clone(),
@@ -805,14 +856,23 @@ impl Relay {
             created_at: at,
             updated_at: at,
             dispatch_id: dispatch_id.clone(),
+            approval_reason: reason.clone(),
+            card_body: None,
         };
+        // Freeze the approval card at insert: render its body ONCE, now, so
+        // every later create (foreground nudge or recovery sweep) reuses the
+        // exact same body with the same deterministic dispatch id. The mailbox
+        // then dedupes a re-create to the one card instead of refusing a
+        // differently-rendered body with `DispatchConflict`.
+        if let Some(reason) = reason.as_deref() {
+            row.card_body = Some(self.card(&row, &engagement, proposer, reason)?.body);
+        }
         let by = if proposer.console {
             "owner".to_owned()
         } else {
             proposer.label()
         };
-        let reason = self.approval_reason(&engagement.id, &row.payload)?;
-        // Dedupe-and-insert atomically by (engagement, dispatch_id): a retry
+        // Dedupe-and-insert atomically by (participant, dispatch_id): a retry
         // carrying the same dispatch id — sequential or concurrent — reuses the
         // existing proposal in any state, so a lost response cannot create a
         // second card or assignment. (No dispatch id — the owner CLI — never
@@ -821,10 +881,10 @@ impl Relay {
         // The foreground does nothing but insert-or-get the row. ONE place
         // creates the approval card or runs the direct send: the approval
         // worker (`process_approvals` → `recover_unlinked`), under the store
-        // lock, only for a bound row that still has no linked card. So a
-        // concurrent retry and the recovery sweep can never make two cards or
-        // send twice, even if the first proposer crashes right after the
-        // insert — there is no window in which a card exists un-deduped.
+        // lock, for any row that still has no linked card. So a concurrent
+        // retry and the recovery sweep can never make two cards or send twice,
+        // even if the first proposer crashes right after the insert — the card
+        // body is frozen, so every create returns the same mailbox card.
         let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
         if !fresh {
             return Ok(receipt(
@@ -836,38 +896,8 @@ impl Relay {
         // idempotent, so a lost nudge only delays, never doubles.
         self.recover_unlinked(&stored).await;
         let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
-        // The receipt reflects what actually happened to the row, not what was
-        // intended: "sent" ONLY once a request id exists; "awaiting approval"
-        // when a card is linked; otherwise the send has not landed yet
-        // ("queued" — the worker retries) or it already failed ("refused").
-        let outcome = match latest.state {
-            State::Refused => "refused",
-            State::Sent if latest.request_id.is_some() => "sent",
-            State::AwaitingApproval if latest.approval_request_id.is_some() => "awaiting_approval",
-            _ => "queued",
-        };
-        self.audit(&latest, &by, outcome).await;
-        match outcome {
-            "refused" => Err(latest
-                .note
-                .clone()
-                .unwrap_or_else(|| "the relay could not send it".into())),
-            "sent" => Ok(receipt(
-                &latest,
-                "sent: within the engagement's fixed input set, so no approval was needed",
-            )),
-            "awaiting_approval" => Ok(receipt(
-                &latest,
-                &format!(
-                    "waiting for the owner's approval ({}); nothing was sent yet",
-                    reason.as_deref().unwrap_or("owner approval required")
-                ),
-            )),
-            _ => Ok(receipt(
-                &latest,
-                "queued for the relay; nothing has been sent yet",
-            )),
-        }
+        self.audit(&latest, &by, latest.state.as_audit()).await;
+        receipt_for(&latest)
     }
 
     /// A local agent named `@name` on a Work where that participant has no
@@ -907,7 +937,7 @@ impl Relay {
             }
         }
         let at = now_unix();
-        let row = Row {
+        let mut row = Row {
             id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
             engagement_id: String::new(),
             participant_id: participant_id.to_owned(),
@@ -923,41 +953,34 @@ impl Relay {
             created_at: at,
             updated_at: at,
             dispatch_id,
+            // The open-engagement flow always needs the owner.
+            approval_reason: Some("@name has no open engagement on this Work".to_owned()),
+            card_body: None,
         };
-        // Insert the row FIRST (deduped by the caller's dispatch id), then make
-        // the card. The card's dispatch id is derived from the stored row id, so
-        // a concurrent or retried create returns the SAME card from the mailbox
-        // store (it dedupes by dispatch id) rather than orphaning a second one.
-        let (mut row, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
+        // Freeze the card body at insert (rendered once), then insert FIRST. The
+        // sweep (and the nudge below) create and link the card from this frozen
+        // body with the deterministic dispatch id, so an interrupted create or
+        // link is recovered — never a dead "waiting with no card" row — and a
+        // re-create dedupes to the same mailbox card.
+        row.card_body = Some(Self::open_engagement_card(&row, proposer)?.body);
+        let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
         if !fresh {
             return Ok(receipt(
-                &row,
+                &stored,
                 "already waiting for the owner to open an engagement in the decision queue",
             ));
         }
-        let card = Self::open_engagement_card(&row, proposer)?;
-        let approval = Box::pin(self.collaboration.create(
-            outbound_sender(),
-            relay_console(),
-            card,
-        ))
-        .await
-        .map_err(|e| e.to_string())?;
-        // Link only while still unlinked, so a racing create cannot double-link.
-        self.store
-            .set_approval(&row.id, &approval.id, now_unix())
-            .map_err(|e| e.to_string())?;
-        row.approval_request_id = Some(approval.id);
         let by = if proposer.console {
             "owner".to_owned()
         } else {
             proposer.label()
         };
-        self.audit(&row, &by, "awaiting_open_engagement").await;
-        Ok(receipt(
-            &row,
-            "@name has no open engagement on this Work; waiting for the owner to open one and approve the send. Nothing was sent yet.",
-        ))
+        // Nudge the worker to card+link now; idempotent, so a lost nudge only
+        // delays, never doubles.
+        self.recover_unlinked(&stored).await;
+        let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
+        self.audit(&latest, &by, latest.state.as_audit()).await;
+        receipt_for(&latest)
     }
 
     /// The card for the "open an engagement first" flow: it names the
@@ -1241,19 +1264,45 @@ impl Relay {
         Ok(request_id)
     }
 
-    /// Recover a bound row left `AwaitingApproval` with no linked card: a crash
-    /// between `insert_deduped` and either `set_approval` (needs approval) or
-    /// `execute` (a direct send). Idempotent — the mailbox dedupes a resent
-    /// assignment by its dispatch id and an answer by its owner-answer identity,
-    /// and `set_approval` only links a card while the row is still unlinked, so
-    /// re-running this never sends or cards twice. An unbound row (the
-    /// open-engagement flow) is created card-first, so it never reaches here
-    /// without a card; such a row is left for its retry to re-propose.
+    /// Recover ANY row left `AwaitingApproval` with no linked approval card,
+    /// bound or unbound: a crash between `insert_deduped` and either linking a
+    /// card (a proposal that needs approval, incl. the unbound open-engagement
+    /// flow) or `execute` (a direct send within the fixed set). Idempotent — the
+    /// card body and its dispatch id are frozen at insert, so the mailbox dedupes
+    /// a re-create to the one card; `set_approval` links only while still
+    /// unlinked; and `execute` is deduped by the assignment's dispatch id. So
+    /// re-running this never makes a second card nor sends twice.
     async fn recover_unlinked(&self, row: &Row) {
+        // A row whose card was frozen at insert needs its (one) card created and
+        // linked — true for every unbound row (the open-engagement flow always
+        // needs approval) and for a bound row that needs the owner. The body is
+        // already rendered, so this never depends on the engagement being live.
+        if row.card_body.is_some() {
+            if let Some(card) = card_request(row) {
+                let Ok(approval) = Box::pin(self.collaboration.create(
+                    outbound_sender(),
+                    relay_console(),
+                    card,
+                ))
+                .await
+                else {
+                    return;
+                };
+                let _ = self.store.set_approval(&row.id, &approval.id, now_unix());
+                self.audit(row, "recovery", "awaiting_approval_recovered")
+                    .await;
+            }
+            return;
+        }
+        // No frozen card: a bound direct send (within the fixed input set). An
+        // unbound row always carries a card, so it never reaches here.
         if row.engagement_id.is_empty() {
             return;
         }
-        let engagement = match self.live_engagement(
+        // The engagement must still be live for a direct send. If it is gone
+        // (revoked or expired), mark the row failed rather than leaving it
+        // AwaitingApproval forever.
+        if let Err(error) = self.live_engagement(
             &row.participant_id,
             &row.participant_name,
             &row.engagement_id,
@@ -1264,51 +1313,18 @@ impl Relay {
             &row.workspace_id,
             &row.work_id,
         ) {
-            Ok(engagement) => engagement,
-            Err(error) => {
-                // The engagement is no longer live (revoked or expired): the
-                // proposal can never be sent, so mark it failed rather than
-                // leaving it AwaitingApproval forever. The transition is a no-op
-                // if another pass already moved it.
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some(&error),
-                    now_unix(),
-                );
-                return;
-            }
-        };
-        let Ok(proposer) = serde_json::from_str::<Participant>(&row.proposer) else {
-            return;
-        };
-        let Ok(reason) = self.approval_reason(&engagement.id, &row.payload) else {
-            return;
-        };
-        // It needed approval: create the card idempotently and link it.
-        if let Some(reason) = reason {
-            let Ok(card) = self.card(row, &engagement, &proposer, &reason) else {
-                return;
-            };
-            let Ok(approval) = Box::pin(self.collaboration.create(
-                outbound_sender(),
-                relay_console(),
-                card,
-            ))
-            .await
-            else {
-                return;
-            };
-            let _ = self.store.set_approval(&row.id, &approval.id, now_unix());
-            self.audit(row, "recovery", "awaiting_approval_recovered")
-                .await;
+            let _ = self.store.transition(
+                &row.id,
+                State::AwaitingApproval,
+                State::Refused,
+                None,
+                Some(&error),
+                now_unix(),
+            );
             return;
         }
-        // It was a direct send (within the fixed set): resend it. The mailbox
-        // dedupes by dispatch id, so an interrupted send is completed, not
-        // doubled.
+        // Resend the direct send. The mailbox dedupes by dispatch id, so an
+        // interrupted send is completed, not doubled.
         let mut done = row.clone();
         match self.execute(row).await {
             Ok(request_id) => {
@@ -1597,6 +1613,8 @@ impl Relay {
                 created_at: at,
                 updated_at: at,
                 dispatch_id: None,
+                approval_reason: None,
+                card_body: None,
             };
             self.store.insert(&row).map_err(|e| e.to_string())?;
         }
