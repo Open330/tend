@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An operator console polling the decision queue no longer floods the collaboration audit ledger. A Mac controller connected over `tend relay --stdio` read `decision_queue` every few seconds and each read was one ledger line (about 23,000 a day), so the 8 MiB ledger rotated about every 12 hours and agent collaboration records (inbox, send, reply, wait) were lost. Successful console `decision_queue` / `decision_history` reads with the same caller, represented console and query shape are now written as one line per 5-minute window: `coalesced_reads` (how many reads), `first_at` (first read; `at` is the last), summed `response_bytes`, `request_bytes`, body counters and `elapsed_us`, and `max_response_bytes`. A window with one read stays an ordinary line. Failures and every other operation are still written at once. These reads are now recorded under their own operations, `decision_queue` and `decision_history`, instead of `list`. tendd writes held reads when their window closes (checked on each append and every minute) and on a clean stop; a crash loses at most one window of console reads, never an agent record. Old ledger lines parse unchanged, and `scripts/collaboration-cost-audit.py` counts a coalesced line as all of its reads.
+
 ## [0.10.75] - 2026-12-11
 
 ### Added

@@ -158,7 +158,10 @@ answer, newest first. Both reads take `--limit` (at most 500, and at most
 instead of showing it as empty. Human requests from every room are an
 operator-console read, as for any listing past one's own mailbox: the CLI
 asks as the console and the read is written to the collaboration audit
-ledger; an agent's origin gets reviews and waiting agents only.
+ledger as `decision_queue` or `decision_history`; an agent's origin gets
+reviews and waiting agents only. A controller that polls these reads leaves
+one ledger line per caller and read shape every 5 minutes, with
+`coalesced_reads` and summed byte counts, rather than one line per read.
 
 ### tend's own items close themselves
 
