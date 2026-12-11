@@ -16,6 +16,10 @@ struct SlidePager<Page: View>: View {
     let swiped: (String) -> Void
     @State private var drag: CGFloat = 0
     @State private var settling = false
+    /// Bumped when the room in front or the pages change from outside (a
+    /// pick in the list, a room gone): a swipe still settling then lands
+    /// nowhere.
+    @State private var generation = 0
 
     private var index: Int { pages.firstIndex(of: current) ?? 0 }
     private var moving: Bool { drag != 0 || settling }
@@ -38,6 +42,8 @@ struct SlidePager<Page: View>: View {
         .frame(width: width, alignment: .leading)
         .clipped()
         .background(TrackpadSwipe(enabled: pages.count > 1 && !settling, changed: changed, ended: ended))
+        .onChange(of: current) { _, _ in reset() }
+        .onChange(of: pages) { _, _ in reset() }
         .accessibilityAction(named: Text("Next Room")) { go(by: 1) }
         .accessibilityAction(named: Text("Previous Room")) { go(by: -1) }
     }
@@ -49,8 +55,20 @@ struct SlidePager<Page: View>: View {
         drag = beyond ? drag + dx * 0.25 : next
     }
 
-    private func ended(_ velocity: CGFloat) {
-        settle(on: Self.target(from: index, of: pages.count, drag: drag, velocity: velocity, width: width))
+    /// The swipe let go (or was cancelled: back to where it began).
+    private func ended(_ velocity: CGFloat, cancelled: Bool) {
+        let target = cancelled ? index : Self.target(from: index, of: pages.count, drag: drag, velocity: velocity, width: width)
+        settle(on: target)
+    }
+
+    /// The pager's room or pages changed under a swipe: drop it.
+    private func reset() {
+        guard drag != 0 || settling else { return }
+        generation += 1
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        withTransaction(quiet) { drag = 0 }
+        settling = false
     }
 
     /// Where a swipe lets go: the next room once it is pulled a fifth of
@@ -70,17 +88,22 @@ struct SlidePager<Page: View>: View {
 
     private func settle(on target: Int) {
         let from = index
+        let room = pages[target]
         settling = true
+        generation += 1
+        let mine = generation
         withAnimation(.spring(response: 0.3, dampingFraction: 0.92)) {
             drag = CGFloat(from - target) * width
         } completion: {
+            // Something else moved the pager meanwhile: that wins.
+            guard generation == mine else { return }
             // The pager is laid out again around the room it came to: the
             // same picture, so no animation.
             var quiet = Transaction()
             quiet.disablesAnimations = true
             withTransaction(quiet) {
                 drag = 0
-                if target != from { swiped(pages[target]) }
+                if target != from { swiped(room) }
             }
             if target != from { ChatPerformanceBench.count("SlidePager.moved") }
             settling = false
@@ -94,7 +117,7 @@ struct SlidePager<Page: View>: View {
 private struct TrackpadSwipe: NSViewRepresentable {
     var enabled: Bool
     var changed: (CGFloat) -> Void
-    var ended: (CGFloat) -> Void
+    var ended: (CGFloat, Bool) -> Void
 
     func makeNSView(context: Context) -> Catcher { Catcher() }
 
@@ -109,7 +132,7 @@ private struct TrackpadSwipe: NSViewRepresentable {
     final class Catcher: NSView {
         var enabled = true
         var changed: (CGFloat) -> Void = { _ in }
-        var ended: (CGFloat) -> Void = { _ in }
+        var ended: (CGFloat, Bool) -> Void = { _, _ in }
         private var monitor: Any?
         private enum Axis { case none, deciding, sideways, other }
         private var axis = Axis.none
@@ -161,7 +184,8 @@ private struct TrackpadSwipe: NSViewRepresentable {
                 defer { axis = .none }
                 if axis == .sideways {
                     gliding = true
-                    ended(event.phase.contains(.cancelled) ? 0 : velocity)
+                    let cancelled = event.phase.contains(.cancelled)
+                    ended(cancelled ? 0 : velocity, cancelled)
                 }
                 return event
             }

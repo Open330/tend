@@ -37,6 +37,8 @@ struct RoomScreen: View {
     @State private var pages: [String] = []
     /// The room a swipe came to rest on (not a pick from the list).
     @State private var swipedTo: String?
+    /// iPhone and iPad: a swipe is under way on the pager.
+    @State private var swiping = false
     /// iPhone and iPad: how much the floating buttons cover.
     @State private var barInset: CGFloat = 0
     /// The width of one page (the room's visible width); 0 until known.
@@ -155,7 +157,9 @@ struct RoomScreen: View {
     }
 
     private func swiped(_ room: String) {
-        guard room != id else { return }
+        // Only to a room that is still there (one can go mid-swipe).
+        let there = room == ChatHome.tend || store.crew(room) != nil || store.endedRooms.contains(room)
+        guard room != id, there else { return }
         swipedTo = room
         settle(room)
     }
@@ -179,14 +183,15 @@ struct RoomScreen: View {
         .scrollPosition(id: $page, anchor: .leading)
         .scrollIndicators(.hidden)
         .scrollDisabled(pages.count < 2)
-        .modifier(SwipeEnds(page: page) { if let room = $0 { swiped(room) } })
+        .modifier(SwipeEnds(page: page, swiping: $swiping) { if let room = $0 { swiped(room) } })
         // A paging scroll view keeps its offset, not its page, when its
         // size changes: once the pages are laid out at the new size, the
-        // room in front back at its edge (never during a swipe: neither
-        // changes while one runs).
-        .task(id: Layout(width: width, leading: covered.leading, pages: pages)) {
+        // room in front back at its edge. Held while a swipe is under way
+        // (a room coming or going then waits for it to end).
+        .task(id: Layout(width: width, leading: covered.leading, pages: pages, swiping: swiping)) {
             await Task.yield()
             await Task.yield()
+            guard !Task.isCancelled, !swiping else { return }
             page = id
             proxy.scrollTo(id, anchor: .leading)
         }
@@ -405,7 +410,7 @@ private struct RoomPage: View, Equatable {
         // Back in the app: what came meanwhile gets its line, and is read
         // if the end shows, unless a notification takes you to another
         // room first.
-        .task(id: phase) {
+        .task(id: PageTask(phase: phase, current: current)) {
             guard current, phase == .active, opened, (store.news[id]?.unread ?? 0) > 0 else { return }
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled, phase == .active, current else { return }
@@ -418,6 +423,13 @@ private struct RoomPage: View, Equatable {
     private func endChanged(_ seq: Int?) {
         end.reported = seq
         if current, let seq, phase == .active { store.markRead(id, through: seq) }
+    }
+
+    /// What the catch-up after coming back depends on: leaving the front
+    /// (or the app going away) cancels it.
+    private struct PageTask: Equatable {
+        var phase: ScenePhase
+        var current: Bool
     }
 
     /// `open` is the window's and does not change what a page shows.
@@ -555,6 +567,8 @@ private struct Layout: Equatable {
     var width: CGFloat
     var leading: CGFloat
     var pages: [String]
+    /// Laid out again once a swipe ends, never under one.
+    var swiping: Bool
 }
 
 /// Tells when a swipe between rooms has come to rest: only a swipe moves
@@ -562,11 +576,14 @@ private struct Layout: Equatable {
 /// Before macOS 15 / iOS 18 (no scroll phases) the page changing counts.
 private struct SwipeEnds: ViewModifier {
     let page: String?
+    /// A finger is on the pager, or it is still gliding from one.
+    @Binding var swiping: Bool
     let ended: (String?) -> Void
 
     func body(content: Content) -> some View {
         if #available(macOS 15.0, iOS 18.0, *) {
             content.onScrollPhaseChange { old, new in
+                swiping = new == .interacting || new == .decelerating || new == .tracking
                 if new == .idle, old != .idle, old != .animating { ended(page) }
             }
         } else {
