@@ -863,6 +863,22 @@ impl Relay {
             approval_reason: reason.clone(),
             card_body: None,
         };
+        // A retry carrying a known dispatch id returns the existing proposal's
+        // receipt BEFORE any card render or size check: a daemon that restarted
+        // with a lower mailbox cap must not refuse a retry whose original card is
+        // still pending. (No dispatch id — the owner CLI — never dedupes here.)
+        if let Some(dispatch_id) = dispatch_id.as_deref() {
+            if let Some(existing) = self
+                .store
+                .by_dispatch(&engagement.participant_id, dispatch_id)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(receipt(
+                    &existing,
+                    "already on record for this dispatch id (retry reused it)",
+                ));
+            }
+        }
         // Freeze the approval card at insert: render its body ONCE, now, so
         // every later create (foreground nudge or recovery sweep) reuses the
         // exact same body with the same deterministic dispatch id. The mailbox
@@ -992,19 +1008,20 @@ impl Relay {
     }
 
     /// Refuse a frozen card body that would not fit the mailbox's message cap,
-    /// synchronously at propose time — the same limit `create` enforces. Without
-    /// this, an over-large card would be inserted, then rejected on every
-    /// card-create attempt forever (the body is frozen), so the proposal would
-    /// sit "queued" and never surface the failure. The payload itself passed its
-    /// own validation; the rendered card (headers + the pretty-printed payload)
-    /// can still exceed the cap.
+    /// synchronously at propose time — measured EXACTLY as `create` measures it
+    /// (the body is trimmed first, then compared to the same limit), so a card
+    /// the mailbox would accept is never refused here. Without this, an
+    /// over-large card would be inserted, then rejected on every card-create
+    /// attempt forever (the body is frozen), so the proposal would sit "queued"
+    /// and never surface the failure. The payload passed its own validation; the
+    /// rendered card (headers + the pretty-printed payload) can still exceed it.
     fn check_card_fits(&self, body: &str) -> Result<(), String> {
         let limit = self.collaboration.max_message_bytes();
-        if body.len() > limit {
+        let len = body.trim().len();
+        if len > limit {
             return Err(format!(
-                "the approval card is {} bytes, over the {limit}-byte limit; \
-                 shorten the objective, acceptance criteria, brief, or excerpts",
-                body.len()
+                "the approval card is {len} bytes, over the {limit}-byte limit; \
+                 shorten the objective, acceptance criteria, brief, or excerpts"
             ));
         }
         Ok(())
@@ -1291,6 +1308,33 @@ impl Relay {
         Ok(request_id)
     }
 
+    /// Cancel the approval card for `row` by its deterministic dispatch id, so a
+    /// card left actionable in the mailbox after a lost link can no longer be
+    /// acted on before the row is marked Refused. Returns `true` when no
+    /// actionable card remains — the card was cancelled, was never created
+    /// (`NotFound`), is already terminal, or the mailbox is disabled (nothing to
+    /// serve). Returns `false` only on a real failure, so the caller leaves the
+    /// row for the next sweep instead of Refusing behind a live card.
+    async fn cancel_dangling_card(&self, row: &Row) -> bool {
+        let request_id = format!("dispatch-{}", card_dispatch_id(&row.id));
+        match self
+            .collaboration
+            .cancel_for(&outbound_sender(), &request_id)
+            .await
+        {
+            Ok(_)
+            | Err(
+                collaboration::CollaborationError::NotFound(_)
+                | collaboration::CollaborationError::AlreadyTerminal(_)
+                | collaboration::CollaborationError::Disabled,
+            ) => true,
+            Err(error) => {
+                tracing::warn!(%error, row = %row.id, "cancelling a dangling approval card failed; leaving the row for the next sweep");
+                false
+            }
+        }
+    }
+
     /// Recover ANY row left `AwaitingApproval` with no linked approval card,
     /// bound or unbound: a crash between `insert_deduped` and either linking a
     /// card (a proposal that needs approval, incl. the unbound open-engagement
@@ -1323,6 +1367,15 @@ impl Relay {
                     &row.workspace_id,
                     &row.work_id,
                 ) {
+                    // The card may already exist in the mailbox (created before a
+                    // crash that lost the link). Cancel it FIRST so the owner can
+                    // no longer act on an approval that could only fail, THEN mark
+                    // the row Refused. If the cancel itself fails (not merely
+                    // "already gone"), leave the row AwaitingApproval for the next
+                    // sweep to retry — never Refuse behind a still-actionable card.
+                    if !self.cancel_dangling_card(row).await {
+                        return;
+                    }
                     let _ = self.store.transition(
                         &row.id,
                         State::AwaitingApproval,

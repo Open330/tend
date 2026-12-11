@@ -3071,3 +3071,164 @@ async fn a_card_closed_without_a_decision_is_expired_not_declined() {
         "the receipt must not attribute it to an owner decline: {receipt}"
     );
 }
+
+/// Round-9 finding 1: the card-size check measures the body EXACTLY as the
+/// mailbox does — trimmed, then compared to the cap — so a card whose trimmed
+/// body fits (even with a trailing newline, which both renderers append) is
+/// never refused at propose time.
+#[tokio::test]
+async fn a_card_that_fits_after_trim_is_not_refused() {
+    let env = env_tuned(true, Some(16)).await;
+    let relay = env.relay();
+    // Exactly the cap after trimming, with the trailing newline both card
+    // renderers append: must pass (the mailbox would trim and accept it).
+    let fits = format!("{}\n", "x".repeat(16));
+    assert!(
+        relay.check_card_fits(&fits).is_ok(),
+        "a body that fits the cap after trim must not be refused"
+    );
+    // One byte over the cap after trimming: refused.
+    let over = format!("{}\n", "x".repeat(17));
+    assert!(
+        relay.check_card_fits(&over).is_err(),
+        "a body over the cap after trim must be refused"
+    );
+}
+
+/// Round-9 finding 2: a retry carrying a known dispatch id returns the existing
+/// proposal's receipt BEFORE the size check — a daemon restarted with a lower
+/// mailbox cap must not refuse a retry whose original card is still pending.
+#[tokio::test]
+async fn a_dispatch_retry_is_not_refused_by_a_lowered_cap() {
+    use crate::collaboration::{ExternalProposal, ExternalProposalKind, NewRequest, TaskContract};
+    // First propose under a generous cap so the card is created and on record.
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let _engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let proposal = || ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                dispatch_id: Some(dispatch.clone()),
+                body: "Check it".into(),
+                task_contract: Some(
+                    TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let first = env.relay().propose_from_agent(proposal()).await.unwrap();
+    // Now the mailbox cap drops below the card size. A retry of the same
+    // dispatch id must still return the existing receipt, not a size refusal.
+    {
+        let opts = env.state.collaboration.max_message_bytes();
+        assert!(opts >= 16);
+    }
+    // Rebuild the relay with a tiny cap but the SAME outbound store + external
+    // registry, mimicking a restart with a lowered config.
+    let tiny = env_tuned(true, Some(16)).await;
+    let relay = super::Relay {
+        external: env.external.clone(),
+        store: env.state.outbound.clone(),
+        collaboration: tiny.state.collaboration.clone(),
+        work_store: env.state.work_store.clone(),
+        local_node: Some("node-local".into()),
+        audit: None,
+    };
+    let retry = relay.propose_from_agent(proposal()).await.unwrap();
+    assert_eq!(
+        first["outbound_id"], retry["outbound_id"],
+        "the retry must reuse the existing proposal, not be refused: {first} vs {retry}"
+    );
+}
+
+/// Round-9 finding 3: recovery on a dead engagement cancels the already-created
+/// approval card (by its deterministic dispatch id) BEFORE marking the row
+/// Refused, so the owner can no longer act on a card the worker would never
+/// process.
+#[tokio::test]
+async fn recovery_cancels_a_dangling_card_before_refusing() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some("Send to @dots? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The card exists in the mailbox (created but the link was lost), with the
+    // row's deterministic card dispatch id.
+    let card = card_request_for(&row);
+    let created = env
+        .state
+        .collaboration
+        .create(super::outbound_sender(), relay_console(), card)
+        .await
+        .unwrap();
+    assert!(!created.status.is_terminal(), "the card starts open");
+    // The engagement dies, then recovery runs.
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    // The row is Refused AND the dangling card was cancelled (no longer
+    // actionable).
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &created.id)
+        .await
+        .unwrap();
+    assert!(
+        card.status.is_terminal(),
+        "the dangling approval card must be cancelled, not left actionable: {card:?}"
+    );
+}
+
+/// The approval-card request for a row, built from its frozen body with the
+/// deterministic dispatch id — the same request recovery would create.
+fn card_request_for(row: &super::store::Row) -> crate::collaboration::NewRequest {
+    crate::collaboration::NewRequest {
+        human_action: Some(crate::collaboration::HumanAction::Approval),
+        kind: crate::collaboration::RequestKind::Question,
+        body: row.card_body.clone().unwrap(),
+        expects_reply: true,
+        workspace_id: Some(row.workspace_id.clone()),
+        work_id: Some(row.work_id.clone()),
+        dispatch_id: Some(super::card_dispatch_id(&row.id)),
+        ..crate::collaboration::NewRequest::default()
+    }
+}

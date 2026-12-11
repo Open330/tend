@@ -473,6 +473,23 @@ impl Store {
         self.rows("state = ?1", &state.as_str())
     }
 
+    /// The existing proposal for `(participant_id, dispatch_id)`, if any — the
+    /// same key `insert_deduped` dedupes on. A caller checks this BEFORE any
+    /// cost (e.g. a card-size check) so a retry carrying a known dispatch id
+    /// returns the existing row's receipt instead of being refused afresh.
+    pub(in crate::dashboard) fn by_dispatch(
+        &self,
+        participant_id: &str,
+        dispatch_id: &str,
+    ) -> io::Result<Option<Row>> {
+        Ok(Self::rows_in(
+            &self.connection(),
+            "participant_id = ?1 AND dispatch_id = ?2",
+            rusqlite::params![participant_id, dispatch_id],
+        )?
+        .pop())
+    }
+
     /// Every row newer than `since` (unix seconds), for the owner's view.
     pub(in crate::dashboard) fn recent(&self, since: i64) -> io::Result<Vec<Row>> {
         self.rows("updated_at >= ?1", &since)
