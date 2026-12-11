@@ -40,8 +40,14 @@ async fn env() -> Env {
 }
 
 /// Build an [`Env`] with collaboration enabled or disabled, for the revoke tests
-/// that need a `Disabled` mailbox (finding 5).
+/// that need a `Disabled` mailbox.
 async fn env_with(collaboration_enabled: bool) -> Env {
+    env_tuned(collaboration_enabled, None).await
+}
+
+/// Build an [`Env`], optionally with a small mailbox message cap, so a test can
+/// drive the card-too-large refusal (finding 1).
+async fn env_tuned(collaboration_enabled: bool, max_message_bytes: Option<usize>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let external = External::open(Some(dir.path().join("external.sqlite3")))
         .await
@@ -49,10 +55,13 @@ async fn env_with(collaboration_enabled: bool) -> Env {
     let mut config = DashboardConfig::loopback_default();
     config.token = Some(TOKEN.into());
     config.remote_mcp_origin = Some(ORIGIN.to_owned());
-    let options = CollaborationOptions {
+    let mut options = CollaborationOptions {
         enabled: collaboration_enabled,
         ..CollaborationOptions::default()
     };
+    if let Some(cap) = max_message_bytes {
+        options.max_message_bytes = cap;
+    }
     let mut state = AppState::new(
         crate::Store::shared(),
         Arc::new(config),
@@ -2901,5 +2910,164 @@ async fn the_receipt_reflects_a_decision_made_before_reload() {
     assert!(
         receipt["message"].as_str().unwrap().contains("queued"),
         "a sent row with no request id must read as queued: {receipt}"
+    );
+}
+
+/// Round-8 finding 1: a proposal whose rendered approval card exceeds the
+/// mailbox message cap is refused SYNCHRONOUSLY at propose time (no row
+/// inserted), not accepted as "queued" and retried forever against the frozen
+/// body.
+#[tokio::test]
+async fn an_oversize_card_is_refused_at_propose_time() {
+    // A tiny mailbox cap so an ordinary first-send card overflows it.
+    let env = env_tuned(true, Some(256)).await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, reply) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/repo"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("over the"),
+        "the error names the card-size limit: {reply}"
+    );
+    // No row was inserted: nothing is awaiting approval.
+    assert!(env
+        .state
+        .outbound
+        .in_state(State::AwaitingApproval)
+        .unwrap()
+        .is_empty());
+}
+
+/// Round-8 finding 2: recovery of a BOUND proposal whose engagement died in the
+/// crash window marks the row Refused and creates NO approval card — the owner
+/// is never offered a send that could only fail at execution.
+#[tokio::test]
+async fn recovery_refuses_a_bound_card_on_a_dead_engagement() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    // A bound row with a frozen card body, not yet linked.
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some("Send to @dots? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The engagement expires before recovery runs.
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(
+        after.state,
+        State::Refused,
+        "a bound card on a dead engagement must be refused, not published"
+    );
+    assert!(
+        after.approval_request_id.is_none(),
+        "no card may be created for a dead engagement: {after:?}"
+    );
+    // The owner's queue holds no approval card for it.
+    let cards = env
+        .state
+        .collaboration
+        .list_for(
+            &relay_console(),
+            crate::collaboration::RequestMailbox::Incoming,
+            crate::collaboration::MailboxScope::Caller,
+        )
+        .await
+        .unwrap();
+    assert!(
+        cards.iter().all(|c| c.human_action.is_none()),
+        "no approval card exists: {cards:?}"
+    );
+}
+
+/// Round-8 finding 3: the sweep fences an endpoint only for a DURABLY committed
+/// revoke, never from the in-memory phase-one `revoked_at`. A participant whose
+/// authority was dropped in memory (phase one) but whose durable revoke was NOT
+/// committed is not reported by the sweep.
+#[tokio::test]
+async fn the_sweep_ignores_an_uncommitted_phase_one_revoke() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // Phase one only: mark the participant revoked in memory, no durable commit.
+    let _ = env.external.begin_revoke_participant(&pid);
+    // The engagement now has an in-memory revoked_at, but its revoke is not
+    // durably committed, so the sweep must NOT fence it.
+    assert!(
+        !env.external.expired_endpoints().iter().any(|e| e
+            .external
+            .as_ref()
+            .is_some_and(|x| x.engagement_id == engagement.id)),
+        "an uncommitted phase-one revoke must not be swept"
+    );
+}
+
+/// Round-8 finding 4: a card that becomes terminal with NO owner decision
+/// records `Expired` (not `Declined`), and the receipt reports it as closed
+/// without a decision — never as an owner decline.
+#[tokio::test]
+async fn a_card_closed_without_a_decision_is_expired_not_declined() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // Drive a real card, then make it terminal with no decision (cancel it).
+    let (status, reply) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/repo"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let approval_id = reply["approval_request_id"].as_str().unwrap().to_owned();
+    let outbound_id = reply["outbound_id"].as_str().unwrap().to_owned();
+    // Cancel the approval card so it is terminal without an operator decision.
+    env.state
+        .collaboration
+        .cancel_for(&super::outbound_sender(), &approval_id)
+        .await
+        .unwrap();
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!(
+        row.state,
+        State::Expired,
+        "a card closed with no decision must be Expired, not Declined"
+    );
+    let receipt = super::receipt_for(&row).unwrap();
+    assert_eq!(receipt["state"], "expired", "{receipt}");
+    assert!(
+        !receipt["message"].as_str().unwrap().contains("declined"),
+        "the receipt must not attribute it to an owner decline: {receipt}"
     );
 }

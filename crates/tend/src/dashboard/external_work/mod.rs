@@ -523,6 +523,10 @@ fn receipt_for(row: &Row) -> Result<Value, String> {
             .clone()
             .unwrap_or_else(|| "the relay could not send it".into())),
         State::Declined => Ok(receipt(row, "the owner declined; nothing was sent")),
+        State::Expired => Ok(receipt(
+            row,
+            "the approval card closed without a decision; nothing was sent",
+        )),
         State::Sent if row.request_id.is_some() => {
             Ok(receipt(row, "sent to the external participant"))
         }
@@ -865,7 +869,9 @@ impl Relay {
         // then dedupes a re-create to the one card instead of refusing a
         // differently-rendered body with `DispatchConflict`.
         if let Some(reason) = reason.as_deref() {
-            row.card_body = Some(self.card(&row, &engagement, proposer, reason)?.body);
+            let body = self.card(&row, &engagement, proposer, reason)?.body;
+            self.check_card_fits(&body)?;
+            row.card_body = Some(body);
         }
         let by = if proposer.console {
             "owner".to_owned()
@@ -962,7 +968,9 @@ impl Relay {
         // body with the deterministic dispatch id, so an interrupted create or
         // link is recovered — never a dead "waiting with no card" row — and a
         // re-create dedupes to the same mailbox card.
-        row.card_body = Some(Self::open_engagement_card(&row, proposer)?.body);
+        let body = Self::open_engagement_card(&row, proposer)?.body;
+        self.check_card_fits(&body)?;
+        row.card_body = Some(body);
         let (stored, fresh) = self.store.insert_deduped(&row).map_err(|e| e.to_string())?;
         if !fresh {
             return Ok(receipt(
@@ -981,6 +989,25 @@ impl Relay {
         let latest = self.store.get(&row.id).ok().flatten().unwrap_or(stored);
         self.audit(&latest, &by, latest.state.as_audit()).await;
         receipt_for(&latest)
+    }
+
+    /// Refuse a frozen card body that would not fit the mailbox's message cap,
+    /// synchronously at propose time — the same limit `create` enforces. Without
+    /// this, an over-large card would be inserted, then rejected on every
+    /// card-create attempt forever (the body is frozen), so the proposal would
+    /// sit "queued" and never surface the failure. The payload itself passed its
+    /// own validation; the rendered card (headers + the pretty-printed payload)
+    /// can still exceed the cap.
+    fn check_card_fits(&self, body: &str) -> Result<(), String> {
+        let limit = self.collaboration.max_message_bytes();
+        if body.len() > limit {
+            return Err(format!(
+                "the approval card is {} bytes, over the {limit}-byte limit; \
+                 shorten the objective, acceptance criteria, brief, or excerpts",
+                body.len()
+            ));
+        }
+        Ok(())
     }
 
     /// The card for the "open an engagement first" flow: it names the
@@ -1276,8 +1303,37 @@ impl Relay {
         // A row whose card was frozen at insert needs its (one) card created and
         // linked — true for every unbound row (the open-engagement flow always
         // needs approval) and for a bound row that needs the owner. The body is
-        // already rendered, so this never depends on the engagement being live.
+        // already rendered, so this never depends on re-rendering.
         if row.card_body.is_some() {
+            // A BOUND proposal's engagement must still be live before we publish
+            // an actionable card: if it was revoked or expired in the crash
+            // window, mark the row Refused and create no card, so the owner is
+            // never offered an approval that could only fail at execution. An
+            // UNBOUND row (the open-engagement flow) has no engagement yet — its
+            // card asks the owner to OPEN one — so it skips this check.
+            if !row.engagement_id.is_empty() {
+                if let Err(error) = self.live_engagement(
+                    &row.participant_id,
+                    &row.participant_name,
+                    &row.engagement_id,
+                    match row.payload {
+                        Payload::Answer { .. } => Action::Converse,
+                        _ => Action::TextResult,
+                    },
+                    &row.workspace_id,
+                    &row.work_id,
+                ) {
+                    let _ = self.store.transition(
+                        &row.id,
+                        State::AwaitingApproval,
+                        State::Refused,
+                        None,
+                        Some(&error),
+                        now_unix(),
+                    );
+                    return;
+                }
+            }
             if let Some(card) = card_request(row) {
                 let Ok(approval) = Box::pin(self.collaboration.create(
                     outbound_sender(),
@@ -1449,12 +1505,15 @@ impl Relay {
                     self.audit(&done, "owner", "declined").await;
                 }
                 None if card.status.is_terminal() => {
+                    // Terminal with no owner decision — the card was withdrawn,
+                    // superseded, or expired. Record `Expired`, NOT `Declined`,
+                    // so the receipt never attributes it to an owner decline.
                     let _ = self.store.transition(
                         &row.id,
                         State::AwaitingApproval,
-                        State::Declined,
+                        State::Expired,
                         None,
-                        Some("the approval closed without an approval"),
+                        Some("the approval card closed without a decision"),
                         now_unix(),
                     );
                 }

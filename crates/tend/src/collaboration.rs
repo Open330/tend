@@ -3552,6 +3552,13 @@ impl CollaborationStore {
         self.opts.enabled
     }
 
+    /// The byte cap `create` enforces on a request body, so a caller can refuse
+    /// an over-large body synchronously (before inserting a row that could never
+    /// become a card) instead of discovering it at card-create time.
+    pub fn max_message_bytes(&self) -> usize {
+        self.opts.max_message_bytes
+    }
+
     /// Subscribe to durable mailbox/identity invalidations. Callers must
     /// subscribe before reading their baseline state, then re-read after each
     /// change; the revision deliberately carries no request body.

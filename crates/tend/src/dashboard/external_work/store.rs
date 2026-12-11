@@ -58,6 +58,10 @@ pub(in crate::dashboard) enum State {
     Sent,
     /// The owner declined (or the card closed unanswered).
     Declined,
+    /// The approval card became terminal with no owner decision (it was
+    /// withdrawn, superseded, or expired) — distinct from an explicit decline,
+    /// so the receipt never attributes the outcome to the owner.
+    Expired,
     /// Approved, but the engagement closed or the send failed: not sent.
     Refused,
     /// An inbound row: an external participant's message to the owner.
@@ -70,6 +74,7 @@ impl State {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Sent => "sent",
             Self::Declined => "declined",
+            Self::Expired => "expired",
             Self::Refused => "refused",
             Self::Inbound => "inbound",
         }
@@ -80,6 +85,7 @@ impl State {
             "awaiting_approval" => Self::AwaitingApproval,
             "sent" => Self::Sent,
             "declined" => Self::Declined,
+            "expired" => Self::Expired,
             "inbound" => Self::Inbound,
             _ => Self::Refused,
         }
@@ -91,6 +97,7 @@ impl State {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Sent => "sent",
             Self::Declined => "declined",
+            Self::Expired => "expired",
             Self::Refused => "refused",
             Self::Inbound => "inbound",
         }

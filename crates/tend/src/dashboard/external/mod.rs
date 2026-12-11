@@ -773,19 +773,27 @@ impl External {
     }
 
     /// The mailbox endpoints of engagements that are no longer live — **expired
-    /// by time OR revoked**. The periodic sweep closes their open mailbox
-    /// requests through the collaboration store, so a dead engagement can no
-    /// longer receive an already-approved owner answer (the owner-answer path
-    /// refuses a non-open request). Revocation normally fences the endpoint at
-    /// the revoke site, but a revoke committed while collaboration was disabled
-    /// could not — this sweep closes those requests once the mailbox is back,
-    /// idempotently (a close is a no-op once the requests are terminal).
+    /// by time OR durably revoked**. The periodic sweep closes their open
+    /// mailbox requests through the collaboration store, so a dead engagement
+    /// can no longer receive an already-approved owner answer (the owner-answer
+    /// path refuses a non-open request). Revocation normally fences the endpoint
+    /// at the revoke site, but a revoke committed while collaboration was
+    /// disabled could not — this sweep closes those requests once the mailbox is
+    /// back, idempotently (a close is a no-op once the requests are terminal).
+    ///
+    /// A revoke counts ONLY once it is durably committed (its marker is on disk,
+    /// tracked in `durable_revoked_engagements`), never from the in-memory
+    /// phase-one `revoked_at`: otherwise a revoke whose mailbox close failed and
+    /// whose durable commit the route then refused (503) could still have its
+    /// endpoint fenced here, leaving an active on-disk grant with a closed
+    /// endpoint after a restart.
     pub(in crate::dashboard) fn expired_endpoints(&self) -> Vec<crate::collaboration::Participant> {
         let at = now_unix();
-        self.registry()
+        let registry = self.registry();
+        registry
             .engagements
             .iter()
-            .filter(|e| e.expires_at <= at || e.revoked_at.is_some())
+            .filter(|e| e.expires_at <= at || registry.durable_revoked_engagements.contains(&e.id))
             .map(|e| crate::collaboration::Participant::external(&e.participant_id, &e.id))
             .collect()
     }
