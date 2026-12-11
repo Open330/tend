@@ -8,6 +8,7 @@ mod database;
 use database::DurableDatabase;
 mod contract;
 pub mod external;
+mod external_relay;
 pub mod instruction;
 mod obligations;
 pub mod turn_offer;
@@ -17,6 +18,10 @@ pub use contract::{
     EvidenceReference, TaskAttempt, TaskContract, TaskReport, TASK_CONTRACT_CAPABILITY,
 };
 pub use external::{ExternalEvent, ExternalEventKind, ExternalFeed};
+pub use external_relay::{
+    ExternalOutbound, ExternalProposal, ExternalProposalKind, OutboundFuture,
+    MAX_EXTERNAL_MESSAGE_BYTES, UNTRUSTED_LABEL,
+};
 mod execute_overlap;
 pub mod fyi;
 mod human_decisions;
@@ -583,6 +588,11 @@ pub struct RoomId {
 /// the in-process [`CollaborationStore`] API the dashboard calls after the
 /// owner-approval gate, never reachable over the socket.
 pub const EXTERNAL_PARTICIPANT_CAPABILITY: &str = "external_participant_v1";
+
+/// The daemon routes a local agent's `@name` assignment and its answers to an
+/// external participant through the dashboard's outbound relay
+/// (`external_propose`; stream C of the external-operators contract).
+pub const EXTERNAL_OUTBOUND_CAPABILITY: &str = "external_outbound_v1";
 
 /// Room host used by every external endpoint. It is not a tmux server, so the
 /// pane scan never resolves it and no wake path can type at it.
@@ -3342,6 +3352,9 @@ pub struct CollaborationStore {
     /// `std::sync::Mutex` so the sync persist path can append under the same
     /// write lock as the rows.
     external_events: std::sync::Mutex<HashMap<String, external::MirrorFeed>>,
+    /// The dashboard's outbound relay for external participants
+    /// (`external_relay`), installed when the dashboard serves.
+    external_outbound: std::sync::RwLock<Option<Arc<dyn ExternalOutbound>>>,
     /// External-update idempotency keys for a no-database store, keyed by
     /// `(endpoint_key, request_id, kind, update_key)` → body hash. Mirrors the
     /// durable `collaboration_external_update_keys` table so an in-memory (test)
@@ -3392,6 +3405,7 @@ impl CollaborationStore {
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
             external_events: std::sync::Mutex::new(HashMap::new()),
+            external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
             changes,
@@ -3499,6 +3513,7 @@ impl CollaborationStore {
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
             external_events: std::sync::Mutex::new(HashMap::new()),
+            external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
             changes,
@@ -3535,6 +3550,13 @@ impl CollaborationStore {
 
     pub fn enabled(&self) -> bool {
         self.opts.enabled
+    }
+
+    /// The byte cap `create` enforces on a request body, so a caller can refuse
+    /// an over-large body synchronously (before inserting a row that could never
+    /// become a card) instead of discovering it at card-create time.
+    pub fn max_message_bytes(&self) -> usize {
+        self.opts.max_message_bytes
     }
 
     /// Subscribe to durable mailbox/identity invalidations. Callers must
@@ -3883,13 +3905,15 @@ impl CollaborationStore {
         reject_blank_withdrawals(&input.withdraw_reply_wakes)?;
         let review_route = self.protected_review_route(&from, &to, &input).await;
         let _transaction = self.transaction_lock.lock().await;
-        // A closed or expired external endpoint accepts no new dispatch: a
-        // previously admitted dispatch cannot create a fresh open row after its
-        // engagement was revoked, nor after its window has passed. Both are
-        // checked here, under the same lock the close takes, so a dispatch that
-        // waited on the lock past the deadline is refused rather than committed.
-        if let Some(external) = to.external.as_ref() {
+        // A closed or expired external endpoint accepts no new request, whether
+        // the endpoint is the recipient (an outbound dispatch) or the sender (an
+        // inbound `ext_message`). Both are checked here, under the same lock the
+        // close takes, so a write that waited on the lock past the deadline is
+        // refused rather than committed.
+        if let Some(external) = to.external.as_ref().or(from.external.as_ref()) {
             self.ensure_endpoint_live(external, input.external_expires_at)?;
+        }
+        if to.external.is_some() {
             // An external dispatch commits alone: no side effects on other
             // requests, so a dispatch that reaches its commit after the
             // deadline can be stored cancelled without touching anything else.
@@ -6780,16 +6804,19 @@ impl CollaborationStore {
         if let Some(expires_at) = expires_at {
             let now = OffsetDateTime::now_utc();
             if now >= expires_at {
-                // A write to an existing external row is refused, naming that
-                // row's own endpoint. A NEW external row (a dispatch that waited
-                // past the deadline) is not refused — the caller already did
+                // A write to an EXISTING external row is refused, naming that
+                // row's own endpoint. A new INBOUND external row (an `ext_message`
+                // whose endpoint is the sender) is likewise refused: there is no
+                // admitted-dispatch work to preserve, so no open owner question is
+                // committed past the deadline. A new OUTBOUND dispatch row that
+                // waited past the deadline is not refused — the caller already did
                 // work it cannot undo, such as admitting the sender — but is
                 // committed already cancelled, so no open row outlives the
                 // engagement.
                 if let Some(external) = rows
                     .iter()
-                    .filter(|row| requests.contains_key(&row.id))
-                    .find_map(|row| row.to.external.as_ref())
+                    .filter(|row| requests.contains_key(&row.id) || row.from.external.is_some())
+                    .find_map(|row| row.to.external.as_ref().or(row.from.external.as_ref()))
                 {
                     return Err(CollaborationError::EndpointExpired(external::endpoint_key(
                         external,

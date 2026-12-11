@@ -1,0 +1,704 @@
+//! The outbound relay's durable rows: every proposal to send something to an
+//! external participant (what, to whom, its state and the owner's approval),
+//! each engagement's fixed input set, and which external updates a local
+//! agent has been told about. Owner-only, its own application id and lock,
+//! beside `external.sqlite3` but never inside it.
+use super::Payload;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
+
+/// `MXEO`: refuses to adopt a database written by anything else.
+const APPLICATION_ID: i64 = 0x4D58_454F;
+/// The current on-disk layout. This store holds only the outbound relay's own
+/// derived rows (proposals, fixed inputs, approved payloads, notified/relayed
+/// bookkeeping) — never the sole record of anything the owner must not lose. So
+/// an open against any *other* version simply drops and recreates the tables in
+/// one transaction (see [`Store::open`]); there is no migration to preserve the
+/// old rows. Bump this whenever a column, index, or table shape changes.
+const SCHEMA_VERSION: i64 = 4;
+/// The whole schema, created in one batch after any version reset.
+const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
+    CREATE TABLE IF NOT EXISTS outbound (id TEXT PRIMARY KEY, kind TEXT NOT NULL, \
+      engagement_id TEXT NOT NULL, participant_id TEXT NOT NULL, \
+      participant_name TEXT NOT NULL, proposer TEXT NOT NULL, \
+      workspace_id TEXT NOT NULL, work_id TEXT NOT NULL, payload TEXT NOT NULL, \
+      state TEXT NOT NULL, approval_request_id TEXT, request_id TEXT, \
+      note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+      dispatch_id TEXT, approval_reason TEXT, card_body TEXT); \
+    CREATE INDEX IF NOT EXISTS outbound_request ON outbound(request_id); \
+    CREATE UNIQUE INDEX IF NOT EXISTS outbound_dispatch \
+      ON outbound(participant_id, dispatch_id) WHERE dispatch_id IS NOT NULL; \
+    CREATE TABLE IF NOT EXISTS fixed_inputs (engagement_id TEXT NOT NULL, \
+      input_key TEXT NOT NULL, created_at INTEGER NOT NULL, \
+      PRIMARY KEY (engagement_id, input_key)); \
+    CREATE TABLE IF NOT EXISTS approved_payloads (engagement_id TEXT NOT NULL, \
+      payload_hash TEXT NOT NULL, created_at INTEGER NOT NULL, \
+      PRIMARY KEY (engagement_id, payload_hash)); \
+    CREATE TABLE IF NOT EXISTS notified (request_id TEXT PRIMARY KEY, \
+      sequence INTEGER NOT NULL); \
+    CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
+      request_id TEXT NOT NULL, sequence INTEGER, body TEXT);";
+/// Drop every table this store owns, so a version reset starts from a clean
+/// shape (old indexes and columns go with the tables). Run inside the reset
+/// transaction, before [`SCHEMA`].
+const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
+    DROP TABLE IF EXISTS fixed_inputs; \
+    DROP TABLE IF EXISTS approved_payloads; \
+    DROP TABLE IF EXISTS notified; \
+    DROP TABLE IF EXISTS relayed;";
+
+/// Where a proposal is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::dashboard) enum State {
+    /// Waiting for the owner's approval card.
+    AwaitingApproval,
+    /// Sent to the participant (directly, or after approval).
+    Sent,
+    /// The owner declined (or the card closed unanswered).
+    Declined,
+    /// The approval card became terminal with no owner decision (it was
+    /// withdrawn, superseded, or expired) — distinct from an explicit decline,
+    /// so the receipt never attributes the outcome to the owner.
+    Expired,
+    /// Approved, but the engagement closed or the send failed: not sent.
+    Refused,
+    /// An inbound row: an external participant's message to the owner.
+    Inbound,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Sent => "sent",
+            Self::Declined => "declined",
+            Self::Expired => "expired",
+            Self::Refused => "refused",
+            Self::Inbound => "inbound",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "awaiting_approval" => Self::AwaitingApproval,
+            "sent" => Self::Sent,
+            "declined" => Self::Declined,
+            "expired" => Self::Expired,
+            "inbound" => Self::Inbound,
+            _ => Self::Refused,
+        }
+    }
+
+    /// A stable audit verb for the row's current state.
+    pub(in crate::dashboard) fn as_audit(self) -> &'static str {
+        match self {
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Sent => "sent",
+            Self::Declined => "declined",
+            Self::Expired => "expired",
+            Self::Refused => "refused",
+            Self::Inbound => "inbound",
+        }
+    }
+}
+
+/// One outbound (or inbound message) row.
+#[derive(Debug, Clone, Serialize)]
+pub(in crate::dashboard) struct Row {
+    pub id: String,
+    pub engagement_id: String,
+    pub participant_id: String,
+    pub participant_name: String,
+    /// The proposing participant, as JSON (`collaboration::Participant`).
+    #[serde(skip)]
+    pub proposer: String,
+    pub workspace_id: String,
+    pub work_id: String,
+    pub payload: Payload,
+    pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_request_id: Option<String>,
+    /// The mailbox request this became (the assignment, the answered
+    /// request, or the inbound message).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// The caller's dispatch id (the external `tend_call_peer` retry key), if
+    /// one was given. Rows are deduped by `(engagement_id, dispatch_id)` so a
+    /// retry reuses the existing proposal instead of creating a second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+    /// The approval reason frozen at insert: `Some` when the proposal needs the
+    /// owner, `None` for a direct send within the fixed set. Computed once under
+    /// the store lock so every later card create is byte-identical.
+    #[serde(skip)]
+    pub approval_reason: Option<String>,
+    /// The exact approval card body, rendered and frozen at insert (for a row
+    /// that needs approval). Card creation anywhere reuses this verbatim with the
+    /// deterministic dispatch id, so a re-create dedupes to the same card instead
+    /// of a `DispatchConflict` on a differently-rendered body.
+    #[serde(skip)]
+    pub card_body: Option<String>,
+}
+
+pub(in crate::dashboard) struct Store {
+    connection: Mutex<Connection>,
+    _lock: Option<File>,
+}
+
+impl Store {
+    /// An in-memory store (tests, and a dashboard without a token).
+    pub(in crate::dashboard) fn memory() -> Self {
+        let connection = Connection::open_in_memory().expect("an in-memory sqlite opens");
+        connection
+            .execute_batch(SCHEMA)
+            .expect("the outbound schema applies");
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .expect("stamp the schema version");
+        Self {
+            connection: Mutex::new(connection),
+            _lock: None,
+        }
+    }
+
+    /// Open (creating if needed) the store at `path`, under an exclusive
+    /// lease on a sibling lock file.
+    pub(in crate::dashboard) fn open(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::dashboard::sharing::private_dir(parent)?;
+        }
+        let private_file = crate::dashboard::sharing::private_file;
+        let lock = private_file(&path.with_extension("lock"))?;
+        lock.try_lock()
+            .map_err(|error| io::Error::other(format!("cannot lock outbound storage: {error}")))?;
+        private_file(path)?;
+        let connection = Connection::open(path).map_err(io::Error::other)?;
+        let application: i64 = connection
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if (application == 0 && tables != 0) || (application != 0 && application != APPLICATION_ID)
+        {
+            return Err(io::Error::other(
+                "not a supported tend external outbound database",
+            ));
+        }
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(io::Error::other)?;
+        // The on-disk layout is version-gated. If `user_version` does not match
+        // the current `SCHEMA_VERSION`, drop and recreate every table in ONE
+        // transaction. This store holds only derived relay bookkeeping (no
+        // durable owner record), so a reset loses nothing the owner must keep —
+        // and it means neither an older never-released shape nor a half-migrated
+        // one can keep a stale index or column that would fail a later
+        // read/write. A fresh database reports version 0 and takes the same path
+        // (its empty tables are dropped and recreated). `user_version` is set
+        // after the commit — SQLite forbids setting it inside a transaction.
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let batch = if version == SCHEMA_VERSION {
+            format!("BEGIN; {SCHEMA} COMMIT;")
+        } else {
+            format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
+        };
+        connection.execute_batch(&batch).map_err(io::Error::other)?;
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+            _lock: Some(lock),
+        })
+    }
+
+    fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(in crate::dashboard) fn insert(&self, row: &Row) -> io::Result<()> {
+        Self::insert_in(&self.connection(), row)
+    }
+
+    /// Insert one row through the given connection (a plain connection or a
+    /// transaction), so dedupe-and-insert can share one lock.
+    fn insert_in(connection: &Connection, row: &Row) -> io::Result<()> {
+        let payload = serde_json::to_string(&row.payload).map_err(io::Error::other)?;
+        connection
+            .execute(
+                "INSERT INTO outbound (id, kind, engagement_id, participant_id, participant_name, \
+                 proposer, workspace_id, work_id, payload, state, approval_request_id, request_id, \
+                 note, created_at, updated_at, dispatch_id, approval_reason, card_body) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    row.id,
+                    row.payload.kind(),
+                    row.engagement_id,
+                    row.participant_id,
+                    row.participant_name,
+                    row.proposer,
+                    row.workspace_id,
+                    row.work_id,
+                    payload,
+                    row.state.as_str(),
+                    row.approval_request_id,
+                    row.request_id,
+                    row.note,
+                    row.created_at,
+                    row.updated_at,
+                    row.dispatch_id,
+                    row.approval_reason,
+                    row.card_body,
+                ],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// Insert `row`, unless a proposal for `(engagement_id, dispatch_id)`
+    /// already exists — then return that existing row and insert nothing. The
+    /// check and the insert run under one connection lock inside a transaction,
+    /// so two concurrent retries create exactly one row. With no `dispatch_id`
+    /// (the owner CLI path) this is a plain insert. Returns the row that is now
+    /// on record (the existing one, or the freshly inserted `row`), and whether
+    /// it was freshly inserted.
+    /// Insert `row`, unless a proposal for `(participant_id, dispatch_id)`
+    /// already exists — then return that existing row and insert nothing. A
+    /// `UNIQUE` index on `(participant_id, dispatch_id)` makes this atomic even
+    /// across the open-engagement and bound paths: the check and the insert run
+    /// under one connection lock inside a transaction, and the unique index is
+    /// the final backstop (a losing concurrent insert gets the existing row).
+    /// With no `dispatch_id` (the owner CLI path) this is a plain insert.
+    /// Returns the row that is now on record (the existing one, or the freshly
+    /// inserted `row`), and whether it was freshly inserted.
+    pub(in crate::dashboard) fn insert_deduped(&self, row: &Row) -> io::Result<(Row, bool)> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        if let Some(dispatch_id) = row.dispatch_id.as_deref() {
+            let existing = Self::rows_in(
+                &transaction,
+                "participant_id = ?1 AND dispatch_id = ?2",
+                params![row.participant_id, dispatch_id],
+            )?
+            .pop();
+            if let Some(existing) = existing {
+                transaction.commit().map_err(io::Error::other)?;
+                return Ok((existing, false));
+            }
+        }
+        match Self::insert_in(&transaction, row) {
+            Ok(()) => {
+                transaction.commit().map_err(io::Error::other)?;
+                Ok((row.clone(), true))
+            }
+            // A concurrent insert won the (participant, dispatch_id) race between
+            // our read and our insert: the unique index refused the duplicate.
+            // Roll back and return the row that landed.
+            Err(error) if row.dispatch_id.is_some() => {
+                drop(transaction);
+                let dispatch_id = row.dispatch_id.as_deref().unwrap_or_default();
+                let existing = Self::rows_in(
+                    &connection,
+                    "participant_id = ?1 AND dispatch_id = ?2",
+                    params![row.participant_id, dispatch_id],
+                )
+                .ok()
+                .and_then(|mut rows| rows.pop());
+                match existing {
+                    Some(existing) => Ok((existing, false)),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `from`: a row another pass already moved is left alone (`false`), so
+    /// an approval is carried out at most once.
+    pub(in crate::dashboard) fn transition(
+        &self,
+        id: &str,
+        from: State,
+        to: State,
+        request_id: Option<&str>,
+        note: Option<&str>,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET state = ?3, request_id = COALESCE(?4, request_id), \
+                 note = COALESCE(?5, note), updated_at = ?6 WHERE id = ?1 AND state = ?2",
+                params![id, from.as_str(), to.as_str(), request_id, note, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
+    /// Attach the owner's approval card id to a freshly inserted row, while it
+    /// is still `AwaitingApproval` and has no card yet. Returns whether it was
+    /// set (a row that already has a card, or is no longer awaiting, is left
+    /// alone).
+    pub(in crate::dashboard) fn set_approval(
+        &self,
+        id: &str,
+        approval_request_id: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET approval_request_id = ?2, updated_at = ?3 \
+                 WHERE id = ?1 AND state = 'awaiting_approval' AND approval_request_id IS NULL",
+                params![id, approval_request_id, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
+    /// Bind a still-waiting row to the engagement the owner just opened for
+    /// it (the `@name` "open an engagement first" flow). Only while the row is
+    /// `AwaitingApproval` and still unbound (its `engagement_id` is empty), so
+    /// a second pass cannot repoint a row that already sent.
+    pub(in crate::dashboard) fn set_engagement(
+        &self,
+        id: &str,
+        engagement_id: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET engagement_id = ?2, updated_at = ?3 \
+                 WHERE id = ?1 AND engagement_id = '' AND state = 'awaiting_approval'",
+                params![id, engagement_id, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
+    fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
+        Self::rows_in(&self.connection(), filter, [value])
+    }
+
+    /// Read rows through the given connection (a plain connection or a
+    /// transaction), so a dedupe check can read under the same lock as its
+    /// insert. `params` binds the `?n` placeholders in `filter`.
+    fn rows_in<P: rusqlite::Params>(
+        connection: &Connection,
+        filter: &str,
+        params: P,
+    ) -> io::Result<Vec<Row>> {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT id, engagement_id, participant_id, participant_name, proposer, \
+                 workspace_id, work_id, payload, state, approval_request_id, request_id, note, \
+                 created_at, updated_at, dispatch_id, approval_reason, card_body \
+                 FROM outbound WHERE {filter} ORDER BY created_at, id"
+            ))
+            .map_err(io::Error::other)?;
+        let rows = statement
+            .query_map(params, |row| {
+                Ok((
+                    Row {
+                        id: row.get(0)?,
+                        engagement_id: row.get(1)?,
+                        participant_id: row.get(2)?,
+                        participant_name: row.get(3)?,
+                        proposer: row.get(4)?,
+                        workspace_id: row.get(5)?,
+                        work_id: row.get(6)?,
+                        payload: Payload::Answer {
+                            request_id: String::new(),
+                            body: String::new(),
+                            answers_seq: 0,
+                        },
+                        state: State::parse(&row.get::<_, String>(8)?),
+                        approval_request_id: row.get(9)?,
+                        request_id: row.get(10)?,
+                        note: row.get(11)?,
+                        created_at: row.get(12)?,
+                        updated_at: row.get(13)?,
+                        dispatch_id: row.get(14)?,
+                        approval_reason: row.get(15)?,
+                        card_body: row.get(16)?,
+                    },
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(io::Error::other)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mut row, payload) = row.map_err(io::Error::other)?;
+            let Ok(payload) = serde_json::from_str(&payload) else {
+                continue;
+            };
+            row.payload = payload;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub(in crate::dashboard) fn get(&self, id: &str) -> io::Result<Option<Row>> {
+        Ok(self.rows("id = ?1", &id)?.pop())
+    }
+
+    /// The row whose mailbox request is `request_id` (an assignment or an
+    /// inbound message).
+    pub(in crate::dashboard) fn by_request(&self, request_id: &str) -> io::Result<Option<Row>> {
+        Ok(self
+            .rows(
+                "request_id = ?1 AND kind IN ('assignment', 'message')",
+                &request_id,
+            )?
+            .pop())
+    }
+
+    pub(in crate::dashboard) fn in_state(&self, state: State) -> io::Result<Vec<Row>> {
+        self.rows("state = ?1", &state.as_str())
+    }
+
+    /// The existing proposal for `(participant_id, dispatch_id)`, if any — the
+    /// same key `insert_deduped` dedupes on. A caller checks this BEFORE any
+    /// cost (e.g. a card-size check) so a retry carrying a known dispatch id
+    /// returns the existing row's receipt instead of being refused afresh.
+    pub(in crate::dashboard) fn by_dispatch(
+        &self,
+        participant_id: &str,
+        dispatch_id: &str,
+    ) -> io::Result<Option<Row>> {
+        Ok(Self::rows_in(
+            &self.connection(),
+            "participant_id = ?1 AND dispatch_id = ?2",
+            rusqlite::params![participant_id, dispatch_id],
+        )?
+        .pop())
+    }
+
+    /// Every row newer than `since` (unix seconds), for the owner's view.
+    pub(in crate::dashboard) fn recent(&self, since: i64) -> io::Result<Vec<Row>> {
+        self.rows("updated_at >= ?1", &since)
+    }
+
+    /// Whether this engagement has sent anything yet: its first send always
+    /// needs the owner.
+    pub(in crate::dashboard) fn has_sent(&self, engagement_id: &str) -> io::Result<bool> {
+        self.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
+                 AND kind IN ('assignment', 'answer')",
+                params![engagement_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(io::Error::other)
+    }
+
+    pub(in crate::dashboard) fn fixed_inputs(
+        &self,
+        engagement_id: &str,
+    ) -> io::Result<Vec<String>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT input_key FROM fixed_inputs WHERE engagement_id = ?1")
+            .map_err(io::Error::other)?;
+        let keys = statement
+            .query_map(params![engagement_id], |row| row.get::<_, String>(0))
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        keys
+    }
+
+    /// Fix an engagement's input set, once: the inputs of the first send the
+    /// owner approved. A set that exists is never widened here.
+    pub(in crate::dashboard) fn fix_inputs(
+        &self,
+        engagement_id: &str,
+        keys: &[String],
+        at: i64,
+    ) -> io::Result<()> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let existing: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
+                params![engagement_id],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if existing == 0 {
+            for key in keys {
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
+                         VALUES (?1, ?2, ?3)",
+                        params![engagement_id, key, at],
+                    )
+                    .map_err(io::Error::other)?;
+            }
+        }
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    /// Record that the owner approved exactly this payload (its canonical hash)
+    /// on this engagement, so a later send of an identical payload goes without
+    /// asking again while any change to the objective, criteria, brief, basis
+    /// or inputs is a fresh approval.
+    pub(in crate::dashboard) fn approve_payload(
+        &self,
+        engagement_id: &str,
+        payload_hash: &str,
+        at: i64,
+    ) -> io::Result<()> {
+        self.connection()
+            .execute(
+                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, payload_hash, at],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// Whether this exact payload hash was approved on this engagement before.
+    pub(in crate::dashboard) fn payload_approved(
+        &self,
+        engagement_id: &str,
+        payload_hash: &str,
+    ) -> io::Result<bool> {
+        self.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM approved_payloads WHERE engagement_id = ?1 \
+                 AND payload_hash = ?2",
+                params![engagement_id, payload_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(io::Error::other)
+    }
+
+    pub(in crate::dashboard) fn notified(&self, request_id: &str) -> io::Result<u64> {
+        self.connection()
+            .query_row(
+                "SELECT sequence FROM notified WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|seq| seq.and_then(|s| u64::try_from(s).ok()).unwrap_or(0))
+            .map_err(io::Error::other)
+    }
+
+    pub(in crate::dashboard) fn set_notified(
+        &self,
+        request_id: &str,
+        sequence: u64,
+    ) -> io::Result<()> {
+        let sequence = i64::try_from(sequence).unwrap_or(i64::MAX);
+        self.connection()
+            .execute(
+                "INSERT INTO notified (request_id, sequence) VALUES (?1, ?2) \
+                 ON CONFLICT(request_id) DO UPDATE SET sequence = MAX(sequence, excluded.sequence)",
+                params![request_id, sequence],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// Whether an approved answer row was already relayed (so a crash-retry does
+    /// not relay it twice). `Some` once recorded, regardless of whether a mailbox
+    /// sequence could be named.
+    pub(in crate::dashboard) fn relayed(&self, row_id: &str) -> io::Result<Option<RelayedAnswer>> {
+        self.connection()
+            .query_row(
+                "SELECT sequence, body FROM relayed WHERE row_id = ?1",
+                params![row_id],
+                |row| {
+                    Ok(RelayedAnswer {
+                        sequence: row
+                            .get::<_, Option<i64>>(0)?
+                            .and_then(|s| u64::try_from(s).ok()),
+                        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(io::Error::other)
+    }
+
+    /// Record that an approved answer `row_id` was relayed onto `request_id`. C
+    /// stores the approved body itself (so the external projection serves the
+    /// exact approved text without searching mailbox history) and the answer's
+    /// own update `sequence` when the mailbox could name it — `None` when it
+    /// could not (e.g. the answer aged out of history before this recorded): the
+    /// answer still counts as delivered, never re-sent.
+    pub(in crate::dashboard) fn set_relayed(
+        &self,
+        row_id: &str,
+        request_id: &str,
+        sequence: Option<u64>,
+        body: &str,
+    ) -> io::Result<()> {
+        let sequence = sequence.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        self.connection()
+            .execute(
+                "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![row_id, request_id, sequence, body],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// The approved answers C relayed onto `request_id`, each with its mailbox
+    /// `sequence` (when one was named) and the exact approved `body`. The
+    /// external projection serves these as the only requester text — the body
+    /// comes from C's own record, never from reading back mailbox history.
+    pub(in crate::dashboard) fn relayed_answers(
+        &self,
+        request_id: &str,
+    ) -> io::Result<Vec<RelayedAnswer>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT sequence, body FROM relayed WHERE request_id = ?1 ORDER BY sequence")
+            .map_err(io::Error::other)?;
+        let answers = statement
+            .query_map(params![request_id], |row| {
+                Ok(RelayedAnswer {
+                    sequence: row
+                        .get::<_, Option<i64>>(0)?
+                        .and_then(|s| u64::try_from(s).ok()),
+                    body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                })
+            })
+            .map_err(io::Error::other)?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(answers)
+    }
+}
+
+/// One approved answer C relayed onto an external request: its mailbox update
+/// `sequence` when the mailbox named one (`None` when it could not), and the
+/// exact approved `body` C recorded.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct RelayedAnswer {
+    pub sequence: Option<u64>,
+    pub body: String,
+}

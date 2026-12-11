@@ -49,7 +49,7 @@ pub(super) async fn handle(
             collaboration_list(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationUpdate { .. } => {
-            collaboration_update(ctx, conn, turn, body).await
+            Box::pin(collaboration_update(ctx, conn, turn, body)).await
         }
         body @ RequestBody::CollaborationReply { .. } => {
             if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
@@ -94,6 +94,7 @@ pub(super) async fn handle(
         body @ RequestBody::ExternalEvents { .. } => {
             external_events_op(ctx, conn, turn, body).await
         }
+        body @ RequestBody::ExternalPropose { .. } => external_propose(ctx, conn, turn, body).await,
         other => unreachable!("dispatch routed {other:?} to mailbox"),
     }
 }
@@ -945,13 +946,54 @@ async fn collaboration_update(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration
-                .update_request(&current, &request_id, body)
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            },
+            Ok(current) => {
+                // An answer on a request that is with an external participant
+                // leaves the Fleet: it is an outbound proposal for the
+                // dashboard's relay (owner approval unless the engagement's
+                // rules let it go), never a direct update.
+                let external_target = collaboration
+                    .peek_for(&current, &request_id)
+                    .await
+                    .ok()
+                    .filter(|request| request.to.is_external());
+                if let (Some(request), false) = (&external_target, current.console) {
+                    // B's owner-answer identity is (request, question seq): the
+                    // answer names the latest still-pending question update. If
+                    // the external participant has posted no question, there is
+                    // nothing to answer — say so rather than route an answer with
+                    // no target.
+                    let answers_seq = request
+                        .updates
+                        .iter()
+                        .rev()
+                        .find(|u| u.question)
+                        .map(|u| u.sequence);
+                    match answers_seq {
+                        Some(answers_seq) => {
+                            Box::pin(propose_external_answer(
+                                collaboration,
+                                &topology,
+                                current,
+                                request_id,
+                                body,
+                                answers_seq,
+                            ))
+                            .await
+                        }
+                        None => Response::err(
+                            "this external request has no open question to answer; send progress with tend_update_request only when the participant asked",
+                        ),
+                    }
+                } else {
+                    match collaboration
+                        .update_request(&current, &request_id, body)
+                        .await
+                    {
+                        Ok(request) => Response::with_collaboration_request(request),
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
+            }
             Err(error) => Response::err(error.to_string()),
         };
         *pending_audit = Some(collaboration_audit_entry(
@@ -1607,6 +1649,125 @@ async fn external_events_op(
         }
     };
     *pending_audit = Some(collaboration_audit_entry(
+        collaboration_actor,
+        audit_context,
+        &response,
+    ));
+    Ok(Flow::Respond(response))
+}
+
+/// A pane agent's answer on an external request: hand it to the outbound
+/// relay. Refused (nothing appended) when no relay is serving.
+async fn propose_external_answer(
+    collaboration: &crate::collaboration::CollaborationStore,
+    topology: &crate::ipc::topology::CollaborationTopology,
+    sender: crate::collaboration::Participant,
+    request_id: String,
+    body: String,
+    answers_seq: u64,
+) -> Response {
+    let Some(relay) = collaboration.external_outbound() else {
+        return Response::err(
+            "this request is with an external participant; answers go out through the dashboard's outbound relay, which is not running",
+        );
+    };
+    let Some((workspace_id, work_id)) = topology.durable_work(&sender) else {
+        return Response::err("answering an external participant needs a pane in a Work");
+    };
+    let proposal = crate::collaboration::ExternalProposal {
+        from: sender,
+        workspace_id,
+        work_id,
+        kind: crate::collaboration::ExternalProposalKind::Answer {
+            request_id,
+            body,
+            answers_seq,
+        },
+    };
+    match relay.propose(proposal).await {
+        // Not an update: say plainly what happened instead, so the agent does
+        // not believe its text reached the participant when it waits for the
+        // owner.
+        Ok(receipt) => Response::err(format!(
+            "not appended directly: the request is with an external participant, so your answer is outbound. {}",
+            receipt
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("It was routed through the outbound relay.")
+        )),
+        Err(error) => Response::err(error),
+    }
+}
+
+/// `external_propose`: a pane agent's assignment for an external participant
+/// by name, routed through the dashboard's outbound relay.
+async fn external_propose(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let RequestBody::ExternalPropose {
+        origin,
+        recipient,
+        request,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to external_propose")
+    };
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    turn.kind = "external_propose";
+    collaboration_actor.observe_pane(&ctx.backends).await;
+    let mut audit_context = CollaborationAuditContext::new(
+        CollaborationAuditOperation::ExternalPropose,
+        origin.clone(),
+    );
+    audit_context.target = Some(recipient.clone());
+    audit_context.message_bytes = Some(request.body.len());
+    let topology = collaboration_participants(
+        &ctx.store,
+        &ctx.backends,
+        collaboration,
+        origin.agent_session_id.as_deref(),
+        collaboration_actor.take_request_panes(),
+    )
+    .await;
+    let response = match topology.resolve_origin(&origin) {
+        Ok(sender) if sender.console || sender.is_external() => {
+            Response::err("external_propose is for a local agent in a Work; the owner uses `tend external assign`")
+        }
+        Ok(sender) => match (
+            collaboration.external_outbound(),
+            topology.durable_work(&sender),
+        ) {
+            (None, _) => Response::err(format!(
+                "no peer or external participant named @{} (external participants are served by the dashboard, which is not running)",
+                recipient.trim_start_matches('@')
+            )),
+            (Some(_), None) => Response::err(format!(
+                "no peer or external participant named @{} (external participants are engaged on a Work, and this pane is in none)",
+                recipient.trim_start_matches('@')
+            )),
+            (Some(relay), Some((workspace_id, work_id))) => {
+                let proposal = crate::collaboration::ExternalProposal {
+                    from: sender,
+                    workspace_id,
+                    work_id,
+                    kind: crate::collaboration::ExternalProposalKind::Assign {
+                        recipient: recipient.trim_start_matches('@').to_owned(),
+                        request,
+                    },
+                };
+                match relay.propose(proposal).await {
+                    Ok(receipt) => Response::with_external_outbound(receipt),
+                    Err(error) => Response::err(error),
+                }
+            }
+        },
+        Err(error) => Response::err(error.to_string()),
+    };
+    turn.pending_audit = Some(collaboration_audit_entry(
         collaboration_actor,
         audit_context,
         &response,

@@ -588,10 +588,10 @@ mod tests {
 
     fn participant(pane: &str, session: &str, window: &str) -> Participant {
         Participant {
-            external: None,
             launch_purpose: tend::collaboration::LaunchPurpose::Primary,
             verified_launch_id: None,
             draining: false,
+            external: None,
             agent_kind: AgentKind::ClaudeCode,
             agent_session_id: format!("session-{pane}"),
             pane: pane.into(),

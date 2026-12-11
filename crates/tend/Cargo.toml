@@ -31,6 +31,10 @@ dashboard = [
 # `O_NONBLOCK`/`O_NOFOLLOW` for reading a file another process holds open
 # without waiting on a FIFO at its name (constants only; no unsafe code).
 libc = "0.2"
+# Safe, owned-fd `openat` for the symlink-proof confined excerpt reader
+# (`crate::excerpt`): the crate forbids `unsafe`, so raw `libc::openat` is not
+# available. Already in the lockfile transitively.
+rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

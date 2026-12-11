@@ -285,6 +285,16 @@ pub(super) async fn queue_handler(
     let now = time::OffsetDateTime::now_utc();
     for host in &mut hosts {
         crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
+        // Approvals of outbound sends and external participants' messages
+        // form the queue's External group.
+        super::external_work::mark_queue(host);
+        // A paired device never receives an external participant's card at all:
+        // its payload (objectives, excerpts, private-repo grants, an external
+        // question's text) is for the local owner only. The owner over
+        // loopback/console still sees the full External group.
+        if device.is_some() {
+            super::external_work::strip_external_for_device(host);
+        }
     }
     Json(json!({
         "person_targeting": person.is_some(),
@@ -1216,6 +1226,17 @@ async fn answer_decide(
             format!("answer exceeds {MAX_ANSWER_BYTES} bytes"),
         );
     }
+    // A paired device never decides an external participant's card (an outbound
+    // approval, or a reply to an external question): only the local owner, over
+    // loopback/console, may — the device queue never even shows these, so a
+    // device that guesses the id still cannot approve a send or answer an
+    // external question through the generic decision route.
+    if device.is_some() && super::external_work::is_external_decision(&state, &id).await {
+        return failure(
+            StatusCode::FORBIDDEN,
+            "this decision is for the local owner only (an external participant's card)",
+        );
+    }
     // Checked as sent: a decline's standard words replace only an empty
     // reason, never an oversized one.
     if answer.declined && answer.approval == Some(ApprovalDecision::Approved) {
@@ -1504,6 +1525,16 @@ async fn answer_remote(
         return failure(
             StatusCode::FORBIDDEN,
             "that request is not addressed to you",
+        );
+    }
+    // An external participant's `ext_message` is an ordinary console question, so
+    // the `to.console` guard above does not catch it. A paired device must never
+    // answer one: only the local owner may, through the external owner-answer
+    // path. Decide this on the ACTUAL fetched request, not a local-store lookup.
+    if super::external_work::is_external_request(&stored) {
+        return failure(
+            StatusCode::FORBIDDEN,
+            "an external participant's message is answered only by the owner on its host",
         );
     }
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {

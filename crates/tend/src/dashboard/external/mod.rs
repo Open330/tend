@@ -518,10 +518,16 @@ impl External {
     /// Run the expiry sweep on a timer for the life of the dashboard. Startup
     /// alone is not enough: an engagement that expires *while the daemon runs*
     /// would keep its result rows (counting against the budget) until the next
-    /// restart. This drops them within one [`SWEEP_INTERVAL`] of expiry. The
-    /// returned worker stops the task when it is dropped (on every exit).
+    /// restart. This drops them within one [`SWEEP_INTERVAL`] of expiry and, in
+    /// the same tick, terminally closes the open mailbox requests of every
+    /// time-expired engagement through `collaboration`, so an expired engagement
+    /// can no longer receive an already-approved owner answer. The returned
+    /// worker stops the task when it is dropped (on every exit).
     #[must_use]
-    pub(in crate::dashboard) fn spawn_sweep(self: &Arc<Self>) -> crate::dashboard::push::Worker {
+    pub(in crate::dashboard) fn spawn_sweep(
+        self: &Arc<Self>,
+        collaboration: Arc<crate::collaboration::CollaborationStore>,
+    ) -> crate::dashboard::push::Worker {
         let external = Arc::clone(self);
         crate::dashboard::push::Worker::new(tokio::spawn(async move {
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
@@ -534,8 +540,23 @@ impl External {
                 let external = Arc::clone(&external);
                 // The sweep takes the transition lock and may touch SQLite;
                 // keep it off the async runtime's worker thread.
-                let _ =
-                    tokio::task::spawn_blocking(move || external.sweep_expired_mutations()).await;
+                let endpoints = tokio::task::spawn_blocking(move || {
+                    external.sweep_expired_mutations();
+                    external.expired_endpoints()
+                })
+                .await
+                .unwrap_or_default();
+                // Close the open mailbox requests of time-expired engagements.
+                // Best-effort: a close failure is logged and retried next tick
+                // (the engagement stays expired, so it reappears in the list).
+                for endpoint in endpoints {
+                    if let Err(error) = collaboration
+                        .close_external_endpoint(&endpoint, "engagement expired")
+                        .await
+                    {
+                        tracing::warn!(%error, "closing an expired external endpoint failed");
+                    }
+                }
             }
         }))
     }
@@ -749,6 +770,32 @@ impl External {
             .mutations
             .retain(|m| !purged.contains(&m.engagement));
         purged.len()
+    }
+
+    /// The mailbox endpoints of engagements that are no longer live — **expired
+    /// by time OR durably revoked**. The periodic sweep closes their open
+    /// mailbox requests through the collaboration store, so a dead engagement
+    /// can no longer receive an already-approved owner answer (the owner-answer
+    /// path refuses a non-open request). Revocation normally fences the endpoint
+    /// at the revoke site, but a revoke committed while collaboration was
+    /// disabled could not — this sweep closes those requests once the mailbox is
+    /// back, idempotently (a close is a no-op once the requests are terminal).
+    ///
+    /// A revoke counts ONLY once it is durably committed (its marker is on disk,
+    /// tracked in `durable_revoked_engagements`), never from the in-memory
+    /// phase-one `revoked_at`: otherwise a revoke whose mailbox close failed and
+    /// whose durable commit the route then refused (503) could still have its
+    /// endpoint fenced here, leaving an active on-disk grant with a closed
+    /// endpoint after a restart.
+    pub(in crate::dashboard) fn expired_endpoints(&self) -> Vec<crate::collaboration::Participant> {
+        let at = now_unix();
+        let registry = self.registry();
+        registry
+            .engagements
+            .iter()
+            .filter(|e| e.expires_at <= at || registry.durable_revoked_engagements.contains(&e.id))
+            .map(|e| crate::collaboration::Participant::external(&e.participant_id, &e.id))
+            .collect()
     }
 
     /// Bytes of recorded mutation results held for one engagement — what
@@ -1252,6 +1299,68 @@ impl External {
             (Some(_), Some(_)) => ParticipantResolve::Ambiguous,
             _ => ParticipantResolve::None,
         }
+    }
+
+    /// Phase 1 of a participant revoke that honors B's close-before-commit
+    /// ordering. Under the transition lock, drop the participant's authority in
+    /// memory (so [`Self::open_engagement`] refuses it at once — no new
+    /// engagement can appear after this) and mark every live engagement revoked
+    /// in memory, returning them so the caller can close their mailbox
+    /// endpoints BEFORE the durable revoke is committed. Nothing durable is
+    /// written here: the caller commits with [`Self::revoke_participant`] only
+    /// once every endpoint is closed. If a close fails the caller refuses (503)
+    /// and never writes the durable marker; the in-memory denial stays, matching
+    /// the fail-closed contract. `None` when the participant is unknown.
+    pub(in crate::dashboard) fn begin_revoke_participant(
+        &self,
+        id: &str,
+    ) -> Option<Vec<Engagement>> {
+        let _transition = self.transition();
+        let at = now_unix();
+        let mut registry = self.registry();
+        if !registry.participants.iter().any(|p| p.id == id) {
+            return None;
+        }
+        if let Some(p) = registry
+            .participants
+            .iter_mut()
+            .find(|p| p.id == id && p.revoked_at.is_none())
+        {
+            p.revoked_at = Some(at);
+        }
+        let mut live = Vec::new();
+        for e in registry
+            .engagements
+            .iter_mut()
+            .filter(|e| e.participant_id == id && e.revoked_at.is_none())
+        {
+            e.revoked_at = Some(at);
+            live.push(e.clone());
+        }
+        Some(live)
+    }
+
+    /// Phase 1 of an engagement revoke (see [`Self::begin_revoke_participant`]):
+    /// mark the one engagement revoked in memory and return it to close, or
+    /// `None` if it is unknown. The durable commit is [`Self::revoke_engagement`].
+    pub(in crate::dashboard) fn begin_revoke_engagement(&self, id: &str) -> Option<Engagement> {
+        let _transition = self.transition();
+        let at = now_unix();
+        let mut registry = self.registry();
+        if !registry.engagements.iter().any(|e| e.id == id) {
+            return None;
+        }
+        let closed = registry
+            .engagements
+            .iter_mut()
+            .find(|e| e.id == id && e.revoked_at.is_none())
+            .map(|e| {
+                e.revoked_at = Some(at);
+                e.clone()
+            });
+        // Already revoked in memory: return it anyway so the caller still closes
+        // the endpoint before committing (the commit is idempotent).
+        closed.or_else(|| registry.engagements.iter().find(|e| e.id == id).cloned())
     }
 
     /// Revoke a participant: its credentials stop working (the next call is

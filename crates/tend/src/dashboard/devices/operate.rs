@@ -1152,6 +1152,22 @@ fn device_group(group: &Value) -> Value {
 /// them (`kind` `human_request` / `review`), units as `kind: unit`, and the
 /// decided items from the history for Finished.
 pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
+    // A paired device never receives an external participant's card: its payload
+    // (objectives, excerpts, private-repo grants, an external question's text) is
+    // for the local owner only. Strip them from the lane groups before
+    // projecting, matching the `/api/decisions` device filter — this covers the
+    // `/api/decisions/turn` and `/api/device/home` routes, which project here.
+    // The HISTORY (decided items) is stripped the same way, so a declined or
+    // answered external card never reaches a device's "decided" list either.
+    let mut owned = board.clone();
+    crate::dashboard::external_work::strip_external_for_device(&mut owned);
+    let board = &owned;
+    let owned_history = history.map(|h| {
+        let mut h = h.clone();
+        crate::dashboard::external_work::strip_external_for_device(&mut h);
+        h
+    });
+    let history = owned_history.as_ref();
     let lane = |name: &str| {
         let groups: Vec<Value> = board
             .pointer(&format!("/lanes/{name}/groups"))

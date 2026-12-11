@@ -156,17 +156,22 @@ pub(super) async fn board_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let person = super::turn_people::viewer(&state, &headers, None);
-    Json(
-        scoped_board(
-            &state,
-            query.limit.unwrap_or(DEFAULT_LIMIT),
-            &actor,
-            false,
-            person.as_deref(),
-        )
-        .await,
+    let mut board = scoped_board(
+        &state,
+        query.limit.unwrap_or(DEFAULT_LIMIT),
+        &actor,
+        false,
+        person.as_deref(),
     )
-    .into_response()
+    .await;
+    // External participants: the owner's own Home only (operator routes).
+    let external = super::external_work::home_group(&state).await;
+    if let Some(object) = board.as_object_mut() {
+        if external.get("count").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            object.insert("external".into(), external);
+        }
+    }
+    Json(board).into_response()
 }
 
 /// A paired device shares the account that approved it. A local operator

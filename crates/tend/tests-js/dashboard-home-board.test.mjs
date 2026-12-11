@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildBoard, cantAnswerGroup, evidenceChip, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT, turnCategory } from "../src/dashboard/web/home-board.mjs";
+import { buildBoard, cantAnswerGroup, evidenceChip, externalGroup, fromServerBoard, groupByProject, hostHue, isPaneless, lastTurn, needsAttention, productOf, seenPayload, taskOf, TEND_PROJECT, turnCategory } from "../src/dashboard/web/home-board.mjs";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "../../../apps/shared/Fixtures");
 const load = (name) => JSON.parse(readFileSync(join(fixtures, name), "utf8"));
@@ -512,4 +512,18 @@ test("the paired web queue keeps outside waits in the person's fold until rechec
   assert.equal(due.lanes.needsYou.waiting.length, 0);
   assert.equal(due.lanes.needsYou.count, 1);
   assert.equal(due.allTurn, 2);
+});
+
+test("the External group carries approvals, questions and results, and nothing without them", () => {
+  const external = {
+    count: 3,
+    pending: [{ id: "xo_1", kind: "assignment", recipient: "dots", summary: "Summarize" }],
+    questions: [{ id: "r1", recipient: "dots", body: "Which branch?", untrusted: true }],
+    results: [{ id: "r2", recipient: "dots", status: "completed", summary: "done", untrusted: true }],
+  };
+  const board = fromServerBoard({ lanes: {}, external }, {});
+  assert.equal(board.lanes.needsYou.external.count, 3);
+  assert.equal(board.lanes.needsYou.external.questions[0].untrusted, true);
+  assert.equal(fromServerBoard({ lanes: {} }, {}).lanes.needsYou.external.count, 0);
+  assert.deepEqual(externalGroup({ pending: "nope" }), { count: 0, pending: [], questions: [], results: [] });
 });

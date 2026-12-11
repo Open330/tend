@@ -28,6 +28,8 @@
 use super::compact::{self, Page};
 use super::oauth;
 use crate::dashboard::devices::{self, DeviceAuth, Scope};
+use crate::dashboard::external::ExternalPrincipal;
+use crate::dashboard::external_work;
 use crate::dashboard::server::AppState;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -100,10 +102,28 @@ pub(super) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
         );
         return response;
     }
-    if devices::device_auth(&state, &headers).is_none() {
+    if caller(&state, &headers).is_none() {
         return unauthorized(&state);
     }
     no_stream().await
+}
+
+/// Who is calling `/mcp`: a paired device, or an external participant. A
+/// `tex_` bearer is only ever checked by the external validator and a device
+/// token only by the device one, so neither can see the other's tools.
+pub(super) enum Caller {
+    Device(DeviceAuth),
+    External(ExternalPrincipal),
+}
+
+fn caller(state: &AppState, headers: &HeaderMap) -> Option<Caller> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if bearer.is_some_and(|b| b.starts_with("Bearer tex_")) {
+        return state.external.authenticate(bearer).map(Caller::External);
+    }
+    devices::device_auth(state, headers).map(Caller::Device)
 }
 
 const BROWSER_PAGE: &str = r#"<!doctype html>
@@ -258,7 +278,7 @@ pub(super) async fn mcp(
             return unsupported_version(&Value::Null, version.to_str().unwrap_or(""));
         }
     }
-    let Some(device) = devices::device_auth(&state, &headers) else {
+    let Some(device) = caller(&state, &headers) else {
         return unauthorized(&state);
     };
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
@@ -285,7 +305,7 @@ pub(super) async fn mcp(
         return StatusCode::ACCEPTED.into_response();
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
-    match dispatch(&state, &headers, &device, method, &params, &id).await {
+    match Box::pin(dispatch(&state, &headers, &device, method, &params, &id)).await {
         Ok(mut result) => {
             if modern {
                 result["resultType"] = json!("complete");
@@ -317,7 +337,7 @@ enum Refused {
 async fn dispatch(
     state: &AppState,
     headers: &HeaderMap,
-    device: &DeviceAuth,
+    who: &Caller,
     method: &str,
     params: &Value,
     id: &Value,
@@ -337,17 +357,20 @@ async fn dispatch(
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": server_info(state),
-                "instructions": instructions(device.scope, followups(state)),
+                "instructions": caller_instructions(state, who),
             }))
         }
         "server/discover" => Ok(json!({
             "supportedVersions": supported_versions(),
             "capabilities": { "tools": {} },
             "_meta": { "io.modelcontextprotocol/serverInfo": server_info(state) },
-            "instructions": instructions(device.scope, followups(state)),
+            "instructions": caller_instructions(state, who),
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": list(device.scope, followups(state)) })),
+        "tools/list" => Ok(json!({ "tools": match who {
+            Caller::Device(device) => list(device.scope, followups(state)),
+            Caller::External(_) => external_work::tools::list(),
+        } })),
         "tools/call" => {
             // Every authenticated attempt is a line, refused ones included.
             let name = params.get("name").and_then(Value::as_str);
@@ -355,8 +378,12 @@ async fn dispatch(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if !state.remote_mcp.allow_call(&device.id) {
-                audit_call(state, device, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
+            let limiter = match who {
+                Caller::Device(device) => device.id.clone(),
+                Caller::External(principal) => format!("external:{}", principal.participant_id),
+            };
+            if !state.remote_mcp.allow_call(&limiter) {
+                audit_who(state, who, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
                 return Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     id,
@@ -365,7 +392,7 @@ async fn dispatch(
                 ))));
             }
             let Some(name) = name else {
-                audit_call(state, device, None, &args, StatusCode::BAD_REQUEST).await;
+                audit_who(state, who, None, &args, StatusCode::BAD_REQUEST).await;
                 return Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -373,10 +400,16 @@ async fn dispatch(
                     "tools/call needs a name",
                 ))));
             };
-            if let Some(result) = call(state, headers, device, name, &args).await {
+            let called = match who {
+                Caller::Device(device) => call(state, headers, device, name, &args).await,
+                Caller::External(principal) => {
+                    Box::pin(external_work::tools::call(state, principal, name, &args)).await
+                }
+            };
+            if let Some(result) = called {
                 Ok(result)
             } else {
-                audit_call(state, device, Some(name), &args, StatusCode::NOT_FOUND).await;
+                audit_who(state, who, Some(name), &args, StatusCode::NOT_FOUND).await;
                 Err(Refused::Answer(Box::new(rpc_error(
                     StatusCode::OK,
                     id,
@@ -386,6 +419,28 @@ async fn dispatch(
             }
         }
         _ => Err(Refused::UnknownMethod),
+    }
+}
+
+fn caller_instructions(state: &AppState, who: &Caller) -> String {
+    match who {
+        Caller::Device(device) => instructions(device.scope, followups(state)),
+        Caller::External(_) => external_work::tools::instructions(),
+    }
+}
+
+async fn audit_who(
+    state: &AppState,
+    who: &Caller,
+    tool: Option<&str>,
+    args: &Value,
+    status: StatusCode,
+) {
+    match who {
+        Caller::Device(device) => audit_call(state, device, tool, args, status).await,
+        Caller::External(principal) => {
+            external_work::tools::audit(state, principal, tool, args, status).await;
+        }
     }
 }
 

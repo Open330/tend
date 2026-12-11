@@ -41,6 +41,8 @@ pub(crate) mod dismiss_seen;
 #[cfg(feature = "dashboard")]
 mod external;
 #[cfg(feature = "dashboard")]
+mod external_work;
+#[cfg(feature = "dashboard")]
 pub(crate) mod home;
 #[cfg(feature = "dashboard")]
 mod oidc;

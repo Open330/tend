@@ -1221,6 +1221,15 @@ pub(super) enum RequestBody {
         #[serde(default)]
         limit: Option<usize>,
     },
+    /// A local agent's assignment for an external participant
+    /// (`tend_call_peer @name` when no room peer has that alias): routed to
+    /// the dashboard's outbound relay, which sends it directly or asks the
+    /// owner first (`external_outbound_v1`). Pane origins only.
+    ExternalPropose {
+        origin: CollaborationOrigin,
+        recipient: String,
+        request: Box<NewRequest>,
+    },
     /// Explicit exact-ID operator retirement; no completion or process stop.
     CollaborationRetire {
         origin: CollaborationOrigin,
@@ -1462,6 +1471,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
     collaboration::fyi::FYI_CAPABILITY,
     collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
+    collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1696,6 +1706,11 @@ pub struct Response {
     /// whose cursor fell behind pruning learns it must re-snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_events: Option<collaboration::ExternalFeed>,
+    /// The outbound relay's receipt for an external proposal
+    /// (`external_propose`): its id, and whether it went out or waits for the
+    /// owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_outbound: Option<serde_json::Value>,
     /// Set on the answer to a long poll that tendd cut short to restart:
     /// nothing changed, and the same request may be asked again.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1910,6 +1925,7 @@ impl Response {
             worker_inventory: None,
             collaboration_request: None,
             external_events: None,
+            external_outbound: None,
             restarting: None,
             ask_entries: None,
             ask_entry: None,
@@ -2173,6 +2189,11 @@ impl Response {
     pub(super) fn with_collaboration_request(request: CollaborationRequest) -> Self {
         let mut r = Self::ok();
         r.collaboration_request = Some(request);
+        r
+    }
+    pub(super) fn with_external_outbound(receipt: serde_json::Value) -> Self {
+        let mut r = Self::ok();
+        r.external_outbound = Some(receipt);
         r
     }
     pub(super) fn with_external_events(feed: collaboration::ExternalFeed) -> Self {

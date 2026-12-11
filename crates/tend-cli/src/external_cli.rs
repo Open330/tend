@@ -67,7 +67,7 @@ enum ExternalCmd {
         #[arg(long, default_value = "7d")]
         expires: String,
         /// Allowed actions, comma-separated: `converse,text_result,patch`.
-        #[arg(long, default_value = "converse")]
+        #[arg(long, default_value = "converse,text_result")]
         actions: String,
         /// The host the engagement runs on. Default `local`.
         #[arg(long)]
@@ -81,6 +81,33 @@ enum ExternalCmd {
         /// The engagement id (from `tend external engagements`).
         engagement: String,
     },
+    /// Send an assignment to an engagement's participant. The engagement's
+    /// first send, and any input outside its fixed input set, waits for
+    /// your approval in the decision queue (it shows the exact payload).
+    Assign {
+        /// The engagement id (`tend external engagements`).
+        #[arg(long)]
+        engagement: String,
+        /// What the participant should achieve.
+        #[arg(long)]
+        objective: String,
+        /// An acceptance criterion; repeat for each.
+        #[arg(long = "criterion", required = true)]
+        criteria: Vec<String>,
+        /// An input: `repo=<url>`, `excerpt=<path>[:<start>-<end>]` (read
+        /// from this directory now), or `private_repo=<grant>`. Repeatable.
+        #[arg(long = "input")]
+        inputs: Vec<String>,
+        /// The basis commit. Default: this directory's `HEAD`, if a git
+        /// checkout.
+        #[arg(long)]
+        basis: Option<String>,
+        /// Free-text context for the participant.
+        #[arg(long)]
+        brief: Option<String>,
+    },
+    /// Outbound sends and inbound messages of the last 30 days.
+    Outbound,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -278,7 +305,120 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
         }
         ExternalCmd::Engagements => engagements(cfg).await,
         ExternalCmd::Disengage { engagement } => disengage(cfg, &engagement).await,
+        ExternalCmd::Assign {
+            engagement,
+            objective,
+            criteria,
+            inputs,
+            basis,
+            brief,
+        } => {
+            let cwd = std::env::current_dir().context("reading the current directory")?;
+            let inputs = inputs
+                .iter()
+                .map(|spec| parse_input(spec))
+                .collect::<Result<Vec<_>>>()?;
+            let basis = basis.or_else(|| git_head(&cwd));
+            let mut body = serde_json::json!({
+                "engagement": engagement,
+                "objective": objective,
+                "acceptance_criteria": criteria,
+                "inputs": inputs,
+            });
+            if let Some(basis) = basis {
+                body["basis_revision"] = serde_json::json!(basis);
+            }
+            if let Some(brief) = brief {
+                body["brief"] = serde_json::json!(brief);
+            }
+            let receipt = call(
+                cfg,
+                reqwest::Method::POST,
+                "/api/external/assignments",
+                Some(body),
+            )
+            .await?;
+            println!(
+                "{} {} → {}: {}",
+                receipt["outbound_id"].as_str().unwrap_or("?"),
+                receipt["state"].as_str().unwrap_or("?"),
+                receipt["recipient"].as_str().unwrap_or("?"),
+                receipt["message"].as_str().unwrap_or("")
+            );
+            Ok(())
+        }
+        ExternalCmd::Outbound => outbound(cfg).await,
     }
+}
+
+/// One `--input`: `repo=<url>`, `excerpt=<path>[:<a>-<b>]`, or
+/// `private_repo=<grant>`. An excerpt sends only its path (and optional line
+/// range): the server reads the text itself, confined to the Work's checkout
+/// binding, so the client cwd cannot smuggle in a file outside the Work.
+fn parse_input(spec: &str) -> Result<Value> {
+    let Some((kind, value)) = spec.split_once('=') else {
+        bail!("--input {spec:?}: use repo=<url>, excerpt=<path>[:<start>-<end>] or private_repo=<grant>");
+    };
+    match kind {
+        "repo" => Ok(serde_json::json!({ "kind": "repo", "url": value })),
+        "private_repo" => Ok(serde_json::json!({ "kind": "private_repo", "grant": value })),
+        "excerpt" => {
+            let (path, lines) = match value.rsplit_once(':') {
+                Some((path, lines)) if lines.contains('-') || lines.parse::<usize>().is_ok() => {
+                    (path, Some(lines))
+                }
+                _ => (value, None),
+            };
+            // Send the path only; the server reads the text, confined to the
+            // Work's checkout. `text` is empty here and the server overwrites
+            // it — the client never resolves the file.
+            let mut input = serde_json::json!({ "kind": "excerpt", "path": path, "text": "" });
+            if let Some(lines) = lines {
+                input["lines"] = serde_json::json!(lines);
+            }
+            Ok(input)
+        }
+        other => bail!("--input kind {other:?}: use repo, excerpt or private_repo"),
+    }
+}
+
+fn git_head(cwd: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    let head = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && head.len() == 40).then_some(head)
+}
+
+async fn outbound(cfg: &Config) -> Result<()> {
+    let value = call(cfg, reqwest::Method::GET, "/api/external/outbound", None).await?;
+    let rows = value["outbound"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        println!("nothing sent or received in the last 30 days");
+        return Ok(());
+    }
+    println!(
+        "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  REQUEST",
+        "ID", "KIND", "STATE", "RECIPIENT", "UPDATED"
+    );
+    for row in rows {
+        println!(
+            "{:<36}  {:<10}  {:<18}  {:<16}  {:<20}  {}",
+            row["id"].as_str().unwrap_or("?"),
+            row["payload"]["type"].as_str().unwrap_or("?"),
+            row["state"].as_str().unwrap_or("?"),
+            format!("@{}", row["participant_name"].as_str().unwrap_or("?")),
+            when(row["updated_at"].as_i64().unwrap_or_default()),
+            row["request_id"]
+                .as_str()
+                .or_else(|| row["approval_request_id"].as_str())
+                .unwrap_or("-")
+        );
+    }
+    Ok(())
 }
 
 async fn list(cfg: &Config) -> Result<()> {
@@ -511,6 +651,28 @@ async fn engagements(cfg: &Config) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inputs_parse_and_excerpts_send_only_their_path() {
+        let repo = parse_input("repo=https://example.test/r").unwrap();
+        assert_eq!(repo["kind"], "repo");
+        assert_eq!(repo["url"], "https://example.test/r");
+        // An excerpt sends its path and (optional) line range only; the text is
+        // empty for the server to fill from the Work's checkout.
+        let excerpt = parse_input("excerpt=a.txt:2-3").unwrap();
+        assert_eq!(excerpt["kind"], "excerpt");
+        assert_eq!(excerpt["path"], "a.txt");
+        assert_eq!(excerpt["text"], "");
+        assert_eq!(excerpt["lines"], "2-3");
+        let whole = parse_input("excerpt=a.txt").unwrap();
+        assert_eq!(whole["path"], "a.txt");
+        assert_eq!(whole["text"], "");
+        assert!(whole.get("lines").is_none());
+        let grant = parse_input("private_repo=key-1").unwrap();
+        assert_eq!(grant["grant"], "key-1");
+        assert!(parse_input("file=x").is_err());
+        assert!(parse_input("nonsense").is_err());
+    }
 
     #[test]
     fn durations_parse() {

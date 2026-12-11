@@ -80,6 +80,8 @@ pub enum CollaborationAuditOperation {
     /// (`external_participant_v1`). The mutating external operations are not on
     /// the socket, so they have no audit variant here.
     ExternalEvents,
+    /// A local agent's outbound proposal to an external participant.
+    ExternalPropose,
     /// `decision_queue` read by the operator console. Repeated identical
     /// reads are coalesced into one line (see [`CONSOLE_READ_COALESCE_WINDOW`]).
     DecisionQueue,

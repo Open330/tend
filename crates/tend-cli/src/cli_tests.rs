@@ -863,10 +863,10 @@ fn started(kind: AgentKind, pane: Option<&str>) -> tend::event::AgentEvent {
 
 fn collaboration_participant(pane: &str, window: &str) -> Participant {
     Participant {
-        external: None,
         launch_purpose: tend::collaboration::LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
+        external: None,
         agent_kind: AgentKind::Codex,
         agent_session_id: format!("agent-{pane}"),
         pane: pane.to_string(),
