@@ -96,7 +96,7 @@ line to the decision audit: the device, its OAuth client reference (kept with
 the device, the same one `mcp_token_issued` names), who approved it, the tool,
 the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
 `idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
-Each client may make 60 tool calls a minute.
+Each client may make 600 tool calls a minute.
 
 ## Follow-ups
 
@@ -183,8 +183,8 @@ follow-up would still be one request on the host.
 **Bounded and private.** Text is at most 8 KB after cleaning: terminal
 escape sequences, other control characters (except newline and tab) and
 bidirectional overrides are removed; empty or longer text is `400`. A
-client may have 10 follow-ups waiting and send 30 an hour (`429` past
-that), on top of the 60 tool calls a minute. The text is kept in the
+client may have 100 follow-ups waiting and send 300 an hour (`429` past
+that), on top of the 600 tool calls a minute. The text is kept in the
 owner-only device store only until it is handed off. Removing the client
 in Access deletes its follow-ups, and one not yet dispatched is never sent:
 the client's access is checked again after the hand-off's audit line,
@@ -416,7 +416,7 @@ with other arguments is refused (`409`). Every call re-checks the
 engagement: a revoked or expired one answers `401` from the next call, an
 engagement of another participant looks like one that does not exist
 (`404`), and one on another host is refused (`403`). Calls are limited like
-a device's (60 a minute per participant), the request body stays under
+a device's (600 a minute per participant), the request body stays under
 64 KiB (no uploads in P1), and each call is one audit line with ids and
 status, never a body.
 

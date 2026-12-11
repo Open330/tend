@@ -61,9 +61,9 @@ pub(in crate::dashboard) const TTL: i64 = 6 * 3600;
 /// How long a settled follow-up is kept for `get_followup` and retries.
 const SETTLED_KEPT: i64 = 7 * 24 * 3600;
 /// Follow-ups a device may send per hour.
-const MAX_PER_HOUR: usize = 30;
+const MAX_PER_HOUR: usize = 300;
 /// Follow-ups a device may have accepted and not yet settled.
-const MAX_PENDING: usize = 10;
+const MAX_PENDING: usize = 100;
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a send waits to see an idle session take its follow-up.
