@@ -378,19 +378,6 @@ async fn dispatch(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let limiter = match who {
-                Caller::Device(device) => device.id.clone(),
-                Caller::External(principal) => format!("external:{}", principal.participant_id),
-            };
-            if !state.remote_mcp.allow_call(&limiter) {
-                audit_who(state, who, name, &args, StatusCode::TOO_MANY_REQUESTS).await;
-                return Err(Refused::Answer(Box::new(rpc_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    id,
-                    -32000,
-                    "too many tool calls; wait a minute",
-                ))));
-            }
             let Some(name) = name else {
                 audit_who(state, who, None, &args, StatusCode::BAD_REQUEST).await;
                 return Err(Refused::Answer(Box::new(rpc_error(

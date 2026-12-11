@@ -858,12 +858,6 @@ async fn dispatch(
                 "this device is already starting work",
             )
         }
-        super::Reservation::RateLimited => {
-            return refuse(
-                StatusCode::TOO_MANY_REQUESTS,
-                "this device started too much work in the last hour",
-            )
-        }
     };
     let mut intent = who.clone();
     intent["action"] = json!("device_work_requested");
