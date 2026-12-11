@@ -884,11 +884,9 @@ struct RoomScreen: View {
                 .help("Its screen (⌘R)")
                 .accessibilityLabel(String(localized: "Screen of @\(target.handle)"))
             }
+            // Few buttons, so More stays out of the overflow in a narrow
+            // window; the full status is in More.
             FleetButton(open: inspecting == .computers) { toggle(.computers) }
-            Button { toggle(.status) } label: {
-                Label("What Everyone Is Doing", systemImage: inspecting == .status ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
-            }
-            .help("What Everyone Is Doing")
             menu
         }
     }
