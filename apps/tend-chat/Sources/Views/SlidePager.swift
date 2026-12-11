@@ -20,6 +20,9 @@ struct SlidePager<Page: View>: View {
     /// pick in the list, a room gone): a swipe still settling then lands
     /// nowhere.
     @State private var generation = 0
+    /// Bumped by the same: the trackpad gesture under way is dropped until
+    /// the next one begins.
+    @State private var dropped = 0
 
     private var index: Int { pages.firstIndex(of: current) ?? 0 }
     private var moving: Bool { drag != 0 || settling }
@@ -41,7 +44,7 @@ struct SlidePager<Page: View>: View {
         .offset(x: -CGFloat(index) * width + drag)
         .frame(width: width, alignment: .leading)
         .clipped()
-        .background(TrackpadSwipe(enabled: pages.count > 1 && !settling, changed: changed, ended: ended))
+        .background(TrackpadSwipe(enabled: pages.count > 1 && !settling, dropped: dropped, changed: changed, ended: ended))
         .onChange(of: current) { _, _ in reset() }
         .onChange(of: pages) { _, _ in reset() }
         .accessibilityAction(named: Text("Next Room")) { go(by: 1) }
@@ -63,6 +66,7 @@ struct SlidePager<Page: View>: View {
 
     /// The pager's room or pages changed under a swipe: drop it.
     private func reset() {
+        dropped += 1
         guard drag != 0 || settling else { return }
         generation += 1
         var quiet = Transaction()
@@ -116,6 +120,7 @@ struct SlidePager<Page: View>: View {
 /// until then, and for vertical ones, events go on to the room below.
 private struct TrackpadSwipe: NSViewRepresentable {
     var enabled: Bool
+    var dropped: Int
     var changed: (CGFloat) -> Void
     var ended: (CGFloat, Bool) -> Void
 
@@ -123,6 +128,10 @@ private struct TrackpadSwipe: NSViewRepresentable {
 
     func updateNSView(_ view: Catcher, context: Context) {
         view.enabled = enabled
+        if view.dropped != dropped {
+            view.dropped = dropped
+            view.drop()
+        }
         view.changed = changed
         view.ended = ended
     }
@@ -131,6 +140,7 @@ private struct TrackpadSwipe: NSViewRepresentable {
 
     final class Catcher: NSView {
         var enabled = true
+        var dropped = 0
         var changed: (CGFloat) -> Void = { _ in }
         var ended: (CGFloat, Bool) -> Void = { _, _ in }
         private var monitor: Any?
@@ -154,6 +164,12 @@ private struct TrackpadSwipe: NSViewRepresentable {
 
         // Never in the way of clicks.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        /// The rest of a gesture still under a finger goes on to the room
+        /// below (a glide after one already let go stays swallowed).
+        func drop() {
+            if axis != .none { axis = .other }
+        }
 
         func stop() {
             if let monitor { NSEvent.removeMonitor(monitor) }

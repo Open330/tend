@@ -39,6 +39,9 @@ struct RoomScreen: View {
     @State private var swipedTo: String?
     /// iPhone and iPad: a swipe is under way on the pager.
     @State private var swiping = false
+    /// Rooms came or went during a swipe: the pages are laid out again
+    /// once it ends, never under a finger.
+    @State private var roomsMoved = false
     /// iPhone and iPad: how much the floating buttons cover.
     @State private var barInset: CGFloat = 0
     /// The width of one page (the room's visible width); 0 until known.
@@ -220,12 +223,22 @@ struct RoomScreen: View {
             pages = window(now)
             page = now
         }
-        // A room came or went.
-        .onChange(of: store.listModel.order) { _, list in
-            if Set(list).union([id]) != Set(order) {
-                order = freshOrder(id)
-                pages = window(id)
-            }
+        // A room came or went (waits for a swipe under way to end).
+        .onChange(of: store.listModel.order) { _, _ in roomsChanged() }
+        .onChange(of: swiping) { _, now in
+            if !now, roomsMoved { roomsChanged() }
+        }
+    }
+
+    private func roomsChanged() {
+        guard !swiping else {
+            roomsMoved = true
+            return
+        }
+        roomsMoved = false
+        if Set(store.listModel.order).union([id]) != Set(order) {
+            order = freshOrder(id)
+            pages = window(id)
         }
     }
 
@@ -571,9 +584,9 @@ private struct Layout: Equatable {
     var swiping: Bool
 }
 
+#if os(iOS)
 /// Tells when a swipe between rooms has come to rest: only a swipe moves
 /// the room in front, never the pager settling while it is laid out.
-/// Before macOS 15 / iOS 18 (no scroll phases) the page changing counts.
 private struct SwipeEnds: ViewModifier {
     let page: String?
     /// A finger is on the pager, or it is still gliding from one.
@@ -581,13 +594,10 @@ private struct SwipeEnds: ViewModifier {
     let ended: (String?) -> Void
 
     func body(content: Content) -> some View {
-        if #available(macOS 15.0, iOS 18.0, *) {
-            content.onScrollPhaseChange { old, new in
-                swiping = new == .interacting || new == .decelerating || new == .tracking
-                if new == .idle, old != .idle, old != .animating { ended(page) }
-            }
-        } else {
-            content.onChange(of: page) { _, now in ended(now) }
+        content.onScrollPhaseChange { old, new in
+            swiping = new == .interacting || new == .decelerating || new == .tracking
+            if new == .idle, old != .idle, old != .animating { ended(page) }
         }
     }
 }
+#endif
