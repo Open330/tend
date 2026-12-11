@@ -122,14 +122,126 @@ pub async fn run(
         stdout.write_all(&bytes).await?;
         stdout.flush().await?;
     }
+    let (stdin, upgrade) = match stdin::McpStdin::new() {
+        // Reads only when the loop asks, so a re-exec leaves unread
+        // requests in the pipe for the new image.
+        Some(stdin) => (stdin, UpgradeWatch::for_this_process()),
+        // Not pollable (a regular file): tokio's stdin reads ahead on a
+        // worker thread, and a re-exec would drop what it read.
+        None => (stdin::McpStdin::read_ahead(), None),
+    };
     serve_with_config(
         client,
-        BufReader::new(tokio::io::stdin()),
+        BufReader::new(stdin),
         stdout,
         Arc::new(config),
-        UpgradeWatch::for_this_process(),
+        upgrade,
     )
     .await
+}
+
+/// The stdin an upgradable server reads from.
+///
+/// `tokio::io::stdin` keeps a blocking `read(0)` running on a worker
+/// thread whenever a line is awaited, including while the upgrade check
+/// validates the replacement. Whatever that read returns lives only in
+/// this process, so the re-exec dropped it: one request per upgrade under
+/// traffic, which the agent host then waits on forever. Here bytes leave
+/// the kernel only when the serve loop polls for them.
+mod stdin {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    pub(super) enum McpStdin {
+        #[cfg(unix)]
+        OnDemand(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>),
+        ReadAhead(tokio::io::Stdin),
+    }
+
+    impl McpStdin {
+        /// `None` when stdin cannot be polled (a regular file, or not unix).
+        pub(super) fn new() -> Option<Self> {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd as _;
+                // A close-on-exec duplicate: the image after a re-exec makes
+                // its own from fd 0, which the exec keeps.
+                let fd = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+                Self::on_demand(fd).ok()
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        }
+
+        /// Fails when `fd` cannot be polled (a regular file).
+        #[cfg(unix)]
+        pub(super) fn on_demand(fd: std::os::fd::OwnedFd) -> std::io::Result<Self> {
+            // Deprecated because a borrowed descriptor can be closed while
+            // registered; an `OwnedFd` closes only when the `AsyncFd` drops.
+            // The replacement is `unsafe`, which the workspace forbids.
+            #[allow(deprecated)]
+            tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+                .map(Self::OnDemand)
+        }
+
+        pub(super) fn read_ahead() -> Self {
+            Self::ReadAhead(tokio::io::stdin())
+        }
+    }
+
+    impl AsyncRead for McpStdin {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                #[cfg(unix)]
+                Self::OnDemand(fd) => poll_read_on_demand(fd, cx, buf),
+                Self::ReadAhead(stdin) => Pin::new(stdin).poll_read(cx, buf),
+            }
+        }
+    }
+
+    /// Read only what is there now, on this thread. The descriptor stays
+    /// blocking (its file description is shared with the agent host), so a
+    /// zero-timeout `poll` first proves the `read` will not block.
+    #[cfg(unix)]
+    fn poll_read_on_demand(
+        fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use nix::errno::Errno;
+        use nix::poll::{PollFd, PollFlags, PollTimeout};
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        loop {
+            let mut guard = std::task::ready!(fd.poll_read_ready(cx))?;
+            let mut probe = [PollFd::new(fd.get_ref().as_fd(), PollFlags::POLLIN)];
+            match nix::poll::poll(&mut probe, PollTimeout::ZERO) {
+                // Stale readiness: wait for the next edge.
+                Ok(0) => {
+                    guard.clear_ready();
+                    continue;
+                }
+                Ok(_) => {}
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Poll::Ready(Err(error.into())),
+            }
+            match nix::unistd::read(fd.get_ref().as_raw_fd(), buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => guard.clear_ready(),
+                Err(error) => return Poll::Ready(Err(error.into())),
+            }
+        }
+    }
 }
 
 /// The config file this server was started with, read again for what must
@@ -337,7 +449,11 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut lines = reader.lines();
+    let mut reader = reader;
+    // The line being read. `read_until` keeps what it has read here when
+    // the upgrade poll wins the select, so a half-read request counts as
+    // not idle instead of vanishing.
+    let mut partial: Vec<u8> = Vec::new();
     let writer = Arc::new(Mutex::new(writer));
     // In-flight dispatch tasks, tracked so we can drain them when stdin
     // closes rather than dropping a response mid-flight.
@@ -346,15 +462,17 @@ where
     upgrade_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        // `next_line` is cancel-safe, so polling for an upgrade beside it
-        // never loses part of a request.
-        let line = tokio::select! {
-            line = lines.next_line() => line?,
+        // `read_until` is cancel-safe (read bytes stay in `partial`), so
+        // polling for an upgrade beside it never loses part of a request.
+        let read = tokio::select! {
+            read = reader.read_until(b'\n', &mut partial) => read?,
             _ = upgrade_poll.tick(), if upgrade.is_some() => {
                 while tasks.try_join_next().is_some() {}
                 // Only between requests: nothing in flight, nothing read but
                 // unparsed, every response already flushed.
-                let idle = tasks.is_empty() && lines.get_ref().buffer().is_empty();
+                let idle = tasks.is_empty()
+                    && partial.is_empty()
+                    && reader.buffer().is_empty();
                 if let Some(watch) = upgrade.as_mut().filter(|watch| idle && watch.replaced()) {
                     let check=tend::binary_upgrade::UpgradeCheck::new(watch.path.clone(),std::env::args_os().skip(1).collect());
                     let stamp=check.stamp().ok();
@@ -371,7 +489,14 @@ where
                 continue;
             }
         };
-        let Some(line) = line else { break };
+        // EOF; a last line without a newline is still served, and the next
+        // read reports EOF with nothing left.
+        if read == 0 && partial.is_empty() {
+            break;
+        }
+        let line = String::from_utf8_lossy(&std::mem::take(&mut partial))
+            .trim_end_matches(['\n', '\r'])
+            .to_owned();
         if line.trim().is_empty() {
             continue;
         }
@@ -10653,6 +10778,133 @@ mod tests {
 
         drop(client_in);
         handle.await.unwrap().unwrap();
+    }
+
+    /// A re-exec keeps the stdio session only if every request the host
+    /// sent is either answered or still unread in the pipe. A request that
+    /// arrives while the upgrade is validated must stay in the pipe for the
+    /// new image, and a half-read request blocks the upgrade.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one session across both upgrade windows
+    async fn a_reexec_leaves_unanswered_requests_in_the_stdin_pipe() {
+        use nix::poll::{PollFd, PollFlags, PollTimeout};
+        use std::io::Write as _;
+        use std::os::fd::{AsFd as _, OwnedFd};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("tend");
+        tend::test_support::write_executable(&binary, b"#!/bin/sh\nexit 0\n", 0o755);
+        let (pipe_out, pipe_in) = std::io::pipe().unwrap();
+        // Whether the pipe holds bytes, without reading them.
+        let peeker = |peek: OwnedFd| {
+            move || {
+                let mut fds = [PollFd::new(peek.as_fd(), PollFlags::POLLIN)];
+                nix::poll::poll(&mut fds, PollTimeout::ZERO).unwrap() == 1
+            }
+        };
+        let unread = peeker(OwnedFd::from(pipe_out.try_clone().unwrap()));
+        let unread_by_test = peeker(OwnedFd::from(pipe_out.try_clone().unwrap()));
+        // The exec hook writes too; `take` closes the pipe for EOF.
+        let host = Arc::new(std::sync::Mutex::new(Some(pipe_in)));
+        let send = {
+            let host = Arc::clone(&host);
+            move |bytes: &[u8]| {
+                let mut host = host.lock().unwrap();
+                let host = host.as_mut().unwrap();
+                host.write_all(bytes).unwrap();
+                host.flush().unwrap();
+            }
+        };
+
+        // The "exec" is where the old image dies. Model a request the host
+        // sent while the replacement was validated: whatever this process
+        // has already taken off the pipe by then is lost.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let left_in_pipe = Arc::new(AtomicUsize::new(0));
+        let watch = UpgradeWatch {
+            path: binary.clone(),
+            started: BinaryStamp::of(&binary).unwrap(),
+            rejected: None,
+            reexec: Box::new({
+                let calls = Arc::clone(&calls);
+                let left_in_pipe = Arc::clone(&left_in_pipe);
+                let send = send.clone();
+                move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    send(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n");
+                    std::thread::sleep(Duration::from_millis(300));
+                    if unread() {
+                        left_in_pipe.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+        };
+        let stdin = stdin::McpStdin::on_demand(OwnedFd::from(pipe_out)).unwrap();
+        let client = Client::new(std::path::PathBuf::from("/nonexistent/tend.sock"));
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let handle = tokio::spawn(serve_with_config(
+            client,
+            BufReader::new(stdin),
+            server_out,
+            Arc::new(tend::config::Config::default()),
+            Some(watch),
+        ));
+        let mut client_out = BufReader::new(client_out);
+        let mut line = String::new();
+
+        send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        client_out.read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"id\":1"), "{line}");
+
+        // Half a request the server has read, then an upgrade: the server
+        // waits for the rest. (Unread, it would be the new image's.)
+        send(b"{\"jsonrpc\":\"2.0\",");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while unread_by_test() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server did not read the half request");
+        tend::test_support::replace_executable(&binary, b"#!/bin/sh\n# new build\nexit 0\n", 0o755);
+        tokio::time::sleep(UPGRADE_POLL_INTERVAL * 20).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "re-exec dropped a half-read request"
+        );
+        send(b"\"id\":2,\"method\":\"ping\"}\n");
+        line.clear();
+        client_out.read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"id\":2"), "{line}");
+
+        // Idle now: the upgrade goes ahead, and the request that raced it
+        // is still in the pipe at the exec.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(UPGRADE_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("validated replacement did not trigger reexec");
+        assert_eq!(
+            left_in_pipe.load(Ordering::SeqCst),
+            1,
+            "a request sent during the upgrade was read by the image being replaced"
+        );
+        // The exec hook returned (a failed exec): this image serves it.
+        line.clear();
+        client_out.read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"id\":3"), "{line}");
+
+        host.lock().unwrap().take();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("server did not end at EOF")
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
