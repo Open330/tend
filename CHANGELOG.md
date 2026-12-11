@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.78] - 2026-12-12
+
 ### Changed
 - Remote MCP no longer rate limits approved clients. The per-minute tool-call cap (devices and external participants), the per-hour and waiting caps on follow-ups, and the per-hour cap on agent starts are removed: a client is one the owner approved, and removing it in Access stops it at the next call. A device still runs one start at a time, and pairing requests (open to anyone before approval) keep their cap.
 
