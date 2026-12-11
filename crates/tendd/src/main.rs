@@ -349,6 +349,8 @@ async fn run() -> Result<()> {
     let store = Store::shared_with_history(history.clone());
     let collaboration = build_collaboration(&cfg).await?;
     let collaboration_audit = build_collaboration_audit(&cfg);
+    let audit_flush_handle =
+        spawn_collaboration_audit_flush_task(Arc::clone(&collaboration_audit), &shutdown_tx);
     let ask = build_ask(&cfg, config_path.clone(), Some(socket.clone())).await;
     let automation = build_automation(&cfg, config_path.clone());
     let pipeline_runs = PipelineRunStore::load(paths::default_pipeline_run_file())
@@ -730,7 +732,7 @@ async fn run() -> Result<()> {
         .with_backends(backends.clone())
         .with_sessions(sessions)
         .with_collaboration(collaboration)
-        .with_collaboration_audit(collaboration_audit)
+        .with_collaboration_audit(Arc::clone(&collaboration_audit))
         .with_ask(ask)
         .with_agent_directory(agent_directory)
         .with_automation(automation)
@@ -799,6 +801,10 @@ async fn run() -> Result<()> {
     // harmless and also stops the task graph when the IPC server exits on an
     // internal error rather than SIGTERM/SIGINT.
     let _ = shutdown_tx.send(());
+    // IPC has drained: write the console decision reads still being
+    // coalesced, so a clean stop loses none of them.
+    await_shutdown_task("collaboration audit flush", Some(audit_flush_handle)).await;
+    collaboration_audit.flush().await;
     // Swap jobs: take no new one, and give running ones a short moment to
     // reach their end while the runtime and stores they use still exist.
     // Untouched targets are durably deferred even if an active target does
@@ -1012,6 +1018,26 @@ async fn build_collaboration(cfg: &Config) -> Result<Arc<CollaborationStore>> {
             Ok(CollaborationStore::unavailable(options, error.to_string()))
         }
     }
+}
+
+/// Writes coalesced console decision reads whose window has closed even when
+/// nothing else is appended (a controller that stopped polling).
+fn spawn_collaboration_audit_flush_task(
+    audit: Arc<CollaborationAuditLog>,
+    shutdown_tx: &broadcast::Sender<()>,
+) -> tokio::task::JoinHandle<()> {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => audit.flush_expired().await,
+                _ = shutdown_rx.recv() => break,
+            }
+        }
+    })
 }
 
 fn build_collaboration_audit(cfg: &Config) -> Arc<CollaborationAuditLog> {

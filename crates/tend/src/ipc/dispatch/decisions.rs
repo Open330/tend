@@ -5,8 +5,10 @@
 use super::*;
 
 /// The ledger entry an operator's decision call leaves: a read of every
-/// room's human requests goes in like a widened listing; closing tend's own
-/// items in the operator's queue is its own operation.
+/// room's human requests is recorded as `decision_queue`/`decision_history`
+/// with the widened-listing shape (and coalesced by the ledger while it
+/// repeats); closing tend's own items in the operator's queue is its own
+/// operation.
 fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     match body {
         RequestBody::DecisionQueue { origin, limit }
@@ -14,10 +16,12 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
             .as_ref()
             .filter(|origin| origin.console)
             .map(|origin| {
-                let mut context = CollaborationAuditContext::new(
-                    CollaborationAuditOperation::List,
-                    origin.clone(),
-                );
+                let operation = if matches!(body, RequestBody::DecisionQueue { .. }) {
+                    CollaborationAuditOperation::DecisionQueue
+                } else {
+                    CollaborationAuditOperation::DecisionHistory
+                };
+                let mut context = CollaborationAuditContext::new(operation, origin.clone());
                 context.scope = Some(MailboxScope::All);
                 context.read_view = Some(collaboration::CollaborationReadView::Full);
                 context.query_limit = Some(*limit);

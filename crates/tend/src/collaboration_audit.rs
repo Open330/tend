@@ -29,6 +29,19 @@ pub const COLLABORATION_AUDIT_SCHEMA_VERSION: u32 = 1;
 /// ledger, so an unbounded file grew by ~0.5 MB a day under normal use.
 pub const DEFAULT_COLLABORATION_AUDIT_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Identical successful decision reads by the operator console (a controller
+/// polling `decision_queue` every few seconds) within this window become one
+/// ledger line carrying a count and summed bytes, so they cannot rotate agent
+/// collaboration records out of the ledger. The line is written when a later
+/// audit append or [`CollaborationAuditLog::flush_expired`] finds the window
+/// over, or on [`CollaborationAuditLog::flush`] at shutdown; a crash loses at
+/// most one window of console reads, never an agent record or a failure.
+pub const CONSOLE_READ_COALESCE_WINDOW: time::Duration = time::Duration::minutes(5);
+
+/// Distinct console read shapes held open at once. Beyond this the oldest is
+/// written early, so a caller cycling pids or limits cannot grow memory.
+const MAX_PENDING_CONSOLE_READS: usize = 64;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CollaborationAuditOperation {
@@ -69,6 +82,12 @@ pub enum CollaborationAuditOperation {
     ExternalEvents,
     /// A local agent's outbound proposal to an external participant.
     ExternalPropose,
+    /// `decision_queue` read by the operator console. Repeated identical
+    /// reads are coalesced into one line (see [`CONSOLE_READ_COALESCE_WINDOW`]).
+    DecisionQueue,
+    /// `decision_history` read by the operator console, coalesced like
+    /// [`CollaborationAuditOperation::DecisionQueue`].
+    DecisionHistory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +165,23 @@ pub struct CollaborationAuditEntry {
     /// Request elapsed time through encoding (including waits), excluding audit IO and socket writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_us: Option<u64>,
+    /// Present only on a line that stands for several identical successful
+    /// operator-console decision reads within [`CONSOLE_READ_COALESCE_WINDOW`]:
+    /// how many reads it stands for. On such a line `at` is the last read,
+    /// `first_at` the first, `result_count` the last read's, and every byte
+    /// counter and `elapsed_us` is the sum over all of them. Absent means one
+    /// call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesced_reads: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub first_at: Option<OffsetDateTime>,
+    /// Largest single `response_bytes` among the coalesced reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -249,6 +285,9 @@ impl CollaborationAuditContext {
             conditional_unchanged: None,
 
             elapsed_us: None,
+            coalesced_reads: None,
+            first_at: None,
+            max_response_bytes: None,
             ok: error.is_none(),
             error: error.map(str::to_string),
         }
@@ -267,6 +306,9 @@ pub struct CollaborationAuditLog {
     /// Serializes appends and caches the live file's size, so rotation needs
     /// one `stat` per daemon lifetime rather than one per append.
     append_lock: Mutex<Option<u64>>,
+    /// Console decision reads whose coalescing window is still open; each is
+    /// the merged line it will be written as.
+    pending_reads: Mutex<Vec<CollaborationAuditEntry>>,
     memory: Mutex<Vec<CollaborationAuditEntry>>,
 }
 
@@ -276,6 +318,7 @@ impl CollaborationAuditLog {
             path: None,
             max_bytes: 0,
             append_lock: Mutex::new(None),
+            pending_reads: Mutex::new(Vec::new()),
             memory: Mutex::new(Vec::new()),
         })
     }
@@ -291,6 +334,7 @@ impl CollaborationAuditLog {
             path: Some(path),
             max_bytes,
             append_lock: Mutex::new(None),
+            pending_reads: Mutex::new(Vec::new()),
             memory: Mutex::new(Vec::new()),
         })
     }
@@ -299,7 +343,62 @@ impl CollaborationAuditLog {
         self.path.as_deref()
     }
 
+    /// Record one operation. A successful operator-console decision read is
+    /// held and merged with identical reads for [`CONSOLE_READ_COALESCE_WINDOW`];
+    /// everything else (agent operations and every failure) is written now.
     pub async fn append(&self, entry: CollaborationAuditEntry) {
+        let now = entry.at;
+        let due = {
+            let mut pending = self.pending_reads.lock().await;
+            let mut due = take_expired(&mut pending, now);
+            if is_coalesced_read(&entry) {
+                if let Some(open) = pending.iter_mut().find(|open| same_read(open, &entry)) {
+                    merge_read(open, &entry);
+                } else {
+                    if pending.len() >= MAX_PENDING_CONSOLE_READS {
+                        due.push(finish_read(pending.remove(0)));
+                    }
+                    pending.push(open_read(entry));
+                }
+            } else {
+                due.push(entry);
+            }
+            due
+        };
+        for entry in due {
+            self.write(entry).await;
+        }
+    }
+
+    /// Write every coalesced console read whose window has closed. tendd calls
+    /// this periodically so an idle console's last window is not held until
+    /// the next append.
+    pub async fn flush_expired(&self) {
+        let due = take_expired(
+            &mut *self.pending_reads.lock().await,
+            OffsetDateTime::now_utc(),
+        );
+        for entry in due {
+            self.write(entry).await;
+        }
+    }
+
+    /// Write every held console read now, whatever its window. Called on
+    /// daemon shutdown once IPC has drained.
+    pub async fn flush(&self) {
+        let due: Vec<_> = self
+            .pending_reads
+            .lock()
+            .await
+            .drain(..)
+            .map(finish_read)
+            .collect();
+        for entry in due {
+            self.write(entry).await;
+        }
+    }
+
+    async fn write(&self, entry: CollaborationAuditEntry) {
         let mut size = self.append_lock.lock().await;
         let Some(path) = self.path.as_deref() else {
             self.memory.lock().await.push(entry);
@@ -350,6 +449,111 @@ impl CollaborationAuditLog {
     pub async fn entries(&self) -> Vec<CollaborationAuditEntry> {
         self.memory.lock().await.clone()
     }
+}
+
+fn is_coalesced_read(entry: &CollaborationAuditEntry) -> bool {
+    entry.ok
+        && entry.represented_origin.console
+        && matches!(
+            entry.operation,
+            CollaborationAuditOperation::DecisionQueue
+                | CollaborationAuditOperation::DecisionHistory
+        )
+}
+
+/// Two reads are the same poll when only their timing, size and result
+/// differ: same operation, caller process, represented console and query
+/// shape.
+fn same_read(open: &CollaborationAuditEntry, entry: &CollaborationAuditEntry) -> bool {
+    open.operation == entry.operation
+        && open.actor == entry.actor
+        && open.represented_origin == entry.represented_origin
+        && open.represented_session_id == entry.represented_session_id
+        && open.represented_session_name == entry.represented_session_name
+        && open.target == entry.target
+        && open.request_id == entry.request_id
+        && open.mailbox == entry.mailbox
+        && open.scope == entry.scope
+        && open.status == entry.status
+        && open.read_view == entry.read_view
+        && open.query_limit == entry.query_limit
+        && open.via_fleet == entry.via_fleet
+        && open.ok == entry.ok
+}
+
+fn open_read(mut entry: CollaborationAuditEntry) -> CollaborationAuditEntry {
+    entry.coalesced_reads = Some(1);
+    entry.first_at = Some(entry.at);
+    entry.max_response_bytes = entry.response_bytes;
+    entry
+}
+
+fn merge_read(open: &mut CollaborationAuditEntry, entry: &CollaborationAuditEntry) {
+    fn sum<T: std::ops::Add<Output = T> + Copy>(total: &mut Option<T>, value: Option<T>) {
+        *total = match (*total, value) {
+            (Some(total), Some(value)) => Some(total + value),
+            (total, value) => total.or(value),
+        };
+    }
+    open.coalesced_reads = Some(open.coalesced_reads.unwrap_or(1) + 1);
+    open.at = open.at.max(entry.at);
+    open.result_count = entry.result_count;
+    open.conditional_unchanged = entry.conditional_unchanged;
+    open.max_response_bytes = open.max_response_bytes.max(entry.response_bytes);
+    sum(&mut open.response_bytes, entry.response_bytes);
+    sum(&mut open.request_bytes, entry.request_bytes);
+    sum(&mut open.response_body_bytes, entry.response_body_bytes);
+    sum(
+        &mut open.response_body_json_bytes,
+        entry.response_body_json_bytes,
+    );
+    sum(
+        &mut open.response_unique_body_bytes,
+        entry.response_unique_body_bytes,
+    );
+    sum(
+        &mut open.response_duplicate_body_bytes,
+        entry.response_duplicate_body_bytes,
+    );
+    sum(
+        &mut open.response_extra_unique_bytes,
+        entry.response_extra_unique_bytes,
+    );
+    sum(&mut open.response_extra_bytes, entry.response_extra_bytes);
+    sum(
+        &mut open.response_structure_bytes,
+        entry.response_structure_bytes,
+    );
+    sum(&mut open.response_escape_bytes, entry.response_escape_bytes);
+    sum(&mut open.elapsed_us, entry.elapsed_us);
+}
+
+/// The line a held read is written as: a single read stays an ordinary
+/// entry, so the coalescing fields only ever mean "more than one".
+fn finish_read(mut entry: CollaborationAuditEntry) -> CollaborationAuditEntry {
+    if entry.coalesced_reads.unwrap_or(1) <= 1 {
+        entry.coalesced_reads = None;
+        entry.first_at = None;
+        entry.max_response_bytes = None;
+    }
+    entry
+}
+
+fn take_expired(
+    pending: &mut Vec<CollaborationAuditEntry>,
+    now: OffsetDateTime,
+) -> Vec<CollaborationAuditEntry> {
+    let mut due = Vec::new();
+    let mut index = 0;
+    while index < pending.len() {
+        let first = pending[index].first_at.unwrap_or(pending[index].at);
+        if now - first >= CONSOLE_READ_COALESCE_WINDOW {
+            due.push(finish_read(pending.remove(index)));
+        } else {
+            index += 1;
+        }
+    }
+    due
 }
 
 pub async fn load(path: &Path) -> std::io::Result<Vec<CollaborationAuditEntry>> {
@@ -456,6 +660,185 @@ mod tests {
             Some(1),
             None,
         )
+    }
+
+    /// One successful console `decision_queue` read at `at`, `bytes` long.
+    fn console_read(at: OffsetDateTime, limit: usize, bytes: usize) -> CollaborationAuditEntry {
+        let mut context = CollaborationAuditContext::new(
+            CollaborationAuditOperation::DecisionQueue,
+            crate::decision_queue::operator_origin(),
+        );
+        context.scope = Some(MailboxScope::All);
+        context.read_view = Some(crate::collaboration::CollaborationReadView::Full);
+        context.query_limit = Some(limit);
+        let mut read = context.finish(entry().actor, None, None, Some(4), None);
+        read.at = at;
+        read.response_bytes = Some(bytes);
+        read.request_bytes = Some(80);
+        read.elapsed_us = Some(10);
+        read
+    }
+
+    fn agent_record(at: OffsetDateTime, request_id: &str) -> CollaborationAuditEntry {
+        let mut record = entry();
+        record.at = at;
+        record.request_id = Some(request_id.into());
+        record
+    }
+
+    fn t0() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+    }
+
+    #[tokio::test]
+    async fn console_polls_within_a_window_become_one_line_per_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collaboration-audit.ndjson");
+        let log = CollaborationAuditLog::at_path(path.clone());
+        for i in 0..30_usize {
+            let at = t0() + time::Duration::seconds(5 * i64::try_from(i).unwrap());
+            log.append(console_read(at, 100, 1_000 + i)).await;
+            log.append(console_read(at, 500, 5_000)).await;
+        }
+        log.append(agent_record(
+            t0() + time::Duration::seconds(60),
+            "req_agent",
+        ))
+        .await;
+        // Only the agent record is on disk while the window is open.
+        let written = load(&path).await.unwrap();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].request_id.as_deref(), Some("req_agent"));
+
+        // The next append after the window closes writes both shapes.
+        log.append(agent_record(
+            t0() + CONSOLE_READ_COALESCE_WINDOW,
+            "req_late",
+        ))
+        .await;
+        let written = load(&path).await.unwrap();
+        assert_eq!(written.len(), 4, "{written:?}");
+        let small = written.iter().find(|e| e.query_limit == Some(100)).unwrap();
+        assert_eq!(small.operation, CollaborationAuditOperation::DecisionQueue);
+        assert_eq!(small.coalesced_reads, Some(30));
+        assert_eq!(small.first_at, Some(t0()));
+        assert_eq!(small.at, t0() + time::Duration::seconds(145));
+        assert_eq!(small.response_bytes, Some((0..30).map(|i| 1_000 + i).sum()));
+        assert_eq!(small.max_response_bytes, Some(1_029));
+        assert_eq!(small.request_bytes, Some(30 * 80));
+        assert_eq!(small.elapsed_us, Some(300));
+        assert_eq!(small.result_count, Some(4));
+        let large = written.iter().find(|e| e.query_limit == Some(500)).unwrap();
+        assert_eq!(large.coalesced_reads, Some(30));
+        assert_eq!(large.response_bytes, Some(30 * 5_000));
+    }
+
+    #[tokio::test]
+    async fn console_reads_never_rotate_out_agent_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("collaboration-audit.ndjson");
+        // A day of coalesced polls fits; a day of single reads (~25 MB) does not.
+        let log = CollaborationAuditLog::at_path_with_max_bytes(path.clone(), 1024 * 1024);
+        log.append(agent_record(t0(), "req_agent")).await;
+        // A day of a controller polling two limits every 4 seconds.
+        for i in 0..21_600 {
+            let at = t0() + time::Duration::seconds(i * 4);
+            log.append(console_read(at, 100, 40_000)).await;
+            log.append(console_read(at, 500, 90_000)).await;
+        }
+        log.flush().await;
+        let mut kept = load(&rotated_path(&path)).await.unwrap();
+        kept.extend(load(&path).await.unwrap());
+        assert!(
+            kept.iter()
+                .any(|e| e.request_id.as_deref() == Some("req_agent")),
+            "the agent record was rotated away"
+        );
+        let reads: u64 = kept
+            .iter()
+            .filter(|e| e.operation == CollaborationAuditOperation::DecisionQueue)
+            .map(|e| e.coalesced_reads.unwrap_or(1))
+            .sum();
+        assert_eq!(reads, 43_200, "every poll is still counted");
+    }
+
+    #[tokio::test]
+    async fn failures_and_other_callers_are_written_at_once() {
+        let log = CollaborationAuditLog::in_memory();
+        let mut failed = console_read(t0(), 100, 50);
+        failed.ok = false;
+        failed.error = Some("collaboration unavailable".into());
+        log.append(failed.clone()).await;
+        log.append(failed).await;
+        let mut agent = console_read(t0(), 100, 50);
+        agent.represented_origin.console = false;
+        log.append(agent).await;
+        let mut list = console_read(t0(), 100, 50);
+        list.operation = CollaborationAuditOperation::List;
+        log.append(list).await;
+        let entries = log.entries().await;
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(entries.iter().all(|e| e.coalesced_reads.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_new_caller_or_window_starts_a_new_line() {
+        let log = CollaborationAuditLog::in_memory();
+        log.append(console_read(t0(), 100, 10)).await;
+        let mut other = console_read(t0(), 100, 10);
+        other.actor.caller_pid = Some(999);
+        log.append(other).await;
+        log.append(console_read(t0() + time::Duration::seconds(1), 100, 10))
+            .await;
+        // The window is measured from the first read.
+        log.append(console_read(t0() + CONSOLE_READ_COALESCE_WINDOW, 100, 10))
+            .await;
+        let entries = log.entries().await;
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let mine = entries
+            .iter()
+            .find(|e| e.actor.caller_pid == Some(123))
+            .unwrap();
+        assert_eq!(mine.coalesced_reads, Some(2));
+        let theirs = entries
+            .iter()
+            .find(|e| e.actor.caller_pid == Some(999))
+            .unwrap();
+        assert_eq!(
+            theirs.coalesced_reads, None,
+            "a single read is a plain line"
+        );
+        assert_eq!(theirs.first_at, None);
+        log.flush().await;
+        let entries = log.entries().await;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].coalesced_reads, None);
+        assert_eq!(entries[2].response_bytes, Some(10));
+    }
+
+    #[test]
+    fn coalesced_lines_round_trip_and_old_lines_still_parse() {
+        let mut line = console_read(t0(), 100, 10);
+        line = open_read(line);
+        merge_read(
+            &mut line,
+            &console_read(t0() + time::Duration::seconds(3), 100, 20),
+        );
+        let encoded = serde_json::to_string(&line).unwrap();
+        assert!(
+            encoded.contains(r#""operation":"decision_queue""#),
+            "{encoded}"
+        );
+        assert!(encoded.contains(r#""coalesced_reads":2"#), "{encoded}");
+        let decoded: CollaborationAuditEntry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, line);
+
+        let old = serde_json::to_value(entry()).unwrap();
+        let old: CollaborationAuditEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(old.coalesced_reads, None);
+        assert_eq!(old.first_at, None);
+        assert_eq!(old.max_response_bytes, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("coalesced"));
     }
 
     #[tokio::test]

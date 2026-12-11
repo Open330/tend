@@ -2566,6 +2566,62 @@ async fn human_requests_in_the_decision_queue_are_an_operator_read() {
     handle.await.unwrap();
 }
 
+/// A controller polling the decision queue leaves one audit line per read
+/// shape and window, not one per read, under its own operation names.
+#[tokio::test]
+async fn console_decision_polls_are_coalesced_in_the_audit() {
+    use crate::collaboration::{CollaborationOptions, CollaborationStore};
+    use crate::collaboration_audit::CollaborationAuditOperation;
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-queue-audit.sock");
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let audit = CollaborationAuditLog::in_memory();
+    let server = Server::new(sock.clone(), Store::shared())
+        .with_collaboration(mailbox)
+        .with_collaboration_audit(audit.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let operator = crate::decision_queue::operator_origin();
+
+    for _ in 0..3 {
+        client.decision_queue(&operator, 100).await.unwrap();
+        client.decision_queue(&operator, 500).await.unwrap();
+    }
+    client.decision_history(&operator, 100).await.unwrap();
+    // Every read is still inside its window: nothing written yet.
+    assert!(
+        audit.entries().await.is_empty(),
+        "{:?}",
+        audit.entries().await
+    );
+
+    audit.flush().await;
+    let entries = audit.entries().await;
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    let line = |operation, limit| {
+        entries
+            .iter()
+            .find(|entry| entry.operation == operation && entry.query_limit == Some(limit))
+            .unwrap_or_else(|| panic!("{operation:?} {limit} in {entries:?}"))
+    };
+    for limit in [100, 500] {
+        let polled = line(CollaborationAuditOperation::DecisionQueue, limit);
+        assert_eq!(polled.coalesced_reads, Some(3), "{polled:?}");
+        assert!(polled.ok && polled.represented_origin.console);
+        let total = polled.response_bytes.unwrap();
+        let max = polled.max_response_bytes.unwrap();
+        assert!(max > 0 && total > max && total <= 3 * max, "{polled:?}");
+        assert!(polled.first_at.unwrap() <= polled.at);
+    }
+    let history = line(CollaborationAuditOperation::DecisionHistory, 100);
+    assert_eq!(history.coalesced_reads, None, "one read stays a plain line");
+    assert!(history.response_bytes.unwrap() > 0);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 /// The history with tend's own closures is opt-in end to end: a default
 /// read is exactly what a reader that knows only reviews and answers
 /// decodes, and `include_closures` adds the closure.
