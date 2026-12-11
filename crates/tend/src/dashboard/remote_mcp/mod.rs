@@ -89,7 +89,7 @@ const CODE_TTL: Duration = Duration::from_secs(60);
 const MAX_REGISTRATIONS: usize = 20;
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// Tool calls per device per minute.
-const MAX_CALLS_PER_MINUTE: usize = 60;
+pub(in crate::dashboard) const MAX_CALLS_PER_MINUTE: usize = 600;
 /// Authorization requests waiting at once (the device registry caps its
 /// own pending requests too).
 const MAX_PENDING: usize = 16;
