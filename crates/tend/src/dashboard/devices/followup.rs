@@ -60,10 +60,6 @@ pub(in crate::dashboard) const MAX_TEXT_BYTES: usize = 8 * 1024;
 pub(in crate::dashboard) const TTL: i64 = 6 * 3600;
 /// How long a settled follow-up is kept for `get_followup` and retries.
 const SETTLED_KEPT: i64 = 7 * 24 * 3600;
-/// Follow-ups a device may send per hour.
-const MAX_PER_HOUR: usize = 300;
-/// Follow-ups a device may have accepted and not yet settled.
-const MAX_PENDING: usize = 100;
 const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a send waits to see an idle session take its follow-up.
@@ -230,7 +226,6 @@ pub(in crate::dashboard) enum Reserved {
     Replay(Followup),
     /// This key already has a follow-up for another request.
     Conflict,
-    RateLimited,
 }
 
 fn now_unix() -> i64 {
@@ -299,16 +294,6 @@ impl Devices {
                 } else {
                     Reserved::Conflict
                 });
-            }
-            let mine: Vec<_> = list
-                .iter()
-                .filter(|f| f.device == followup.device)
-                .collect();
-            if mine.iter().filter(|f| at - f.created_at < 3600).count() >= MAX_PER_HOUR
-                || (followup.state == FollowupState::Accepted
-                    && mine.iter().filter(|f| !f.settled()).count() >= MAX_PENDING)
-            {
-                return Ok(Reserved::RateLimited);
             }
             old.into_iter().map(|f| f.id).collect()
         };
@@ -1023,14 +1008,6 @@ async fn accept(
             return Err((
                 StatusCode::CONFLICT,
                 "this idempotency_key was used for another follow-up".into(),
-            ))
-        }
-        Ok(Reserved::RateLimited) => {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "this device has {MAX_PENDING} follow-ups waiting or sent {MAX_PER_HOUR} in the last hour"
-                ),
             ))
         }
         Err(error) => {

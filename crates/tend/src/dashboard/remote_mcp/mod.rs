@@ -45,8 +45,8 @@
 //! allow_session_followup`): queued for the one named live session and
 //! delivered by its host's collaboration mailbox when that session is idle
 //! (`devices::followup`). Every tool call is an audit line (device, approver,
-//! tool, target and status, never a body), and calls are rate-limited per
-//! device.
+//! tool, target and status, never a body). Calls are not rate limited: a
+//! device is one the owner approved and can remove.
 //!
 //! # Endpoints
 //!
@@ -77,7 +77,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,6 @@ const CODE_TTL: Duration = Duration::from_secs(60);
 /// Registrations accepted per [`REGISTRATION_WINDOW`], from anyone.
 const MAX_REGISTRATIONS: usize = 20;
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Tool calls per device per minute.
-pub(in crate::dashboard) const MAX_CALLS_PER_MINUTE: usize = 600;
 /// Authorization requests waiting at once (the device registry caps its
 /// own pending requests too).
 const MAX_PENDING: usize = 16;
@@ -160,7 +158,6 @@ struct Inner {
     pending: Vec<Pending>,
     codes: Vec<Code>,
     registrations: VecDeque<Instant>,
-    calls: HashMap<String, VecDeque<Instant>>,
 }
 
 /// Devices to remove behind codes no client exchanged. An external code
@@ -222,30 +219,6 @@ impl RemoteMcp {
             return false;
         }
         inner.registrations.push_back(now);
-        true
-    }
-
-    /// Count one tool call by this device; `false` past
-    /// [`MAX_CALLS_PER_MINUTE`].
-    fn allow_call(&self, device: &str) -> bool {
-        let now = Instant::now();
-        let mut inner = self.inner();
-        inner.calls.retain(|_, calls| {
-            calls
-                .back()
-                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
-        });
-        let calls = inner.calls.entry(device.to_owned()).or_default();
-        while calls
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
-        {
-            calls.pop_front();
-        }
-        if calls.len() >= MAX_CALLS_PER_MINUTE {
-            return false;
-        }
-        calls.push_back(now);
         true
     }
 }

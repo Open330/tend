@@ -900,26 +900,6 @@ async fn the_mcp_body_cap_holds_for_external_tokens() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-#[tokio::test]
-async fn external_calls_are_rate_limited() {
-    let env = env().await;
-    let (_, token) = env.participant("dots");
-    let mut limited = false;
-    for _ in 0..=crate::dashboard::remote_mcp::MAX_CALLS_PER_MINUTE {
-        let (status, _) = env
-            .rpc(
-                &token,
-                "tools/call",
-                json!({"name": "ext_events", "arguments": {}}),
-            )
-            .await;
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            limited = true;
-        }
-    }
-    assert!(limited);
-}
-
 // ---- A local agent's proposals ----
 
 fn agent(cwd: Option<&std::path::Path>) -> Participant {

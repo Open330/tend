@@ -105,8 +105,6 @@ pub(in crate::dashboard) const MAX_LIFETIME: i64 = 90 * 24 * 3600;
 /// `last_seen_at` is written back at most this often per device.
 const TOUCH_INTERVAL: i64 = 3600;
 const MAX_NAME_CHARS: usize = 64;
-/// Starts per device per hour.
-const MAX_STARTS_PER_HOUR: usize = 200;
 /// How long a settled start is kept. An unknown or reserved one is kept
 /// until its device is removed: it may have run, so its key must never run
 /// again.
@@ -321,8 +319,6 @@ pub(in crate::dashboard) enum Reservation {
     Conflict,
     /// This device has a start in flight.
     Busy,
-    /// This device started [`MAX_STARTS_PER_HOUR`] in the last hour.
-    RateLimited,
 }
 
 /// What `POST /auth/devices/token` answers.
@@ -938,14 +934,12 @@ impl Devices {
                     Reservation::Conflict
                 });
             }
-            let mine = starts.iter().filter(|s| s.device == device);
-            if device != OPERATOR_START_ID && mine.clone().any(|s| s.state == "reserved") {
-                return Ok(Reservation::Busy);
-            }
             if device != OPERATOR_START_ID
-                && mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR
+                && starts
+                    .iter()
+                    .any(|s| s.device == device && s.state == "reserved")
             {
-                return Ok(Reservation::RateLimited);
+                return Ok(Reservation::Busy);
             }
         }
         let start = Start {
