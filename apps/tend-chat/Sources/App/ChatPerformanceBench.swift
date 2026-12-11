@@ -16,6 +16,9 @@ enum ChatPerformanceBench {
         durations[name, default: 0] += milliseconds(start.duration(to: clock.now))
     }
 
+    /// A bench is running (its synthetic trackpad events have no window).
+    static var running: Bool { counts != nil }
+
     static func count(_ name: String) {
         counts?[name, default: 0] += 1
     }
@@ -129,6 +132,19 @@ enum ChatPerformanceBench {
             store.openRequest = target
             let result = try await sampleFrames(54, hosting: hosting, window: window)
             report("open", began: began, cpu: cpu, frames: result, from: 0, to: 0)
+        }
+
+        // Swiping between rooms with two fingers: the busiest room to the
+        // next and back, as trackpad events (began, changed…, ended).
+        store.openRequest = busiest
+        try await Task.sleep(for: .milliseconds(800))
+        counts = [:]
+        for index in 0..<4 {
+            let cpu = cpuSeconds()
+            let began = clock.now
+            let gesture = try await swipe(dx: index.isMultiple(of: 2) ? -700 : 700, window: window, hosting: hosting)
+            let result = gesture + (try await sampleFrames(30, hosting: hosting, window: window))
+            report("swipe", began: began, cpu: cpu, frames: result, from: 0, to: 0)
         }
 
         guard let vertical = scrollViews(in: hosting).max(by: {
@@ -258,6 +274,35 @@ enum ChatPerformanceBench {
             let point = CGPoint(x: origin.x + dx * progress, y: origin.y + dy * progress)
             clip.scroll(to: point)
             scrollView.reflectScrolledClipView(clip)
+            try await clock.sleep(until: began.advanced(by: .milliseconds(16)))
+            layout(hosting, in: window)
+            times.append(milliseconds(began.duration(to: clock.now)))
+        }
+        return times
+    }
+
+    /// A two-finger swipe over the room (right of the list), as the
+    /// trackpad sends it: phase began, changed steps, ended.
+    private static func swipe(dx: CGFloat, window: NSWindow, hosting: NSView) async throws -> [Double] {
+        let frame = window.frame
+        let screenHeight = NSScreen.screens.first?.frame.height ?? frame.maxY
+        // Global, top-left origin: two thirds across the window, mid height.
+        let point = CGPoint(x: frame.minX + frame.width * 0.66, y: screenHeight - frame.midY)
+        var times: [Double] = []
+        let steps = 14
+        for step in 0...steps + 1 {
+            let began = clock.now
+            let phase: Int64 = step == 0 ? 1 : step <= steps ? 2 : 4
+            let delta = step == 0 || step > steps ? 0 : dx / CGFloat(steps)
+            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: Int32(delta), wheel3: 0) else { throw BenchError.fixture }
+            event.location = point
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(delta))
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(delta))
+            event.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(window.windowNumber))
+            event.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(window.windowNumber))
+            if let ns = NSEvent(cgEvent: event) { NSApp.postEvent(ns, atStart: false) }
             try await clock.sleep(until: began.advanced(by: .milliseconds(16)))
             layout(hosting, in: window)
             times.append(milliseconds(began.duration(to: clock.now)))

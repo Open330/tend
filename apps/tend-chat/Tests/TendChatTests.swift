@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 import Testing
 @testable import Tend_Chat
 
@@ -742,4 +743,29 @@ private final class Marker {}
         #expect(Timestamp.parse("2026-12-11T01:02:03Z") != nil)
         #expect(Timestamp.parse("not a date") == nil)
     }
+}
+
+@Suite struct PagerTests {
+    @Test func aRoomHasItsNeighboursOnThePager() {
+        let order = ["tend", "a", "b", "c"]
+        #expect(RoomScreen.neighbours(of: "tend", in: order) == ["tend", "a"])
+        #expect(RoomScreen.neighbours(of: "b", in: order) == ["a", "b", "c"])
+        #expect(RoomScreen.neighbours(of: "c", in: order) == ["b", "c"])
+        // An ended room, not in the list's order: alone.
+        #expect(RoomScreen.neighbours(of: "gone", in: order) == ["gone"])
+    }
+
+    #if os(macOS)
+    @Test func aSwipeGoesOneRoomOrBack() {
+        let go = { (index: Int, drag: CGFloat, velocity: CGFloat) in
+            SlidePager<EmptyView>.target(from: index, of: 3, drag: drag, velocity: velocity, width: 800)
+        }
+        #expect(go(1, -200, 0) == 2)      // pulled past a fifth: next
+        #expect(go(1, 200, 0) == 0)       // the other way: previous
+        #expect(go(1, -100, 0) == 1)      // not far enough: back
+        #expect(go(1, -40, -900) == 2)    // a flick is enough
+        #expect(go(2, -400, -900) == 2)   // nothing past the last
+        #expect(go(0, 400, 900) == 0)     // or before the first
+    }
+    #endif
 }

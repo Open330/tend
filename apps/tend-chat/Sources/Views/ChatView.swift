@@ -31,6 +31,7 @@ struct TendRoom: View {
             ScrollView {
                 VStack(spacing: 0) {
                     VStack(spacing: 10) {
+                        RoomHeading(room: nil)
                         FleetOverview(go: go)
                         SessionNews(go: go)
                     }
@@ -47,7 +48,7 @@ struct TendRoom: View {
                         }
                         typing.id("typing")
                         Color.clear.frame(height: 1)
-                            .onGeometryChange(for: EndMark.self) { EndMark(y: $0.frame(in: .global).minY, last: main.last?.seq) } action: { mark in
+                            .onGeometryChange(for: EndMark.self) { EndMark(y: $0.frame(in: .named(RoomSpace.name)).minY, last: main.last?.seq) } action: { mark in
                                 endY = mark.y; endShown.last = mark.last; checkEnd()
                             }
                             .onDisappear { endY = .infinity; checkEnd() }
@@ -61,7 +62,12 @@ struct TendRoom: View {
                 .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0; checkEnd() }
+            // Only how high it is and where: a swipe moving the room sideways
+            // does not redraw it.
+            .onGeometryChange(for: CGRect.self) { proxy in
+                let frame = proxy.frame(in: .named(RoomSpace.name))
+                return CGRect(x: 0, y: frame.minY, width: 0, height: frame.height)
+            } action: { viewport = $0; checkEnd() }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
             .onChange(of: main.count) { _, _ in
@@ -73,6 +79,7 @@ struct TendRoom: View {
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
         }
+        .coordinateSpace(.named(RoomSpace.name))
     }
 
     private var nearEnd: Bool { endY - viewport.maxY < 160 }
