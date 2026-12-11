@@ -3232,3 +3232,46 @@ fn card_request_for(row: &super::store::Row) -> crate::collaboration::NewRequest
         ..crate::collaboration::NewRequest::default()
     }
 }
+
+/// Round-10 finding: a disabled mailbox cannot confirm that no card persisted
+/// before it was disabled, so recovery on a dead engagement leaves the row for
+/// the next sweep instead of Refusing it behind a card that reloads later.
+#[tokio::test]
+async fn recovery_with_a_disabled_mailbox_does_not_refuse_the_row() {
+    let env = env_with(false).await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some("Send to @dots? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::AwaitingApproval, "{after:?}");
+}

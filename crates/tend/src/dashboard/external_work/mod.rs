@@ -1312,9 +1312,10 @@ impl Relay {
     /// card left actionable in the mailbox after a lost link can no longer be
     /// acted on before the row is marked Refused. Returns `true` when no
     /// actionable card remains — the card was cancelled, was never created
-    /// (`NotFound`), is already terminal, or the mailbox is disabled (nothing to
-    /// serve). Returns `false` only on a real failure, so the caller leaves the
-    /// row for the next sweep instead of Refusing behind a live card.
+    /// (`NotFound`), or is already terminal. A disabled mailbox cannot say:
+    /// a card persisted before it was disabled reloads when it is re-enabled,
+    /// so that is `false` like any other failure, and the caller leaves the
+    /// row for the next sweep instead of Refusing behind a card that may live.
     async fn cancel_dangling_card(&self, row: &Row) -> bool {
         let request_id = format!("dispatch-{}", card_dispatch_id(&row.id));
         match self
@@ -1325,8 +1326,7 @@ impl Relay {
             Ok(_)
             | Err(
                 collaboration::CollaborationError::NotFound(_)
-                | collaboration::CollaborationError::AlreadyTerminal(_)
-                | collaboration::CollaborationError::Disabled,
+                | collaboration::CollaborationError::AlreadyTerminal(_),
             ) => true,
             Err(error) => {
                 tracing::warn!(%error, row = %row.id, "cancelling a dangling approval card failed; leaving the row for the next sweep");
