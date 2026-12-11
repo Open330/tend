@@ -86,7 +86,7 @@ rand = "0.8"
 [target.'cfg(unix)'.dependencies]
 tempfile = "3"
 signal-hook = "0.3"
-nix = { version = "0.29", features = ["signal"] }
+nix = { version = "0.29", features = ["signal", "poll"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 # `tend reload` reads each pane's argv with its argument boundaries (macOS
