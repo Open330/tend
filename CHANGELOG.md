@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.77] - 2026-12-12
+
 ### Changed
 - Remote MCP limits are 10× higher so an operator can steer dozens of projects at once: 600 tool calls a minute per client (was 60, also per external participant), 300 follow-ups an hour and 100 waiting per device (was 30 and 10), and 200 agent starts an hour per device (was 20).
 
