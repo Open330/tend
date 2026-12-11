@@ -584,6 +584,11 @@ text가 이미 기록된 것이 확실하면 Enter만 재시도하고, 기록 �
 cancel)은 `$XDG_DATA_HOME/tend/collaboration-audit.ndjson`에도 append-only로
 기록되며, `[storage].audit_max_bytes`(기본 8 MiB)에 이르면 `.1`로 회전합니다. 이 로그는 `0600`이며 message/reply 본문을 중복 저장하지 않고 operation,
 request id, 대상, 결과, represented origin/session과 OS-observed caller만 담습니다.
+operator console의 decision 읽기(`decision_queue`, `decision_history`)가 같은 caller와
+같은 형태로 반복되면 5분 창마다 한 줄로 합쳐 `coalesced_reads`, `first_at`, 합산한
+byte/elapsed 값, `max_response_bytes`를 남기므로, 폴링하는 controller가 agent 기록을
+회전시켜 밀어내지 못합니다. 실패와 agent 호출은 바로 기록합니다. 보류 중인 읽기는
+daemon이 정상 종료할 때 기록되고, 비정상 종료 시에는 최대 한 창만큼 잃습니다.
 `tend msg list --json`과 `tend_list_messages`에서는 각 request의 생성 provenance를 바로
 볼 수 있습니다. 업그레이드 전 요청은 `provenance`가 없을 수 있습니다.
 
