@@ -28,6 +28,10 @@ struct SlidePager<Page: View>: View {
     /// those are built (one, unless the swipe turns back), never both
     /// sides at once.
     @State private var awake: Set<String> = []
+    /// The room a swipe came to rest on, until it is the one in front:
+    /// that comes a moment after the swipe ends, and in between the room
+    /// must stay built (else it is made again from nothing, 40–70 ms).
+    @State private var arriving: String?
 
     private var index: Int { pages.firstIndex(of: current) ?? 0 }
     private var moving: Bool { drag != 0 || settling }
@@ -38,7 +42,7 @@ struct SlidePager<Page: View>: View {
                 // Only the room in front is built until a swipe shows the
                 // one beside it: rooms beside it would redraw on every poll
                 // and animate their typing bubbles unseen.
-                if room == current || (moving && awake.contains(room)) {
+                if room == current || room == arriving || (moving && awake.contains(room)) {
                     page(room).frame(width: width)
                 } else {
                     Theme.paper.frame(width: width)
@@ -84,6 +88,7 @@ struct SlidePager<Page: View>: View {
 
     /// The pager's room or pages changed under a swipe: drop it.
     private func reset() {
+        arriving = nil
         dropped += 1
         guard drag != 0 || settling else { return }
         generation += 1
@@ -127,7 +132,10 @@ struct SlidePager<Page: View>: View {
             quiet.disablesAnimations = true
             withTransaction(quiet) {
                 drag = 0
-                if target != from { swiped(room) }
+                if target != from {
+                    arriving = room
+                    swiped(room)
+                }
             }
             if target != from { ChatPerformanceBench.count("SlidePager.moved") }
             settling = false
