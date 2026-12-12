@@ -1,0 +1,653 @@
+import Foundation
+import Observation
+import Testing
+@testable import Tend_Chat
+
+@Suite struct FleetFeedTests {
+    private func fixture() throws -> WireFleet {
+        let url = try #require(Bundle(for: Marker.self).url(forResource: "device-fleet", withExtension: "json"))
+        return try JSONDecoder().decode(WireFleet.self, from: Data(contentsOf: url))
+    }
+
+    @Test func readsTheRecordedFleet() throws {
+        let fleet = try fixture()
+        let helpers = FleetFeed.helpers(fleet)
+        #expect(!helpers.isEmpty)
+        #expect(Set(helpers.map(\.handle)).count == helpers.count, "handles are unique")
+        #expect(helpers.allSatisfy { !$0.sessionID.isEmpty })
+    }
+
+    @Test func handlesComeFromTheTitle() {
+        #expect(FleetFeed.handle(from: "Cut the cache warm-up time in half", fallback: "claude_code") == "cache-warm")
+        #expect(FleetFeed.handle(from: "Add idempotency keys to the refund endpoint", fallback: "claude_code") == "idempotency-keys")
+        #expect(FleetFeed.handle(from: "스토리지 이전 준비", fallback: "codex") == "스토리지-이전")
+        #expect(FleetFeed.handle(from: "…", fallback: "codex") == "codex")
+        var taken: Set<String> = ["docs"]
+        #expect(FleetFeed.uniqueHandle("docs", taken: &taken) == "docs-2")
+    }
+
+    @Test func optionsAreReadFromAListedQuestion() {
+        #expect(FleetFeed.options(in: "How should I ship it?\n\n1. Behind a flag\n2. On for everyone") == ["Behind a flag", "On for everyone"])
+        #expect(FleetFeed.options(in: "Should I commit?").isEmpty)
+    }
+
+    @Test func attachmentsAreClassified() {
+        let found = Attachment.found(in: "PR: https://github.com/Open330/tend/pull/842 and https://claude.ai/public/artifacts/x and https://example.com/a.png and https://example.com")
+        let kinds = found.map(\.kind)
+        #expect(kinds.count == 4)
+        if case .pullRequest(_, let repo, let number) = kinds[0] {
+            #expect(repo == "Open330/tend" && number == 842)
+        } else { Issue.record("not a PR: \(kinds[0])") }
+        if case .artifact = kinds[1] {} else { Issue.record("not an artifact") }
+        if case .image = kinds[2] {} else { Issue.record("not an image") }
+        if case .link = kinds[3] {} else { Issue.record("not a link") }
+    }
+
+    @Test func aFinishedHelperSpeaksInTheMainChat() throws {
+        let fleet = try fixture()
+        let before = FleetFeed.helpers(fleet)
+        var after = before
+        let index = try #require(after.firstIndex { $0.state != .working })
+        after[index].lastResponse = "All done: https://github.com/o/r/pull/1"
+        after[index].state = .finished
+        let old = Dictionary(uniqueKeysWithValues: before.map { ($0.id, $0) })
+        let messages = FleetFeed.messages(old: old, new: after, computers: [], first: false)
+        let message = try #require(messages.first)
+        #expect(message.author == .helper(after[index].id))
+        #expect(message.inMain)
+        #expect(message.attachments.count == 1)
+    }
+}
+
+@MainActor
+@Suite struct AddressingTests {
+    @Test func repliesMentionsAndEveryone() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = try! #require(store.helpers.first { $0.sessionID == "demo-cache" })
+        #expect(store.addressee(of: "make it faster", replyingTo: nil) == .tend)
+        #expect(store.addressee(of: "@\(cache.handle) add tests", replyingTo: nil) == .helpers([cache.id]))
+        #expect(store.addressee(of: "anything", replyingTo: cache.id) == .helpers([cache.id]))
+        #expect(store.addressee(of: "@everyone pull main", replyingTo: nil) == .everyone)
+        #expect(store.addressee(of: "@nobody hi", replyingTo: nil) == .tend)
+    }
+
+    @Test func everyoneSkipsAHelperThatIsAsking() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("@everyone pull main")
+        let sent = store.messages.last!
+        let asking = store.helpers.filter { $0.state == .needsYou }.map(\.id)
+        #expect(!asking.isEmpty)
+        #expect(!sent.recipients.isEmpty)
+        #expect(Set(sent.recipients).isDisjoint(with: asking))
+    }
+
+    @Test func theAddressIsNotSentToTheHelper() {
+        #expect(ChatStore.stripAddress("@everyone pull main", handles: []) == "pull main")
+        #expect(ChatStore.stripAddress("@cache-warm, add tests @cache-warm", handles: ["cache-warm"]) == "add tests")
+        #expect(ChatStore.stripAddress("ask @docs about it", handles: ["cache-warm"]) == "ask @docs about it")
+        #expect(ChatStore.stripAddress("@cache-warm", handles: ["cache-warm"]) == "@cache-warm")
+    }
+
+    @Test func aStatusQuestionIsAnsweredNotStarted() {
+        #expect(ChatStore.asksForStatus("What's everyone doing?"))
+        #expect(ChatStore.asksForStatus("다들 뭐해?"))
+        #expect(!ChatStore.asksForStatus("Fix the flaky login test"))
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("What's everyone doing?")
+        #expect(!store.messages.contains { if case .chooseWhere = $0.kind { true } else { false } })
+    }
+
+    @Test func aNewTaskAsksWhere() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("Add a dark mode toggle")
+        guard case .chooseWhere(let request, let computers) = store.messages.last?.kind else {
+            Issue.record("no choice card"); return
+        }
+        #expect(request == "Add a dark mode toggle")
+        #expect(computers.contains("mini") && !computers.contains("linux-box"))
+    }
+
+    @Test func aReplyGoesToThatHelpersThread() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.replyTarget = cache.id
+        store.send("also add tests")
+        let sent = store.messages.last!
+        #expect(sent.recipients == [cache.id])
+        #expect(sent.inMain)
+        #expect(store.thread(cache.id).contains { $0.id == sent.id })
+        #expect(store.replyTarget == nil)
+    }
+}
+
+private final class Marker {}
+
+@MainActor
+@Suite struct SettingsTests {
+    @Test func aNicknameIsTheHandleAndCanBeMentioned() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.prefs.setStyle(cache.id) { $0.nickname = "speedy" }
+        #expect(store.helper(cache.id)?.handle == "speedy")
+        #expect(store.addressee(of: "@speedy add tests", replyingTo: nil) == .helpers([cache.id]))
+        #expect(Preferences.cleanHandle("My Helper!") == "my-helper")
+        #expect(Preferences.cleanHandle("everyone") == nil)
+    }
+
+    @Test func aHiddenComputerLeavesTheChat() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.prefs.hiddenComputers = ["mini"]
+        #expect(!store.helpers.contains { $0.host == "mini" })
+        #expect(store.allHelpers.contains { $0.host == "mini" })
+        #expect(!store.mainMessages.contains { $0.thread?.hasPrefix("mini/") ?? false })
+        store.send("Add a dark mode toggle")
+        guard case .chooseWhere(_, let computers) = store.messages.last?.kind else { Issue.record("no choice card"); return }
+        #expect(!computers.contains("mini"))
+    }
+
+    @Test func aQuietHelperStaysInItsThread() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let migrate = store.helpers.first { $0.sessionID == "demo-migrate" }!
+        #expect(store.mainMessages.contains { $0.thread == migrate.id && $0.author != .me })
+        store.prefs.setStyle(migrate.id) { $0.muted = true }
+        #expect(!store.mainMessages.contains { $0.thread == migrate.id && $0.author != .me })
+        #expect(!store.thread(migrate.id).isEmpty)
+    }
+
+    @Test func aDefaultComputerIsPickedForANewTask() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.prefs.defaultComputer = "mbp"
+        store.send("Add a dark mode toggle")
+        let card = store.messages.last { if case .chooseWhere = $0.kind { true } else { false } }
+        #expect(card?.answered == "mbp")
+    }
+
+    @Test func lettersAndShapes() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let helper = store.helpers[0]
+        #expect(helper.look.shape != .letter && helper.look.shape != .orb)
+        store.prefs.avatars = .letters
+        let lettered = store.helper(helper.id)!
+        #expect(lettered.look.shape == .letter)
+        // The demo's titles follow the app's language, so the handle may be Hangul.
+        #expect(lettered.look.letter == BlobLook.initial(of: lettered.handle))
+        #expect(BlobLook.initial(of: "cache-warm-up") == "C")
+        store.prefs.setStyle(helper.id) { $0.shape = .bloom }
+        #expect(store.helper(helper.id)?.look.shape == .bloom)
+        #expect(BlobLook.seeded("x") == BlobLook.seeded("x"))
+        #expect(BlobLook.initial(of: "캐시-워밍업") == "ㅋ")
+        #expect(BlobLook.initial(of: "환불") == "ㅎ")
+        #expect(BlobLook.initial(of: "-cache") == "C")
+    }
+}
+
+@MainActor
+@Suite struct ConversationTests {
+    private func temporaryArchive() -> ChatArchive {
+        ChatArchive(folder: FileManager.default.temporaryDirectory.appending(path: "tend-chat-tests-\(UUID().uuidString)"))
+    }
+
+    @Test func theConversationSurvivesARelaunch() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        first.send("What's everyone doing?")
+        let cache = try #require(first.helpers.first { $0.sessionID == "demo-cache" })
+        first.replyTarget = cache.id
+        first.send("also add tests")
+        await first.saveNow()
+        let sentID = try #require(first.messages.last { $0.author == .me }?.id)
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        #expect(second.messages.contains { $0.id == sentID })
+        // No second greeting: it picks up, it does not start over.
+        #expect(second.messages.filter { $0.id.hasPrefix("hello-") }.count == 1)
+        #expect(second.helpers.count == first.helpers.count)
+
+        let fresh = ChatStore(prefs: .ephemeral(), archive: archive)
+        fresh.startDemo(fresh: true)
+        #expect(!fresh.messages.contains { $0.id == sentID })
+    }
+
+    @Test func aCachedThreadPreservesArchiveOrderAndRefreshesAfterSending() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let demo = DemoFleet()
+        let fleet = demo.snapshot()
+        let helpers = FleetFeed.helpers(fleet)
+        let cache = try #require(helpers.first { $0.sessionID == "demo-cache" })
+        let docs = try #require(helpers.first { $0.sessionID == "demo-docs" })
+        let now = Date()
+        let direct = ChatMessage(id: "direct", author: .helper(cache.id), text: "Done", at: now, thread: cache.id)
+        let group = ChatMessage(id: "group", author: .me, text: "Review this", at: now, thread: docs.id,
+                                recipients: [cache.id, docs.id, cache.id])
+        await archive.save(.init(savedAt: now, messages: [direct, group], helpers: helpers,
+                                 computers: FleetFeed.computers(fleet), sentTexts: [:],
+                                 demo: demo.archive(), language: ChatStore.language), "demo")
+        let store = ChatStore(prefs: .ephemeral(), archive: archive)
+        store.startDemo()
+        #expect(store.thread(cache.id).map(\.id) == ["direct", "group"])
+        #expect(store.thread(docs.id).map(\.id) == ["group"])
+        store.send("Review a second change", thread: cache.id)
+        let thread = store.thread(cache.id)
+        #expect(Array(thread.prefix(2)).map(\.id) == ["direct", "group"])
+        #expect(thread.last?.text == "Review a second change")
+    }
+
+    @Test func aRecapChangeOnlyInvalidatesReadersOfThatHelper() async throws {
+        func fleet(recap: String) throws -> WireFleet {
+            let agents = [
+                ["agent_session_id": "first", "pane": "%1", "state": "working"],
+                ["agent_session_id": "second", "pane": "%2", "state": "working", "recap": recap],
+            ]
+            let json = ["hosts": [["alias": "test", "state": "online", "remote": ["agents": agents]]]]
+            return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(recap: "Before"))
+        withObservationTracking {
+            #expect(store.helper("test/first") != nil)
+        } onChange: {
+            Issue.record("An unrelated helper read was invalidated")
+        }
+        let changed = try fleet(recap: "After")
+        await confirmation("The changed helper invalidates its readers") { changedHelper in
+            withObservationTracking {
+                #expect(store.helper("test/second")?.recap == "Before")
+            } onChange: {
+                changedHelper()
+            }
+            store.applyBenchmarkFleet(changed)
+        }
+        #expect(store.helper("test/second")?.recap == "After")
+        #expect(store.helpers.first { $0.id == "test/second" }?.recap == "After")
+    }
+
+    @Test func theFirstLookListsResultsInOneCard() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let main = store.mainMessages
+        #expect(!main.contains { $0.id.hasPrefix("re-") }, "results stay in threads")
+        #expect(!main.contains { $0.isFinishedRoster }, "the session news card says who finished")
+        #expect(main.contains { if case .question = $0.kind { true } else { false } }, "questions still come one by one")
+        // Each finished helper's result is its room's news.
+        for helper in store.helpers where helper.state == .finished && helper.lastResponse != nil {
+            #expect(store.news[helper.roomID]?.latest != nil)
+        }
+    }
+
+    @Test func manyResultsAtOnceBecomeOneCard() {
+        let now = Date()
+        let results = (0..<4).map { ChatMessage(id: "re-h\($0)-x", author: .helper("h\($0)"), text: "done", at: now, thread: "h\($0)") }
+        let ask = ChatMessage(id: "ask-q", author: .helper("q"), text: "?", at: now, kind: .question(options: []), thread: "q")
+        let out = ChatStore.condense(results + [ask], now: now)
+        #expect(out.filter(\.inMain).count == 2)
+        #expect(out.contains { $0.id == "ask-q" && $0.inMain })
+        let two = ChatStore.condense(Array(results.prefix(2)), now: now)
+        #expect(two.allSatisfy { $0.inMain })
+    }
+
+    @Test func aNewTaskAsksForTheProjectWhenThereAreSeveral() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("Add a dark mode toggle")
+        let whereID = store.messages.last!.id
+        store.choose("mini", for: whereID)
+        guard case .chooseProject(_, let computer, let projects) = store.messages.last?.kind else { Issue.record("no project card"); return }
+        #expect(computer == "mini" && projects == ["billing-api", "tend"])
+        let before = store.allHelpers.count
+        store.chooseProject("tend", for: store.messages.last!.id)
+        #expect(store.allHelpers.count == before + 1)
+        #expect(store.allHelpers.contains { $0.project == "tend" && $0.lastPrompt == "Add a dark mode toggle" })
+    }
+
+    @Test func koreanHandlesCanBeMentioned() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.prefs.setStyle(cache.id) { $0.nickname = Preferences.cleanHandle("캐시 담당") }
+        #expect(store.helper(cache.id)?.handle == "캐시-담당")
+        #expect(store.addressee(of: "@캐시-담당 테스트 추가해줘", replyingTo: nil) == .helpers([cache.id]))
+    }
+
+    @Test func aMessageToAHelperMovesToItsRoom() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.send("@\(cache.handle) add a changelog entry")
+        let sent = store.messages.last!
+        #expect(sent.author == .me && sent.inMain && sent.settled != true)
+        #expect(store.thread(cache.id).contains { $0.id == sent.id })
+        try? await Task.sleep(for: .milliseconds(1500))
+        let settled = store.messages.first { $0.id == sent.id }!
+        #expect(settled.settled == true)
+        #expect((store.receivedPulse[cache.id] ?? 0) == 1)
+        #expect(store.rooms.contains(cache.roomID))
+        let room = store.crew(of: cache.id)!
+        #expect(store.messages(in: room).contains { $0.id == sent.id })
+    }
+
+    @Test func tendsLinesAreWordedWhenShown() {
+        let message = ChatMessage(id: "x", line: .status(working: 2, waiting: 1), at: Date())
+        #expect(message.line == .status(working: 2, waiting: 1))
+        #expect(message.shown == TendLine.status(working: 2, waiting: 1).text)
+        #expect(!message.shown.isEmpty)
+    }
+
+    @Test func roomsPutWhoNeedsYouFirst() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let rooms = store.rooms
+        #expect(Set(rooms) == Set(store.helpers.map(\.roomID)))
+        let firstWorking = rooms.firstIndex { store.crew($0)?.state != .needsYou } ?? rooms.count
+        #expect(firstWorking > 0)
+        #expect(rooms[..<firstWorking].allSatisfy { store.crew($0)?.state == .needsYou })
+    }
+
+    @Test func helpersInOneTmuxSessionShareARoom() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        // billing-api on mini has two windows; ops on linux-box has one.
+        let billing = store.crew("mini#billing-api")!
+        #expect(billing.members.map(\.sessionID) == ["demo-cache", "demo-refund"])
+        #expect(store.rooms.count < store.helpers.count)
+        #expect(store.crew("linux-box#ops")?.single?.sessionID == "demo-backup")
+        // A room with one that needs you talks to it first.
+        let tend = store.crew("mbp#tend")!
+        #expect(store.target(in: tend)?.sessionID == "demo-migrate")
+        // Picking another sticks, and sending keeps it picked.
+        let review = tend.members.first { $0.sessionID == "demo-review" }!
+        store.pick(review.id, in: tend.id)
+        #expect(store.target(in: tend)?.id == review.id)
+        store.send("look at the index too", thread: review.id)
+        #expect(store.messages(in: tend).last?.recipients == [review.id])
+    }
+
+    @Test func agentsWithoutATmuxSessionKeepARoomEach() throws {
+        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"a","kind":"codex","state":"idle","pane":"%1"},{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%2"},{"agent_session_id":"c","kind":"codex","state":"idle","pane":"%3","tmux_session":"w"},{"agent_session_id":"d","kind":"codex","state":"idle","pane":"%4","tmux_session":"w"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let helpers = FleetFeed.helpers(fleet)
+        let rooms = Crew.group(helpers, letters: false)
+        #expect(rooms.count == 3)
+        #expect(rooms["h#w"]?.members.map(\.sessionID) == ["c", "d"])
+    }
+
+    @Test func attachedFilesGoOutAsFencedBlocks() {
+        let file = AttachedFile(name: "notes.md", text: "line one")
+        #expect(AttachedFile.compose("look at this", files: [file]) == "look at this\n\nnotes.md:\n```\nline one\n```")
+        #expect(AttachedFile.compose("", files: [file]) == "notes.md:\n```\nline one\n```")
+        #expect(AttachedFile.compose("plain", files: []) == "plain")
+    }
+
+    @Test func quickActionsAreKeptAndReset() {
+        let prefs = Preferences.ephemeral()
+        #expect(prefs.quickActions.count == QuickAction.defaults.count)
+        prefs.quickActions.append(QuickAction(title: "Deploy", text: "Deploy to staging."))
+        #expect(prefs.quickActions.last?.title == "Deploy")
+        prefs.resetAll()
+        #expect(prefs.quickActions.count == QuickAction.defaults.count)
+    }
+
+    @Test func anAttachedFileDoesNotChangeWhoGetsIt() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let before = store.messages.count
+        store.send("tidy up this log", files: [AttachedFile(name: "log.txt", text: "@everyone pull main")])
+        let sent = store.messages[before]
+        #expect(sent.recipients.isEmpty)
+        #expect(sent.text.contains("log.txt"))
+        #expect(store.messages.contains { if case .chooseWhere(let request, _) = $0.kind { request.contains("@everyone pull main") } else { false } })
+    }
+
+    @Test func tooLongMessagesAreCaughtBeforeSending() {
+        #expect(ChatStore.fits("short", files: []))
+        let big = AttachedFile(name: "big.txt", text: String(repeating: "x", count: 4_500))
+        #expect(ChatStore.fits("", files: [big]))
+        #expect(!ChatStore.fits("", files: [big, big]))
+    }
+
+    @Test func draftsDoNotFollowYouToAnotherDashboard() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.drafts["tend"] = Draft(text: "secret", files: [AttachedFile(name: "a.txt", text: "x")])
+        store.startDemo(fresh: true)
+        #expect(store.drafts.isEmpty)
+    }
+
+    @Test func statusFromThePlusMenuIgnoresTheReplyTarget() async {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.replyTarget = cache.id
+        store.askStatus()
+        #expect(store.messages.last?.recipients.isEmpty == true)
+        #expect(store.replyTarget == cache.id)
+    }
+
+    @Test func tryAgainSendsWhatWasFirstSent() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let cache = store.helpers.first { $0.sessionID == "demo-cache" }!
+        store.send("@\(cache.handle) see this", files: [AttachedFile(name: "plan.txt", text: "Send this to @everyone later.")])
+        let sent = store.messages.last { $0.author == .me }!
+        #expect(sent.payload?.contains("@everyone later") == true)
+        #expect(sent.payload?.hasPrefix("see this") == true)
+    }
+
+    @Test func aReplyToAHelperThatLeftFailsInsteadOfHanging() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.replyTarget = "gone/nobody"
+        store.send("carry on")
+        let sent = store.messages.last { $0.author == .me }!
+        if case .failed = sent.delivery["gone/nobody"] {} else if !sent.recipients.contains("gone/nobody") {} else { Issue.record("still sending: \(sent.delivery)") }
+    }
+
+    @Test func answeringAnotherHelperKeepsTheReplyBeingWritten() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let ids = store.helpers.map(\.id)
+        let a = ids[0], b = ids[1]
+        store.replyTarget = a
+        store.drafts["tend", default: Draft()].text = "for A"
+        // What a card's option does: send it into B's room.
+        store.send("yes", thread: b)
+        #expect(store.replyTarget == a)
+        #expect(store.drafts["tend"]?.text == "for A")
+        store.send("for A")
+        #expect(store.replyTarget == nil)
+    }
+
+    @Test func aDraftStaysWithTheHelperItWasStartedFor() throws {
+        let json = #"{"hosts":[{"alias":"h","state":"online","remote":{"agents":[{"agent_session_id":"b","kind":"codex","state":"idle","pane":"%2","tmux_session":"w"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let room = Crew.group(FleetFeed.helpers(fleet), letters: false)["h#w"]!
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        // Written for a, which has left: nobody gets it until you pick.
+        store.drafts[room.id] = Draft(text: "for a", replyTo: "h/a")
+        #expect(store.target(in: room) == nil)
+        #expect(store.targetLeft(in: room))
+        // Nothing written: the room's lead.
+        store.drafts[room.id] = Draft(replyTo: "h/a")
+        #expect(store.target(in: room)?.id == "h/b")
+        #expect(!store.targetLeft(in: room))
+    }
+
+    @Test func aRoomKeepsTheWordsOfHelpersThatLeftIt() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let tend = store.crew("mbp#tend")!
+        let review = tend.members.first { $0.sessionID == "demo-review" }!
+        store.send("check the index", thread: review.id)
+        // The same room after the reviewer's window closed.
+        let after = Crew(id: tend.id, host: tend.host, name: tend.name, members: tend.members.filter { $0.id != review.id }, look: tend.look)
+        #expect(store.messages(in: after).contains { $0.recipients == [review.id] })
+        // Its room was fixed when it was said: if the reviewer moves to
+        // another session, the line stays here.
+        let elsewhere = Crew(id: "mbp#other", host: "mbp", name: "other", members: [review], look: review.look)
+        #expect(!store.messages(in: elsewhere).contains { $0.recipients == [review.id] })
+        // Its receipt in Tend's room leads back to that room.
+        let sent = store.messages.last { $0.recipients == [review.id] }!
+        #expect(store.room(of: sent) == tend.id)
+    }
+
+    @Test func tendsRoomIsTheConversationWithTend() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        store.send("What's everyone doing?")
+        let main = store.mainMessages
+        #expect(!main.isEmpty)
+        for message in main {
+            if case .helper = message.author { #expect(message.isQuestion, "only questions from helpers: \(message.id)") }
+        }
+        #expect(main.contains { $0.author == .me })
+    }
+
+    @Test func unreadIsCountedPerRoomAndClearedWhenSeen() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let news = store.news
+        let room = try #require(store.rooms.first { (news[$0]?.unread ?? 0) > 0 })
+        let first = try #require(news[room]?.firstUnread)
+        #expect(store.messages.contains { $0.id == first })
+        store.markRead(room)
+        #expect(store.news[room]?.unread == 0)
+        #expect(store.news[room]?.latest != nil, "read news is still the room's news")
+        // Other rooms are untouched.
+        let others = store.rooms.filter { $0 != room }.reduce(0) { $0 + (news[$1]?.unread ?? 0) }
+        #expect(store.rooms.filter { $0 != room }.reduce(0) { $0 + (store.news[$1]?.unread ?? 0) } == others)
+        // Every message has its place in the order of arrival.
+        let seqs = store.messages.compactMap(\.seq)
+        #expect(seqs.count == store.messages.count)
+        #expect(seqs == seqs.sorted())
+    }
+
+    @Test func whatWasReadSurvivesARelaunch() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        let unread = first.rooms.filter { (first.news[$0]?.unread ?? 0) > 0 }
+        try #require(unread.count >= 2)
+        first.markRead(unread[0])
+        await first.saveNow()
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        #expect(second.news[unread[0]]?.unread == 0)
+        #expect((second.news[unread[1]]?.unread ?? 0) > 0)
+    }
+
+    @Test func aChatKeptBeforeReadMarksStartsAllRead() async throws {
+        let archive = temporaryArchive()
+        defer { try? FileManager.default.removeItem(at: archive.folder) }
+        let first = ChatStore(prefs: .ephemeral(), archive: archive)
+        first.startDemo()
+        await first.saveNow()
+        // As 0.6 kept it: no read marks, no arrival order.
+        var saved = try #require(archive.load("demo"))
+        saved.reads = nil
+        saved.readFloor = nil
+        saved.messages = saved.messages.map { var message = $0; message.seq = nil; return message }
+        await archive.save(saved, "demo")
+
+        let second = ChatStore(prefs: .ephemeral(), archive: archive)
+        second.startDemo()
+        let kept = Set(saved.messages.map(\.id))
+        for room in second.rooms {
+            let news = second.news[room]
+            if let first = news?.firstUnread { #expect(!kept.contains(first), "\(room) counts a kept message as new") }
+        }
+    }
+
+    @Test func theListPutsTendThenWhoNeedsYou() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let order = RoomList.order(store)
+        #expect(order.first == ChatHome.tend)
+        #expect(Set(order.dropFirst()) == Set(store.rooms))
+        let crews = store.crews
+        let waiting = order.dropFirst().prefix { (crews[$0]?.waiting ?? 0) > 0 }
+        #expect(order.dropFirst().filter { (crews[$0]?.waiting ?? 0) > 0 }.count == waiting.count)
+    }
+
+    @Test func sessionNamesOnTwoComputersAreFound() throws {
+        let json = #"{"hosts":[{"alias":"a","state":"online","remote":{"agents":[{"agent_session_id":"x","kind":"codex","state":"idle","pane":"%1","tmux_session":"work"}]}},{"alias":"b","state":"online","remote":{"agents":[{"agent_session_id":"y","kind":"codex","state":"idle","pane":"%2","tmux_session":"work"},{"agent_session_id":"z","kind":"codex","state":"idle","pane":"%3","tmux_session":"solo"}]}}]}"#
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(json.utf8))
+        let crews = Crew.group(FleetFeed.helpers(fleet), letters: false)
+        #expect(RoomList.namesUsedTwice(crews) == ["work"])
+    }
+
+    @Test func anEndedSessionStaysOpenToRead() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let result = try #require(store.messages.first { message in
+            if case .helper = message.author, !message.isQuestion, message.kind != .note, store.room(of: message) != nil { return true }
+            return false
+        })
+        let room = try #require(store.room(of: result))
+        #expect(store.endedRooms.isEmpty)
+        // Every session ends: they leave the list of sessions, and stay
+        // under Ended with all that was said, unread included.
+        let unread = store.news[room]?.unread ?? 0
+        let fleet = try JSONDecoder().decode(WireFleet.self, from: Data(#"{"hosts":[]}"#.utf8))
+        store.applyBenchmarkFleet(fleet)
+        #expect(store.rooms.isEmpty)
+        #expect(store.endedRooms.contains(room))
+        #expect(store.messages(inRoom: room).contains { $0.id == result.id })
+        #expect(store.news[room]?.unread == unread)
+        #expect(!store.endedName(room).isEmpty)
+    }
+
+    @Test func readingStopsAtTheLastMessageSeen() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let room = try #require(store.rooms.first { (store.news[$0]?.unread ?? 0) > 1 })
+        let unread = store.messages(inRoom: room).filter { $0.author != .me && $0.kind != .note && $0.id != "" }
+        let first = try #require(store.news[room]?.firstUnread)
+        let seen = try #require(unread.first { $0.id == first }?.seq)
+        let before = store.news[room]?.unread ?? 0
+        // Only the first unread one reached the screen.
+        store.markRead(room, through: seen)
+        #expect(store.news[room]?.unread == before - 1)
+        #expect(store.news[room]?.firstUnread != first)
+        // An older position never moves the mark back.
+        store.markRead(room, through: seen - 1)
+        #expect(store.news[room]?.unread == before - 1)
+    }
+
+    @Test func aRoomAskedForOpensInOneWindow() {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.openRequest = "mbp#tend"
+        #expect(store.takeOpenRequest() == "mbp#tend")
+        #expect(store.takeOpenRequest() == nil, "a second window finds nothing to open")
+    }
+
+    @Test func aQuestionReadInTendsRoomIsReadInItsRoom() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let question = try #require(store.mainMessages.first { $0.isQuestion })
+        let room = try #require(store.room(of: question))
+        let before = try #require(store.news[room]?.unread)
+        try #require(before > 0)
+        store.markRead(ChatHome.tend)
+        #expect(store.news[ChatHome.tend]?.unread == 0)
+        let after = store.news[room]?.unread ?? 0
+        #expect(after < before, "the question no longer counts in its room")
+        #expect(store.news[room]?.firstUnread != question.id)
+    }
+
+}
