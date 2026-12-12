@@ -8,6 +8,18 @@ enum ChatPerformanceBench {
     private static let clock = ContinuousClock()
     private static let size = CGSize(width: 1100, height: 760)
     private static var counts: [String: Int]?
+    private static var actionStart = 0.0
+    private static var actionInstructions: UInt64 = 0
+
+    /// Seconds since this process started, to find an action in a profile.
+    private static func sinceLaunch() -> Double {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return 0 }
+        let start = info.kp_proc.p_un.__p_starttime
+        return Date().timeIntervalSince1970 - (Double(start.tv_sec) + Double(start.tv_usec) / 1e6)
+    }
     private static var durations: [String: Double] = [:]
 
     static var measuring: Bool { counts != nil }
@@ -103,12 +115,14 @@ enum ChatPerformanceBench {
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: 40, y: 70), size: size),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         defer {
+            if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
             window.orderOut(nil)
             counts = nil
         }
         window.contentView = hosting
         window.orderFrontRegardless()
         layout(hosting, in: window)
+        watchRunLoop()
         let startupMS = milliseconds(start.duration(to: clock.now))
         let launchMS = launchedAt.map { String(format: "%.2f ms", (Date().timeIntervalSince1970 - $0) * 1_000) } ?? "n/a"
         let fleetData = try Data(contentsOf: folder.appending(path: "fleet.json"))
@@ -117,6 +131,10 @@ enum ChatPerformanceBench {
         print(String(format: "startup host/layout %.2f ms  launch/layout %@  restore %.2f ms  computers %d  helpers %d  messages %d",
                      startupMS, launchMS, restoreMS, store.computers.count, store.helpers.count, store.messages.count))
         try await Task.sleep(for: .milliseconds(850))
+        // Time for a profiler to attach (TEND_CHAT_BENCH_PAUSE=<seconds>).
+        if let pause = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_PAUSE"].flatMap(Double.init) {
+            try await Task.sleep(for: .seconds(pause))
+        }
         reportCounts("startup")
 
         // Opening rooms from the list: the busiest session and Tend's room
@@ -125,9 +143,13 @@ enum ChatPerformanceBench {
         guard let busiest = store.rooms.max(by: {
             (crews[$0].map { store.messages(in: $0).count } ?? 0) < (crews[$1].map { store.messages(in: $0).count } ?? 0)
         }) else { throw BenchError.fixture }
-        for index in 0..<4 {
+        for index in 0..<repeats("OPENS") {
             let target = index.isMultiple(of: 2) ? ChatHome.tend : busiest
             let cpu = cpuSeconds()
+            busy = []
+            actionStart = sinceLaunch()
+            actionWall = CFAbsoluteTimeGetCurrent()
+            actionInstructions = instructions()
             let began = clock.now
             store.openRequest = target
             let result = try await sampleFrames(54, hosting: hosting, window: window)
@@ -139,8 +161,12 @@ enum ChatPerformanceBench {
         store.openRequest = busiest
         try await Task.sleep(for: .milliseconds(800))
         counts = [:]
-        for index in 0..<4 {
+        for index in 0..<repeats("SWIPES") {
             let cpu = cpuSeconds()
+            busy = []
+            actionStart = sinceLaunch()
+            actionWall = CFAbsoluteTimeGetCurrent()
+            actionInstructions = instructions()
             let began = clock.now
             let gesture = try await swipe(dx: index.isMultiple(of: 2) ? -700 : 700, window: window, hosting: hosting)
             let result = gesture + (try await sampleFrames(30, hosting: hosting, window: window))
@@ -150,9 +176,13 @@ enum ChatPerformanceBench {
         guard let vertical = scrollViews(in: hosting).max(by: {
             ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0)
         }), (vertical.documentView?.bounds.height ?? 0) > 5_000 else { throw BenchError.scrollView }
-        for index in 0..<4 {
+        for index in 0..<repeats("SCROLLS") {
             let from = vertical.documentVisibleRect.minY
             let cpu = cpuSeconds()
+            busy = []
+            actionStart = sinceLaunch()
+            actionWall = CFAbsoluteTimeGetCurrent()
+            actionInstructions = instructions()
             let began = clock.now
             let gesture = try await scroll(dx: 0, dy: index.isMultiple(of: 2) ? -1_050 : 1_050, in: vertical, hosting: hosting, window: window)
             let result = gesture + (try await sampleFrames(36, hosting: hosting, window: window))
@@ -198,6 +228,7 @@ enum ChatPerformanceBench {
         for changed in [false, true] {
             var times: [Double] = []
             var redraws: [Double] = []
+            let pollInstructions = instructions()
             for index in 0..<24 {
                 let began = clock.now
                 store.applyBenchmarkFleet(changed && index.isMultiple(of: 2) ? changedFleet : fleet)
@@ -208,8 +239,9 @@ enum ChatPerformanceBench {
                 redraws.append(milliseconds(drawn.duration(to: clock.now)))
                 try await Task.sleep(for: .milliseconds(35))
             }
-            print(String(format: "poll %@ main median %.3f ms p95 %.3f ms  redraw median %.2f ms p95 %.2f ms", changed ? "one recap changed" : "unchanged",
-                         percentile(times, 0.5), percentile(times, 0.95), percentile(redraws, 0.5), percentile(redraws, 0.95)))
+            print(String(format: "poll %@ main median %.3f ms p95 %.3f ms  redraw median %.2f ms p95 %.2f ms  instr %.1f M per poll", changed ? "one recap changed" : "unchanged",
+                         percentile(times, 0.5), percentile(times, 0.95), percentile(redraws, 0.5), percentile(redraws, 0.95),
+                         Double(instructions() &- pollInstructions) / 24e6))
             reportCounts(changed ? "poll-changed" : "poll-unchanged")
         }
 
@@ -221,6 +253,7 @@ enum ChatPerformanceBench {
         durations = [:]
         var keys: [Double] = []
         let typed = "Please rebase on main now"
+        let typingInstructions = instructions()
         for count in 1...typed.count {
             let began = clock.now
             store.drafts[busiest, default: Draft()].text = String(typed.prefix(count))
@@ -229,7 +262,8 @@ enum ChatPerformanceBench {
             try await Task.sleep(for: .milliseconds(30))
         }
         store.drafts[busiest] = nil
-        print(String(format: "typing per key median %.2f ms p95 %.2f ms", percentile(keys, 0.5), percentile(keys, 0.95)))
+        print(String(format: "typing per key median %.2f ms p95 %.2f ms  instr %.1f M per key", percentile(keys, 0.5), percentile(keys, 0.95),
+                     Double(instructions() &- typingInstructions) / Double(typed.count) / 1e6))
         reportCounts("typing")
 
         // Idle in the busiest room (a working helper's typing bubble
@@ -239,6 +273,12 @@ enum ChatPerformanceBench {
             try await Task.sleep(for: .seconds(1))
             try await idle(name)
         }
+    }
+
+    /// Each measured action runs 4 times; TEND_CHAT_BENCH_<OPENS|SWIPES|SCROLLS>
+    /// changes that (a profile of one action: the others at 0).
+    private static func repeats(_ action: String) -> Int {
+        ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_\(action)"].flatMap(Int.init) ?? 4
     }
 
     private static func idle(_ name: String) async throws {
@@ -274,8 +314,7 @@ enum ChatPerformanceBench {
             let point = CGPoint(x: origin.x + dx * progress, y: origin.y + dy * progress)
             clip.scroll(to: point)
             scrollView.reflectScrolledClipView(clip)
-            try await clock.sleep(until: began.advanced(by: .milliseconds(16)))
-            layout(hosting, in: window)
+            try await tick(began, hosting: hosting, window: window)
             times.append(milliseconds(began.duration(to: clock.now)))
         }
         return times
@@ -303,11 +342,52 @@ enum ChatPerformanceBench {
             event.setIntegerValueField(CGEventField(rawValue: 91)!, value: Int64(window.windowNumber))
             event.setIntegerValueField(CGEventField(rawValue: 92)!, value: Int64(window.windowNumber))
             if let ns = NSEvent(cgEvent: event) { NSApp.postEvent(ns, atStart: false) }
-            try await clock.sleep(until: began.advanced(by: .milliseconds(16)))
-            layout(hosting, in: window)
+            try await tick(began, hosting: hosting, window: window)
             times.append(milliseconds(began.duration(to: clock.now)))
         }
         return times
+    }
+
+    /// Per tick: how late the main actor woke for the 16 ms deadline (other
+    /// main-thread work, timer slack) and how long layout and display took.
+    private static var lateness: [Double] = []
+    private static var work: [Double] = []
+    /// Busy main run-loop iterations (after waking until about to sleep): a
+    /// stretch over 16.7 ms is a frame the main thread could not make.
+    private static var busy: [Double] = []
+    private static var woke: CFAbsoluteTime?
+    /// TEND_CHAT_BENCH_TRACE_BUSY=1: each busy stretch over 2 ms, as it happens.
+    private static let traceBusy = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_TRACE_BUSY"] == "1"
+    private static var actionWall = CFAbsoluteTimeGetCurrent()
+    private static var observer: CFRunLoopObserver?
+
+    private static func watchRunLoop() {
+        let activities = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+        let observer = CFRunLoopObserverCreateWithHandler(nil, activities, true, CFIndex.max) { _, activity in
+            MainActor.assumeIsolated {
+                let now = CFAbsoluteTimeGetCurrent()
+                if activity == .afterWaiting {
+                    woke = now
+                } else if let start = woke {
+                    busy.append((now - start) * 1_000)
+                    if traceBusy, (now - start) * 1_000 > 2 {
+                        print(String(format: "  busy %.1f ms at +%.0f ms", (now - start) * 1_000, (now - actionWall) * 1_000))
+                    }
+                    woke = nil
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        self.observer = observer
+    }
+
+    private static func tick(_ began: ContinuousClock.Instant, hosting: NSView, window: NSWindow) async throws {
+        let deadline = began.advanced(by: .milliseconds(16))
+        try await clock.sleep(until: deadline)
+        let woke = clock.now
+        lateness.append(milliseconds(deadline.duration(to: woke)))
+        layout(hosting, in: window)
+        work.append(milliseconds(woke.duration(to: clock.now)))
     }
 
     /// Main-loop timing at a requested 60 Hz, including window layout/display.
@@ -315,8 +395,7 @@ enum ChatPerformanceBench {
         var times: [Double] = []
         for _ in 0..<count {
             let began = clock.now
-            try await clock.sleep(until: began.advanced(by: .milliseconds(16)))
-            layout(hosting, in: window)
+            try await tick(began, hosting: hosting, window: window)
             times.append(milliseconds(began.duration(to: clock.now)))
         }
         return times
@@ -324,9 +403,16 @@ enum ChatPerformanceBench {
 
     private static func report(_ name: String, began: ContinuousClock.Instant, cpu: Double,
                                frames: [Double], from: CGFloat, to: CGFloat) {
-        print(String(format: "%@ process CPU %.2f ms  main-loop p95 %.2f ms  samples > 24 ms %d/%d  offset %.0f → %.0f  elapsed %.0f ms",
-                     name, (cpuSeconds() - cpu) * 1_000, percentile(frames, 0.95), frames.count { $0 > 24 },
-                     frames.count, from, to, milliseconds(began.duration(to: clock.now))))
+        let busySum = busy.reduce(0, +)
+        print(String(format: "%@ process CPU %.2f ms  instr %.0f M  main-loop p95 %.2f ms  samples > 24 ms %d/%d  late p95 %.2f  layout p95 %.2f ms  busy p95 %.2f max %.2f sum %.0f ms  busy > 16.7 ms %d/%d  offset %.0f → %.0f  elapsed %.0f ms  at %.2f–%.2f s",
+                     name, (cpuSeconds() - cpu) * 1_000, Double(instructions() &- actionInstructions) / 1e6,
+                     percentile(frames, 0.95), frames.count { $0 > 24 },
+                     frames.count, percentile(lateness, 0.95), percentile(work, 0.95),
+                     busy.isEmpty ? 0 : percentile(busy, 0.95), busy.max() ?? 0, busySum, busy.count { $0 > 16.7 }, busy.count,
+                     from, to, milliseconds(began.duration(to: clock.now)), actionStart, sinceLaunch()))
+        lateness = []
+        work = []
+        busy = []
         reportCounts(name)
     }
 
@@ -348,6 +434,16 @@ enum ChatPerformanceBench {
     private static func milliseconds(_ duration: Duration) -> Double {
         let parts = duration.components
         return Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
+    }
+
+    /// Instructions the process retired: steadier than CPU time on a busy
+    /// machine (core type and clock do not change it).
+    private static func instructions() -> UInt64 {
+        var info = rusage_info_v4()
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+        }
+        return ok == 0 ? info.ri_instructions : 0
     }
 
     private static func cpuSeconds() -> Double {
