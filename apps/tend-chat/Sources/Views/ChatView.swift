@@ -34,6 +34,10 @@ struct TendRoom: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                    // In the lazy stack: the room opens at its end, and the card
+                    // at the top (a row per helper) is built and drawn when
+                    // scrolled to. Paddings keep the spacing it had above it.
                     VStack(spacing: 10) {
                         RoomHeading(room: nil)
                         FleetOverview(go: go)
@@ -41,16 +45,18 @@ struct TendRoom: View {
                     }
                         .tucks(top)
                         .id("top")
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                        .padding(.top, -4)
+                        .padding(.bottom, -2)
                         ForEach(rows) { row in
+                            // One view per row (see CrewRoom).
                             switch row {
                             case .message(let message):
-                                if message.id == unreadFrom { UnreadLine() }
-                                TendRoomRow(message: message, go: go)
-                                    .id(message.id)
-                                    .transition(.messageArrival(mine: message.author == .me))
+                                VStack(alignment: .leading, spacing: 14) {
+                                    if message.id == unreadFrom { UnreadLine() }
+                                    TendRoomRow(message: message, go: go)
+                                }
+                                .id(message.id)
+                                .transition(.messageArrival(mine: message.author == .me))
                             case .notes(let run):
                                 NoteRunRow(run: run).equatable()
                                     .id(run.id)

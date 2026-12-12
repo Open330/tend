@@ -729,6 +729,41 @@ private final class Marker {}
         #expect(store.drafts[w1]?.text == "hello")
     }
 
+    /// A room redrawn with nothing new reads the same array (memos that
+    /// compare it stay cheap); a new message makes a new one, and tells.
+    @Test func aRoomsMessagesAreWorkedOutOnce() async throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet())
+        let w1 = try #require(store.rooms.first { $0.hasSuffix("#w1") })
+        let helper = try #require(store.crew(w1)?.members.first?.id)
+        store.send("first", thread: helper)
+        let first = store.messages(inRoom: w1)
+        #expect(first.contains { $0.text.contains("first") })
+        let again = store.messages(inRoom: w1)
+        #expect(first.withUnsafeBufferPointer { $0.baseAddress } == again.withUnsafeBufferPointer { $0.baseAddress })
+        try await confirmation("The room is told about a new message") { told in
+            withObservationTracking {
+                _ = store.messages(inRoom: w1)
+            } onChange: { told() }
+            store.send("second", thread: helper)
+        }
+        // (A second line to a busy helper may join the first one.)
+        #expect(store.messages(inRoom: w1).contains { $0.text.contains("second") })
+    }
+
+    #if os(macOS)
+    /// A swipe builds only the room it brings in, and settles on whole
+    /// pixels (a fraction redraws every text in the rooms each frame).
+    @Test func aSwipeBuildsOneSideOnWholePixels() {
+        #expect(SlidePager<EmptyView>.side(from: 1, drag: -30) == 2)
+        #expect(SlidePager<EmptyView>.side(from: 1, drag: 30) == 0)
+        #expect(SlidePager<EmptyView>.side(from: 1, drag: 0) == nil)
+        #expect(PixelOffset.snapped(-812.3, scale: 2) == -812.5)
+        #expect(PixelOffset.snapped(-812.2, scale: 2) == -812)
+        #expect(PixelOffset.snapped(10.4, scale: 1) == 10)
+    }
+    #endif
+
     @Test func aHiddenWindowPollsLessOften() {
         #expect(ChatStore.pollEvery(4, seen: true) == 4)
         #expect(ChatStore.pollEvery(4, seen: false) == 15)

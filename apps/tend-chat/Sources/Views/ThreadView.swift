@@ -36,6 +36,10 @@ struct CrewRoom: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                    // In the lazy stack: the room opens at its end, and the card
+                    // at the top (a row per helper) is built and drawn when
+                    // scrolled to. Paddings keep the spacing it had above it.
                     VStack(spacing: 10) {
                         RoomHeading(room: crewID)
                         if let crew {
@@ -47,17 +51,21 @@ struct CrewRoom: View {
                     }
                     .tucks(top)
                     .id("top")
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    .padding(.top, -4)
+                    .padding(.bottom, -4)
                         ForEach(rows) { row in
+                            // One view per row, the unread line inside it: a
+                            // lazy stack counts its rows without building
+                            // every message's views on each layout.
                             switch row {
                             case .message(let message):
-                                if message.id == unreadFrom { UnreadLine() }
-                                MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
-                                    .equatable()
-                                    .id(message.id)
-                                    .transition(.messageArrival(mine: message.author == .me))
+                                VStack(alignment: .leading, spacing: 16) {
+                                    if message.id == unreadFrom { UnreadLine() }
+                                    MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
+                                        .equatable()
+                                }
+                                .id(message.id)
+                                .transition(.messageArrival(mine: message.author == .me))
                             case .notes(let run):
                                 NoteRunRow(run: run).equatable()
                                     .id(run.id)

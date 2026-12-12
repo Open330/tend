@@ -152,6 +152,7 @@ final class ChatStore {
             messageIDs = Set(messages.map(\.id))
             mainMessageCache = nil
             threads = nil
+            roomMessages = [:]
             newsCache = nil
             scheduleSave()
             if !stamping { refreshList() }
@@ -190,6 +191,9 @@ final class ChatStore {
     @ObservationIgnored private var newsCache: [String: RoomNews]?
     @ObservationIgnored private var messageIDs: Set<String> = []
     @ObservationIgnored private var threads: [String: [ChatMessage]]?
+    /// Each room's messages as last worked out: a room redrawn with nothing
+    /// new gets the same array (cheap to compare), not a fresh filter.
+    @ObservationIgnored private var roomMessages: [String: [ChatMessage]] = [:]
     @ObservationIgnored private var mainMessageCache: (filter: MainMessageFilter, messages: [ChatMessage])?
     @ObservationIgnored private var styledHelpers: (settings: HelperStyling, helpers: [Helper])?
 
@@ -257,7 +261,10 @@ final class ChatStore {
     /// writes nothing.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var byID: [String: Helper] = [:] {
-        didSet { updateHelperEntries() }
+        didSet {
+            roomMessages = [:]
+            updateHelperEntries()
+        }
     }
     private var helperEntries: [String: HelperEntry] = [:]
     /// Set only when a room comes or goes; a room's members change inside
@@ -309,7 +316,9 @@ final class ChatStore {
 
     /// Each helper's room, kept after it leaves: a room's conversation
     /// stays whole while the session lives on with others in it.
-    private(set) var roomOf: [String: String] = [:]
+    private(set) var roomOf: [String: String] = [:] {
+        didSet { roomMessages = [:] }
+    }
 
     /// The rooms the chat shows (sessions not on a hidden computer).
     var rooms: [String] {
@@ -367,10 +376,22 @@ final class ChatStore {
     func messages(in crew: Crew) -> [ChatMessage] { messages(inRoom: crew.id) }
 
     func messages(inRoom id: String) -> [ChatMessage] {
-        messages.filter { message in
+        #if os(macOS)
+        ChatPerformanceBench.count("roomMessages.read")
+        #endif
+        // Read either way, so a view showing the room follows both.
+        let messages = messages
+        _ = roomOf
+        if let cached = roomMessages[id] { return cached }
+        #if os(macOS)
+        ChatPerformanceBench.count("roomMessages.filter")
+        #endif
+        let found = messages.filter { message in
             if let room = room(of: message) { return room == id }
             return message.recipients.contains { home($0) == id }
         }
+        roomMessages[id] = found
+        return found
     }
 
     /// Sessions whose helpers have all left, with what was said there:
