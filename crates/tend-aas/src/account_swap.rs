@@ -2758,6 +2758,8 @@ fn limit_choice(kind: AgentKind, screen: &str) -> Option<LimitChoice> {
             .zip(1u32..)
             .any(|(option, number)| option.0 != number)
         || options[0].2 != "stop and wait for limit to reset"
+        // The menu drawn whole: it ends with the option that costs money.
+        || !options[options.len() - 1].2.contains("usage credits")
     {
         return None;
     }
@@ -2893,18 +2895,7 @@ fn settled_on_screen(
                 && (is_busy(&agent)
                     || agent.state == AgentState::Idle
                     || recently_active(&agent, now));
-            // A hook-fed row the request would not take may be left over
-            // from an agent the person quit, its pane now running another
-            // started by hand (which the row hides): read below.
-            // Only for a request that names the pane, or takes every pane:
-            // one naming the row's own conversation never gets another.
-            let by_pane = match &request.scope {
-                SwapScope::Targets(targets) => targets
-                    .iter()
-                    .any(|target| agent.pane.as_deref() == Some(target.as_str())),
-                SwapScope::Limited | SwapScope::All => true,
-            };
-            let may_be_stale = hooked && !hooked_candidate && agent.pane.is_some() && by_pane;
+            let may_be_stale = hooked && may_be_left_over(&agent, request, hooked_candidate);
             let candidate = in_scope
                 && if hooked {
                     hooked_candidate || may_be_stale
@@ -2939,7 +2930,8 @@ fn settled_on_screen(
                 && !pane_processes(pane.pane_pid)
                     .iter()
                     .any(|process| is_agent_process(process, agent.kind));
-            if may_be_stale && !stale {
+            // A row it would not take, still its agent's: as before.
+            if may_be_stale && !stale && !hooked_candidate {
                 return agent;
             }
             let socket = target_socket(pane, &agent);
@@ -2978,6 +2970,23 @@ fn settled_on_screen(
         })
         .collect();
     (agents, settled)
+}
+
+/// Whether hook-fed row `agent` may be left over from an agent the person
+/// quit, its pane now running another started by hand (which the row
+/// hides), so its pane's processes are read. A row the request would not
+/// take (`candidate` false), on every pane the request covers; a row it
+/// would, too, on a pane the request names (a retry asks without
+/// `--provider`). Never for a request naming the row's own conversation:
+/// that one never gets another agent.
+fn may_be_left_over(agent: &Agent, request: &SwapRequest, candidate: bool) -> bool {
+    let Some(pane) = agent.pane.as_deref() else {
+        return false;
+    };
+    match &request.scope {
+        SwapScope::Targets(targets) => targets.iter().any(|target| target == pane),
+        SwapScope::Limited | SwapScope::All => !candidate,
+    }
 }
 
 /// `agent`, a row no hook registered (or one left over, `stale`, from an
@@ -8139,6 +8148,9 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
             \x20 ❯ 1. Stop and wait for limit to reset\n\
             \x20 enter to confirm · esc to cancel\n";
         assert_eq!(limit_choice(claude, partial), None);
+        let cut = wide.replace("    3. Switch to usage credits\n", "");
+        assert_ne!(cut, wide);
+        assert_eq!(limit_choice(claude, &cut), None, "a menu drawn in part");
         let skipped = wide.replace("  2. Wait", "  4. Wait");
         assert_eq!(limit_choice(claude, &skipped), None);
         let two_cursors = wide.replace("  3. Switch", "❯ 3. Switch");
@@ -9142,7 +9154,12 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
             .1
         };
         // A retry (or a recovered job) of the planned Codex finds it again,
-        // with or without its screen row listed.
+        // with or without its screen row listed, and under a left-over row
+        // the hooks call idle: asked as production asks, with no provider.
+        let mut idle = agents[0].clone();
+        idle.state = AgentState::Idle;
+        idle.rate_limit_scope = None;
+        let idle = [idle];
         let retried: Vec<bool> = codex
             .iter()
             .find_map(|step| match step {
@@ -9150,11 +9167,10 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
                 Step::Done(_) => None,
             })
             .map(|identity| {
-                [&agents[..], &agents[..1]]
+                [&agents[..], &agents[..1], &idle[..]]
                     .into_iter()
                     .map(|listed| {
                         let mut request = request(SwapScope::Targets(vec![codex_sid.into()]));
-                        request.provider = Some(AgentKind::Codex);
                         request.to = AccountChoice::Named("e-ed@codex".into());
                         let retry = RetryTarget {
                             endpoint: &identity.endpoint,
@@ -9210,7 +9226,7 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
             by_session.iter().all(|step| matches!(step, Step::Done(_))),
             "naming the Claude's conversation must not take the Codex"
         );
-        assert_eq!(retried, [true, true], "a retry finds the Codex again");
+        assert_eq!(retried, [true, true, true], "a retry finds the Codex again");
     }
 
     #[cfg(unix)]
