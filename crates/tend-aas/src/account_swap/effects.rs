@@ -28,6 +28,9 @@ pub(crate) enum Purpose {
     KeepPaneOpen,
     /// Let a directly-run pane close with its agent again.
     ReleasePane,
+    /// Enter on `Stop and wait for limit to reset`, closing Claude's
+    /// usage-limit choice before the stop.
+    LimitChoice,
     /// Esc to interrupt a turn before `/exit`.
     Interrupt,
     /// Ctrl-C to clear a half-typed draft before `/exit`.

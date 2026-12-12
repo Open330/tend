@@ -2891,3 +2891,116 @@ fn an_account_start_is_never_taken_as_proof() {
     assert_eq!(refused.verdict, Verdict::Fail);
     assert!(refused.why.unwrap().contains("refused conservatively"));
 }
+
+/// Claude's usage-limit choice, its cursor on `Stop and wait`.
+const CLAUDE_LIMIT_CHOICE: &str = "⏺ Working on it.\n\
+  ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)\n\
+     /usage-credits to finish what you're working on.\n\
+  What do you want to do?\n\
+  ❯ 1. Stop and wait for limit to reset\n\
+    2. Wait here, then continue automatically at Dec 13 at 6am\n\
+    3. Switch to usage credits\n\
+  enter to confirm · esc to cancel\n";
+/// The same choice, its cursor moved to `Switch to usage credits`.
+const CLAUDE_LIMIT_CREDITS: &str =
+    "  ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)\n\
+  What do you want to do?\n\
+    1. Stop and wait for limit to reset\n\
+    2. Wait here, then continue automatically at Dec 13 at 6am\n\
+  ❯ 3. Switch to usage credits\n\
+  enter to confirm · esc to cancel\n";
+/// Claude back at its prompt once `Stop and wait` was taken.
+const CLAUDE_CAPPED_PROMPT: &str =
+    "  ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)\n\
+──────────\n❯ \n──────────\n  ⏵⏵ auto mode on\n";
+const CLAUDE_RESTING: &str = "──────────\n❯ \n──────────\n  ⏵⏵ auto mode on\n";
+
+/// A Claude on its usage-limit choice: Enter there takes the option under
+/// the cursor, `/exit` stops it, the relaunch brings it back at its
+/// prompt, and the follow-up starts a turn.
+fn claude_on_its_limit_choice() -> React {
+    Box::new(|io: &FakeIo, line: &str| {
+        if line != "text \"\\r\"" {
+            return;
+        }
+        match io.previous().as_deref() {
+            Some(EXIT) => {
+                io.kill(AGENT);
+                io.kill(WRAPPER);
+                io.show("$ ");
+            }
+            Some("text \"RELAUNCH\"") => {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.show(CLAUDE_RESTING);
+            }
+            Some("prompt \"continue\"") => io.show(CLAUDE_BUSY),
+            _ if io.screen.borrow().as_str() == CLAUDE_LIMIT_CHOICE => {
+                io.show(CLAUDE_CAPPED_PROMPT);
+            }
+            _ => {}
+        }
+    })
+}
+
+/// A Claude stopped on its usage-limit choice is moved: the choice closed
+/// with Enter on `Stop and wait` (after the account check, before the stop),
+/// then the relaunch is sent the capped follow-up. Before, the account
+/// guard read the choice as a question and left every such agent alone.
+#[test]
+fn a_claude_on_its_usage_limit_choice_is_closed_on_stop_and_moved() {
+    let io = FakeIo::new(CLAUDE_LIMIT_CHOICE, claude_on_its_limit_choice());
+    let mut target = target(AgentKind::ClaudeCode, false, false);
+    target.prerequisites.account = Some(account_check("t-tei@claude"));
+    target.continue_limited = Some("continue".into());
+    let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+    assert!(result.is_ok(), "{result:?}\n{:?}", io.sent());
+    let sent = io.sent();
+    assert_eq!(
+        sent[..2],
+        ["account t-tei@claude", "text \"\\r\""],
+        "{sent:?}"
+    );
+    assert!(sent.iter().any(|op| op == EXIT), "{sent:?}");
+    assert!(
+        sent.iter().any(|op| op == "prompt \"continue\""),
+        "{sent:?}"
+    );
+    assert!(target.resumed_capped.get());
+    let answered: Vec<_> = log
+        .iter()
+        .filter(|(effect, _)| effect.purpose == Purpose::LimitChoice)
+        .map(|(effect, _)| &effect.op)
+        .collect();
+    assert_eq!(answered, [&Op::Key(Key::Enter)]);
+}
+
+/// The choice on any option but `Stop and wait` (usage credits cost money)
+/// gets no key at all: the agent is left alone, said why.
+#[test]
+fn a_usage_limit_choice_on_another_option_is_never_confirmed() {
+    let io = FakeIo::new(CLAUDE_LIMIT_CREDITS, claude_on_its_limit_choice());
+    let mut target = target(AgentKind::ClaudeCode, false, false);
+    target.prerequisites.account = Some(account_check("t-tei@claude"));
+    target.continue_limited = Some("continue".into());
+    let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("another option must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("limit_choice:"), "{note}");
+    assert!(note.contains("usage credits"), "{note}");
+    assert_eq!(io.sent(), ["account t-tei@claude"]);
+    assert!(log.is_empty(), "{log:?}");
+}
+
+/// Enter taken, but the prompt never comes back: left alone, not stopped.
+#[test]
+fn a_usage_limit_choice_that_does_not_close_keeps_the_agent() {
+    let io = FakeIo::new(CLAUDE_LIMIT_CHOICE, Box::new(|_: &FakeIo, _: &str| {}));
+    let target = target(AgentKind::ClaudeCode, false, false);
+    let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a choice that stays must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("limit_choice:"), "{note}");
+    assert_eq!(io.sent(), ["text \"\\r\""]);
+}

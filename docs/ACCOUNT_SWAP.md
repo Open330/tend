@@ -592,7 +592,10 @@ $ tend swap --host build --to work --dry-run
 
 Repeat `--host` to swap on several hosts at once (`local` is this host),
 up to four in flight (each is a work command on this host's daemon, which
-runs at most four at a time); each host runs its own job, under its own request key printed before
+runs at most four at a time). A swap the daemon refuses for want of a slot
+(another swap on the same hosts holds them) was never sent: it waits for a
+slot, up to 15 minutes, saying so, and a swap still refused then fails
+saying nothing was sent there. Each host runs its own job, under its own request key printed before
 anything is sent, and the reports are printed host by host once all have
 answered. A host that fails does not stop the others; the command fails if
 any did, naming them. `--jobs` goes to every host (a host whose `tend` is
@@ -813,6 +816,19 @@ like every guarded delivery, so its hook comes back as tend's receipt.
   rests at the agent's empty prompt; it is swapped as idle (or capped, under
   its limit banner). A retry or a recovered job finds it by the screen row at
   its endpoint, and takes it only if its process is still the one planned.
+  A hook-fed row left over in the pane (its agent was quit and another
+  started by hand) no longer hides it: a row the swap would not take whose
+  pane runs no agent of its kind is read the same way.
+- Claude can stop at its usage limit on a choice instead of its prompt
+  (`What do you want to do?` under `⎿ You've hit your weekly limit`, with
+  `1. Stop and wait for limit to reset`, `2. Wait here, then continue
+  automatically …`, `3. Switch to usage credits`, wrapped or not). The swap
+  counts it as capped. After the preflight (the account check included)
+  and before the stop, it presses Enter on it only while the cursor is on
+  option 1, which spends nothing, waits for the prompt, and then swaps as
+  usual, sending the capped follow-up. With the cursor on any other option
+  it presses nothing and leaves the agent alone (`limit_choice`): tend never
+  confirms usage credits.
 - Whatever a swap took from a screen is read again right before the stop.
   If the screen no longer shows it (the agent was answered, a turn
   started), the agent is left alone with `screen_changed`.

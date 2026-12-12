@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `tend swap` moves a Claude stopped on its usage-limit choice (`What do you want to do?` with `1. Stop and wait for limit to reset` / `2. Wait here …` / `3. Switch to usage credits` under its limit banner). Before, every such agent was left alone with `turn_started`, because the account check read the choice as a question. The choice now counts as capped. After the preflight, the swap presses Enter on it only while option 1 is selected (it spends nothing), waits for the prompt, swaps, and sends the capped follow-up. Wrapped options in a narrow pane are read too. With any other option selected nothing is pressed and the agent is left alone (`limit_choice`); usage credits are never confirmed.
+- `tend swap --provider codex` finds a Codex started by hand in a pane whose Claude was quit (`nothing to swap` before). The Claude row the hooks left there hid the Codex's screen row. Now a hook-fed row the swap would not take, whose pane runs no agent of its own kind, is read from its screen like a row no hook registered. Retries and recovered jobs find it the same way.
+- Two `tend swap` runs at once on the same hosts no longer end in `may or may not have been accepted` with `swap job … not found`. The daemon runs at most four work commands at once and refused the fifth before sending anything. The CLI now waits for a slot (up to 15 minutes, saying so). A swap still refused after that fails saying nothing was sent there.
+
 ## [0.10.78] - 2026-12-12
 
 ### Changed

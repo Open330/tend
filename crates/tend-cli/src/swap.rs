@@ -1539,6 +1539,77 @@ impl Relay for Client {
     }
 }
 
+/// What a daemon says when it already runs as many work commands as it
+/// allows (`MAX_CONCURRENT_WORK_COMMANDS`): it refuses the new one before
+/// sending or starting anything.
+const WORK_COMMANDS_BUSY: &str = "work commands may run at once";
+
+/// How long a swap waits for a work-command slot held by other runs (a
+/// swap of the other provider on the same hosts, say) before giving up.
+const BUSY_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// How often a waiting swap asks again.
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+
+/// Whether `answer` is a daemon's refusal for want of a work-command slot:
+/// nothing was sent, so asking again is safe.
+fn refused_busy(answer: &Result<tend::work_control::WorkCommandOutput, RuntimeError>) -> bool {
+    match answer {
+        Err(RuntimeError::Daemon(message)) => message.contains(WORK_COMMANDS_BUSY),
+        Err(_) => false,
+        Ok(output) => {
+            output.exit_code != 0
+                && output.stdout.trim().is_empty()
+                && output.stderr.contains(WORK_COMMANDS_BUSY)
+        }
+    }
+}
+
+/// [`Relay::run`], asked again while the daemon refuses it for want of a
+/// work-command slot (each refusal sent nothing), up to `wait`. One still
+/// refused then is an error saying nothing was sent.
+async fn run_when_free(
+    relay: &impl Relay,
+    host: Option<&str>,
+    argv: &[String],
+    wait: Duration,
+    retry: Duration,
+) -> Result<tend::work_control::WorkCommandOutput, RuntimeError> {
+    let label = host.unwrap_or("this host");
+    let started = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        let answer = relay.run(host, argv).await;
+        if !refused_busy(&answer) {
+            return answer;
+        }
+        if started.elapsed() >= wait {
+            return Err(RuntimeError::Daemon(format!(
+                "{BUSY_REFUSED} for {} minutes; the swap on {label} was not sent and nothing \
+                 was swapped there; run it again once the other runs end",
+                wait.as_secs() / 60
+            )));
+        }
+        if !told {
+            eprintln!(
+                "tend swap: {label}: this host's daemon already runs as many work commands as \
+                 it allows (another swap, perhaps); nothing was sent yet; waiting for one to \
+                 end"
+            );
+            told = true;
+        }
+        tokio::time::sleep(retry).await;
+    }
+}
+
+/// How [`run_when_free`] names a swap it gave up waiting for.
+const BUSY_REFUSED: &str = "refused: no work-command slot came free";
+
+/// Whether `error` is [`run_when_free`] giving up: nothing was sent.
+fn never_sent(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::Daemon(message) if message.starts_with(BUSY_REFUSED))
+}
+
 async fn run_remote(relay: &impl Relay, args: &Args, host: &str) -> Result<()> {
     // A swap that starts a job carries a key minted here, printed before it
     // is sent: if the answer is lost, the job is still found by it. An
@@ -1565,16 +1636,21 @@ async fn run_remote(relay: &impl Relay, args: &Args, host: &str) -> Result<()> {
             eprintln!("{}", remote_wait_notice(host));
         }
     }
-    let output = relay.run(Some(host), &words).await.map_err(|error| {
-        let error = anyhow!(error).context(format!("running the swap on {host}"));
-        match &key {
-            Some(key) => error.context(format!(
-                "the swap on {host} may or may not have been accepted; check `tend swap \
+    let output = run_when_free(relay, Some(host), &words, BUSY_WAIT, BUSY_RETRY)
+        .await
+        .map_err(|error| {
+            if never_sent(&error) {
+                return anyhow!(error);
+            }
+            let error = anyhow!(error).context(format!("running the swap on {host}"));
+            match &key {
+                Some(key) => error.context(format!(
+                    "the swap on {host} may or may not have been accepted; check `tend swap \
                  --host {host} --status {key}` before trying again"
-            )),
-            None => error,
-        }
-    })?;
+                )),
+                None => error,
+            }
+        })?;
     // The host's own notices are for the user.
     for line in output
         .stderr
@@ -1711,10 +1787,9 @@ async fn run_hosts(relay: &impl Relay, args: &Args, hosts: &[String]) -> Result<
     }
     // In host order, at most HOSTS_AT_ONCE in flight: every host's swap is
     // one work command on this daemon, which refuses more than that.
-    let answers: Vec<_> = futures_util::stream::iter(
-        runs.iter()
-            .map(|(_, remote, _, words)| relay.run(remote.as_deref(), words)),
-    )
+    let answers: Vec<_> = futures_util::stream::iter(runs.iter().map(|(_, remote, _, words)| {
+        run_when_free(relay, remote.as_deref(), words, BUSY_WAIT, BUSY_RETRY)
+    }))
     .buffered(HOSTS_AT_ONCE)
     .collect()
     .await;
@@ -1738,6 +1813,7 @@ async fn run_hosts(relay: &impl Relay, args: &Args, hosts: &[String]) -> Result<
                 }
                 relayed_outcomes(&output, host, &hint)
             }
+            Err(error) if never_sent(&error) => (None, Err(anyhow!(error))),
             Err(error) => (
                 None,
                 Err(anyhow!(error).context(format!(
@@ -3257,5 +3333,109 @@ mod tests {
             *fake.order.borrow(),
             hosts.iter().cloned().map(Some).collect::<Vec<_>>()
         );
+    }
+
+    /// A relay the daemon refuses `refusals` times for want of a slot, then
+    /// answers; or, with `other`, fails another way.
+    struct BusyRelay {
+        refusals: std::cell::Cell<usize>,
+        other: bool,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Relay for BusyRelay {
+        fn run(
+            &self,
+            _host: Option<&str>,
+            _argv: &[String],
+        ) -> impl Future<Output = Result<tend::work_control::WorkCommandOutput, RuntimeError>>
+        {
+            self.calls.set(self.calls.get() + 1);
+            let answer = if self.other {
+                Err(RuntimeError::Timeout(Duration::from_secs(1)))
+            } else if self.refusals.get() > 0 {
+                self.refusals.set(self.refusals.get() - 1);
+                Err(RuntimeError::Daemon(
+                    "at most 4 work commands may run at once".into(),
+                ))
+            } else {
+                Ok(output(0, "[]", ""))
+            };
+            async move { answer }
+        }
+    }
+
+    /// Two swaps at once on the same hosts (12-12: a Claude swap on four
+    /// hosts, a Codex swap on jiun-mini) outnumber the daemon's work-command
+    /// slots: the one refused, which was never sent, waits for a slot and
+    /// goes, instead of ending "may or may not have been accepted".
+    #[tokio::test]
+    async fn a_swap_refused_for_want_of_a_slot_waits_for_one() {
+        let relay = BusyRelay {
+            refusals: std::cell::Cell::new(3),
+            other: false,
+            calls: std::cell::Cell::new(0),
+        };
+        let answer = run_when_free(
+            &relay,
+            Some("jiun-mini"),
+            &[],
+            Duration::from_secs(60),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(answer.unwrap().exit_code, 0);
+        assert_eq!(relay.calls.get(), 4);
+
+        // Still refused once the wait is over: an error that says nothing
+        // was sent, not a maybe.
+        let relay = BusyRelay {
+            refusals: std::cell::Cell::new(usize::MAX),
+            other: false,
+            calls: std::cell::Cell::new(0),
+        };
+        let error = run_when_free(
+            &relay,
+            Some("jiun-mini"),
+            &[],
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(never_sent(&error), "{error}");
+        assert!(error.to_string().contains("was not sent"), "{error}");
+
+        // Any other failure is no refusal: answered at once, as before.
+        let relay = BusyRelay {
+            refusals: std::cell::Cell::new(0),
+            other: true,
+            calls: std::cell::Cell::new(0),
+        };
+        let error = run_when_free(&relay, None, &[], Duration::from_secs(60), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(!never_sent(&error), "{error}");
+        assert_eq!(relay.calls.get(), 1);
+    }
+
+    /// Only the daemon's own refusal, with no report, is waited out: a host
+    /// that answered with a report, or failed another way, is not.
+    #[test]
+    fn only_a_refusal_that_sent_nothing_waits_for_a_slot() {
+        assert!(refused_busy(&Ok(output(
+            1,
+            "",
+            "Error: at most 4 work commands may run at once"
+        ))));
+        assert!(!refused_busy(&Ok(output(
+            1,
+            "[]",
+            "at most 4 work commands may run at once"
+        ))));
+        assert!(!refused_busy(&Ok(output(0, "[]", ""))));
+        assert!(!refused_busy(&Err(RuntimeError::Daemon(
+            "host is offline".into()
+        ))));
     }
 }

@@ -2647,12 +2647,135 @@ fn limit_banner(kind: AgentKind, line: &str) -> bool {
     }
 }
 
+/// Which option Claude's usage-limit choice has selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitChoice {
+    /// `1. Stop and wait for limit to reset`: Enter takes it, and the agent
+    /// goes back to its prompt with nothing spent.
+    StopSelected,
+    /// Any other (`Switch to usage credits` costs money): tend presses
+    /// nothing.
+    OtherSelected,
+}
+
+/// How many lines above the choice's question its limit banner (and the
+/// banner's own wrapped and hint lines) can sit.
+const LIMIT_CHOICE_BANNER_LINES: usize = 6;
+
+/// How many lines the choice's options (each wrapped in a narrow pane) can
+/// take between its question and its footer.
+const LIMIT_CHOICE_OPTION_LINES: usize = 12;
+
+/// Claude stopped at its usage limit by the choice it now asks instead of
+/// going back to its prompt:
+///
+/// ```text
+///   ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)
+///      /usage-credits to finish what you're working on.
+///   What do you want to do?
+///   ❯ 1. Stop and wait for limit to reset
+///     2. Wait here, then continue automatically at Dec 13 at 6am
+///     3. Switch to usage credits
+///   enter to confirm · esc to cancel
+/// ```
+///
+/// The footer the last line, the question above the options, the limit
+/// banner (by [`limit_banner`], wrapped or not) above the question, and
+/// option 1 reading `Stop and wait for limit to reset` (wrapped or not).
+/// Which option the one cursor is on decides what it is; anything else
+/// (no single cursor, other wording, a banner quoted elsewhere) is `None`.
+fn limit_choice(kind: AgentKind, screen: &str) -> Option<LimitChoice> {
+    if kind != AgentKind::ClaudeCode {
+        return None;
+    }
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    // The footer ends the screen; in a narrow pane its `cancel` can wrap
+    // onto a line of its own.
+    let confirms = |at: usize| lines[at].to_lowercase().contains("enter to confirm");
+    let last = lines.len().checked_sub(1)?;
+    let footer = if confirms(last) {
+        last
+    } else if last > 0 && confirms(last - 1) && lines[last].trim().eq_ignore_ascii_case("cancel") {
+        last - 1
+    } else {
+        return None;
+    };
+    let question = (footer.saturating_sub(LIMIT_CHOICE_OPTION_LINES + 1)..footer)
+        .rev()
+        .find(|&at| {
+            lines[at]
+                .trim()
+                .eq_ignore_ascii_case("what do you want to do?")
+        })?;
+    // The banner, its words joined over the lines it wrapped to.
+    let banner = (question.saturating_sub(LIMIT_CHOICE_BANNER_LINES)..question).any(|at| {
+        lines[at].trim_start().starts_with('⎿') && {
+            let joined = lines[at..question]
+                .iter()
+                .map(|line| line.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            limit_banner(kind, &joined.to_lowercase())
+        }
+    });
+    if !banner {
+        return None;
+    }
+    // Each option: its number, whether the cursor is on it, and its text
+    // with the lines it wrapped to.
+    let mut options: Vec<(u32, bool, String)> = Vec::new();
+    for line in &lines[question + 1..footer] {
+        let text = line.trim();
+        let (cursor, rest) = match text.strip_prefix('❯') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, text),
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let numbered = !digits.is_empty() && rest[digits.len()..].starts_with(". ");
+        match (numbered, options.last_mut()) {
+            (true, _) => options.push((
+                digits.parse().ok()?,
+                cursor,
+                rest[digits.len() + 2..].trim().to_lowercase(),
+            )),
+            // A wrapped option's continuation; a cursor on one is no option.
+            (false, Some(last)) if !cursor => {
+                last.2.push(' ');
+                last.2.push_str(&text.to_lowercase());
+            }
+            _ => return None,
+        }
+    }
+    let first = options.first()?;
+    if first.0 != 1 || first.2 != "stop and wait for limit to reset" {
+        return None;
+    }
+    let mut cursors = options.iter().filter(|option| option.1);
+    let selected = cursors.next()?;
+    if cursors.next().is_some() {
+        return None;
+    }
+    Some(if selected.0 == 1 {
+        LimitChoice::StopSelected
+    } else {
+        LimitChoice::OtherSelected
+    })
+}
+
 /// Whether `screen` shows the agent stopped at rest ([`at_rest`]) by its
 /// provider's limit banner, or Codex's stalled goal, as the last thing it
 /// printed: the lines right above its prompt, the banner's own wrapped
 /// lines included. Anything else there (its own output, an older banner
-/// above a later turn) is no stop.
+/// above a later turn) is no stop. Claude's usage-limit choice
+/// ([`limit_choice`]) is a stop at its limit too.
 fn stopped_on_screen(kind: AgentKind, screen: &str) -> Option<ScreenStop> {
+    if limit_choice(kind, screen).is_some() {
+        return Some(ScreenStop::Limited);
+    }
     let composer = at_rest(kind, screen)?;
     let lines: Vec<&str> = screen.lines().collect();
     let mut stalled = false;
@@ -2756,14 +2879,20 @@ fn settled_on_screen(
                 SwapScope::Limited | SwapScope::All => true,
             };
             let hooked = resumable_id(&agent.session_id);
+            let hooked_candidate = hooked
+                && provider_name(agent.kind).is_some()
+                && request.provider.is_none_or(|kind| kind == agent.kind)
+                && !is_rate_limited(&agent)
+                && (is_busy(&agent)
+                    || agent.state == AgentState::Idle
+                    || recently_active(&agent, now));
+            // A hook-fed row the request would not take may be left over
+            // from an agent the person quit, its pane now running another
+            // started by hand (which the row hides): read below.
+            let may_be_stale = hooked && !hooked_candidate && agent.pane.is_some();
             let candidate = in_scope
                 && if hooked {
-                    provider_name(agent.kind).is_some()
-                        && request.provider.is_none_or(|kind| kind == agent.kind)
-                        && !is_rate_limited(&agent)
-                        && (is_busy(&agent)
-                            || agent.state == AgentState::Idle
-                            || recently_active(&agent, now))
+                    hooked_candidate || may_be_stale
                 } else {
                     agent.pane.is_some()
                 };
@@ -2788,6 +2917,16 @@ fn settled_on_screen(
             }) else {
                 return agent;
             };
+            // Left over: no agent of the row's own kind runs in its pane
+            // any more. The pane is then read as one no hook registered.
+            let stale = may_be_stale
+                && pane.pane_pid != 0
+                && !pane_processes(pane.pane_pid)
+                    .iter()
+                    .any(|process| is_agent_process(process, agent.kind));
+            if may_be_stale && !stale {
+                return agent;
+            }
             let socket = target_socket(pane, &agent);
             let Some(screen) = backend
                 .capture_pane_on(socket.as_deref(), &pane.pane_id)
@@ -2796,7 +2935,7 @@ fn settled_on_screen(
                 return agent;
             };
             let was = agent.session_id.clone();
-            let (agent, basis) = if hooked {
+            let (agent, basis) = if hooked && !stale {
                 let stop = stopped_on_screen(agent.kind, &screen);
                 let basis = match stop {
                     Some(ScreenStop::GoalStalled) if agent.state == AgentState::Idle => None,
@@ -2805,25 +2944,10 @@ fn settled_on_screen(
                 };
                 (settle(agent, stop), basis)
             } else {
-                match resumed_in(pane.pane_pid, &registered, request.provider) {
-                    Some((kind, session)) => match at_rest(kind, &screen) {
-                        Some(_) => {
-                            let stop = stopped_on_screen(kind, &screen);
-                            let mut found = agent.clone();
-                            found.kind = kind;
-                            found.session_id = session;
-                            found.state = AgentState::Idle;
-                            // Its screen, not a hook, says it is at rest.
-                            found.last_activity_at = time::OffsetDateTime::UNIX_EPOCH;
-                            let basis = match stop {
-                                Some(ScreenStop::Limited) => ScreenBasis::Stop(ScreenStop::Limited),
-                                _ => ScreenBasis::Idle,
-                            };
-                            let stop = stop.filter(|stop| *stop == ScreenStop::Limited);
-                            (settle(found, stop), Some(basis))
-                        }
-                        None => (agent, None),
-                    },
+                match resumed_in(pane.pane_pid, &registered, request.provider).and_then(
+                    |(kind, session)| read_as_resumed(&agent, kind, session, &screen, stale),
+                ) {
+                    Some((found, basis)) => (found, Some(basis)),
                     None => (agent, None),
                 }
             };
@@ -2839,6 +2963,39 @@ fn settled_on_screen(
         })
         .collect();
     (agents, settled)
+}
+
+/// `agent`, a row no hook registered (or one left over, `stale`, from an
+/// agent that quit), read as the `kind` agent resuming `session` in its
+/// pane: taken only at rest at its own prompt, or on Claude's usage-limit
+/// choice, and capped when the screen shows it stopped at its limit.
+fn read_as_resumed(
+    agent: &Agent,
+    kind: AgentKind,
+    session: String,
+    screen: &str,
+    stale: bool,
+) -> Option<(Agent, ScreenBasis)> {
+    at_rest(kind, screen).or_else(|| limit_choice(kind, screen).map(|_| 0))?;
+    let stop = stopped_on_screen(kind, screen);
+    let mut found = agent.clone();
+    found.kind = kind;
+    found.session_id = session;
+    found.state = AgentState::Idle;
+    if stale {
+        // What the hooks said of the agent that quit.
+        found.pid = None;
+        found.cwd = None;
+        found.rate_limit_scope = None;
+    }
+    // Its screen, not a hook, says it is at rest.
+    found.last_activity_at = time::OffsetDateTime::UNIX_EPOCH;
+    let basis = match stop {
+        Some(ScreenStop::Limited) => ScreenBasis::Stop(ScreenStop::Limited),
+        _ => ScreenBasis::Idle,
+    };
+    let stop = stop.filter(|stop| *stop == ScreenStop::Limited);
+    Some((settle(found, stop), basis))
 }
 
 /// The one Claude or Codex under pane process `pane_pid`, when its command
@@ -4420,6 +4577,10 @@ fn execute(
             )));
         }
     }
+    // Claude stopped at its limit on its usage-limit choice: closed on its
+    // `Stop and wait` option (which spends nothing) so the stop finds the
+    // prompt. Never on another option.
+    let dismissed = dismiss_limit_choice(runner, target)?;
     // The account check can take a while: an agent planned idle that has
     // started a turn since (a prompt typed meanwhile) is left alone, as
     // the plan would have left it without `--force`.
@@ -4535,9 +4696,11 @@ fn execute(
     // moved it stopped before its follow-up): it is owed one now.
     let follow_up = follow_up.or_else(|| {
         let text = target.continue_limited.as_deref()?;
-        let capped = io.capture().is_some_and(|screen| {
-            stopped_on_screen(target.kind, &screen) == Some(ScreenStop::Limited)
-        });
+        // The choice closed before the stop was a limit as plain as any.
+        let capped = dismissed
+            || io.capture().is_some_and(|screen| {
+                stopped_on_screen(target.kind, &screen) == Some(ScreenStop::Limited)
+            });
         target.resumed_capped.set(capped);
         capped.then_some(text)
     });
@@ -4567,6 +4730,58 @@ fn execute(
         &checked,
         target.fresh.get(),
     ))
+}
+
+/// How long Claude's prompt has to come back once its usage-limit choice
+/// was answered.
+const LIMIT_CHOICE_SETTLE: Duration = Duration::from_secs(5);
+
+/// Close Claude's usage-limit choice ([`limit_choice`]) with Enter, only
+/// while its cursor is on `Stop and wait for limit to reset`, and wait for
+/// the prompt. `Ok(true)` once closed, `Ok(false)` when the screen shows no
+/// such choice. A choice on any other option (usage credits cost money) is
+/// left alone, and so is one whose prompt does not come back.
+fn dismiss_limit_choice(runner: &Runner, target: &Target) -> Result<bool, Refusal> {
+    let io = runner.io;
+    if target.kind != AgentKind::ClaudeCode {
+        return Ok(false);
+    }
+    match io
+        .capture()
+        .and_then(|screen| limit_choice(target.kind, &screen))
+    {
+        None => return Ok(false),
+        Some(LimitChoice::OtherSelected) => {
+            return Err(Refusal::Kept(
+                "limit_choice: its usage-limit choice has an option other than \"Stop and wait \
+                 for limit to reset\" selected; tend confirms no other option (usage credits \
+                 cost money); left alone, choose there or swap it again"
+                    .into(),
+            ));
+        }
+        Some(LimitChoice::StopSelected) => {}
+    }
+    if !runner.send_text(runner.group(), Purpose::LimitChoice, "\r") {
+        return Err(Refusal::Kept(
+            "limit_choice: could not answer its usage-limit choice; left alone".into(),
+        ));
+    }
+    let started = io.now();
+    loop {
+        io.sleep(Duration::from_millis(300));
+        if io.capture().is_some_and(|screen| {
+            limit_choice(target.kind, &screen).is_none() && at_rest(target.kind, &screen).is_some()
+        }) {
+            return Ok(true);
+        }
+        if io.now().saturating_duration_since(started) >= LIMIT_CHOICE_SETTLE {
+            return Err(Refusal::Kept(
+                "limit_choice: answered \"Stop and wait for limit to reset\" on its usage-limit \
+                 choice, but its prompt did not come back; left alone, swap it again"
+                    .into(),
+            ));
+        }
+    }
 }
 
 /// Start the agent again: respawn the pane, or type the relaunch into its
@@ -4733,9 +4948,23 @@ pub(crate) fn prepare_retry_classified(
         .any(|agent| agent.session_id == planned.conversation_id))
     .then(|| screen_only_at(agents, planned.endpoint))
     .flatten()
-    .map(|row| SwapRequest {
-        scope: SwapScope::Targets(vec![row.session_id.clone()]),
-        ..request.clone()
+    .map(|row| {
+        // A hook-fed row left over in the same pane (its agent quit, this
+        // one started by hand) hides the screen row from the plan: it is
+        // asked for by that row, which the plan reads as this agent.
+        let shown = agents
+            .iter()
+            .find(|agent| {
+                resumable_id(&agent.session_id)
+                    && agent.pane.is_some()
+                    && agent.pane == row.pane
+                    && agent.tmux_socket == row.tmux_socket
+            })
+            .unwrap_or(row);
+        SwapRequest {
+            scope: SwapScope::Targets(vec![shown.session_id.clone()]),
+            ..request.clone()
+        }
     });
     let request = rescoped.as_ref().unwrap_or(request);
     let (resolved, steps) = prepare(request, agents, backends, config, accounts);
@@ -7794,6 +8023,88 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         );
     }
 
+    /// Claude's usage-limit choice (12-12, 0.10.74), wide and wrapped in a
+    /// narrow pane: a stop at its limit, which option is selected read from
+    /// the one cursor. Its words without the banner, another dialog, or a
+    /// Codex pane are no such choice.
+    #[test]
+    fn claude_s_usage_limit_choice_is_a_stop_at_its_limit() {
+        let claude = AgentKind::ClaudeCode;
+        let wide = "⏺ Done with the first half.\n\n\
+            \x20 ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)\n\
+            \x20    /usage-credits to finish what you're working on.\n\n\
+            \x20 What do you want to do?\n\n\
+            \x20 ❯ 1. Stop and wait for limit to reset\n\
+            \x20   2. Wait here, then continue automatically at Dec 13 at 6am\n\
+            \x20   3. Switch to usage credits\n\n\
+            \x20 enter to confirm · esc to cancel\n\n";
+        assert_eq!(limit_choice(claude, wide), Some(LimitChoice::StopSelected));
+        assert_eq!(stopped_on_screen(claude, wide), Some(ScreenStop::Limited));
+        assert!(basis_holds(
+            claude,
+            ScreenBasis::Stop(ScreenStop::Limited),
+            wide
+        ));
+        let narrow = "  ⎿  You've hit your weekly\n\
+            \x20    limit · resets Dec 13 at\n\
+            \x20    6am (Asia/Seoul)\n\
+            \x20 What do you want to do?\n\
+            \x20 ❯ 1. Stop and wait for\n\
+            \x20      limit to reset\n\
+            \x20   2. Wait here, then\n\
+            \x20      continue automatically\n\
+            \x20      at Dec 13 at 6am\n\
+            \x20   3. Switch to usage\n\
+            \x20      credits\n\
+            \x20 enter to confirm · esc to\n";
+        // The footer wraps too, with `enter to confirm` still on its line.
+        assert_eq!(
+            limit_choice(claude, narrow),
+            Some(LimitChoice::StopSelected)
+        );
+        let wrapped = format!("{narrow}   cancel\n");
+        assert_eq!(
+            limit_choice(claude, &wrapped),
+            Some(LimitChoice::StopSelected)
+        );
+        let below = format!("{narrow}   ❯ \n");
+        assert_eq!(limit_choice(claude, &below), None, "the footer must end it");
+        let credits = wide
+            .replace("❯ 1.", "  1.")
+            .replace("  3. Switch", "❯ 3. Switch");
+        assert_eq!(
+            limit_choice(claude, &credits),
+            Some(LimitChoice::OtherSelected)
+        );
+        assert_eq!(
+            stopped_on_screen(claude, &credits),
+            Some(ScreenStop::Limited)
+        );
+        let waiting = wide
+            .replace("❯ 1.", "  1.")
+            .replace("  2. Wait", "❯ 2. Wait");
+        assert_eq!(
+            limit_choice(claude, &waiting),
+            Some(LimitChoice::OtherSelected)
+        );
+        // No banner above it (a reply quoting the words), or an option 1
+        // that says something else: not this choice.
+        let quoted = wide.replace(
+            "⎿  You've hit your weekly limit",
+            "You've hit your weekly limit",
+        );
+        assert_eq!(limit_choice(claude, &quoted), None);
+        let other = wide.replace("Stop and wait for limit to reset", "Yes, proceed");
+        assert_eq!(limit_choice(claude, &other), None);
+        let two_cursors = wide.replace("  3. Switch", "❯ 3. Switch");
+        assert_eq!(limit_choice(claude, &two_cursors), None);
+        assert_eq!(limit_choice(AgentKind::Codex, wide), None);
+        // Once answered, the prompt is back under the banner.
+        let answered = "  ⎿  You've hit your weekly limit · resets Dec 13 at 6am (Asia/Seoul)\n\
+            ──────────\n❯ \n──────────\n  ⏵⏵ auto mode on\n";
+        assert_eq!(limit_choice(claude, answered), None);
+    }
+
     #[test]
     fn only_the_provider_s_own_banner_opening_its_line_is_a_limit() {
         let claude = AgentKind::ClaudeCode;
@@ -8687,6 +8998,117 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
             "{screen}"
         );
         assert!(screen.contains("GOT continue"), "{screen}");
+    }
+
+    /// A pane whose Claude was quit and a Codex resumed in its shell by
+    /// hand (12-10, rtzr %15): the Claude row the hooks left hides the
+    /// Codex's screen row. A `--provider codex` swap of the pane still
+    /// plans the Codex, on the conversation its command line resumes; a
+    /// Claude swap of it does not.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "drives a private tmux server; run with --ignored"]
+    fn a_codex_started_by_hand_under_a_left_over_claude_row_is_planned() {
+        use std::process::Command;
+        let _live = live_tmux();
+        let dir = std::env::temp_dir().join(format!("tend-swap-stale-{}", std::process::id()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        tend::test_support::write_executable(
+            &bin.join("codex"),
+            "#!/bin/sh\ntrap '' INT\necho '› Ask Codex to do anything'\nwhile read line; do :; done\n",
+            0o755,
+        );
+        let socket = dir.join("tmux.sock");
+        let socket = socket.to_str().unwrap();
+        let tmux = |args: &[&str]| {
+            let out = Command::new(tend::tmux::tmux_binary())
+                .arg("-S")
+                .arg(socket)
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-x",
+            "160",
+            "-y",
+            "40",
+            "/bin/sh",
+        ]);
+        std::env::set_var("TEND_TMUX_SOCKET", socket);
+        let pane = tmux(&["display-message", "-p", "#{pane_id}"]);
+        let codex_sid = "019b0000-0000-7000-8000-00000000c0de";
+        let launch = format!("clear; {} resume {codex_sid}", bin.join("codex").display());
+        tmux(&["send-keys", "-t", &pane, &launch, "Enter"]);
+        for _ in 0..50 {
+            if tmux(&["capture-pane", "-p", "-t", &pane]).starts_with("› Ask Codex") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // What the hooks left of the Claude that ran here, and the screen
+        // row the Codex got.
+        let mut stale = limited(&pane, "6f1d1c0e-0000-4000-8000-0000000c1a0d");
+        stale.tmux_socket = None;
+        stale.pid = Some(1);
+        let mut shown = agent(&pane, "synthetic-pane", AgentKind::Codex, AgentState::Idle);
+        shown.tmux_socket = None;
+        let agents = [stale, shown];
+        let backend: SharedBackend = std::sync::Arc::new(tend::backend::tmux::TmuxBackend::new());
+        let backends = [backend];
+        let plan = |provider: AgentKind, to: &str| {
+            let mut request = request(SwapScope::Targets(vec![pane.clone()]));
+            request.provider = Some(provider);
+            request.to = AccountChoice::Named(to.into());
+            prepare(
+                &request,
+                &agents,
+                &backends,
+                &SwapConfig::default(),
+                &tend::accounts::AccountsConfig::default(),
+            )
+            .1
+        };
+        let codex = plan(AgentKind::Codex, "e-ed@codex");
+        let claude = plan(AgentKind::ClaudeCode, "e-ed@claude");
+        let screen = tmux(&["capture-pane", "-p", "-t", &pane]);
+        tmux(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let runs: Vec<&PreparedTarget> = codex
+            .iter()
+            .filter_map(|step| match step {
+                Step::Run(target) => Some(&**target),
+                Step::Done(_) => None,
+            })
+            .collect();
+        let done: Vec<&SwapOutcome> = codex
+            .iter()
+            .filter_map(|step| match step {
+                Step::Done(outcome) => Some(outcome),
+                Step::Run(_) => None,
+            })
+            .collect();
+        assert_eq!(runs.len(), 1, "{done:?}\n{screen}");
+        let planned = &runs[0].planned;
+        assert_eq!(planned.agent.kind, AgentKind::Codex);
+        assert_eq!(planned.session_id, codex_sid);
+        assert_eq!(
+            planned.agent.pid, None,
+            "the quit Claude's pid is not the Codex's"
+        );
+        assert_eq!(planned.screen, Some(ScreenBasis::Idle));
+        assert!(
+            claude.iter().all(|step| matches!(step, Step::Done(_))),
+            "a Claude swap finds no Claude there"
+        );
     }
 
     #[cfg(unix)]
