@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.79] - 2026-12-12
+
 ### Fixed
 - `tend swap` moves a Claude stopped on its usage-limit choice (`What do you want to do?` with `1. Stop and wait for limit to reset` / `2. Wait here …` / `3. Switch to usage credits` under its limit banner). Before, every such agent was left alone with `turn_started`, because the account check read the choice as a question. The choice now counts as capped. After the preflight, the swap presses Enter on it only while option 1 is selected (it spends nothing), waits for the prompt, swaps, and sends the capped follow-up. Wrapped options in a narrow pane are read too. The choice is read again right before the key, after its intent is journalled, and the whole menu must be there: options 1, 2, … in order, ending with the usage-credits one. With any other option selected nothing is pressed and the agent is left alone (`limit_choice`); usage credits are never confirmed.
 - `tend swap --provider codex` finds a Codex started by hand in a pane whose Claude was quit (`nothing to swap` before). The Claude row the hooks left there hid the Codex's screen row. Now a hook-fed row the swap would not take, whose pane runs no agent of its own kind, is read from its screen like a row no hook registered. Only a request naming the pane (or `--all` / `--limited`) does this; one naming the old row's conversation never gets another agent. Retries and recovered jobs find it by the pane, whether or not its screen row is listed. `--when-idle` reads a Claude on its usage-limit choice as ready, not working.
