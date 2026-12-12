@@ -42,6 +42,12 @@ const MAX_WORK_UP_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const WORK_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Combined stdout + stderr a `work_command` child may produce.
 pub const MAX_WORK_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// How the daemon's refusal of a work command for want of a slot begins:
+/// it refuses before starting or sending anything, and only its own
+/// refusal starts so (an error folded from a command's output never does),
+/// so a caller may ask again.
+pub const WORK_COMMAND_SLOTS_FULL: &str = "work_command_slots_full:";
 /// Combined argv + stdin bytes one `work_command` may carry.
 pub const MAX_WORK_COMMAND_INPUT_BYTES: usize = 1024 * 1024;
 /// `tend work` subcommands the IPC `work_command` kind may run.

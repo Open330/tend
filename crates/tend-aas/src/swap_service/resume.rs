@@ -201,6 +201,9 @@ impl<E: Engine> Service<E> {
                     // One taken from its screen has only its screen row;
                     // the retry's plan checks it is still that process.
                     && crate::account_swap::screen_only_at(&snapshot.agents, &planned.endpoint)
+                        .is_none()
+                    // Nor, for one started by hand, a row left over there.
+                    && crate::account_swap::hooked_at(&snapshot.agents, &planned.endpoint)
                         .is_none())
                     || this.engine.pane_gone(planned, snapshot)
                 {
