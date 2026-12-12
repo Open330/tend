@@ -149,6 +149,12 @@ pub struct SwapRequest {
     pub aas: String,
     /// Targets worked on at once (`[swap] jobs`, `--jobs`), 1..=16.
     pub jobs: usize,
+    /// A retry's own scope: a target naming a left-over hook-fed row's
+    /// conversation may be read as the agent now in its pane, as a target
+    /// naming the pane would. Only a retry sets it, and a retry runs only
+    /// the very process it planned; a caller naming a conversation never
+    /// gets another agent.
+    pub left_over_by_session: bool,
 }
 
 impl SwapRequest {
@@ -174,6 +180,7 @@ impl SwapRequest {
             relaunch: config.relaunch,
             aas: config.aas.clone(),
             jobs: config.jobs.clamp(1, tend::swap_api::MAX_SWAP_JOBS),
+            left_over_by_session: false,
         }
     }
 
@@ -2759,7 +2766,9 @@ fn limit_choice(kind: AgentKind, screen: &str) -> Option<LimitChoice> {
             .any(|(option, number)| option.0 != number)
         || options[0].2 != "stop and wait for limit to reset"
         // The menu drawn whole: it ends with the option that costs money.
-        || !options[options.len() - 1].2.contains("usage credits")
+        || !options[options.len() - 1]
+            .2
+            .starts_with("switch to usage credits")
     {
         return None;
     }
@@ -2984,7 +2993,9 @@ fn may_be_left_over(agent: &Agent, request: &SwapRequest, candidate: bool) -> bo
         return false;
     };
     match &request.scope {
-        SwapScope::Targets(targets) => targets.iter().any(|target| target == pane),
+        SwapScope::Targets(targets) => targets.iter().any(|target| {
+            target == pane || (request.left_over_by_session && *target == agent.session_id)
+        }),
         SwapScope::Limited | SwapScope::All => !candidate,
     }
 }
@@ -4997,19 +5008,22 @@ pub(crate) fn prepare_retry_classified(
         .any(|agent| agent.session_id == planned.conversation_id);
     // A hook-fed row left over at the endpoint (its agent quit, this one
     // started by hand) hides the screen row from the plan, or kept it from
-    // being listed: the pane is asked for, which the plan reads from its
-    // screen. Otherwise the screen row is.
+    // being listed: that row is asked for, by its conversation (a bare
+    // pane id can name panes on several servers), and read as the agent in
+    // its pane. Otherwise the screen row is.
     let rescoped = unheld
         .then(|| {
             hooked_at(agents, planned.endpoint)
-                .and_then(|row| row.pane.clone())
+                .map(|row| (row.session_id.clone(), true))
                 .or_else(|| {
-                    screen_only_at(agents, planned.endpoint).map(|row| row.session_id.clone())
+                    screen_only_at(agents, planned.endpoint)
+                        .map(|row| (row.session_id.clone(), false))
                 })
         })
         .flatten()
-        .map(|target| SwapRequest {
+        .map(|(target, left_over)| SwapRequest {
             scope: SwapScope::Targets(vec![target]),
+            left_over_by_session: left_over,
             ..request.clone()
         });
     let request = rescoped.as_ref().unwrap_or(request);
@@ -8151,6 +8165,9 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         let cut = wide.replace("    3. Switch to usage credits\n", "");
         assert_ne!(cut, wide);
         assert_eq!(limit_choice(claude, &cut), None, "a menu drawn in part");
+        // Its number lost, the last option's words read as option 2's.
+        let unnumbered = wide.replace("3. Switch to usage credits", "Switch to usage credits");
+        assert_eq!(limit_choice(claude, &unnumbered), None, "no option 3");
         let skipped = wide.replace("  2. Wait", "  4. Wait");
         assert_eq!(limit_choice(claude, &skipped), None);
         let two_cursors = wide.replace("  3. Switch", "❯ 3. Switch");
