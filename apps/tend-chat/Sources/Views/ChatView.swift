@@ -41,10 +41,13 @@ struct TendRoom: View {
                         .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(main) { message in
-                            if message.id == unreadFrom { UnreadLine() }
-                            TendRoomRow(message: message, go: go)
-                                .id(message.id)
-                                .transition(.messageArrival(mine: message.author == .me))
+                            // One view per message (see CrewRoom).
+                            VStack(alignment: .leading, spacing: 14) {
+                                if message.id == unreadFrom { UnreadLine() }
+                                TendRoomRow(message: message, go: go)
+                            }
+                            .id(message.id)
+                            .transition(.messageArrival(mine: message.author == .me))
                         }
                         typing.id("typing")
                         Color.clear.frame(height: 1)

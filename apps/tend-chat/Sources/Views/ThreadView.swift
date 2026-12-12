@@ -48,11 +48,16 @@ struct CrewRoom: View {
                     .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(thread) { message in
-                            if message.id == unreadFrom { UnreadLine() }
-                            MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
-                                .equatable()
-                                .id(message.id)
-                                .transition(.messageArrival(mine: message.author == .me))
+                            // One view per message, the unread line inside
+                            // it: a lazy stack counts its rows without
+                            // building every message's views on each layout.
+                            VStack(alignment: .leading, spacing: 16) {
+                                if message.id == unreadFrom { UnreadLine() }
+                                MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
+                                    .equatable()
+                            }
+                            .id(message.id)
+                            .transition(.messageArrival(mine: message.author == .me))
                         }
                         if let first = working.first {
                             HStack(alignment: .bottom, spacing: 10) {
