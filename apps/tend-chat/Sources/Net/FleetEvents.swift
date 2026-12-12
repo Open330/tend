@@ -137,6 +137,12 @@ enum FleetLink: Equatable, Sendable {
     /// Seconds between fallback polls while the signal is live.
     static let livePoll: Double = 30
     /// Shortest time from one fetch's start to the next.
+    /// The failure count after a stream ended without an error: a reset
+    /// only when Tend had said `ready` and kept it open for a minute.
+    static func cleanEndFailures(previous: Int, ready: Bool, lasted: Duration) -> Int {
+        ready && lasted >= .seconds(60) ? 0 : previous + 1
+    }
+
     static let minGap: Double = 1.5
 
     /// How often to poll: slowly while the signal is live (it tells us

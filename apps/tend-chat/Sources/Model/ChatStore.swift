@@ -255,6 +255,8 @@ final class ChatStore {
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
     @ObservationIgnored private var lastFetch: ContinuousClock.Instant?
+    /// The stream now open said `ready` (it reached Tend, not a proxy).
+    @ObservationIgnored private var streamReady = false
     /// Counts fleet signals, so a waiting follow-up looks again soon.
     @ObservationIgnored private var signals = 0
     /// Moves on with every connect and stop: a task holding another value
@@ -825,6 +827,12 @@ final class ChatStore {
         while owns(mine) {
             try? await Task.sleep(for: .seconds(1))
             guard owns(mine) else { return }
+            #if os(macOS)
+            // No window to see: the live signal closes (polls come slowly)
+            // and opens again, with a look at once, when one is seen.
+            let visible = seen
+            if onScreen != visible { onScreen = visible }
+            #endif
             let every = link.pollEvery(prefs.pollSeconds, seen: seen)
             if FleetLink.pollDue(lastFetch: lastFetch, now: ContinuousClock.now, every: every) { wake.yield() }
         }
@@ -843,11 +851,13 @@ final class ChatStore {
     private func watch(connection mine: Int, client: ChatClient, wake: AsyncStream<Void>.Continuation) async {
         var failures = 0
         while owns(mine) {
+            let opened = ContinuousClock.now
+            streamReady = false
             do {
                 try await client.watchFleet { [weak self] event in
                     guard let self, self.owns(mine) else { return }
                     switch event.name {
-                    case "ready": break
+                    case "ready": self.streamReady = true
                     case "changed": self.signals += 1
                     default: return
                     }
@@ -855,9 +865,11 @@ final class ChatStore {
                     wake.yield()
                 }
                 guard owns(mine) else { return }
-                // The server ended it (its lifetime): open a new one soon.
-                failures = 0
-                link = .down(failures: 0)
+                // Tend ended a stream it had opened, after a while (its
+                // lifetime): open a new one soon. Any other clean end (a
+                // proxy closing at once) backs off like a failure.
+                failures = FleetLink.cleanEndFailures(previous: failures, ready: streamReady, lasted: ContinuousClock.now - opened)
+                link = .down(failures: failures)
             } catch {
                 guard owns(mine) else { return }
                 switch error {
@@ -873,7 +885,7 @@ final class ChatStore {
                     link = .down(failures: failures)
                 }
             }
-            try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures)))
+            try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures) * Double.random(in: 0.8...1.2)))
         }
     }
 

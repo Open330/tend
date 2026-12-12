@@ -961,6 +961,13 @@ private final class Marker {}
         #expect(FleetLink.reconnectDelay(failures: 1_000) == 30)
     }
 
+    @Test func aStreamClosedAtOnceBacksOffLikeAFailure() {
+        #expect(FleetLink.cleanEndFailures(previous: 3, ready: true, lasted: .seconds(1800)) == 0, "Tend's lifetime: reconnect soon")
+        #expect(FleetLink.cleanEndFailures(previous: 0, ready: false, lasted: .seconds(1)) == 1, "a proxy closing without ready")
+        #expect(FleetLink.cleanEndFailures(previous: 2, ready: true, lasted: .seconds(5)) == 3, "ready, then closed at once")
+        #expect(FleetLink.reconnectDelay(failures: FleetLink.cleanEndFailures(previous: 4, ready: false, lasted: .zero)) > 0.5)
+    }
+
     @Test func afterAFetchThePollerWaitsTheGapThenForAWake() {
         let started = ContinuousClock.now
         #expect(abs(FleetLink.gapLeft(after: started, now: started) - 1.5) < 0.001)
