@@ -465,7 +465,7 @@ struct RoomHeading: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name(crew))
                     .font(.rounded(.title3, weight: .bold))
-                    .foregroundStyle(crew.map { Theme.tint($0.look) } ?? .primary)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 if room == nil {
                     // Tend's room: the computers, a tap from their panel.

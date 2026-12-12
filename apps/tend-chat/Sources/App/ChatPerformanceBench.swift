@@ -62,7 +62,7 @@ enum ChatPerformanceBench {
         let data = try JSONSerialization.data(withJSONObject: ["hosts": hosts, "version": DemoFleet.version])
         let fleet = try JSONDecoder().decode(WireFleet.self, from: data)
         let helpers = FleetFeed.helpers(fleet, now: now)
-        let messages = (0..<ChatArchive.limit).map { index -> ChatMessage in
+        var messages = (0..<ChatArchive.limit).map { index -> ChatMessage in
             let helper = helpers[index.isMultiple(of: 3) ? 0 : index % helpers.count]
             let at = now.addingTimeInterval(Double(index - ChatArchive.limit) * 60)
             let url = URL(string: "https://github.com/example/benchmark/pull/\(index + 1)")!
@@ -81,6 +81,19 @@ enum ChatPerformanceBench {
             return ChatMessage(id: "bench-\(index)", author: .helper(helper.id),
                                text: "Batch \(index) passed the **release checks**. See the pull request and terminal output for details.",
                                at: at, attachments: index.isMultiple(of: 2) ? attachments : [], thread: helper.id)
+        }
+        if real {
+            // A real fleet loses a computer now and then: Tend says so for
+            // each of its helpers (here 16 windows of the biggest session),
+            // just before the last few messages.
+            let session = helpers.first?.session
+            let lost = helpers.filter { $0.host == helpers.first?.host && $0.session == session }.prefix(16)
+            let first = ChatArchive.limit - 3 - lost.count
+            for (offset, helper) in lost.enumerated() {
+                let at = now.addingTimeInterval(Double(first - ChatArchive.limit) * 60 + Double(offset))
+                messages[first + offset] = ChatMessage(id: "bench-off-\(offset)", line: .lostTouch(host: helper.host, handle: helper.handle),
+                                                       at: at, thread: helper.id)
+            }
         }
         let archive = ChatArchive(folder: folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

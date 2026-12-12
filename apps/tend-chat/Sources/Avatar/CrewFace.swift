@@ -13,6 +13,9 @@ struct CrewFace: View {
     var selected: String? = nil
     var pieceSize: CGFloat = 30
     var spacing: CGFloat = 10
+    /// "+15" on a room of more than `most` helpers (off in the list,
+    /// where it is one more thing to read).
+    var showsCount = true
     var onPick: ((String) -> Void)? = nil
 
     /// More than this and the room shows the first ones and a count.
@@ -97,7 +100,7 @@ struct CrewFace: View {
                 .frame(width: size * 0.92, height: size * 0.92)
                 .opacity(split ? 0 : 1)
                 .allowsHitTesting(false)
-            if crew.members.count > Self.most, !split {
+            if showsCount, crew.members.count > Self.most, !split {
                 Text("+\(crew.members.count - Self.most)")
                     .font(.system(size: 8, weight: .heavy, design: .rounded))
                     .foregroundStyle(.white)

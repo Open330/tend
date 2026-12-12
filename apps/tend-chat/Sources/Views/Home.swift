@@ -351,50 +351,57 @@ struct RoomList: View {
     private func endedRow(_ id: String, news: ChatStore.RoomNews?) -> some View {
         let selected = selection == id
         let unread = news?.unread ?? 0
+        let name = store.endedName(id)
+        let ended = String(localized: "\(ChatStore.host(ofRoom: id)) · Ended")
+        let last = news?.last.map { $0.shown.plain.firstLine ?? $0.shown.plain }
         return Button { open(id) } label: {
-            HStack(alignment: .top, spacing: 11) {
+            HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "moon.zzz.fill")
-                    .font(.system(size: 17))
+                    .font(.system(size: 14))
                     .foregroundStyle(.secondary)
-                    .frame(width: 42, height: 42)
+                    .frame(width: 34, height: 34)
                     .background(Theme.hairline, in: Circle())
+                    .frame(width: 36, height: 36)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(store.endedName(id))
-                            .font(.rounded(.subheadline, weight: unread > 0 ? .heavy : .semibold))
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(name)
+                            .font(.system(.subheadline, weight: unread > 0 ? .bold : .semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let at = news?.last?.at {
+                            Text(shortAge(at)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(last ?? ended)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if unread > 0 {
                             Text("\(unread)")
-                                .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .frame(minWidth: 20, minHeight: 20)
-                                .background(Theme.accent, in: Capsule())
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 18, minHeight: 16)
+                                .background(Color.primary.opacity(0.09), in: Capsule())
                         }
-                    }
-                    Text("\(ChatStore.host(ofRoom: id)) · Ended")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    if let last = news?.last {
-                        Text(last.text.plain)
-                            .font(.caption)
-                            .foregroundStyle(unread > 0 ? .primary : .secondary)
-                            .lineLimit(2)
                     }
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 6)
             .padding(.horizontal, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? Theme.hairline : Color.clear)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(selected ? Color.primary.opacity(0.08) : Color.clear)
         )
         .padding(.horizontal, 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([name, ended, last, unread > 0 ? String(localized: "\(unread) unread") : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -566,8 +573,8 @@ struct RoomList: View {
 
 /// One room in the list: its face, its name and computer, how it is doing,
 /// the last thing said and what you have not read.
-/// One row of the list, a button with its room's colour when open; it
-/// follows its own room, so news elsewhere does not redraw it.
+/// One row of the list, a button, marked when open; it follows its own
+/// room, so news elsewhere does not redraw it.
 struct RoomListRow: View {
     @Environment(ChatStore.self) private var store
     /// Nil: Tend's room.
@@ -580,16 +587,14 @@ struct RoomListRow: View {
 
     var body: some View {
         let crew = room.flatMap { store.crew($0) }
-        let tint = crew.map { Theme.tint($0.look) } ?? Theme.accent
         Button(action: open) {
             RoomRow(crew: crew, news: news, index: index, twice: twice)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 2)
         }
         .buttonStyle(.plain)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(selected ? tint.opacity(0.14) : Color.clear)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(selected ? Color.primary.opacity(0.08) : Color.clear)
         )
         .padding(.horizontal, 8)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -608,57 +613,65 @@ struct RoomRow: View {
 
     var body: some View {
         let unread = news?.unread ?? 0
+        let needsYou = (crew?.waiting ?? 0) > 0
         #if os(macOS)
         let _ = ChatPerformanceBench.count("RoomRow.body")
         #endif
-        HStack(alignment: .top, spacing: 11) {
+        // Two lines, one colour: the name and when, then the last line and
+        // a small badge. Orange only for a room that needs you.
+        HStack(alignment: .center, spacing: 10) {
             Group {
                 if let crew {
-                    CrewFace(crew: crew, size: 40)
+                    CrewFace(crew: crew, size: 34, showsCount: false)
                 } else {
-                    TendMark(size: 38).padding(1)
+                    TendMark(size: 33).padding(0.5)
                 }
             }
-            .frame(width: 42, height: 42)
+            .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(title)
-                        .font(.rounded(.subheadline, weight: unread > 0 ? .heavy : .semibold))
-                        .foregroundStyle(crew.map { Theme.tint($0.look) } ?? .primary)
+                        .font(.system(.subheadline, weight: unread > 0 ? .bold : .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if let at = news?.last?.at {
                         Text(shortAge(at))
-                            .font(.caption2.weight(unread > 0 ? .bold : .regular))
-                            .foregroundStyle(unread > 0 ? Theme.accent : .secondary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Text(facts)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(crew?.state == .needsYou ? Color.orange : .secondary)
-                    .lineLimit(1)
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Text(lastLine)
-                        .font(.caption)
-                        .foregroundStyle(unread > 0 ? .primary : .secondary)
-                        .lineLimit(2)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer(minLength: 4)
-                    if unread > 0 {
-                        Text("\(unread)")
-                            .font(.system(size: 11, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .frame(minWidth: 20, minHeight: 20)
-                            .background(Theme.accent, in: Capsule())
-                    }
+                    badge(unread: unread, needsYou: needsYou)
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
         .help(index < 9 ? "\(title) ⌘\(index + 1)" : title)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibility)
+    }
+
+    /// Unread as one small count; a room that needs you shows it in
+    /// orange (a dot when nothing is unread).
+    @ViewBuilder
+    private func badge(unread: Int, needsYou: Bool) -> some View {
+        if unread > 0 {
+            Text("\(unread)")
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundStyle(needsYou ? Color.white : Color.secondary)
+                .padding(.horizontal, 5)
+                .frame(minWidth: 18, minHeight: 16)
+                .background(needsYou ? Color.orange : Color.primary.opacity(0.09), in: Capsule())
+        } else if needsYou {
+            Circle().fill(Color.orange).frame(width: 8, height: 8)
+        }
     }
 
     private var title: String {
@@ -667,7 +680,7 @@ struct RoomRow: View {
         return twice && crew.single == nil ? "\(name) · \(crew.host)" : name
     }
 
-    /// "mini · 3 windows · working", or Tend's own line.
+    /// "mini · 3 windows · working", or Tend's own line (VoiceOver).
     private var facts: String {
         guard let crew else { return FleetOverview.line(store) }
         // The computer is in the title already when the name is used twice.
@@ -806,6 +819,55 @@ struct BottomFade: View {
         }
         .ignoresSafeArea(edges: .bottom)
         .allowsHitTesting(false)
+    }
+}
+
+/// Under the window's bar (the Mac's clear title bar, the floating buttons
+/// on iPhone and iPad): the room fades out as it scrolls up, so messages
+/// do not run hard into the buttons. A fixed gradient in the page's own
+/// colour, drawn once: nothing in it follows the scroll.
+struct TopFade: View {
+    /// How much of the top the bar covers.
+    let inset: CGFloat
+    /// The room's wash over the page at the top, if it has one.
+    var wash: Color? = nil
+
+    var body: some View {
+        let height = inset + 14
+        ZStack {
+            Theme.paper
+            if let wash { wash }
+        }
+        .frame(height: height)
+        .mask(LinearGradient(stops: [
+            .init(color: .black, location: 0),
+            .init(color: .black.opacity(0.9), location: inset * 0.55 / height),
+            .init(color: .black.opacity(0.55), location: inset / height),
+            .init(color: .clear, location: 1),
+        ], startPoint: .top, endPoint: .bottom))
+        .frame(maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+extension View {
+    /// The room's top edge under the bar: the fade, over the scroll view.
+    func roomTopEdge(inset: CGFloat, wash: Color? = nil) -> some View {
+        overlay(alignment: .top) {
+            if inset > 0 { TopFade(inset: inset, wash: wash) }
+        }
+    }
+
+    /// For the room's scroll view: a soft edge, never the hard line.
+    @ViewBuilder
+    func softTopScrollEdge() -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
     }
 }
 

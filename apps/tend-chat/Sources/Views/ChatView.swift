@@ -18,6 +18,7 @@ struct TendRoom: View {
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = .infinity
+    @State private var runs = NoteRuns.Memo()
     /// Told, while the end of the conversation is on screen, the number
     /// (ChatMessage.seq) of the last message there; nil when it is not.
     var atEnd: (Int?) -> Void = { _ in }
@@ -27,6 +28,9 @@ struct TendRoom: View {
         let _ = ChatPerformanceBench.count("TendRoom.body")
         #endif
         let main = store.mainMessages
+        // Like notes in a row ("lost touch" per helper) as one line; the
+        // same messages give the same rows without another pass.
+        let rows = runs.rows(main)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
@@ -40,11 +44,18 @@ struct TendRoom: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(main) { message in
-                            if message.id == unreadFrom { UnreadLine() }
-                            TendRoomRow(message: message, go: go)
-                                .id(message.id)
-                                .transition(.messageArrival(mine: message.author == .me))
+                        ForEach(rows) { row in
+                            switch row {
+                            case .message(let message):
+                                if message.id == unreadFrom { UnreadLine() }
+                                TendRoomRow(message: message, go: go)
+                                    .id(message.id)
+                                    .transition(.messageArrival(mine: message.author == .me))
+                            case .notes(let run):
+                                NoteRunRow(run: run).equatable()
+                                    .id(run.id)
+                                    .transition(.messageArrival(mine: false))
+                            }
                         }
                         typing.id("typing")
                         Color.clear.frame(height: 1)
@@ -62,6 +73,7 @@ struct TendRoom: View {
                 .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
+            .softTopScrollEdge()
             // Only how high it is and where: a swipe moving the room sideways
             // does not redraw it.
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -80,6 +92,7 @@ struct TendRoom: View {
             }
         }
         .coordinateSpace(.named(RoomSpace.name))
+        .roomTopEdge(inset: top.inset)
     }
 
     private var nearEnd: Bool { endY - viewport.maxY < 160 }
@@ -221,13 +234,13 @@ private struct NewsCard: View {
                         HStack(spacing: 6) {
                             Text(helper.map { "@\($0.handle)" } ?? String(localized: "a helper"))
                                 .font(.rounded(.caption, weight: .bold))
-                                .foregroundStyle(tint)
+                                .foregroundStyle(.primary)
                             if let helper {
                                 Text(helper.host).font(.caption2).foregroundStyle(.secondary)
                             }
                             Text(shortAge(message.at)).font(.caption2).foregroundStyle(.tertiary)
                             Spacer(minLength: 4)
-                            Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(tint.opacity(0.6))
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
                         }
                         Text(MessageRow.markdown(message.shown))
                             .font(.rounded(.subheadline))
@@ -255,8 +268,10 @@ private struct NewsCard: View {
             }
         }
         .padding(12)
-        .background(Theme.roomBubble(look), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(asking ? Color.orange.opacity(0.6) : tint.opacity(0.22), lineWidth: asking ? 1.5 : 1))
+        // Neutral, so a screenful of questions is not a wall of colours;
+        // a question is ringed in the one colour for "needs you".
+        .background(Theme.note, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(asking ? Color.orange.opacity(0.45) : Theme.hairline, lineWidth: 1))
         .padding(.trailing, 24)
         .contextMenu {
             Button { store.replyTarget = helperID } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
@@ -329,6 +344,64 @@ private struct NewsLine: View {
     }
 }
 
+/// Like notes from Tend in a row, as one quiet line ("Lost touch with
+/// rtzr · 15 helpers…"); it unfolds to say which helpers.
+struct NoteRunRow: View, Equatable {
+    let run: NoteRun
+    @State private var open = false
+
+    nonisolated static func == (lhs: NoteRunRow, rhs: NoteRunRow) -> Bool { lhs.run == rhs.run }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { open.toggle() }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: symbol)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 16)
+                    Text(run.text)
+                        .font(.rounded(.subheadline))
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    TimelineView(.everyMinute) { context in
+                        Text(shortAge(run.at, now: context.date)).font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.bold))
+                        .rotationEffect(.degrees(open ? 180 : 0))
+                        .foregroundStyle(.tertiary)
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(run.text)
+            .accessibilityHint(open ? Text("Hides the helpers") : Text("Shows which helpers"))
+            if open {
+                Text(run.handles.map { "@\($0)" }.joined(separator: "  "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .padding(.leading, 24)
+                    .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.note, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.trailing, 24)
+    }
+
+    private var symbol: String {
+        switch run.kind {
+        case .lostTouch: "wifi.exclamationmark"
+        case .wrappedUp: "checkmark.circle"
+        }
+    }
+}
+
 extension AnyTransition {
     /// New messages grow out of their speaker's side and settle.
     static func messageArrival(mine: Bool) -> AnyTransition {
@@ -376,9 +449,10 @@ struct FleetOverview: View {
         let waiting = HelperOrder.sorted(helpers.filter { $0.state == .needsYou })
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), .orange)
-                count(helpers.filter { $0.state == .working }.count, String(localized: "working"), Theme.accent)
-                count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"), .green)
+                // One colour, for who needs you; the rest in plain text.
+                count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), alert: true)
+                count(helpers.filter { $0.state == .working }.count, String(localized: "working"))
+                count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"))
                 Spacer(minLength: 4)
                 Button { inspect(.computers) } label: {
                     Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
@@ -394,7 +468,7 @@ struct FleetOverview: View {
                 Button { go(helper.id) } label: {
                     HStack(spacing: 8) {
                         TendBlob(look: helper.look, mood: helper.state.mood, size: 24, live: false)
-                        Text("@\(helper.handle)").font(.rounded(.caption, weight: .bold)).foregroundStyle(Theme.tint(helper.look))
+                        Text("@\(helper.handle)").font(.rounded(.caption, weight: .bold)).foregroundStyle(.primary)
                         Text(helper.question?.firstLine ?? helper.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
@@ -410,13 +484,14 @@ struct FleetOverview: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func count(_ value: Int, _ label: String, _ color: Color) -> some View {
-        HStack(spacing: 4) {
-            Text("\(value)").font(.rounded(.subheadline, weight: .bold)).foregroundStyle(value > 0 ? color : .secondary)
+    private func count(_ value: Int, _ label: String, alert: Bool = false) -> some View {
+        let lit = alert && value > 0
+        return HStack(spacing: 4) {
+            Text("\(value)").font(.rounded(.subheadline, weight: .bold)).foregroundStyle(lit ? Color.orange : value > 0 ? Color.primary : Color.secondary)
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 9).padding(.vertical, 5)
-        .background((value > 0 ? color : Color.secondary).opacity(0.1), in: Capsule())
+        .background(lit ? Color.orange.opacity(0.12) : Theme.hairline, in: Capsule())
     }
 
     /// The same in one line, for the header.
@@ -473,7 +548,7 @@ struct SessionNews: View {
                     Text("Session News").font(.rounded(.caption, weight: .bold))
                     Spacer(minLength: 4)
                     if unread > 0 {
-                        Text(String(localized: "\(unread) new")).font(.rounded(.caption2, weight: .bold)).foregroundStyle(Theme.accent)
+                        Text(String(localized: "\(unread) new")).font(.rounded(.caption2, weight: .bold))
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -527,26 +602,26 @@ struct SessionNews: View {
                 HStack(spacing: 5) {
                     Text(crew.single.map { "@\($0.handle)" } ?? crew.name)
                         .font(.rounded(.caption, weight: unread > 0 ? .heavy : .bold))
-                        .foregroundStyle(Theme.tint(crew.look))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     Text(crew.host).font(.caption2).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     if let at = latest?.at {
-                        Text(shortAge(at)).font(.caption2).foregroundStyle(unread > 0 ? Theme.accent : Color.secondary)
+                        Text(shortAge(at)).font(.caption2).foregroundStyle(.secondary)
                     }
                     if unread > 0 {
                         Text("\(unread)")
-                            .font(.system(size: 10, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(crew.waiting > 0 ? Color.white : Color.secondary)
                             .padding(.horizontal, 5)
-                            .frame(minWidth: 17, minHeight: 17)
-                            .background(Theme.accent, in: Capsule())
+                            .frame(minWidth: 17, minHeight: 15)
+                            .background(crew.waiting > 0 ? Color.orange : Color.primary.opacity(0.09), in: Capsule())
                     }
                 }
                 Text(line(latest, speaker: crew.single == nil ? speaker : nil))
                     .font(.caption)
                     .foregroundStyle(unread > 0 ? .primary : .secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
                     .multilineTextAlignment(.leading)
             }
         }

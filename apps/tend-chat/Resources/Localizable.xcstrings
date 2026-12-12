@@ -224,6 +224,16 @@
         }
       }
     },
+    "%lld helpers wrapped up and left.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 %lld명이 일을 마치고 떠났어요."
+          }
+        }
+      }
+    },
     "%lld helpers · %lld of %lld computers online": {
       "localizations": {
         "en": {
@@ -1363,6 +1373,16 @@
         }
       }
     },
+    "Hides the helpers": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 목록을 접어요"
+          }
+        }
+      }
+    },
     "How It Works": {
       "localizations": {
         "ko": {
@@ -1579,6 +1599,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "도우미 화면 다시 보기"
+          }
+        }
+      }
+    },
+    "Lost touch with %@ · %lld helpers will catch up when it's back.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "Lost touch with %1$@ · %2$lld helpers will catch up when it's back."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@와 연결이 끊겼어요 · 다시 연결되면 도우미 %2$lld명이 이어서 할 거예요."
           }
         }
       }
@@ -2656,6 +2692,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "요약을 모두 보여 줘요"
+          }
+        }
+      }
+    },
+    "Shows which helpers": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "어떤 도우미인지 보여 줘요"
           }
         }
       }

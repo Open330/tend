@@ -14,6 +14,7 @@ struct CrewRoom: View {
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = .infinity
+    @State private var runs = NoteRuns.Memo()
     /// Told, while the end of the conversation is on screen, the number
     /// (ChatMessage.seq) of the last message there; nil when it is not.
     var atEnd: (Int?) -> Void = { _ in }
@@ -28,6 +29,8 @@ struct CrewRoom: View {
         let target = crew.flatMap { store.target(in: $0) }
         // An ended session keeps its conversation, to read.
         let thread = store.messages(inRoom: crewID)
+        // A computer going away is one line here, not one per window.
+        let rows = runs.rows(thread)
         let several = (crew?.members.count ?? 0) > 1
         let working = crew?.members.filter { $0.state == .working } ?? []
         ScrollViewReader { proxy in
@@ -47,12 +50,19 @@ struct CrewRoom: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(thread) { message in
-                            if message.id == unreadFrom { UnreadLine() }
-                            MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
-                                .equatable()
-                                .id(message.id)
-                                .transition(.messageArrival(mine: message.author == .me))
+                        ForEach(rows) { row in
+                            switch row {
+                            case .message(let message):
+                                if message.id == unreadFrom { UnreadLine() }
+                                MessageRow(message: message, inThread: true, namesSpeakers: several, readOnly: crew == nil, onOpen: go)
+                                    .equatable()
+                                    .id(message.id)
+                                    .transition(.messageArrival(mine: message.author == .me))
+                            case .notes(let run):
+                                NoteRunRow(run: run).equatable()
+                                    .id(run.id)
+                                    .transition(.messageArrival(mine: false))
+                            }
                         }
                         if let first = working.first {
                             HStack(alignment: .bottom, spacing: 10) {
@@ -79,6 +89,7 @@ struct CrewRoom: View {
                 .frame(minHeight: max(0, viewport.height - top.inset - 1), alignment: .top)
             }
             .contentMargins(.top, top.inset, for: .scrollContent)
+            .softTopScrollEdge()
             // Only how high it is and where: a swipe moving the room sideways
             // does not redraw it.
             .onGeometryChange(for: CGRect.self) { proxy in
@@ -97,6 +108,7 @@ struct CrewRoom: View {
             }
         }
         .coordinateSpace(.named(RoomSpace.name))
+        .roomTopEdge(inset: top.inset, wash: Theme.tint(look).opacity(0.10))
         // The room's colour: a wash from the top that fades into white.
         .background {
             LinearGradient(colors: [Theme.tint(look).opacity(0.10), Theme.tint(look).opacity(0.03), .clear], startPoint: .top, endPoint: .bottom)
@@ -135,14 +147,9 @@ struct CrewCard: View {
         let _ = ChatPerformanceBench.count("ThreadView123.body")
         #endif
         let tint = Theme.tint(crew.look)
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "square.split.2x2").font(.system(size: 10, weight: .bold))
-                Text(crew.name).font(.rounded(.caption, weight: .bold))
-                Spacer(minLength: 4)
-                Text(String(localized: "\(crew.host) · \(crew.members.count) windows")).font(.caption2).foregroundStyle(.secondary)
-            }
-            .foregroundStyle(tint)
+        // The heading above already names the session, its computer and
+        // how many windows: the card is only the helpers.
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(crew.members) { member in
                 row(member)
             }
@@ -250,10 +257,9 @@ struct SummaryCard: View {
         .accessibilityHint(open ? "Folds the summary" : "Shows the whole summary")
     }
 
-    /// "Claude · mini · billing-api · 12m"
+    /// "Claude · 12m" (the heading above says the computer and project).
     private var facts: String {
-        var parts = [helper.maker, helper.host]
-        if let project = helper.project { parts.append(project) }
+        var parts = [helper.maker]
         if let since = helper.since { parts.append(shortAge(since)) }
         return parts.joined(separator: " · ")
     }

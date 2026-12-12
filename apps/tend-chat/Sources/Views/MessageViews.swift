@@ -121,7 +121,9 @@ struct MessageRow: View, Equatable {
                 if !inThread || helperID == nil || namesSpeakers {
                     HStack(spacing: 6) {
                         Text(name).font(.rounded(.caption, weight: .bold)).foregroundStyle(helperID == nil ? Color.primary : Theme.tint(look))
-                        if let helperID, let helper = store.helper(helperID) {
+                        // In a room its heading says the computer and each
+                        // helper's state; repeating them on every message is noise.
+                        if !inThread, let helperID, let helper = store.helper(helperID) {
                             Text("\(helper.host) · \(helper.state.label)").font(.caption2).foregroundStyle(.secondary)
                         }
                         // Ticks on its own: the row redraws only when its message changes.

@@ -769,3 +769,92 @@ private final class Marker {}
     }
     #endif
 }
+
+/// Tend's like notes in a row read as one line (NoteRuns).
+@Suite struct NoteRunTests {
+    private let start = Date(timeIntervalSince1970: 1_000_000)
+
+    private func lost(_ handle: String, host: String = "rtzr", at seconds: TimeInterval = 0) -> ChatMessage {
+        ChatMessage(id: "off-\(host)-\(handle)", line: .lostTouch(host: host, handle: handle), at: start.addingTimeInterval(seconds), thread: "\(host)/\(handle)")
+    }
+
+    private func said(_ id: String, at seconds: TimeInterval = 0) -> ChatMessage {
+        ChatMessage(id: id, author: .me, text: id, at: start.addingTimeInterval(seconds))
+    }
+
+    @Test func helpersOnALostComputerAreOneLine() throws {
+        let notes = (5...19).map { lost("codex-\($0)", at: Double($0)) }
+        let rows = NoteRuns.rows([said("before")] + notes + [said("after", at: 30)])
+        #expect(rows.count == 3)
+        guard case .notes(let run) = rows[1] else { Issue.record("not grouped"); return }
+        #expect(run.kind == .lostTouch(host: "rtzr"))
+        #expect(run.messages.count == 15)
+        #expect(run.handles.first == "codex-5" && run.handles.last == "codex-19")
+        #expect(run.helperIDs.count == 15)
+        #expect(run.id == "run-\(notes[0].id)")
+        #expect(run.at == notes.last?.at)
+        #expect(run.text.contains("rtzr") && run.text.contains("15"))
+    }
+
+    @Test func oneNoteStaysAMessage() {
+        let rows = NoteRuns.rows([said("a"), lost("codex-5"), said("b")])
+        #expect(rows.map(\.id) == ["a", "off-rtzr-codex-5", "b"])
+        if case .message = rows[1] {} else { Issue.record("a lone note was grouped") }
+    }
+
+    @Test func differentComputersAndOtherMessagesBreakARun() {
+        let rows = NoteRuns.rows([
+            lost("a"), lost("b"),
+            lost("c", host: "mini"), lost("d", host: "mini"),
+            said("me"),
+            lost("e"), lost("f"),
+        ])
+        let runs = rows.compactMap { row -> NoteRun? in if case .notes(let run) = row { run } else { nil } }
+        #expect(rows.count == 4)
+        #expect(runs.map(\.kind) == [.lostTouch(host: "rtzr"), .lostTouch(host: "mini"), .lostTouch(host: "rtzr")])
+        #expect(runs.map(\.messages.count) == [2, 2, 2])
+    }
+
+    @Test func notesFarApartAreNotARun() {
+        let rows = NoteRuns.rows([lost("a"), lost("b", at: NoteRuns.gap + 1)])
+        #expect(rows.count == 2)
+    }
+
+    @Test func helpersLeavingAreOneLine() {
+        let left = ["x", "y", "z"].map { ChatMessage(id: "gone-\($0)", line: .wrappedUp(handle: $0), at: start, thread: $0, inMain: false) }
+        let rows = NoteRuns.rows(left)
+        #expect(rows.count == 1)
+        guard case .notes(let run) = rows[0] else { Issue.record("not grouped"); return }
+        #expect(run.kind == .wrappedUp && run.handles == ["x", "y", "z"])
+    }
+
+    @Test func aHelpersOwnNotesAreNotGrouped() {
+        // Only Tend's notes: a helper's "starting on…" lines stay its own.
+        let starts = ["a", "b"].map { ChatMessage(id: "start-\($0)", author: .helper($0), line: .startingOn(title: "t"), at: start, thread: $0) }
+        #expect(NoteRuns.rows(starts).count == 2)
+    }
+
+    @Test func aComputerGoingAwayIsOneLineInTendsRoom() throws {
+        let helpers = (0..<6).map { index in
+            Helper(host: "rtzr", sessionID: "s\(index)", kind: "codex", title: "t", state: .working, handle: "codex-\(index)", session: "work")
+        }
+        let old = Dictionary(uniqueKeysWithValues: helpers.map { ($0.id, $0) })
+        let offline = helpers.map { helper in var helper = helper; helper.state = .offline; return helper }
+        let fresh = FleetFeed.messages(old: old, new: offline, computers: [Computer(alias: "rtzr", online: false, local: false)], first: false, now: start)
+        #expect(fresh.count == 6)
+        let rows = NoteRuns.rows(fresh)
+        #expect(rows.count == 1)
+        if case .notes(let run) = rows.first { #expect(run.messages.count == 6) } else { Issue.record("not grouped") }
+    }
+
+    @Test func theMemoGivesTheSameRowsForTheSameMessages() {
+        let memo = NoteRuns.Memo()
+        let messages = [lost("a"), lost("b"), said("c")]
+        let first = memo.rows(messages)
+        #expect(memo.rows(messages) == first)
+        var changed = messages
+        changed.append(lost("d"))
+        #expect(memo.rows(changed).count == 3)
+        #expect(memo.rows([]) == [])
+    }
+}
