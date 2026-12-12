@@ -1117,7 +1117,8 @@ async fn an_operate_device_reads_one_agents_output_and_nothing_else() {
             "home",
             "task_finish",
             "capture",
-            "work"
+            "work",
+            "fleet_events"
         ])
     );
     let body = |session: &str| Some(json!({"host": "mini", "session_id": session}));
@@ -1382,7 +1383,8 @@ async fn work_options_list_only_what_a_phone_chooses_from() {
             "home",
             "task_finish",
             "capture",
-            "work"
+            "work",
+            "fleet_events"
         ])
     );
 }
@@ -2618,4 +2620,216 @@ async fn the_device_list_tells_only_the_operator_about_remote_mcp() {
             json!({"enabled": false, "url": null, "eligible": false})
         );
     }
+}
+
+/// `GET /api/device/events` with `bearer`: the response, unread.
+async fn open_events(app: &Router, bearer: Option<&str>) -> axum::response::Response {
+    let mut request = Request::builder().uri("/api/device/events");
+    if let Some(bearer) = bearer {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    app.clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// An SSE body read one frame (`…\n\n`) at a time.
+struct Frames {
+    body: axum::body::BodyDataStream,
+    buffer: String,
+}
+
+impl Frames {
+    fn new(response: axum::response::Response) -> Self {
+        Self {
+            body: response.into_body().into_data_stream(),
+            buffer: String::new(),
+        }
+    }
+
+    /// The next frame; `Err(())` on timeout, `Ok(None)` when the body ended.
+    async fn next(&mut self, within: Duration) -> Result<Option<String>, ()> {
+        use futures::StreamExt as _;
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let frame = self.buffer[..end].to_owned();
+                self.buffer.drain(..end + 2);
+                return Ok(Some(frame));
+            }
+            match tokio::time::timeout_at(deadline, self.body.next()).await {
+                Err(_) => return Err(()),
+                Ok(None) => return Ok(None),
+                Ok(Some(chunk)) => self
+                    .buffer
+                    .push_str(std::str::from_utf8(&chunk.unwrap()).unwrap()),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn device_events_need_an_operate_device_and_a_fleet() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    assert_eq!(
+        open_events(&app, None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // The operator's token is not a device token.
+    assert_eq!(
+        open_events(&app, Some(TOKEN)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        open_events(&app, Some("tdv_forged")).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (decide, _) = pair_with(&app, "decider", None, None).await;
+    assert_eq!(
+        open_events(&app, Some(&decide)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let response = open_events(&app, Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let mut frames = Frames::new(response);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+    assert!(ready.contains("retry: 3000"), "{ready}");
+
+    // No Fleet, no stream (as `/api/device/fleet` answers 503).
+    let bare = router(state(Some(TOKEN)));
+    let (token, _) = pair_with(&bare, "phone", Some("operate"), Some("operate")).await;
+    assert_eq!(
+        open_events(&bare, Some(&token)).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+
+    // A helper's reply lands in the Fleet: one signal, at once.
+    let changed_at = std::time::Instant::now();
+    store
+        .mutate_host("mini", |host| {
+            let agent = &mut host.remote.as_mut().unwrap().agents[0];
+            agent.state = crate::event::AgentState::Idle;
+        })
+        .await;
+    let first = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    let latency = changed_at.elapsed();
+    eprintln!("device events: Fleet change -> signal in {latency:?}");
+    assert_eq!(first, "event: changed\ndata: 1");
+    // Well inside the coalescing window: not held back by it.
+    assert!(latency < Duration::from_millis(150), "{latency:?}");
+
+    // A mailbox notice changes nothing the device reads: no signal.
+    store.notify_mailbox("mini", 7).await;
+    // A burst right after: folded into one signal at the window's end.
+    let burst_at = std::time::Instant::now();
+    for i in 0..50 {
+        store
+            .mutate_host("mini", |host| host.latency_ms = Some(i))
+            .await;
+    }
+    let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    let waited = burst_at.elapsed();
+    assert_eq!(second, "event: changed\ndata: 2");
+    assert!(
+        waited >= Duration::from_millis(100) && waited < Duration::from_millis(800),
+        "{waited:?}"
+    );
+    // Nothing else is owed: the next frame would be the heartbeat.
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+
+    // A mailbox notice alone, after a quiet window, still sends nothing.
+    store.notify_mailbox("mini", 8).await;
+    assert!(frames.next(Duration::from_millis(400)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_end_when_the_device_loses_operate_or_is_removed() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, device) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/api/devices/{device}/limit"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    store.mutate_host("mini", |_| {}).await;
+    assert_eq!(
+        frames.next(Duration::from_secs(1)).await,
+        Ok(None),
+        "a limited device gets no further signal"
+    );
+
+    let (token, device) = pair_with(&app, "tablet", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/api/devices/{device}/remove"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    store.mutate_host("mini", |_| {}).await;
+    assert_eq!(frames.next(Duration::from_secs(1)).await, Ok(None));
+}
+
+#[tokio::test]
+async fn device_events_are_bounded_per_device_and_free_their_slot_on_disconnect() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let state = state(Some(TOKEN)).with_fleet(Some(runtime));
+    let devices = state.devices.clone();
+    let app = router(state);
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut open = Vec::new();
+    for _ in 0..events::PER_DEVICE {
+        let response = open_events(&app, Some(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        open.push(response);
+    }
+    assert_eq!(
+        open_events(&app, Some(&token)).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another device has its own slots.
+    let (other, _) = pair_with(&app, "tablet", Some("operate"), Some("operate")).await;
+    let other = open_events(&app, Some(&other)).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(devices.streams.open(), events::PER_DEVICE + 1);
+    // A client that goes away frees its slot.
+    drop(open.pop());
+    drop(other);
+    assert_eq!(devices.streams.open(), events::PER_DEVICE - 1);
+    assert_eq!(
+        open_events(&app, Some(&token)).await.status(),
+        StatusCode::OK
+    );
 }

@@ -747,8 +747,8 @@ two scopes:
   changed since), the record names the device, and the audit says so. **Open
   task on dashboard** links to the exact planned task card on the operator
   dashboard. Starting an existing task still requires operator access. `GET /api/device` lists what the dashboard serves the
-  device in `features` (`home` and `task_finish` always, `capture` and
-  `work` when Fleet runs). It also serves
+  device in `features` (`home` and `task_finish` always, `capture`,
+  `work` and `fleet_events` when Fleet runs). It also serves
   starting new work, which runs agents with permissions bypassed:
   `GET /api/device/work-options?host=…` (whether `allow_work_start` is on,
   the host's pipelines by name, and its [approved project folders](#approved-project-folders)) and `POST /api/device/work` `{"idempotency_key": "<uuid>",
@@ -786,6 +786,45 @@ two scopes:
   with a `reason` (409; `session_ended` and `session_replaced` carry
   `handoff` guidance and are never re-routed). States, limits and audit
   lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).
+
+### Live fleet signal (`GET /api/device/events`)
+
+An `operate` device may open `GET /api/device/events`, a
+`text/event-stream` that says **when** `GET /api/device/fleet` may have
+changed and nothing else, so the app fetches the snapshot at once instead
+of polling it every few seconds. `features` lists `fleet_events` where it
+is served; an older dashboard answers 404 and the app keeps polling.
+
+- **Same gate as `/api/device/fleet`**: a device token with `operate`
+  (no token or the operator's token 401, any other scope 403, no Fleet
+  503). The device is authorized again before every frame, so a device
+  that is removed, limited to deciding, or whose token expired loses the
+  stream at its next frame, at most 15 s later.
+- **No data**: `event: ready` (`data: 0`, with `retry: 3000`) once when
+  it opens (fetch now; a change may have landed before), then `event:
+  changed` with a number counting signals on this connection. Neither
+  carries a host, agent, revision or time.
+- **Source**: the Fleet cache `/api/device/fleet` reads, through its own
+  change broadcast; every host insert or visible change is published there.
+  Mailbox-only notices are skipped. A receiver that falls behind counts as
+  a change.
+- **Coalesced**: the first change after 200 ms of quiet is sent at once;
+  more in the same 200 ms become one signal at its end (at most five a
+  second).
+- **Kept alive and bounded**: a `:` comment every 15 s (proxies such as a
+  Cloudflare tunnel keep it open; a client that hears nothing for longer
+  reconnects), `X-Accel-Buffering: no`, no compression. A stream ends
+  after 30 minutes and the client reconnects. At most 4 open streams per
+  device and 64 in all (429 beyond); a disconnect frees its slot.
+
+Tend Chat keeps a 30 s poll while the signal is live and goes back to its
+set interval when the stream is down or unsupported; on iPhone it closes
+the stream in the background.
+
+Changes reach the Fleet cache as they reach Fleet: an agent's state
+change (a turn ending, a new question) at once, other agent fields (a
+recap, a prompt queued while working) with the next `[fleet]
+refresh_secs` scan.
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet
