@@ -379,6 +379,92 @@ async fn an_external_token_sees_only_ext_tools_and_a_device_token_none_of_them()
 }
 
 #[tokio::test]
+async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the_device() {
+    let env = env().await;
+    let device = device_token(&env).await;
+    let device_id = env.state.devices.list()[0].id.clone();
+    let before = env.tool_names(&device).await;
+    assert!(before.iter().all(|name| !name.starts_with("ext_")));
+
+    // Link by id; the same device token now also sees the ext_* tools.
+    let (status, linked) = env
+        .post(
+            "/api/external/participants/link",
+            TOKEN,
+            &json!({"device": device_id, "name": "muse"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    let pid = linked["participant"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(linked["participant"]["device"], device_id.as_str());
+    let after = env.tool_names(&device).await;
+    for name in &before {
+        assert!(after.contains(name), "device tool {name} kept");
+    }
+    assert!(after.iter().any(|name| name == "ext_events"), "{after:?}");
+
+    // Its ext_* calls act as the linked participant, under its engagements.
+    env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (events, is_error) = env.tool(&device, "ext_events", json!({})).await;
+    assert!(!is_error, "{events}");
+
+    // A device needs a pairing token: linking is owner-only.
+    let (status, _) = env
+        .post(
+            "/api/external/participants/link",
+            &device,
+            &json!({"device": device_id, "name": "again"}),
+        )
+        .await;
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+        "{status}"
+    );
+    // One external role per device.
+    let (status, _) = env
+        .post(
+            "/api/external/participants/link",
+            TOKEN,
+            &json!({"device": device_id, "name": "again"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // An unknown device is refused.
+    let (status, _) = env
+        .post(
+            "/api/external/participants/link",
+            TOKEN,
+            &json!({"device": "dev_nope", "name": "x"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Unpairing the device revokes the participant and closes its engagement.
+    let (status, _) = env
+        .post(
+            &format!("/api/devices/{device_id}/remove"),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let participant = env
+        .external
+        .participants()
+        .into_iter()
+        .find(|p| p.id == pid)
+        .unwrap();
+    assert!(participant.revoked_at.is_some());
+    assert!(env
+        .external
+        .engagements()
+        .iter()
+        .filter(|e| e.participant_id == pid)
+        .all(|e| e.revoked_at.is_some()));
+    assert!(env.external.principal_for_device(&device_id).is_none());
+}
+
+#[tokio::test]
 async fn a_revoked_participants_token_and_a_garbage_tex_token_are_401() {
     let env = env().await;
     let (pid, token) = env.participant("dots");

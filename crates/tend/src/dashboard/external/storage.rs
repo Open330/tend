@@ -10,10 +10,10 @@ use std::{fs::File, io, path::Path, sync::Mutex, time::Duration};
 
 /// `TEXT` → `MXEX`: refuses to adopt a database written by anything else.
 const APPLICATION_ID: i64 = 0x4D58_4558;
-/// The one and only schema version. This store has never shipped, so there is
-/// no older on-disk shape to migrate from: a database is either empty (created
-/// here in one transaction) or already at version 1. There is no `ALTER` and
-/// no migration path.
+/// The one and only schema version. A database is either empty (created here
+/// in one transaction) or already at version 1. There is no `ALTER`: a later
+/// table (`device_links`) is added with `CREATE TABLE IF NOT EXISTS`, so a
+/// version-1 store written before it gains it on the next open.
 const SCHEMA_VERSION: i64 = 1;
 
 pub(super) struct Storage {
@@ -157,7 +157,9 @@ impl Storage {
                  PRIMARY KEY (engagement_id, op, key)); \
                  CREATE TABLE IF NOT EXISTS voided_families (family BLOB PRIMARY KEY, \
                  voided_at INTEGER NOT NULL); \
-                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS device_links (participant_id TEXT PRIMARY KEY, \
+                 device_id TEXT NOT NULL);",
         )
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)?;
@@ -214,8 +216,9 @@ impl Storage {
     fn load_participants(connection: &Connection) -> io::Result<Vec<Participant>> {
         let mut statement = connection
             .prepare(
-                "SELECT id, name, kind, client, created_at, revoked_at FROM participants \
-                 ORDER BY created_at, id",
+                "SELECT p.id, p.name, p.kind, p.client, p.created_at, p.revoked_at, l.device_id \
+                 FROM participants p LEFT JOIN device_links l ON l.participant_id = p.id \
+                 ORDER BY p.created_at, p.id",
             )
             .map_err(io::Error::other)?;
         let rows = statement
@@ -225,6 +228,7 @@ impl Storage {
                     name: row.get(1)?,
                     kind: ParticipantKind::from_stored(&row.get::<_, String>(2)?),
                     client: row.get(3)?,
+                    device: row.get(6)?,
                     created_at: row.get(4)?,
                     revoked_at: row.get(5)?,
                 })
@@ -350,6 +354,38 @@ impl Storage {
                 credential.access_expires_at,
                 credential.created_at,
             ],
+        )
+        .map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
+    }
+
+    /// A participant linked to a paired device (no credential), with its
+    /// link row, in one transaction.
+    pub(super) fn insert_linked_participant(&self, participant: &Participant) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
+        let device = participant
+            .device
+            .as_deref()
+            .ok_or_else(|| io::Error::other("a linked participant needs a device"))?;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT INTO participants (id, name, kind, client, created_at, revoked_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                participant.id,
+                participant.name,
+                participant.kind.as_str(),
+                participant.client,
+                participant.created_at,
+                participant.revoked_at,
+            ],
+        )
+        .map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT INTO device_links (participant_id, device_id) VALUES (?1, ?2)",
+            params![participant.id, device],
         )
         .map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)

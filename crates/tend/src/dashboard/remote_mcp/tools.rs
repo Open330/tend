@@ -110,7 +110,10 @@ pub(super) async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -
 
 /// Who is calling `/mcp`: a paired device, or an external participant. A
 /// `tex_` bearer is only ever checked by the external validator and a device
-/// token only by the device one, so neither can see the other's tools.
+/// token only by the device one, so a `tex_` token never sees device tools.
+/// A device sees the `ext_*` tools only when the owner linked an external
+/// participant to it (`tend external link`); its `ext_*` calls then act as
+/// that participant, under the same engagement checks.
 pub(super) enum Caller {
     Device(DeviceAuth),
     External(ExternalPrincipal),
@@ -368,7 +371,13 @@ async fn dispatch(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": match who {
-            Caller::Device(device) => list(device.scope, followups(state)),
+            Caller::Device(device) => {
+                let mut tools = list(device.scope, followups(state));
+                if state.external.principal_for_device(&device.id).is_some() {
+                    tools.extend(external_work::tools::list());
+                }
+                tools
+            }
             Caller::External(_) => external_work::tools::list(),
         } })),
         "tools/call" => {
@@ -388,6 +397,15 @@ async fn dispatch(
                 ))));
             };
             let called = match who {
+                Caller::Device(device) if external_work::tools::is_tool(name) => {
+                    match state.external.principal_for_device(&device.id) {
+                        Some(principal) => {
+                            Box::pin(external_work::tools::call(state, &principal, name, &args))
+                                .await
+                        }
+                        None => None,
+                    }
+                }
                 Caller::Device(device) => call(state, headers, device, name, &args).await,
                 Caller::External(principal) => {
                     Box::pin(external_work::tools::call(state, principal, name, &args)).await
@@ -411,7 +429,14 @@ async fn dispatch(
 
 fn caller_instructions(state: &AppState, who: &Caller) -> String {
     match who {
-        Caller::Device(device) => instructions(device.scope, followups(state)),
+        Caller::Device(device) => {
+            let mut text = instructions(device.scope, followups(state));
+            if state.external.principal_for_device(&device.id).is_some() {
+                text.push_str("\n\n");
+                text.push_str(&external_work::tools::linked_instructions());
+            }
+            text
+        }
         Caller::External(_) => external_work::tools::instructions(),
     }
 }

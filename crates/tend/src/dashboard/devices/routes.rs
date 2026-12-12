@@ -542,6 +542,33 @@ fn remote_mcp_view(state: &AppState) -> serde_json::Value {
     }
 }
 
+/// Revoke the external participants linked to `devices` (the external role
+/// goes with its device). The device token is already dead, so a linked
+/// participant can no longer act; this also closes its engagements. A failed
+/// revoke is logged and audited, never fails the unpairing: the owner can
+/// retry with `tend external revoke`.
+async fn revoke_linked(state: &AppState, devices: &[String], by: &serde_json::Value) {
+    for id in state.external.linked_participants(devices) {
+        let outcome = crate::dashboard::external::revoke_participant_now(state, &id).await;
+        let status = match outcome {
+            crate::dashboard::external::Revoked::Done
+            | crate::dashboard::external::Revoked::Unknown => 200,
+            _ => {
+                tracing::warn!(participant = %id, "linked external participant not revoked with its device");
+                503
+            }
+        };
+        audit(
+            state,
+            json!({
+                "by": by, "action": "external_participant_revoked", "id": id,
+                "reason": "device_removed", "status": status,
+            }),
+        )
+        .await;
+    }
+}
+
 async fn unpair(state: &AppState, id: &str, by: serde_json::Value) -> Response {
     match state.devices.remove(id) {
         Ok(true) => {
@@ -551,6 +578,7 @@ async fn unpair(state: &AppState, id: &str, by: serde_json::Value) -> Response {
                 json!({ "by": by, "action": "device_removed", "id": id, "status": 200 }),
             )
             .await;
+            revoke_linked(state, &[id.to_owned()], &by).await;
             Json(json!({ "removed": id })).into_response()
         }
         Ok(false) => error(StatusCode::NOT_FOUND, "no such device"),
@@ -574,16 +602,19 @@ async fn remove(
 }
 
 async fn remove_all(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let before: Vec<String> = state.devices.list().into_iter().map(|d| d.id).collect();
     match state.devices.remove_all() {
         Ok(count) => {
+            let by = json!(approved_by(&state, &headers));
             audit(
                 &state,
                 json!({
-                    "by": approved_by(&state, &headers), "action": "devices_removed_all",
+                    "by": by, "action": "devices_removed_all",
                     "count": count, "status": 200,
                 }),
             )
             .await;
+            revoke_linked(&state, &before, &by).await;
             Json(json!({ "removed": count })).into_response()
         }
         Err(e) => {

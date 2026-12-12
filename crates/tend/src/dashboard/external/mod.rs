@@ -34,6 +34,7 @@ mod tests;
 mod tokens;
 
 pub(in crate::dashboard) use routes::admin_routes as external_admin_routes;
+pub(in crate::dashboard) use routes::{revoke_participant_now, Revoked};
 pub(in crate::dashboard) use tokens::RefreshKey;
 
 mod routes;
@@ -240,6 +241,12 @@ pub(in crate::dashboard) struct Participant {
     /// short hash of its `client_id`); the owner sees which client it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// The paired device this participant is linked to, when the owner gave
+    /// an existing device the external role (`tend external link`). Such a
+    /// participant has no `tex_` credential of its own: it acts only through
+    /// that device's token, and only while the device stays paired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
@@ -358,6 +365,15 @@ pub(in crate::dashboard) struct IssuedCredential {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_in: i64,
+}
+
+/// Why [`External::link_device`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::dashboard) enum LinkRefusal {
+    /// The device already has a live linked participant.
+    AlreadyLinked,
+    /// The live participant cap is reached.
+    Full,
 }
 
 /// What [`External::resolve_participant`] found for an id or name.
@@ -1096,6 +1112,7 @@ impl External {
             name: clean_name(name),
             kind,
             client: Some(client.to_owned()),
+            device: None,
             created_at: at,
             revoked_at: None,
         };
@@ -1124,6 +1141,77 @@ impl External {
                 expires_in: tokens::ACCESS_TTL,
             },
         )))
+    }
+
+    /// Give a paired device the external-participant role: register a
+    /// participant linked to `device` (no `tex_` credential is minted; the
+    /// participant acts only through that device's token). Refused with
+    /// [`LinkRefusal::AlreadyLinked`] when the device already has a live
+    /// linked participant, and [`LinkRefusal::Full`] at the participant cap.
+    pub(in crate::dashboard) fn link_device(
+        &self,
+        name: &str,
+        kind: ParticipantKind,
+        device: &str,
+    ) -> std::io::Result<Result<Participant, LinkRefusal>> {
+        let _transition = self.transition();
+        {
+            let registry = self.registry();
+            let live = registry
+                .participants
+                .iter()
+                .filter(|p| p.revoked_at.is_none());
+            if live.clone().any(|p| p.device.as_deref() == Some(device)) {
+                return Ok(Err(LinkRefusal::AlreadyLinked));
+            }
+            if live.count() >= MAX_PARTICIPANTS {
+                return Ok(Err(LinkRefusal::Full));
+            }
+        }
+        let participant = Participant {
+            id: new_id("external_"),
+            name: clean_name(name),
+            kind,
+            client: None,
+            device: Some(device.to_owned()),
+            created_at: now_unix(),
+            revoked_at: None,
+        };
+        if let Some(storage) = self.storage()? {
+            storage.insert_linked_participant(&participant)?;
+        }
+        self.registry().participants.push(participant.clone());
+        Ok(Ok(participant))
+    }
+
+    /// The live participant linked to `device`, as the principal its
+    /// `ext_*` calls act as. Only reachable after the device's own token
+    /// authenticated, so a removed or expired device never gets here.
+    pub(in crate::dashboard) fn principal_for_device(
+        &self,
+        device: &str,
+    ) -> Option<ExternalPrincipal> {
+        self.registry()
+            .participants
+            .iter()
+            .find(|p| p.revoked_at.is_none() && p.device.as_deref() == Some(device))
+            .map(|p| ExternalPrincipal {
+                participant_id: p.id.clone(),
+                name: p.name.clone(),
+            })
+    }
+
+    /// Ids of live participants linked to any of `devices` (to revoke when
+    /// those devices are unpaired).
+    pub(in crate::dashboard) fn linked_participants(&self, devices: &[String]) -> Vec<String> {
+        self.registry()
+            .participants
+            .iter()
+            .filter(|p| {
+                p.revoked_at.is_none() && p.device.as_ref().is_some_and(|d| devices.contains(d))
+            })
+            .map(|p| p.id.clone())
+            .collect()
     }
 
     /// Void a refresh family durably on a detected replay, and refuse the

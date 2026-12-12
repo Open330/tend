@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /api/external/participants` | operator | every participant, revoked ones included |
 //! | `POST /api/external/participants/{id}/revoke` | operator | revoke one participant and close its engagements |
+//! | `POST /api/external/participants/link` | operator | give a paired device the external role (a participant linked to it) |
 //! | `GET /api/external/engagements` | operator | every engagement, closed ones included |
 //! | `POST /api/external/engagements` | operator | open one engagement for a participant on a Work |
 //!
@@ -71,6 +72,10 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             "/api/external/participants/{id}/revoke",
             post(revoke_participant),
         )
+        .route(
+            "/api/external/participants/link",
+            post(link_device).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/external/engagements", get(list_engagements))
         .route(
             "/api/external/engagements",
@@ -108,36 +113,8 @@ async fn revoke_participant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    // B's ordering contract: close the mailbox endpoints BEFORE committing the
-    // revoke; the durable closed marker is the fence. Phase 1 drops the
-    // participant's authority in memory under the registry lock, so no new
-    // engagement can open after it, and returns every engagement that was live
-    // to close. If a close fails we return 503 and never commit the durable
-    // revoke (in-memory denial stays — fail closed). Only once every endpoint
-    // is closed do we commit.
-    let Some(mut affected) = state.external.begin_revoke_participant(&id) else {
-        return error(StatusCode::NOT_FOUND, "no such live external participant");
-    };
-    // A re-snapshot guards the race where an engagement was opened between the
-    // caller's view and phase 1: phase 1 refuses new opens, so anything that
-    // slipped in just before is caught here and closed too before the commit.
-    for e in state.external.engagements() {
-        if e.participant_id == id && !affected.iter().any(|a| a.id == e.id) {
-            affected.push(e);
-        }
-    }
-    if close_engagement_endpoints(&state, &affected, "participant revoked")
-        .await
-        .is_err()
-    {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "could not close the participant's mailbox endpoints; revoke not committed (retry)",
-        );
-    }
-    match state.external.revoke_participant(&id) {
-        Ok(true) => {
-            tracing::info!(participant = %id, "external participant revoked");
+    match revoke_participant_now(&state, &id).await {
+        Revoked::Done => {
             audit(
                 &state,
                 json!({
@@ -148,12 +125,142 @@ async fn revoke_participant(
             .await;
             Json(json!({ "revoked": id })).into_response()
         }
-        Ok(false) => error(StatusCode::NOT_FOUND, "no such live external participant"),
+        Revoked::Unknown => error(StatusCode::NOT_FOUND, "no such live external participant"),
+        Revoked::CloseFailed => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not close the participant's mailbox endpoints; revoke not committed (retry)",
+        ),
+        Revoked::StoreFailed => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "revoke was not saved; retry (the external participant store is unavailable)",
+        ),
+    }
+}
+
+/// How [`revoke_participant_now`] ended.
+pub(in crate::dashboard) enum Revoked {
+    Done,
+    Unknown,
+    /// A mailbox endpoint could not be closed; nothing durable was written
+    /// (the in-memory denial stays).
+    CloseFailed,
+    /// The durable revoke marker could not be written (in-memory denial
+    /// stays; retry).
+    StoreFailed,
+}
+
+/// Revoke one participant: drop its authority in memory, close its mailbox
+/// endpoints, then commit the durable revoke. Shared by the owner route and
+/// device unpairing (a participant linked to a device goes with it).
+pub(in crate::dashboard) async fn revoke_participant_now(state: &AppState, id: &str) -> Revoked {
+    // B's ordering contract: close the mailbox endpoints BEFORE committing the
+    // revoke; the durable closed marker is the fence. Phase 1 drops the
+    // participant's authority in memory under the registry lock, so no new
+    // engagement can open after it, and returns every engagement that was live
+    // to close. If a close fails we return 503 and never commit the durable
+    // revoke (in-memory denial stays — fail closed). Only once every endpoint
+    // is closed do we commit.
+    let Some(mut affected) = state.external.begin_revoke_participant(id) else {
+        return Revoked::Unknown;
+    };
+    // A re-snapshot guards the race where an engagement was opened between the
+    // caller's view and phase 1: phase 1 refuses new opens, so anything that
+    // slipped in just before is caught here and closed too before the commit.
+    for e in state.external.engagements() {
+        if e.participant_id == id && !affected.iter().any(|a| a.id == e.id) {
+            affected.push(e);
+        }
+    }
+    if close_engagement_endpoints(state, &affected, "participant revoked")
+        .await
+        .is_err()
+    {
+        return Revoked::CloseFailed;
+    }
+    match state.external.revoke_participant(id) {
+        Ok(true) => {
+            tracing::info!(participant = %id, "external participant revoked");
+            Revoked::Done
+        }
+        Ok(false) => Revoked::Unknown,
+        Err(e) => {
+            tracing::warn!(error = %e, "external participant store failed");
+            Revoked::StoreFailed
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkBody {
+    /// The paired device's id, or its name when exactly one device has it.
+    device: String,
+    /// The participant's name, for example `muse` (what agents call as `@muse`).
+    name: String,
+    /// `agent` (default) or `human`.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// Give a paired device the external-participant role: its own token then
+/// also sees the `ext_*` tools and receives assignments sent to `@name`.
+async fn link_device(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<LinkBody>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"device\": \"...\", \"name\": \"...\"}",
+        );
+    };
+    let kind = match body.kind.as_deref() {
+        None | Some("agent") => super::ParticipantKind::Agent,
+        Some("human") => super::ParticipantKind::Human,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "kind is agent or human"),
+    };
+    if body.name.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "name is required");
+    }
+    let devices = state.devices.list();
+    let device = if let Some(device) = devices.iter().find(|d| d.id == body.device) {
+        device
+    } else {
+        let mut named = devices.iter().filter(|d| d.name == body.device);
+        match (named.next(), named.next()) {
+            (Some(device), None) => device,
+            (Some(_), Some(_)) => {
+                return error(
+                    StatusCode::CONFLICT,
+                    "more than one device has that name; name it by id",
+                )
+            }
+            _ => return error(StatusCode::NOT_FOUND, "no such paired device"),
+        }
+    };
+    match state.external.link_device(&body.name, kind, &device.id) {
+        Ok(Ok(participant)) => {
+            audit(
+                &state,
+                json!({
+                    "by": created_by(&state, &headers),
+                    "action": "external_device_linked", "id": participant.id,
+                    "device": device.id, "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({ "participant": participant })).into_response()
+        }
+        Ok(Err(super::LinkRefusal::AlreadyLinked)) => error(
+            StatusCode::CONFLICT,
+            "that device already has an external participant; revoke it first",
+        ),
+        Ok(Err(super::LinkRefusal::Full)) => error(
+            StatusCode::CONFLICT,
+            "too many external participants; revoke one first",
+        ),
         Err(e) => {
             tracing::warn!(error = %e, "external participant store failed");
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "revoke was not saved; retry (the external participant store is unavailable)",
+                "the external participant store is unavailable",
             )
         }
     }
