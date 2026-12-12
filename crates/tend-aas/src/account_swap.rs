@@ -4974,12 +4974,26 @@ pub(crate) fn screen_only_at<'a>(agents: &'a [Agent], endpoint: &str) -> Option<
 /// A hook-fed row still at `endpoint` (one left over from an agent that
 /// quit hides the screen row of the one started there by hand, or keeps
 /// it from being listed at all).
+///
+/// A row on the endpoint's own server wins; one that names no server
+/// (which matches the pane on every server) only when it is the one row
+/// there.
 pub(crate) fn hooked_at<'a>(agents: &'a [Agent], endpoint: &str) -> Option<&'a Agent> {
-    agents.iter().find(|agent| {
-        resumable_id(&agent.session_id)
-            && agent.state != AgentState::Stopped
-            && at_endpoint(agent, endpoint)
-    })
+    let rows: Vec<&Agent> = agents
+        .iter()
+        .filter(|agent| {
+            resumable_id(&agent.session_id)
+                && agent.state != AgentState::Stopped
+                && at_endpoint(agent, endpoint)
+        })
+        .collect();
+    rows.iter()
+        .find(|agent| agent.tmux_socket.is_some())
+        .copied()
+        .or(match rows[..] {
+            [only] => Some(only),
+            _ => None,
+        })
 }
 
 fn at_endpoint(agent: &Agent, endpoint: &str) -> bool {
@@ -8087,6 +8101,32 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
     /// narrow pane: a stop at its limit, which option is selected read from
     /// the one cursor. Its words without the banner, another dialog, or a
     /// Codex pane are no such choice.
+    /// A retry asks for the row left over at its endpoint: one on the
+    /// endpoint's own server wins over one naming none, which is taken
+    /// only alone.
+    #[test]
+    fn the_left_over_row_on_the_endpoint_s_own_server_is_the_one_asked_for() {
+        // On the endpoint's own server a row wins over one naming none;
+        // two naming none are no answer.
+        let endpoint = endpoint_key("%7", Some("/tmp/b"));
+        let mut loose = agent("%7", "loose", AgentKind::ClaudeCode, AgentState::Idle);
+        loose.tmux_socket = None;
+        let mut exact = agent("%7", "exact", AgentKind::ClaudeCode, AgentState::Idle);
+        exact.tmux_socket = Some("/tmp/b".into());
+        let rows = [loose.clone(), exact];
+        assert_eq!(
+            hooked_at(&rows, &endpoint).map(|row| row.session_id.as_str()),
+            Some("exact")
+        );
+        assert_eq!(
+            hooked_at(std::slice::from_ref(&loose), &endpoint).map(|row| row.session_id.as_str()),
+            Some("loose")
+        );
+        let mut other = loose.clone();
+        other.session_id = "other".into();
+        assert!(hooked_at(&[loose, other], &endpoint).is_none());
+    }
+
     #[test]
     fn claude_s_usage_limit_choice_is_a_stop_at_its_limit() {
         let claude = AgentKind::ClaudeCode;
