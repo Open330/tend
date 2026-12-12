@@ -23,17 +23,22 @@ struct SlidePager<Page: View>: View {
     /// Bumped by the same: the trackpad gesture under way is dropped until
     /// the next one begins.
     @State private var dropped = 0
+    @Environment(\.displayScale) private var scale
+    /// The rooms beside the one in front that this swipe has shown: only
+    /// those are built (one, unless the swipe turns back), never both
+    /// sides at once.
+    @State private var awake: Set<String> = []
 
     private var index: Int { pages.firstIndex(of: current) ?? 0 }
     private var moving: Bool { drag != 0 || settling }
 
     var body: some View {
-        HStack(spacing: 0) {
+        PageRow(width: width) {
             ForEach(pages, id: \.self) { room in
-                // Only the room in front is built until a swipe starts:
-                // rooms beside it would redraw on every poll and animate
-                // their typing bubbles unseen.
-                if room == current || moving {
+                // Only the room in front is built until a swipe shows the
+                // one beside it: rooms beside it would redraw on every poll
+                // and animate their typing bubbles unseen.
+                if room == current || (moving && awake.contains(room)) {
                     page(room).frame(width: width)
                 } else {
                     Theme.paper.frame(width: width)
@@ -41,7 +46,7 @@ struct SlidePager<Page: View>: View {
             }
         }
         .frame(width: width, alignment: .leading)
-        .offset(x: -CGFloat(index) * width + drag)
+        .modifier(PixelOffset(x: -CGFloat(index) * width + drag, scale: scale))
         .frame(width: width, alignment: .leading)
         .clipped()
         .background(TrackpadSwipe(enabled: pages.count > 1 && !settling, dropped: dropped, changed: changed, ended: ended))
@@ -56,6 +61,19 @@ struct SlidePager<Page: View>: View {
         // Past the first or last room it gives a little, then holds.
         let beyond = (next > 0 && index == 0) || (next < 0 && index == pages.count - 1)
         drag = beyond ? drag + dx * 0.25 : next
+        if let side = Self.side(from: index, drag: drag) { wake(side) }
+    }
+
+    /// The page a swipe so far is bringing in: the next one when pulled
+    /// left, the previous one when pulled right.
+    nonisolated static func side(from index: Int, drag: CGFloat) -> Int? {
+        drag == 0 ? nil : index + (drag < 0 ? 1 : -1)
+    }
+
+    /// Builds the room at `page` (if there is one) for the rest of the swipe.
+    private func wake(_ page: Int) {
+        guard pages.indices.contains(page), !awake.contains(pages[page]) else { return }
+        awake.insert(pages[page])
     }
 
     /// The swipe let go (or was cancelled: back to where it began).
@@ -73,6 +91,7 @@ struct SlidePager<Page: View>: View {
         quiet.disablesAnimations = true
         withTransaction(quiet) { drag = 0 }
         settling = false
+        awake = []
     }
 
     /// Where a swipe lets go: the next room once it is pulled a fifth of
@@ -93,6 +112,7 @@ struct SlidePager<Page: View>: View {
     private func settle(on target: Int) {
         let from = index
         let room = pages[target]
+        wake(target)
         settling = true
         generation += 1
         let mine = generation
@@ -111,7 +131,49 @@ struct SlidePager<Page: View>: View {
             }
             if target != from { ChatPerformanceBench.count("SlidePager.moved") }
             settling = false
+            awake = []
         }
+    }
+}
+
+/// The pages side by side, each exactly one page wide and as high as the
+/// pager. An `HStack` works out how flexible each page is by asking it for
+/// its size with no height given, and a room's scroll view answers that
+/// by estimating its whole conversation: on every layout of a swipe.
+private struct PageRow: Layout {
+    let width: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: width * CGFloat(subviews.count), height: proposal.replacingUnspecifiedDimensions().height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (index, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX + CGFloat(index) * width, y: bounds.minY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: width, height: bounds.height))
+        }
+    }
+}
+
+/// A sideways offset that lands on whole pixels, also while it animates:
+/// at a fraction of a pixel every text in the rooms is drawn again, on
+/// every frame of a swipe settling.
+struct PixelOffset: GeometryEffect {
+    var x: CGFloat
+    let scale: CGFloat
+
+    var animatableData: CGFloat {
+        get { x }
+        set { x = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: Self.snapped(x, scale: scale), y: 0))
+    }
+
+    nonisolated static func snapped(_ x: CGFloat, scale: CGFloat) -> CGFloat {
+        let step = max(scale, 1)
+        return (x * step).rounded() / step
     }
 }
 
