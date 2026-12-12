@@ -826,10 +826,95 @@ private final class Marker {}
         #expect(FleetLink.reconnectDelay(failures: 1_000) == 30)
     }
 
-    @Test func fetchesStayApart() {
-        let now = Date()
-        #expect(FleetLink.fetchDelay(lastFetch: nil, now: now) == 0)
-        #expect(FleetLink.fetchDelay(lastFetch: now.addingTimeInterval(-2), now: now) == 0)
-        #expect(abs(FleetLink.fetchDelay(lastFetch: now.addingTimeInterval(-0.2), now: now) - 0.3) < 0.001)
+    @Test func theFirstSignalAfterAQuietSpellFetchesAtOnce() {
+        var gate = FetchGate()
+        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
+        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
+        let t0 = Date()
+        #expect(ask(true))
+        #expect(next(t0) == .fetch)
+        #expect(next(t0.addingTimeInterval(0.1)) == .done)
+        #expect(!gate.running)
+        // Quiet for longer than the gap: at once again.
+        #expect(ask(true))
+        #expect(next(t0.addingTimeInterval(2)) == .fetch)
     }
+
+    @Test func steadySignalsFetchAtMostEveryGapAndOnceAfterTheLast() {
+        var gate = FetchGate()
+        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
+        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
+        let t0 = Date()
+        func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
+        func waits(_ step: FetchGate.Step) -> Double? { if case .wait(let seconds) = step { seconds } else { nil } }
+        #expect(ask(true))
+        #expect(next(at(0)) == .fetch)
+        // Signals while that fetch runs: one more fetch, held to the gap.
+        #expect(!ask(true))
+        #expect(!ask(true))
+        #expect(waits(next(at(0.3))).map { abs($0 - 1.2) < 0.001 } == true)
+        // More while it waits are answered by the same fetch.
+        #expect(!ask(true))
+        #expect(next(at(1.5)) == .fetch)
+        // The last change landed during that fetch: fetched after it.
+        #expect(!ask(true))
+        #expect(waits(next(at(1.6))).map { abs($0 - 1.4) < 0.001 } == true)
+        #expect(next(at(3.0)) == .fetch)
+        #expect(next(at(3.1)) == .done)
+    }
+
+    @Test func aPollIsNotHeldBackAndJoinsARunningFetch() {
+        var gate = FetchGate()
+        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
+        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
+        let t0 = Date()
+        #expect(ask(true))
+        #expect(next(t0) == .fetch)
+        #expect(next(t0) == .done)
+        #expect(ask(false))
+        #expect(next(t0.addingTimeInterval(0.2)) == .fetch, "a poll right after a signal's fetch")
+        #expect(!ask(false), "one runs: it follows that one")
+        #expect(next(t0.addingTimeInterval(0.3)) == .fetch)
+        #expect(next(t0.addingTimeInterval(0.4)) == .done)
+    }
+
+    @Test func nothingGathersWithoutBoundOnTheReceivePath() {
+        var reader = SSEReader()
+        var most = 0
+        var events: [SSEEvent] = []
+        func receive(_ text: some Sequence<UInt8>) {
+            for byte in text {
+                events += reader.receive(byte)
+                most = max(most, reader.buffered)
+            }
+        }
+        // A megabyte without a line end, then a good event.
+        receive(repeatElement(UInt8(ascii: "x"), count: 1 << 20))
+        receive("\n\nevent: changed\ndata: 1\n\n".utf8)
+        // Many short data lines in one event: dropped whole.
+        receive(Array("data: abcdefgh\n".utf8).repeated(20_000))
+        receive("\nevent: changed\ndata: 2\n\n".utf8)
+        #expect(events == [SSEEvent(name: "changed", data: "1"), SSEEvent(name: "changed", data: "2")])
+        #expect(most <= SSEParser.maxLine + SSEParser.maxEvent + SSEReader.chunkLimit, "held at most \(most) bytes")
+    }
+
+    @Test func theReceivePathReadsAnAsyncByteStream() async throws {
+        let wire = Array("event: ready\ndata: 0\n\n:\n\n".utf8) + repeatElement(UInt8(ascii: "y"), count: 100_000) + Array("\n\nevent: changed\r\ndata: 1\r\n\r\n".utf8)
+        let bytes = AsyncStream<UInt8> { continuation in
+            for byte in wire { continuation.yield(byte) }
+            continuation.finish()
+        }
+        let got = Collected()
+        try await SSEReader.read(bytes) { got.events.append($0) }
+        let events = await MainActor.run { got.events }
+        #expect(events == [SSEEvent(name: "ready", data: "0"), SSEEvent(name: "changed", data: "1")])
+    }
+}
+
+@MainActor private final class Collected: Sendable {
+    var events: [SSEEvent] = []
+}
+
+private extension Array {
+    func repeated(_ times: Int) -> [Element] { Array((0..<times).map { _ in self }.joined()) }
 }

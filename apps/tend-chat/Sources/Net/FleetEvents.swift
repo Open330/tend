@@ -16,13 +16,20 @@ struct SSEEvent: Equatable, Sendable {
 struct SSEParser: Sendable {
     /// Longest line kept; the dashboard's lines are a few bytes.
     static let maxLine = 16 * 1024
+    /// Most data one event may gather; a larger event is dropped whole.
+    static let maxEvent = 16 * 1024
 
     private var line: [UInt8] = []
     private var lastWasCR = false
     private var name = ""
     private var data: [String] = []
+    private var dataBytes = 0
     private var hasData = false
     private var overlong = false
+    private var eventOverlong = false
+
+    /// Bytes held for the line and the event not yet ended.
+    var buffered: Int { line.count + dataBytes }
 
     /// The events completed by these bytes, in order.
     mutating func feed(_ bytes: some Sequence<UInt8>) -> [SSEEvent] {
@@ -45,8 +52,8 @@ struct SSEParser: Sendable {
     private mutating func endLine() -> SSEEvent? {
         defer { line.removeAll(keepingCapacity: true); overlong = false }
         if line.isEmpty {
-            defer { name = ""; data = []; hasData = false }
-            guard hasData else { return nil }
+            defer { name = ""; data = []; dataBytes = 0; hasData = false; eventOverlong = false }
+            guard hasData, !eventOverlong else { return nil }
             return SSEEvent(name: name.isEmpty ? "message" : name, data: data.joined(separator: "\n"))
         }
         // A cut line is not trusted for anything.
@@ -64,10 +71,48 @@ struct SSEParser: Sendable {
         }
         switch field {
         case "event": name = String(value)
-        case "data": data.append(String(value)); hasData = true
+        case "data":
+            hasData = true
+            // Each line also costs its separator.
+            dataBytes += value.utf8.count + 1
+            if dataBytes > Self.maxEvent {
+                eventOverlong = true
+                data = []
+                dataBytes = 0
+            } else if !eventOverlong {
+                data.append(String(value))
+            }
         default: break
         }
         return nil
+    }
+}
+
+/// Bytes as they arrive, handed to the parser a line (or at most
+/// `chunkLimit` bytes) at a time: nothing gathers without bound however the
+/// stream is cut.
+struct SSEReader: Sendable {
+    static let chunkLimit = 1024
+
+    private var chunk: [UInt8] = []
+    private var parser = SSEParser()
+
+    /// Bytes held: the chunk not yet parsed and what the parser keeps.
+    var buffered: Int { chunk.count + parser.buffered }
+
+    mutating func receive(_ byte: UInt8) -> [SSEEvent] {
+        chunk.append(byte)
+        guard byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r") || chunk.count >= Self.chunkLimit else { return [] }
+        defer { chunk.removeAll(keepingCapacity: true) }
+        return parser.feed(chunk)
+    }
+
+    /// Reads `bytes` to their end, calling `onEvent` for each event.
+    static func read<Bytes: AsyncSequence>(_ bytes: Bytes, onEvent: @MainActor @Sendable (SSEEvent) -> Void) async throws where Bytes.Element == UInt8 {
+        var reader = SSEReader()
+        for try await byte in bytes {
+            for event in reader.receive(byte) { await onEvent(event) }
+        }
     }
 }
 
@@ -83,8 +128,6 @@ enum FleetLink: Equatable, Sendable {
 
     /// Seconds between fallback polls while the signal is live.
     static let livePoll: Double = 30
-    /// Shortest gap between two fleet fetches a signal asks for.
-    static let fetchGap: Double = 0.5
 
     /// How often to poll: slowly while the signal is live (it tells us
     /// sooner), else as set (see `ChatStore.pollEvery`).
@@ -98,12 +141,53 @@ enum FleetLink: Equatable, Sendable {
         guard failures > 0 else { return 0.5 }
         return min(30, pow(2, Double(min(failures, 6) - 1)))
     }
+}
 
-    /// Seconds until a signal's fetch may start, so fetches stay at least
-    /// `fetchGap` apart.
-    static func fetchDelay(lastFetch: Date?, now: Date) -> Double {
-        guard let lastFetch else { return 0 }
-        return max(0, fetchGap - now.timeIntervalSince(lastFetch))
+/// When to fetch the fleet: one fetch at a time; one asked while another
+/// runs follows it (so the last change is always fetched after it landed).
+/// The first signal after a quiet spell fetches at once; while signals keep
+/// coming, their fetches start at least `gap` apart. A poll's fetch is not
+/// held back. One gate per connection.
+struct FetchGate: Sendable {
+    static let gap: Double = 1.5
+
+    enum Step: Equatable {
+        case fetch
+        case wait(Double)
+        /// Nothing more asked: the loop ends.
+        case done
+    }
+
+    private(set) var running = false
+    private var asked = false
+    private var askedBySignal = false
+    private var lastSignalFetch: Date?
+
+    /// A fetch is wanted. `true`: start the loop; `false`: the running loop
+    /// will do it.
+    mutating func ask(signalled: Bool) -> Bool {
+        asked = true
+        askedBySignal = askedBySignal || signalled
+        if running { return false }
+        running = true
+        return true
+    }
+
+    /// What the running loop does next. A fetch answers everything asked
+    /// before it starts.
+    mutating func next(now: Date) -> Step {
+        guard asked else {
+            running = false
+            return .done
+        }
+        if askedBySignal, let last = lastSignalFetch {
+            let wait = Self.gap - now.timeIntervalSince(last)
+            if wait > 0 { return .wait(wait) }
+        }
+        if askedBySignal { lastSignalFetch = now }
+        asked = false
+        askedBySignal = false
+        return .fetch
     }
 }
 
@@ -157,17 +241,8 @@ extension ChatClient {
         guard http.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("text/event-stream") == true else {
             throw StreamEnd.unsupported
         }
-        var parser = SSEParser()
-        var chunk: [UInt8] = []
-        chunk.reserveCapacity(256)
         do {
-            for try await byte in bytes {
-                chunk.append(byte)
-                // Hand over whole lines: events end in a newline.
-                guard byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r") else { continue }
-                for event in parser.feed(chunk) { await onEvent(event) }
-                chunk.removeAll(keepingCapacity: true)
-            }
+            try await SSEReader.read(bytes, onEvent: onEvent)
         } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch is CancellationError {
