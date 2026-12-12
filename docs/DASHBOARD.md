@@ -797,7 +797,8 @@ is served; an older dashboard answers 404 and the app keeps polling.
 
 - **Same gate as `/api/device/fleet`**: a device token with `operate`
   (no token or the operator's token 401, any other scope 403, no Fleet
-  503). The device is authorized again before every frame, so a device
+  503). The device is authorized again before every frame, the first
+  included, so a device
   that is removed, limited to deciding, or whose token expired loses the
   stream at its next frame, at most 15 s later.
 - **No data**: `event: ready` (`data: 0`, with `retry: 3000`) once when
@@ -816,15 +817,31 @@ is served; an older dashboard answers 404 and the app keeps polling.
   reconnects), `X-Accel-Buffering: no`, no compression. A stream ends
   after 30 minutes and the client reconnects. At most 4 open streams per
   device and 64 in all (429 beyond); a disconnect frees its slot.
+- **Not tied to the client reading**: the signals come from a task of
+  their own, handed to the response one frame at a time. The 30 minute
+  end, the re-authorization and the slot do not wait for the body to be
+  read: a client that stops reading loses the stream (and its slot and
+  Fleet subscription) once a frame has waited 30 s for it. Its socket and
+  the one frame already handed over stay with the HTTP server, as for any
+  slow client, until the peer reads or the OS drops the connection.
 
-Tend Chat keeps a 30 s poll while the signal is live and goes back to its
-set interval when the stream is down or unsupported; on iPhone it closes
-the stream in the background.
+Tend Chat fetches at once on the first signal after a quiet spell; while
+changes keep coming it fetches at most every 1.5 s, always once more after
+the last one. It keeps a 30 s poll while the signal is live and goes back
+to its set interval when the stream is down or unsupported; on iPhone it
+closes the stream in the background.
 
-Changes reach the Fleet cache as they reach Fleet: an agent's state
-change (a turn ending, a new question) at once, other agent fields (a
-recap, a prompt queued while working) with the next `[fleet]
-refresh_secs` scan.
+What is signalled, and what only a poll picks up:
+
+- Changes reach the Fleet cache as they reach Fleet: an agent's state
+  change (a turn ending, a new question) at once, other agent fields (a
+  recap, a prompt queued while working, a late answer on an idle row) with
+  the next `[fleet] refresh_secs` scan, and are signalled then. (Feeding
+  the local store's other changes to the Fleet cache sooner is a planned
+  follow-up.)
+- Timestamp-only changes are never signalled: a host's `last_seen_at`
+  moving without a state change, and the snapshot's `generated_at`, which
+  is new on every read. A poll picks them up.
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet

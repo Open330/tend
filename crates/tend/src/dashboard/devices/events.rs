@@ -7,7 +7,9 @@
 //! The source is the same `FleetStore` that route reads, through its own
 //! broadcast (`FleetStore::subscribe`): every host insert or visible change
 //! publishes there. Mailbox-only notices (no host content changed) are
-//! skipped. On the wire (`text/event-stream`):
+//! skipped, and timestamp-only changes are never published (a host's
+//! `last_seen_at` moving alone, the snapshot's `generated_at`): a poll picks
+//! those up. On the wire (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
@@ -18,11 +20,21 @@
 //! - `:` comment lines every [`HEARTBEAT`], so proxies (a Cloudflare
 //!   tunnel) keep the connection open and the client notices a dead one.
 //!
-//! The device is authorized again before every frame it is sent: a device
-//! removed, limited to deciding, or whose token expired loses the stream at
-//! its next frame (at most [`HEARTBEAT`] later). Each stream ends after
-//! [`LIFETIME`] and the client reconnects. At most [`PER_DEVICE`] streams
-//! per device and [`TOTAL`] in all (429 beyond).
+//! The device is authorized again before every frame it is sent, the first
+//! (`ready`) included: a device removed, limited to deciding, or whose
+//! token expired loses the stream at its next frame (at most [`HEARTBEAT`]
+//! later). Each stream ends after [`LIFETIME`] and the client reconnects.
+//! At most [`PER_DEVICE`] streams per device and [`TOTAL`] in all (429
+//! beyond).
+//!
+//! The signals are made by a task of their own, handed to the response
+//! body through a one-frame channel. Lifetime, re-authorization and the
+//! slot therefore never depend on the body being read: a client that stops
+//! reading (transport backpressure) loses the stream once a frame has
+//! waited [`SEND_TIMEOUT`] for it, and its slot and Fleet subscription are
+//! freed then. What remains of such a connection (the socket and the one
+//! frame already handed over) is the HTTP server's, like any slow client's,
+//! until the peer reads or the OS gives up on it.
 use super::{DeviceAuth, Devices, Scope};
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetUpdate;
@@ -42,6 +54,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// Shortest gap between two `changed` signals.
@@ -54,6 +67,8 @@ pub(super) const LIFETIME: Duration = Duration::from_secs(30 * 60);
 pub(super) const PER_DEVICE: usize = 4;
 /// Open streams for all devices together.
 pub(super) const TOTAL: usize = 64;
+/// A frame the client has not taken by then ends the stream.
+pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a client should wait before reconnecting (the SSE `retry:`).
 const RETRY: Duration = Duration::from_secs(3);
 
@@ -151,6 +166,9 @@ impl Watch {
     async fn next(&mut self) -> Option<Event> {
         if !self.started {
             self.started = true;
+            if !self.authorized() {
+                return None;
+            }
             return Some(Event::default().event("ready").data("0").retry(RETRY));
         }
         loop {
@@ -185,6 +203,22 @@ impl Watch {
                     Err(RecvError::Closed) => return None,
                 },
             }
+        }
+    }
+}
+
+/// Produce frames until the stream ends, the client goes away, or it stops
+/// reading for [`SEND_TIMEOUT`]. Dropping `watch` frees its slot and its
+/// broadcast receiver.
+async fn run(mut watch: Watch, frames: mpsc::Sender<Event>) {
+    loop {
+        let frame = tokio::select! {
+            frame = watch.next() => frame,
+            () = frames.closed() => None,
+        };
+        let Some(frame) = frame else { return };
+        if frames.send_timeout(frame, SEND_TIMEOUT).await.is_err() {
+            return;
         }
     }
 }
@@ -227,9 +261,15 @@ pub(super) async fn events(
         started: false,
         _slot: slot,
     };
-    let frames = stream::unfold(watch, |mut watch| async move {
-        let frame = watch.next().await?;
-        Some((Ok::<_, Infallible>(frame), watch))
+    // The watch runs in its own task and hands frames over one at a time,
+    // so its lifetime, re-authorization and slot never wait on the body
+    // being read: a client that stops reading holds no frame longer than
+    // [`SEND_TIMEOUT`], and one that disconnects frees its slot at once.
+    let (frames_tx, frames_rx) = mpsc::channel::<Event>(1);
+    tokio::spawn(run(watch, frames_tx));
+    let frames = stream::unfold(frames_rx, |mut frames| async move {
+        let frame = frames.recv().await?;
+        Some((Ok::<_, Infallible>(frame), frames))
     });
     let mut response =
         Sse::new(Box::pin(frames) as std::pin::Pin<Box<dyn Stream<Item = _> + Send>>)
