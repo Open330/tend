@@ -156,8 +156,12 @@ enum ChatPerformanceBench {
         guard let busiest = store.rooms.max(by: {
             (crews[$0].map { store.messages(in: $0).count } ?? 0) < (crews[$1].map { store.messages(in: $0).count } ?? 0)
         }) else { throw BenchError.fixture }
-        for index in 0..<repeats("OPENS") {
-            let target = index.isMultiple(of: 2) ? ChatHome.tend : busiest
+        // Tend's room is open at launch: an odd count starts with the
+        // busiest, so every open is a change and the last is the busiest.
+        let opens = repeats("OPENS")
+        let shift = opens.isMultiple(of: 2) ? 0 : 1
+        for index in 0..<opens {
+            let target = (index + shift).isMultiple(of: 2) ? ChatHome.tend : busiest
             let cpu = cpuSeconds()
             busy = []
             actionStart = sinceLaunch()
@@ -291,7 +295,7 @@ enum ChatPerformanceBench {
     /// Each measured action runs 4 times; TEND_CHAT_BENCH_<OPENS|SWIPES|SCROLLS>
     /// changes that (a profile of one action: the others at 0).
     private static func repeats(_ action: String) -> Int {
-        ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_\(action)"].flatMap(Int.init) ?? 4
+        max(0, ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_\(action)"].flatMap(Int.init) ?? 4)
     }
 
     private static func idle(_ name: String) async throws {

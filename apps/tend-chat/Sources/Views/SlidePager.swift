@@ -90,13 +90,14 @@ struct SlidePager<Page: View>: View {
     private func reset() {
         arriving = nil
         dropped += 1
+        // A side room woken by a swipe that came back to rest is not kept.
+        awake = []
         guard drag != 0 || settling else { return }
         generation += 1
         var quiet = Transaction()
         quiet.disablesAnimations = true
         withTransaction(quiet) { drag = 0 }
         settling = false
-        awake = []
     }
 
     /// Where a swipe lets go: the next room once it is pulled a fifth of
