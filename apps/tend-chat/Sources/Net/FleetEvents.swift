@@ -56,8 +56,14 @@ struct SSEParser: Sendable {
             guard hasData, !eventOverlong else { return nil }
             return SSEEvent(name: name.isEmpty ? "message" : name, data: data.joined(separator: "\n"))
         }
-        // A cut line is not trusted for anything.
-        if overlong || line.first == UInt8(ascii: ":") { return nil }
+        // A cut line is not trusted for anything, and spoils its event.
+        if overlong {
+            eventOverlong = true
+            data = []
+            dataBytes = 0
+            return nil
+        }
+        if line.first == UInt8(ascii: ":") { return nil }
         let text = String(decoding: line, as: UTF8.self)
         let field: Substring
         var value: Substring
@@ -116,9 +122,11 @@ struct SSEReader: Sendable {
     }
 }
 
-/// How the live fleet signal stands for the chat's dashboard.
+/// How the live fleet signal stands for the chat's dashboard, and the
+/// poller's timing decisions (pure, for tests).
 enum FleetLink: Equatable, Sendable {
-    /// Not open yet, or the dashboard does not list `fleet_events`.
+    /// Not open (the dashboard does not list `fleet_events`, or the app is
+    /// in the background).
     case off
     case live
     /// Dropped; `failures` in a row since it was last live.
@@ -128,6 +136,8 @@ enum FleetLink: Equatable, Sendable {
 
     /// Seconds between fallback polls while the signal is live.
     static let livePoll: Double = 30
+    /// Shortest time from one fetch's start to the next.
+    static let minGap: Double = 1.5
 
     /// How often to poll: slowly while the signal is live (it tells us
     /// sooner), else as set (see `ChatStore.pollEvery`).
@@ -135,59 +145,23 @@ enum FleetLink: Equatable, Sendable {
         self == .live ? max(seconds, Self.livePoll) : ChatStore.pollEvery(seconds, seen: seen)
     }
 
+    /// Seconds the poller still waits after a fetch that started at
+    /// `fetchStarted` before it takes the next wake.
+    static func gapLeft(after fetchStarted: Date, now: Date) -> Double {
+        max(0, minGap - now.timeIntervalSince(fetchStarted))
+    }
+
+    /// The poll timer is due: no fetch has started for `every` seconds.
+    static func pollDue(lastFetch: Date?, now: Date, every: Double) -> Bool {
+        guard let lastFetch else { return true }
+        return now.timeIntervalSince(lastFetch) >= every
+    }
+
     /// Seconds to wait before opening the stream again: soon after a stream
     /// the server ended (its lifetime), then 1, 2, 4 … 30 after failures.
     static func reconnectDelay(failures: Int) -> Double {
         guard failures > 0 else { return 0.5 }
         return min(30, pow(2, Double(min(failures, 6) - 1)))
-    }
-}
-
-/// When to fetch the fleet: one fetch at a time; one asked while another
-/// runs follows it (so the last change is always fetched after it landed).
-/// The first signal after a quiet spell fetches at once; while signals keep
-/// coming, their fetches start at least `gap` apart. A poll's fetch is not
-/// held back. One gate per connection.
-struct FetchGate: Sendable {
-    static let gap: Double = 1.5
-
-    enum Step: Equatable {
-        case fetch
-        case wait(Double)
-        /// Nothing more asked: the loop ends.
-        case done
-    }
-
-    private(set) var running = false
-    private var asked = false
-    private var askedBySignal = false
-    private var lastSignalFetch: Date?
-
-    /// A fetch is wanted. `true`: start the loop; `false`: the running loop
-    /// will do it.
-    mutating func ask(signalled: Bool) -> Bool {
-        asked = true
-        askedBySignal = askedBySignal || signalled
-        if running { return false }
-        running = true
-        return true
-    }
-
-    /// What the running loop does next. A fetch answers everything asked
-    /// before it starts.
-    mutating func next(now: Date) -> Step {
-        guard asked else {
-            running = false
-            return .done
-        }
-        if askedBySignal, let last = lastSignalFetch {
-            let wait = Self.gap - now.timeIntervalSince(last)
-            if wait > 0 { return .wait(wait) }
-        }
-        if askedBySignal { lastSignalFetch = now }
-        asked = false
-        askedBySignal = false
-        return .fetch
     }
 }
 

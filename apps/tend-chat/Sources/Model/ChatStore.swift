@@ -236,24 +236,25 @@ final class ChatStore {
 
     private var demo: DemoFleet?
     private var client: ChatClient?
+    /// The connection's one fetching loop; it fetches when woken.
     private var poller: Task<Void, Never>?
-    /// Reads the dashboard's live fleet signal (GET /api/device/events).
-    @ObservationIgnored private var watcher: Task<Void, Never>?
-    /// How that signal stands; the poll slows down while it is live.
+    /// Wakes the poller: the live signal, the poll timer, coming to the
+    /// front. Keeps the newest wake, so one during a fetch is not lost.
+    @ObservationIgnored private var wake: AsyncStream<Void>.Continuation?
+    /// Wakes the poller when its poll interval is up.
+    @ObservationIgnored private var ticker: Task<Void, Never>?
+    /// Reads GET /api/device/events and wakes the poller on a signal.
+    @ObservationIgnored private var stream: Task<Void, Never>?
+    /// How the live signal stands (written by the stream task).
     @ObservationIgnored private(set) var link: FleetLink = .off
     /// The dashboard lists `fleet_events`; nil until features are read.
     @ObservationIgnored private var hasFleetEvents: Bool?
-    /// This connection's fetches: one at a time, spaced while signals
-    /// keep coming. A new one with every stop.
-    @ObservationIgnored private var gate = FetchGate()
+    /// When the last fetch started (written by the poller).
     @ObservationIgnored private var lastFetch: Date?
-    /// Moves on whenever the watcher is started or stopped, so a stopped
-    /// one's late events and endings are ignored.
-    @ObservationIgnored private var watcherID = 0
     /// Counts fleet signals, so a waiting follow-up looks again soon.
     @ObservationIgnored private var signals = 0
-    /// Moves on with every stop, so an answer from before (another
-    /// dashboard, the demo) is dropped.
+    /// Moves on with every connect and stop: a task holding another value
+    /// writes nothing.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var byID: [String: Helper] = [:] {
         didSet { updateHelperEntries() }
@@ -731,21 +732,12 @@ final class ChatStore {
         client = ChatClient(origin: pairing.origin, token: pairing.token)
         reset()
         _ = restore()
-        poller = Task { [weak self] in
-            await self?.loadFeatures()
-            self?.startWatching()
-            await self?.fetch(first: true)
-            // Waits in steps, so coming back on screen polls soon. A
-            // fleet signal fetches in between (see `signalled`).
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self else { return }
-                let every = self.link.pollEvery(self.prefs.pollSeconds, seen: self.seen)
-                if Date().timeIntervalSince(self.lastFetch ?? .distantPast) >= every {
-                    await self.fetch(first: false)
-                }
-            }
-        }
+        generation += 1
+        let mine = generation
+        let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.wake = wake
+        poller = Task { [weak self] in await self?.run(connection: mine, wakes: wakes) }
+        ticker = Task { [weak self] in await self?.tick(connection: mine, wake: wake) }
     }
 
     func signOut() {
@@ -759,74 +751,96 @@ final class ChatStore {
         generation += 1
         poller?.cancel()
         poller = nil
-        stopWatching()
+        ticker?.cancel()
+        ticker = nil
+        stream?.cancel()
+        stream = nil
+        wake?.finish()
+        wake = nil
         hasFleetEvents = nil
         link = .off
-        gate = FetchGate()
         lastFetch = nil
+    }
+
+    // MARK: Fetching (one loop per connection)
+
+    /// This connection's task, not cancelled: it may write.
+    private func owns(_ connection: Int) -> Bool {
+        !Task.isCancelled && generation == connection
+    }
+
+    /// Fetch at once, then whenever woken; after each fetch wait at least
+    /// `FleetLink.minGap` from its start. A wake during the fetch or the
+    /// wait is kept, so a change after a fetch is always fetched.
+    private func run(connection mine: Int, wakes: AsyncStream<Void>) async {
+        await fetchOnce(connection: mine)
+        for await _ in wakes {
+            guard owns(mine) else { return }
+            await fetchOnce(connection: mine)
+        }
+    }
+
+    private func fetchOnce(connection mine: Int) async {
+        if hasFleetEvents == nil {
+            await loadFeatures(connection: mine)
+            guard owns(mine) else { return }
+            startStream(connection: mine)
+        }
+        let started = Date()
+        lastFetch = started
+        await poll(first: !loaded)
+        guard owns(mine) else { return }
+        let gap = FleetLink.gapLeft(after: started, now: Date())
+        if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
+    }
+
+    /// Wakes the poller when no fetch has started for its poll interval:
+    /// 30 s while the live signal is, else as set. Checks each second, so
+    /// coming back on screen polls soon.
+    private func tick(connection mine: Int, wake: AsyncStream<Void>.Continuation) async {
+        while owns(mine) {
+            try? await Task.sleep(for: .seconds(1))
+            guard owns(mine) else { return }
+            let every = link.pollEvery(prefs.pollSeconds, seen: seen)
+            if FleetLink.pollDue(lastFetch: lastFetch, now: Date(), every: every) { wake.yield() }
+        }
     }
 
     // MARK: Live fleet signal
 
     /// Opens the live signal if the dashboard has it and the app is in
-    /// front (iOS drops it in the background).
-    private func startWatching() {
-        guard watcher == nil, client != nil, onScreen, link != .unsupported else { return }
-        watcherID += 1
-        let id = watcherID, connection = generation
-        watcher = Task { [weak self] in await self?.watch(id: id, connection: connection) }
+    /// front (iOS closes it in the background).
+    private func startStream(connection mine: Int) {
+        guard stream == nil, onScreen, hasFleetEvents == true, link != .unsupported,
+              let client, let wake, generation == mine else { return }
+        stream = Task { [weak self] in await self?.watch(connection: mine, client: client, wake: wake) }
     }
 
-    private func stopWatching() {
-        watcherID += 1
-        watcher?.cancel()
-        watcher = nil
-        if link == .live { link = .down(failures: 0) }
-    }
-
-    /// The watcher started as `id` on `connection` is still the one.
-    private func current(_ id: Int, _ connection: Int) -> Bool {
-        id == watcherID && connection == generation && !Task.isCancelled
-    }
-
-    private func watch(id: Int, connection: Int) async {
+    private func watch(connection mine: Int, client: ChatClient, wake: AsyncStream<Void>.Continuation) async {
         var failures = 0
-        while current(id, connection) {
-            guard let client else { return }
-            if hasFleetEvents == nil {
-                await loadFeatures()
-                guard current(id, connection) else { return }
-            }
-            switch hasFleetEvents {
-            case false?:
-                link = .off
-                return
-            case nil:
-                // Features unread (offline): try again after a pause.
-                failures += 1
-                link = .down(failures: failures)
-                try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures)))
-                continue
-            case true?:
-                break
-            }
+        while owns(mine) {
             do {
                 try await client.watchFleet { [weak self] event in
-                    self?.signalled(event, watcher: id, connection: connection)
+                    guard let self, self.owns(mine) else { return }
+                    switch event.name {
+                    case "ready": break
+                    case "changed": self.signals += 1
+                    default: return
+                    }
+                    self.link = .live
+                    wake.yield()
                 }
-                guard current(id, connection) else { return }
+                guard owns(mine) else { return }
                 // The server ended it (its lifetime): open a new one soon.
                 failures = 0
                 link = .down(failures: 0)
             } catch {
-                guard current(id, connection) else { return }
+                guard owns(mine) else { return }
                 switch error {
-                case is CancellationError:
-                    return
                 case ChatClient.StreamEnd.unsupported:
                     link = .unsupported
                     return
-                case ChatError.signedOut:
+                case ChatError.signedOut, ChatError.notAllowed:
                     link = .off
                     return
                 default:
@@ -836,46 +850,6 @@ final class ChatStore {
                 }
             }
             try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures)))
-        }
-    }
-
-    /// An event from the live signal: `ready` once it is open, then
-    /// `changed` whenever the fleet may have changed. Each asks for a
-    /// fetch: `ready` for what changed before the stream opened.
-    private func signalled(_ event: SSEEvent, watcher id: Int, connection: Int) {
-        guard current(id, connection) else { return }
-        switch event.name {
-        case "ready":
-            link = .live
-        case "changed":
-            link = .live
-            signals += 1
-        default:
-            return
-        }
-        Task { await self.fetch(first: false, signalled: true) }
-    }
-
-    /// Fetch the fleet as this connection's `gate` says: one fetch at a
-    /// time, spaced while signals keep coming, always once more after the
-    /// last ask. A loop left from another connection stops at its next step
-    /// and never touches this one's gate.
-    private func fetch(first: Bool, signalled: Bool = false) async {
-        let connection = generation
-        guard gate.ask(signalled: signalled) else { return }
-        var first = first
-        while connection == generation {
-            switch gate.next(now: Date()) {
-            case .done:
-                return
-            case .wait(let seconds):
-                try? await Task.sleep(for: .seconds(seconds))
-            case .fetch:
-                guard client != nil else { return }
-                lastFetch = Date()
-                await poll(first: first)
-                first = false
-            }
         }
     }
 
@@ -915,13 +889,12 @@ final class ChatStore {
         resumed = false
     }
 
-    private func loadFeatures() async {
+    private func loadFeatures(connection mine: Int) async {
         guard let client else { return }
-        let asked = generation
-        if let features = try? await client.features(), asked == generation {
-            canReply = features.contains("followup")
-            hasFleetEvents = features.contains("fleet_events")
-        }
+        let features = try? await client.features()
+        guard owns(mine), let features else { return }
+        canReply = features.contains("followup")
+        hasFleetEvents = features.contains("fleet_events")
     }
 
     private func poll(first: Bool) async {
@@ -963,17 +936,19 @@ final class ChatStore {
 
     private var lastPollProblem: String?
     /// iOS: the app is in front. Polls come every pollSeconds while the
-    /// app is seen, otherwise every 15 s at most; the live fleet signal is
-    /// open only while it is.
+    /// app is seen, otherwise every 15 s at most; the live signal is open
+    /// only while it is.
     @ObservationIgnored var onScreen = true {
         didSet {
-            guard onScreen != oldValue else { return }
+            guard onScreen != oldValue, client != nil else { return }
             if onScreen {
-                startWatching()
+                startStream(connection: generation)
                 // Back in front: look now rather than at the next poll.
-                if client != nil { Task { await self.fetch(first: false) } }
+                wake?.yield()
             } else {
-                stopWatching()
+                stream?.cancel()
+                stream = nil
+                if link == .live { link = .down(failures: 0) }
             }
         }
     }

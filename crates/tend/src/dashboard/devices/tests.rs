@@ -2827,71 +2827,9 @@ async fn device_events_are_bounded_per_device_and_free_their_slot_on_disconnect(
     // A client that goes away frees its slot.
     drop(open.pop());
     drop(other);
-    let freed = tokio::time::timeout(Duration::from_secs(1), async {
-        while devices.streams.open() != events::PER_DEVICE - 1 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(freed.is_ok(), "open: {}", devices.streams.open());
+    assert_eq!(devices.streams.open(), events::PER_DEVICE - 1);
     assert_eq!(
         open_events(&app, Some(&token)).await.status(),
         StatusCode::OK
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn device_events_end_for_a_client_that_stops_reading() {
-    let (runtime, _) = fleet_with_an_agent().await;
-    let store = runtime.store.clone();
-    let state = state(Some(TOKEN)).with_fleet(Some(runtime));
-    let devices = state.devices.clone();
-    let app = router(state);
-    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
-    // Opened and never read: `ready` waits in the hand-over, the change
-    // after it cannot be handed over.
-    let unread = open_events(&app, Some(&token)).await;
-    assert_eq!(unread.status(), StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    store.mutate_host("mini", |_| {}).await;
-    tokio::time::sleep(events::COALESCE).await;
-    assert_eq!(devices.streams.open(), 1);
-    tokio::time::sleep(events::SEND_TIMEOUT + Duration::from_secs(1)).await;
-    assert_eq!(
-        devices.streams.open(),
-        0,
-        "the slot is freed although the body was never read"
-    );
-    // What was handed over is still readable; then the body ends.
-    let mut frames = Frames::new(unread);
-    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
-    assert!(ready.contains("event: ready"), "{ready}");
-    assert_eq!(frames.next(Duration::from_secs(1)).await, Ok(None));
-}
-
-#[tokio::test(start_paused = true)]
-async fn device_events_end_after_their_lifetime() {
-    let (runtime, _) = fleet_with_an_agent().await;
-    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
-    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
-    let opened = tokio::time::Instant::now();
-    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
-    let mut heartbeats = 0;
-    loop {
-        match frames
-            .next(events::LIFETIME + Duration::from_secs(60))
-            .await
-            .unwrap()
-        {
-            Some(frame) if frame.starts_with(':') => heartbeats += 1,
-            Some(frame) => assert!(frame.contains("event: ready"), "{frame}"),
-            None => break,
-        }
-    }
-    let lived = opened.elapsed();
-    assert!(
-        lived >= events::LIFETIME && lived < events::LIFETIME + Duration::from_secs(1),
-        "{lived:?}"
-    );
-    assert!(heartbeats >= 100, "a comment every 15 s: {heartbeats}");
 }

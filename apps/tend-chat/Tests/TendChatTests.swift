@@ -809,7 +809,7 @@ private final class Marker {}
     @Test func anOverlongLineIsDropped() {
         let long = "data: " + String(repeating: "x", count: SSEParser.maxLine + 10) + "\n"
         #expect(events(long + "\n").isEmpty)
-        #expect(events(long + "event: changed\ndata: 1\n\n") == [SSEEvent(name: "changed", data: "1")])
+        #expect(events(long + "\nevent: changed\ndata: 1\n\n") == [SSEEvent(name: "changed", data: "1")])
     }
 
     @MainActor @Test func thePollSlowsDownOnlyWhileTheSignalIsLive() {
@@ -826,56 +826,29 @@ private final class Marker {}
         #expect(FleetLink.reconnectDelay(failures: 1_000) == 30)
     }
 
-    @Test func theFirstSignalAfterAQuietSpellFetchesAtOnce() {
-        var gate = FetchGate()
-        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
-        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
-        let t0 = Date()
-        #expect(ask(true))
-        #expect(next(t0) == .fetch)
-        #expect(next(t0.addingTimeInterval(0.1)) == .done)
-        #expect(!gate.running)
-        // Quiet for longer than the gap: at once again.
-        #expect(ask(true))
-        #expect(next(t0.addingTimeInterval(2)) == .fetch)
+    @Test func afterAFetchThePollerWaitsTheGapThenForAWake() {
+        let started = Date()
+        #expect(abs(FleetLink.gapLeft(after: started, now: started) - 1.5) < 0.001)
+        #expect(abs(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(0.4)) - 1.1) < 0.001)
+        #expect(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(1.5)) == 0, "a slow fetch: next wake at once")
+        #expect(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(9)) == 0)
     }
 
-    @Test func steadySignalsFetchAtMostEveryGapAndOnceAfterTheLast() {
-        var gate = FetchGate()
-        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
-        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
-        let t0 = Date()
-        func at(_ seconds: Double) -> Date { t0.addingTimeInterval(seconds) }
-        func waits(_ step: FetchGate.Step) -> Double? { if case .wait(let seconds) = step { seconds } else { nil } }
-        #expect(ask(true))
-        #expect(next(at(0)) == .fetch)
-        // Signals while that fetch runs: one more fetch, held to the gap.
-        #expect(!ask(true))
-        #expect(!ask(true))
-        #expect(waits(next(at(0.3))).map { abs($0 - 1.2) < 0.001 } == true)
-        // More while it waits are answered by the same fetch.
-        #expect(!ask(true))
-        #expect(next(at(1.5)) == .fetch)
-        // The last change landed during that fetch: fetched after it.
-        #expect(!ask(true))
-        #expect(waits(next(at(1.6))).map { abs($0 - 1.4) < 0.001 } == true)
-        #expect(next(at(3.0)) == .fetch)
-        #expect(next(at(3.1)) == .done)
+    @MainActor @Test func theTimerWakesThePollerOnlyWhenItsIntervalIsUp() {
+        let fetched = Date()
+        let live = FleetLink.live.pollEvery(4, seen: true)
+        let down = FleetLink.down(failures: 1).pollEvery(4, seen: true)
+        #expect(FleetLink.pollDue(lastFetch: nil, now: fetched, every: live))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(10), every: live), "live: the signal wakes it")
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(30), every: live))
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(4), every: down))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(3), every: down))
     }
 
-    @Test func aPollIsNotHeldBackAndJoinsARunningFetch() {
-        var gate = FetchGate()
-        func ask(_ signalled: Bool) -> Bool { gate.ask(signalled: signalled) }
-        func next(_ now: Date) -> FetchGate.Step { gate.next(now: now) }
-        let t0 = Date()
-        #expect(ask(true))
-        #expect(next(t0) == .fetch)
-        #expect(next(t0) == .done)
-        #expect(ask(false))
-        #expect(next(t0.addingTimeInterval(0.2)) == .fetch, "a poll right after a signal's fetch")
-        #expect(!ask(false), "one runs: it follows that one")
-        #expect(next(t0.addingTimeInterval(0.3)) == .fetch)
-        #expect(next(t0.addingTimeInterval(0.4)) == .done)
+    @Test func oneOverlongDataLineDropsItsEvent() {
+        let long = "data: " + String(repeating: "x", count: SSEParser.maxLine + 10) + "\n"
+        #expect(events("event: changed\n" + long + "data: 1\n\n").isEmpty)
+        #expect(events(long + "data: 1\n\nevent: changed\ndata: 2\n\n") == [SSEEvent(name: "changed", data: "2")], "the next event is read")
     }
 
     @Test func nothingGathersWithoutBoundOnTheReceivePath() {
