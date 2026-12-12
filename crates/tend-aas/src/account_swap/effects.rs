@@ -217,6 +217,35 @@ impl<'a> Runner<'a> {
         self.effect(group, purpose, op, || accepted(self.io.send_text(text)))
     }
 
+    /// Type one key, only if `still` holds when it is about to go: read
+    /// after its intent is recorded, right before the key, so nothing that
+    /// changed while the intent was written is answered. `false` when not
+    /// sent (recorded as refused) or refused by the transport.
+    pub(super) fn send_key_if(
+        &self,
+        group: u32,
+        purpose: Purpose,
+        key: &str,
+        still: impl FnOnce() -> bool,
+    ) -> bool {
+        let op = match key {
+            "\x1b" => Op::Key(Key::Esc),
+            "\x03" => Op::Key(Key::CtrlC),
+            "\r" => Op::Key(Key::Enter),
+            "\x1b[B" => Op::Key(Key::Down),
+            _ => Op::Text {
+                chars: key.chars().count(),
+            },
+        };
+        self.effect(group, purpose, op, || {
+            if still() {
+                accepted(self.io.send_text(key))
+            } else {
+                Transport::Refused
+            }
+        })
+    }
+
     pub(super) fn send_prompt(&self, group: u32, purpose: Purpose, text: &str) -> bool {
         let op = Op::Prompt {
             chars: text.chars().count(),

@@ -1553,16 +1553,10 @@ const BUSY_RETRY: Duration = Duration::from_secs(2);
 
 /// Whether `answer` is a daemon's refusal for want of a work-command slot:
 /// nothing was sent, so asking again is safe.
+/// Only the daemon's own answer counts: a command's output (its stderr
+/// included) means the command ran, whatever it says.
 fn refused_busy(answer: &Result<tend::work_control::WorkCommandOutput, RuntimeError>) -> bool {
-    match answer {
-        Err(RuntimeError::Daemon(message)) => message.contains(WORK_COMMANDS_BUSY),
-        Err(_) => false,
-        Ok(output) => {
-            output.exit_code != 0
-                && output.stdout.trim().is_empty()
-                && output.stderr.contains(WORK_COMMANDS_BUSY)
-        }
-    }
+    matches!(answer, Err(RuntimeError::Daemon(message)) if message.contains(WORK_COMMANDS_BUSY))
 }
 
 /// [`Relay::run`], asked again while the daemon refuses it for want of a
@@ -1602,11 +1596,21 @@ async fn run_when_free(
     }
 }
 
+/// `client`'s work command, waiting out a full work-command slot as
+/// [`run_when_free`] does (the MCP tool's relayed swap).
+pub(crate) async fn work_command_when_free(
+    client: &Client,
+    host: Option<&str>,
+    argv: &[String],
+) -> Result<tend::work_control::WorkCommandOutput, RuntimeError> {
+    run_when_free(client, host, argv, BUSY_WAIT, BUSY_RETRY).await
+}
+
 /// How [`run_when_free`] names a swap it gave up waiting for.
 const BUSY_REFUSED: &str = "refused: no work-command slot came free";
 
 /// Whether `error` is [`run_when_free`] giving up: nothing was sent.
-fn never_sent(error: &RuntimeError) -> bool {
+pub(crate) fn never_sent(error: &RuntimeError) -> bool {
     matches!(error, RuntimeError::Daemon(message) if message.starts_with(BUSY_REFUSED))
 }
 
@@ -3423,16 +3427,16 @@ mod tests {
     /// that answered with a report, or failed another way, is not.
     #[test]
     fn only_a_refusal_that_sent_nothing_waits_for_a_slot() {
-        assert!(refused_busy(&Ok(output(
-            1,
-            "",
-            "Error: at most 4 work commands may run at once"
+        assert!(refused_busy(&Err(RuntimeError::Daemon(
+            "at most 4 work commands may run at once".into()
         ))));
-        assert!(!refused_busy(&Ok(output(
-            1,
-            "[]",
-            "at most 4 work commands may run at once"
-        ))));
+        // A command that ran and printed the words is no refusal.
+        for out in [
+            output(1, "", "Error: at most 4 work commands may run at once"),
+            output(1, "[]", "at most 4 work commands may run at once"),
+        ] {
+            assert!(!refused_busy(&Ok(out)));
+        }
         assert!(!refused_busy(&Ok(output(0, "[]", ""))));
         assert!(!refused_busy(&Err(RuntimeError::Daemon(
             "host is offline".into()

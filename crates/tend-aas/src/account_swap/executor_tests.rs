@@ -3004,3 +3004,37 @@ fn a_usage_limit_choice_that_does_not_close_keeps_the_agent() {
     assert!(note.starts_with("limit_choice:"), "{note}");
     assert_eq!(io.sent(), ["text \"\\r\""]);
 }
+
+/// Moves the choice's cursor to `Switch to usage credits` as the intent of
+/// Enter is recorded: the person pressing Down then.
+struct MovesTheCursor<'a>(&'a FakeIo);
+
+impl EffectObserver for MovesTheCursor<'_> {
+    fn before(&mut self, effect: &Effect) -> Result<(), ObserverError> {
+        if effect.purpose == Purpose::LimitChoice {
+            self.0.show(CLAUDE_LIMIT_CREDITS);
+        }
+        Ok(())
+    }
+
+    fn after(&mut self, _: &Effect, _: Transport) -> Result<(), ObserverError> {
+        Ok(())
+    }
+}
+
+/// The choice is read again right before Enter goes: a cursor moved off
+/// `Stop and wait` meanwhile gets no key, and the agent is left alone.
+#[test]
+fn a_cursor_moved_before_the_enter_gets_no_key() {
+    let io = FakeIo::new(CLAUDE_LIMIT_CHOICE, claude_on_its_limit_choice());
+    let target = target(AgentKind::ClaudeCode, false, false);
+    let mut observer = MovesTheCursor(&io);
+    let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut observer);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("a moved cursor must keep the agent, got {result:?}");
+    };
+    assert!(note.starts_with("limit_choice:"), "{note}");
+    assert!(io.sent().is_empty(), "{:?}", io.sent());
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].1, Transport::Refused);
+}

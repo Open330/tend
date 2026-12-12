@@ -39,12 +39,14 @@ impl Client {
             )
             .await?;
         if !response["ok"].as_bool().unwrap_or(false) {
-            return Err(RuntimeError::Json(serde::de::Error::custom(
+            // The daemon's own refusal (a full work-command slot, an
+            // unknown host), kept as one so a caller can tell it apart.
+            return Err(RuntimeError::Daemon(
                 response["error"]
                     .as_str()
                     .unwrap_or("work command failed")
                     .to_string(),
-            )));
+            ));
         }
         serde_json::from_value(response["work_command"].clone()).map_err(RuntimeError::Json)
     }

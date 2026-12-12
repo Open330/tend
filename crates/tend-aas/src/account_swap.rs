@@ -2352,7 +2352,7 @@ impl PreparedTarget {
             return None;
         }
         let mut agent = planned.agent.clone();
-        if at_rest(kind, &screen).is_none() {
+        if at_rest(kind, &screen).is_none() && limit_choice(kind, &screen).is_none() {
             agent.state = AgentState::Working;
             return Some(agent);
         }
@@ -2750,16 +2750,23 @@ fn limit_choice(kind: AgentKind, screen: &str) -> Option<LimitChoice> {
             _ => return None,
         }
     }
-    let first = options.first()?;
-    if first.0 != 1 || first.2 != "stop and wait for limit to reset" {
+    // The whole menu: numbered 1, 2, … in order, more than one option, the
+    // first the one that spends nothing.
+    if options.len() < 2
+        || options
+            .iter()
+            .zip(1u32..)
+            .any(|(option, number)| option.0 != number)
+        || options[0].2 != "stop and wait for limit to reset"
+    {
         return None;
     }
-    let mut cursors = options.iter().filter(|option| option.1);
-    let selected = cursors.next()?;
+    let mut cursors = options.iter().enumerate().filter(|(_, option)| option.1);
+    let (selected, _) = cursors.next()?;
     if cursors.next().is_some() {
         return None;
     }
-    Some(if selected.0 == 1 {
+    Some(if selected == 0 {
         LimitChoice::StopSelected
     } else {
         LimitChoice::OtherSelected
@@ -2889,7 +2896,15 @@ fn settled_on_screen(
             // A hook-fed row the request would not take may be left over
             // from an agent the person quit, its pane now running another
             // started by hand (which the row hides): read below.
-            let may_be_stale = hooked && !hooked_candidate && agent.pane.is_some();
+            // Only for a request that names the pane, or takes every pane:
+            // one naming the row's own conversation never gets another.
+            let by_pane = match &request.scope {
+                SwapScope::Targets(targets) => targets
+                    .iter()
+                    .any(|target| agent.pane.as_deref() == Some(target.as_str())),
+                SwapScope::Limited | SwapScope::All => true,
+            };
+            let may_be_stale = hooked && !hooked_candidate && agent.pane.is_some() && by_pane;
             let candidate = in_scope
                 && if hooked {
                     hooked_candidate || may_be_stale
@@ -4761,9 +4776,19 @@ fn dismiss_limit_choice(runner: &Runner, target: &Target) -> Result<bool, Refusa
         }
         Some(LimitChoice::StopSelected) => {}
     }
-    if !runner.send_text(runner.group(), Purpose::LimitChoice, "\r") {
+    // Read again right before the key, after its intent was recorded: a
+    // cursor moved meanwhile (or another dialog) gets no Enter.
+    let still = || {
+        io.capture()
+            .and_then(|screen| limit_choice(target.kind, &screen))
+            == Some(LimitChoice::StopSelected)
+    };
+    if !runner.send_key_if(runner.group(), Purpose::LimitChoice, "\r", still) {
         return Err(Refusal::Kept(
-            "limit_choice: could not answer its usage-limit choice; left alone".into(),
+            "limit_choice: its usage-limit choice changed, or could not be answered, right \
+             before Enter on \"Stop and wait for limit to reset\"; nothing was pressed or \
+             the key was refused; left alone, swap it again"
+                .into(),
         ));
     }
     let started = io.now();
@@ -4922,14 +4947,29 @@ pub(crate) fn screen_only_at<'a>(agents: &'a [Agent], endpoint: &str) -> Option<
     agents.iter().find(|agent| {
         !resumable_id(&agent.session_id)
             && agent.state != AgentState::Stopped
-            && agent
-                .pane
-                .as_deref()
-                .is_some_and(|pane| match agent.tmux_socket.as_deref() {
-                    Some(socket) => endpoint_key(pane, Some(socket)) == endpoint,
-                    None => endpoint.starts_with(&format!("{pane}@")),
-                })
+            && at_endpoint(agent, endpoint)
     })
+}
+
+/// A hook-fed row still at `endpoint` (one left over from an agent that
+/// quit hides the screen row of the one started there by hand, or keeps
+/// it from being listed at all).
+pub(crate) fn hooked_at<'a>(agents: &'a [Agent], endpoint: &str) -> Option<&'a Agent> {
+    agents.iter().find(|agent| {
+        resumable_id(&agent.session_id)
+            && agent.state != AgentState::Stopped
+            && at_endpoint(agent, endpoint)
+    })
+}
+
+fn at_endpoint(agent: &Agent, endpoint: &str) -> bool {
+    agent
+        .pane
+        .as_deref()
+        .is_some_and(|pane| match agent.tmux_socket.as_deref() {
+            Some(socket) => endpoint_key(pane, Some(socket)) == endpoint,
+            None => endpoint.starts_with(&format!("{pane}@")),
+        })
 }
 
 pub(crate) fn prepare_retry_classified(
@@ -4943,29 +4983,26 @@ pub(crate) fn prepare_retry_classified(
     // A target taken from its screen has no row under its conversation
     // until a hook fires: it is asked for by the screen-detected row at its
     // endpoint, and taken only if its process is still the one planned.
-    let rescoped = (!agents
+    let unheld = !agents
         .iter()
-        .any(|agent| agent.session_id == planned.conversation_id))
-    .then(|| screen_only_at(agents, planned.endpoint))
-    .flatten()
-    .map(|row| {
-        // A hook-fed row left over in the same pane (its agent quit, this
-        // one started by hand) hides the screen row from the plan: it is
-        // asked for by that row, which the plan reads as this agent.
-        let shown = agents
-            .iter()
-            .find(|agent| {
-                resumable_id(&agent.session_id)
-                    && agent.pane.is_some()
-                    && agent.pane == row.pane
-                    && agent.tmux_socket == row.tmux_socket
-            })
-            .unwrap_or(row);
-        SwapRequest {
-            scope: SwapScope::Targets(vec![shown.session_id.clone()]),
+        .any(|agent| agent.session_id == planned.conversation_id);
+    // A hook-fed row left over at the endpoint (its agent quit, this one
+    // started by hand) hides the screen row from the plan, or kept it from
+    // being listed: the pane is asked for, which the plan reads from its
+    // screen. Otherwise the screen row is.
+    let rescoped = unheld
+        .then(|| {
+            hooked_at(agents, planned.endpoint)
+                .and_then(|row| row.pane.clone())
+                .or_else(|| {
+                    screen_only_at(agents, planned.endpoint).map(|row| row.session_id.clone())
+                })
+        })
+        .flatten()
+        .map(|target| SwapRequest {
+            scope: SwapScope::Targets(vec![target]),
             ..request.clone()
-        }
-    });
+        });
     let request = rescoped.as_ref().unwrap_or(request);
     let (resolved, steps) = prepare(request, agents, backends, config, accounts);
     let mut settled = None;
@@ -8096,6 +8133,14 @@ https://chatgpt.com/codex/settings/usage to purchase more credits or try again a
         assert_eq!(limit_choice(claude, &quoted), None);
         let other = wide.replace("Stop and wait for limit to reset", "Yes, proceed");
         assert_eq!(limit_choice(claude, &other), None);
+        // Part of the menu, or options out of order: not this choice.
+        let partial = "  ⎿  You've hit your weekly limit · resets Dec 13 at 6am\n\
+            \x20 What do you want to do?\n\
+            \x20 ❯ 1. Stop and wait for limit to reset\n\
+            \x20 enter to confirm · esc to cancel\n";
+        assert_eq!(limit_choice(claude, partial), None);
+        let skipped = wide.replace("  2. Wait", "  4. Wait");
+        assert_eq!(limit_choice(claude, &skipped), None);
         let two_cursors = wide.replace("  3. Switch", "❯ 3. Switch");
         assert_eq!(limit_choice(claude, &two_cursors), None);
         assert_eq!(limit_choice(AgentKind::Codex, wide), None);
@@ -9008,6 +9053,10 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
     #[cfg(unix)]
     #[test]
     #[ignore = "drives a private tmux server; run with --ignored"]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one live fixture: planned, refused by session, retried"
+    )]
     fn a_codex_started_by_hand_under_a_left_over_claude_row_is_planned() {
         use std::process::Command;
         let _live = live_tmux();
@@ -9078,6 +9127,54 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
         };
         let codex = plan(AgentKind::Codex, "e-ed@codex");
         let claude = plan(AgentKind::ClaudeCode, "e-ed@claude");
+        // A request naming the quit Claude's own conversation, any
+        // provider, never gets the Codex in its place.
+        let by_session = {
+            let mut request = request(SwapScope::Targets(vec![agents[0].session_id.clone()]));
+            request.to = AccountChoice::Named("e-ed@codex".into());
+            prepare(
+                &request,
+                &agents,
+                &backends,
+                &SwapConfig::default(),
+                &tend::accounts::AccountsConfig::default(),
+            )
+            .1
+        };
+        // A retry (or a recovered job) of the planned Codex finds it again,
+        // with or without its screen row listed.
+        let retried: Vec<bool> = codex
+            .iter()
+            .find_map(|step| match step {
+                Step::Run(target) => Some(target.identity()),
+                Step::Done(_) => None,
+            })
+            .map(|identity| {
+                [&agents[..], &agents[..1]]
+                    .into_iter()
+                    .map(|listed| {
+                        let mut request = request(SwapScope::Targets(vec![codex_sid.into()]));
+                        request.provider = Some(AgentKind::Codex);
+                        request.to = AccountChoice::Named("e-ed@codex".into());
+                        let retry = RetryTarget {
+                            endpoint: &identity.endpoint,
+                            conversation_id: codex_sid,
+                            process_pid: identity.process_pid,
+                            process_start: identity.process_start.as_deref(),
+                        };
+                        let (_, step, _) = prepare_retry_classified(
+                            &request,
+                            &retry,
+                            listed,
+                            &backends,
+                            &SwapConfig::default(),
+                            &tend::accounts::AccountsConfig::default(),
+                        );
+                        matches!(step, Step::Run(_))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let screen = tmux(&["capture-pane", "-p", "-t", &pane]);
         tmux(&["kill-server"]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -9109,6 +9206,11 @@ while read line; do case "$line" in */exit*) exit 0 ;; esac; echo "GOT $line"; e
             claude.iter().all(|step| matches!(step, Step::Done(_))),
             "a Claude swap finds no Claude there"
         );
+        assert!(
+            by_session.iter().all(|step| matches!(step, Step::Done(_))),
+            "naming the Claude's conversation must not take the Codex"
+        );
+        assert_eq!(retried, [true, true], "a retry finds the Codex again");
     }
 
     #[cfg(unix)]

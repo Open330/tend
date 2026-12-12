@@ -6313,8 +6313,12 @@ async fn swap_account(client: &Client, args: &Value, config: &tend::config::Conf
             return swap_error(&plan.call(host), &error);
         }
     }
-    let output = match client.work_command(host, &plan.argv, None).await {
+    // A daemon with no work-command slot free sent nothing: waited out.
+    let output = match crate::swap::work_command_when_free(client, host, &plan.argv).await {
         Ok(output) => output,
+        Err(error) if crate::swap::never_sent(&error) => {
+            return swap_error(&plan.call(host), &error.to_string())
+        }
         Err(error) => {
             return swap_error(
                 &plan.call(host),
