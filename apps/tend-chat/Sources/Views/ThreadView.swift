@@ -33,6 +33,10 @@ struct CrewRoom: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                    // In the lazy stack: the room opens at its end, and the card
+                    // at the top (a row per helper) is built and drawn when
+                    // scrolled to. Paddings keep the spacing it had above it.
                     VStack(spacing: 10) {
                         RoomHeading(room: crewID)
                         if let crew {
@@ -44,9 +48,8 @@ struct CrewRoom: View {
                     }
                     .tucks(top)
                     .id("top")
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    .padding(.top, -4)
+                    .padding(.bottom, -4)
                         ForEach(thread) { message in
                             // One view per message, the unread line inside
                             // it: a lazy stack counts its rows without
