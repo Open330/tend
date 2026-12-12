@@ -69,11 +69,15 @@ enum NoteRuns {
     }
 
     /// The messages as rows: two or more like notes in a row become one.
+    /// A helper already in the run (it came back and went again) starts
+    /// a new run, so a run counts helpers, each once, and the reconnect
+    /// stays in the history.
     static func rows(_ messages: [ChatMessage]) -> [ChatRow] {
         var rows: [ChatRow] = []
         rows.reserveCapacity(messages.count)
         var run: [ChatMessage] = []
         var runKind: NoteRun.Kind?
+        var runHelpers: Set<String> = []
 
         func flush() {
             if run.count > 1, let runKind {
@@ -82,18 +86,23 @@ enum NoteRuns {
                 rows.append(.message(one))
             }
             run.removeAll(keepingCapacity: true)
+            runHelpers.removeAll(keepingCapacity: true)
             runKind = nil
         }
 
         for message in messages {
             let kind = kind(of: message)
-            if let kind, kind == runKind, let last = run.last, message.at.timeIntervalSince(last.at) <= gap {
+            let helper = message.thread ?? message.id
+            if let kind, kind == runKind, let last = run.last, message.at.timeIntervalSince(last.at) <= gap,
+               !runHelpers.contains(helper) {
                 run.append(message)
+                runHelpers.insert(helper)
                 continue
             }
             flush()
             if let kind {
                 run = [message]
+                runHelpers = [helper]
                 runKind = kind
             } else {
                 rows.append(.message(message))

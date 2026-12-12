@@ -895,6 +895,16 @@
         }
       }
     },
+    "Collapsed": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "접힘"
+          }
+        }
+      }
+    },
     "Colour": {
       "localizations": {
         "ko": {
@@ -1183,6 +1193,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "전부"
+          }
+        }
+      }
+    },
+    "Expanded": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "펼침"
           }
         }
       }

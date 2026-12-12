@@ -368,6 +368,12 @@ struct RoomList: View {
                             .font(.system(.subheadline, weight: unread > 0 ? .bold : .semibold))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        // Which computer: sessions of one name on two
+                        // computers are told apart here.
+                        Text(ChatStore.host(ofRoom: id))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
                         Spacer(minLength: 4)
                         if let at = news?.last?.at {
                             Text(shortAge(at)).font(.caption).foregroundStyle(.secondary)

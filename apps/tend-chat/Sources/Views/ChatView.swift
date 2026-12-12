@@ -377,7 +377,9 @@ struct NoteRunRow: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(run.text)
+            // What shows, the time too; folded or open as its value.
+            .accessibilityLabel(Text(verbatim: "\(run.text), \(shortAge(run.at))"))
+            .accessibilityValue(open ? Text("Expanded") : Text("Collapsed"))
             .accessibilityHint(open ? Text("Hides the helpers") : Text("Shows which helpers"))
             if open {
                 Text(run.handles.map { "@\($0)" }.joined(separator: "  "))

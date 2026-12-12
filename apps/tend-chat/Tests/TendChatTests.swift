@@ -815,6 +815,17 @@ private final class Marker {}
         #expect(runs.map(\.messages.count) == [2, 2, 2])
     }
 
+    @Test func aHelperLostAgainStartsANewRun() {
+        // a and b drop, a comes back and drops again within the hour:
+        // two runs, each counting a helper once, the reconnect kept.
+        let rows = NoteRuns.rows([lost("a"), lost("b", at: 1), lost("a", at: 60), lost("c", at: 61)])
+        let runs = rows.compactMap { row -> NoteRun? in if case .notes(let run) = row { run } else { nil } }
+        #expect(runs.map(\.handles) == [["a", "b"], ["a", "c"]])
+        #expect(runs.allSatisfy { Set($0.helperIDs).count == $0.messages.count })
+        // The same helper twice in a row is two lines, not a run of one helper.
+        #expect(NoteRuns.rows([lost("a"), lost("a", at: 60)]).count == 2)
+    }
+
     @Test func notesFarApartAreNotARun() {
         let rows = NoteRuns.rows([lost("a"), lost("b", at: NoteRuns.gap + 1)])
         #expect(rows.count == 2)
