@@ -854,7 +854,13 @@ pub(in crate::dashboard) async fn audit(
         state,
         json!({
             "by": format!("external:{}", principal.name),
-            "account": { "credential": "external", "participant": principal.participant_id },
+            "account": match &principal.via_device {
+                Some(device) => json!({
+                    "credential": "device", "device": device,
+                    "participant": principal.participant_id,
+                }),
+                None => json!({ "credential": "external", "participant": principal.participant_id }),
+            },
             "action": "mcp_tool", "tool": tool,
             "target": target(args), "status": status.as_u16(),
         }),

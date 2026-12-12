@@ -444,9 +444,12 @@ operator only.) The same device token then lists its device tools **and** the
 `ext_*` tools; its `ext_*` calls act as participant `muse`, under exactly the
 engagement checks, outbound approvals and untrusted labelling above. No
 `tex_` credential is minted for it. A device has at most one linked
-participant (`409` otherwise). Unpairing the device revokes the participant
-and closes its engagements; `tend external revoke muse` ends only the
-external role and leaves the device paired. This deliberately joins the two
+participant (`409` otherwise). Unpairing the device ends the role at once
+(its token no longer authenticates); the participant row stays, listed with
+`device_paired: false`, until you revoke it with `tend external revoke`,
+which also closes its engagements. Revoking ends only the external role and
+leaves the device paired. A linked call's audit line names the device
+(`credential: "device"`) and the participant. This deliberately joins the two
 roles on one token: a leaked device token now also carries the participant's
 engagements, so link only a device whose scope you would trust with them.
 

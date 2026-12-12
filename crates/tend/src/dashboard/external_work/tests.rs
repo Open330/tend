@@ -439,7 +439,20 @@ async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Unpairing the device revokes the participant and closes its engagement.
+    let (_, listed) = env.get("/api/external/participants", TOKEN).await;
+    let row = |listed: &Value| {
+        listed["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pid.as_str())
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&listed)["device_paired"], true);
+
+    // Unpairing the device ends the role: its token no longer authenticates.
+    // The participant row stays, flagged, until the owner revokes it.
     let (status, _) = env
         .post(
             &format!("/api/devices/{device_id}/remove"),
@@ -448,19 +461,18 @@ async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let participant = env
-        .external
-        .participants()
-        .into_iter()
-        .find(|p| p.id == pid)
-        .unwrap();
-    assert!(participant.revoked_at.is_some());
-    assert!(env
-        .external
-        .engagements()
-        .iter()
-        .filter(|e| e.participant_id == pid)
-        .all(|e| e.revoked_at.is_some()));
+    let (status, _) = env.rpc(&device, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, listed) = env.get("/api/external/participants", TOKEN).await;
+    assert_eq!(row(&listed)["device_paired"], false);
+    let (status, _) = env
+        .post(
+            &format!("/api/external/participants/{pid}/revoke"),
+            TOKEN,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
     assert!(env.external.principal_for_device(&device_id).is_none());
 }
 

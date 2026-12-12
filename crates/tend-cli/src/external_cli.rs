@@ -48,7 +48,8 @@ enum ExternalCmd {
     /// Give an already paired device the external role, so the same
     /// connection keeps its device tools and also receives assignments sent
     /// to `@NAME` (through the `ext_*` tools). No reconnect is needed.
-    /// Unpairing the device, or `tend external revoke NAME`, ends the role.
+    /// `tend external revoke NAME` ends the role; unpairing the device stops
+    /// it at once (revoke the leftover row afterwards).
     Link {
         /// The paired device's id, or its name when only one device has it.
         #[arg(long)]
@@ -463,7 +464,11 @@ async fn list(cfg: &Config) -> Result<()> {
             None => "live".to_owned(),
         };
         if let Some(device) = p.get("device").and_then(Value::as_str) {
-            state = format!("{state} (device {device})");
+            state = if p.get("device_paired").and_then(Value::as_bool) == Some(false) {
+                format!("{state} (device {device} removed)")
+            } else {
+                format!("{state} (device {device})")
+            };
         }
         println!(
             "{:<40}  {:<16}  {:<6}  {:<20}  {}",

@@ -34,7 +34,6 @@ mod tests;
 mod tokens;
 
 pub(in crate::dashboard) use routes::admin_routes as external_admin_routes;
-pub(in crate::dashboard) use routes::{revoke_participant_now, Revoked};
 pub(in crate::dashboard) use tokens::RefreshKey;
 
 mod routes;
@@ -298,6 +297,9 @@ pub(in crate::dashboard) struct Credential {
 pub(in crate::dashboard) struct ExternalPrincipal {
     pub participant_id: String,
     pub name: String,
+    /// The paired device whose token made this call, when the participant is
+    /// linked to a device (`tend external link`); `None` for a `tex_` token.
+    pub via_device: Option<String>,
 }
 
 /// Why an engagement check refused. Every variant maps to a 401/403 the
@@ -654,6 +656,7 @@ impl External {
         Some(ExternalPrincipal {
             participant_id: participant.id.clone(),
             name: participant.name.clone(),
+            via_device: None,
         })
     }
 
@@ -1198,20 +1201,8 @@ impl External {
             .map(|p| ExternalPrincipal {
                 participant_id: p.id.clone(),
                 name: p.name.clone(),
+                via_device: Some(device.to_owned()),
             })
-    }
-
-    /// Ids of live participants linked to any of `devices` (to revoke when
-    /// those devices are unpaired).
-    pub(in crate::dashboard) fn linked_participants(&self, devices: &[String]) -> Vec<String> {
-        self.registry()
-            .participants
-            .iter()
-            .filter(|p| {
-                p.revoked_at.is_none() && p.device.as_ref().is_some_and(|d| devices.contains(d))
-            })
-            .map(|p| p.id.clone())
-            .collect()
     }
 
     /// Void a refresh family durably on a detected replay, and refuse the

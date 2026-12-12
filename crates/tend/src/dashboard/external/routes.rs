@@ -101,7 +101,21 @@ fn local_node(state: &AppState) -> Option<String> {
 }
 
 async fn list_participants(State(state): State<AppState>) -> Response {
-    Json(json!({ "participants": state.external.participants() })).into_response()
+    let paired: Vec<String> = state.devices.list().into_iter().map(|d| d.id).collect();
+    let participants: Vec<serde_json::Value> = state
+        .external
+        .participants()
+        .into_iter()
+        .map(|p| {
+            let device_paired = p.device.as_ref().map(|d| paired.contains(d));
+            let mut value = json!(p);
+            if let Some(paired) = device_paired {
+                value["device_paired"] = json!(paired);
+            }
+            value
+        })
+        .collect();
+    Json(json!({ "participants": participants })).into_response()
 }
 
 async fn list_engagements(State(state): State<AppState>) -> Response {
@@ -113,8 +127,36 @@ async fn revoke_participant(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    match revoke_participant_now(&state, &id).await {
-        Revoked::Done => {
+    // B's ordering contract: close the mailbox endpoints BEFORE committing the
+    // revoke; the durable closed marker is the fence. Phase 1 drops the
+    // participant's authority in memory under the registry lock, so no new
+    // engagement can open after it, and returns every engagement that was live
+    // to close. If a close fails we return 503 and never commit the durable
+    // revoke (in-memory denial stays — fail closed). Only once every endpoint
+    // is closed do we commit.
+    let Some(mut affected) = state.external.begin_revoke_participant(&id) else {
+        return error(StatusCode::NOT_FOUND, "no such live external participant");
+    };
+    // A re-snapshot guards the race where an engagement was opened between the
+    // caller's view and phase 1: phase 1 refuses new opens, so anything that
+    // slipped in just before is caught here and closed too before the commit.
+    for e in state.external.engagements() {
+        if e.participant_id == id && !affected.iter().any(|a| a.id == e.id) {
+            affected.push(e);
+        }
+    }
+    if close_engagement_endpoints(&state, &affected, "participant revoked")
+        .await
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "could not close the participant's mailbox endpoints; revoke not committed (retry)",
+        );
+    }
+    match state.external.revoke_participant(&id) {
+        Ok(true) => {
+            tracing::info!(participant = %id, "external participant revoked");
             audit(
                 &state,
                 json!({
@@ -125,67 +167,13 @@ async fn revoke_participant(
             .await;
             Json(json!({ "revoked": id })).into_response()
         }
-        Revoked::Unknown => error(StatusCode::NOT_FOUND, "no such live external participant"),
-        Revoked::CloseFailed => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "could not close the participant's mailbox endpoints; revoke not committed (retry)",
-        ),
-        Revoked::StoreFailed => error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "revoke was not saved; retry (the external participant store is unavailable)",
-        ),
-    }
-}
-
-/// How [`revoke_participant_now`] ended.
-pub(in crate::dashboard) enum Revoked {
-    Done,
-    Unknown,
-    /// A mailbox endpoint could not be closed; nothing durable was written
-    /// (the in-memory denial stays).
-    CloseFailed,
-    /// The durable revoke marker could not be written (in-memory denial
-    /// stays; retry).
-    StoreFailed,
-}
-
-/// Revoke one participant: drop its authority in memory, close its mailbox
-/// endpoints, then commit the durable revoke. Shared by the owner route and
-/// device unpairing (a participant linked to a device goes with it).
-pub(in crate::dashboard) async fn revoke_participant_now(state: &AppState, id: &str) -> Revoked {
-    // B's ordering contract: close the mailbox endpoints BEFORE committing the
-    // revoke; the durable closed marker is the fence. Phase 1 drops the
-    // participant's authority in memory under the registry lock, so no new
-    // engagement can open after it, and returns every engagement that was live
-    // to close. If a close fails we return 503 and never commit the durable
-    // revoke (in-memory denial stays — fail closed). Only once every endpoint
-    // is closed do we commit.
-    let Some(mut affected) = state.external.begin_revoke_participant(id) else {
-        return Revoked::Unknown;
-    };
-    // A re-snapshot guards the race where an engagement was opened between the
-    // caller's view and phase 1: phase 1 refuses new opens, so anything that
-    // slipped in just before is caught here and closed too before the commit.
-    for e in state.external.engagements() {
-        if e.participant_id == id && !affected.iter().any(|a| a.id == e.id) {
-            affected.push(e);
-        }
-    }
-    if close_engagement_endpoints(state, &affected, "participant revoked")
-        .await
-        .is_err()
-    {
-        return Revoked::CloseFailed;
-    }
-    match state.external.revoke_participant(id) {
-        Ok(true) => {
-            tracing::info!(participant = %id, "external participant revoked");
-            Revoked::Done
-        }
-        Ok(false) => Revoked::Unknown,
+        Ok(false) => error(StatusCode::NOT_FOUND, "no such live external participant"),
         Err(e) => {
             tracing::warn!(error = %e, "external participant store failed");
-            Revoked::StoreFailed
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revoke was not saved; retry (the external participant store is unavailable)",
+            )
         }
     }
 }
