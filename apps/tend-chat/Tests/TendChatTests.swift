@@ -769,3 +769,67 @@ private final class Marker {}
     }
     #endif
 }
+
+@Suite struct FleetSignalTests {
+    private func events(_ text: String, byteAtATime: Bool = false) -> [SSEEvent] {
+        var parser = SSEParser()
+        let bytes = Array(text.utf8)
+        if !byteAtATime { return parser.feed(bytes) }
+        return bytes.flatMap { parser.feed([$0]) }
+    }
+
+    @Test func readsTheDashboardsFrames() {
+        let wire = "retry: 3000\nevent: ready\ndata: 0\n\n:\n\nevent: changed\ndata: 1\n\n"
+        let expected = [SSEEvent(name: "ready", data: "0"), SSEEvent(name: "changed", data: "1")]
+        #expect(events(wire) == expected)
+        #expect(events(wire, byteAtATime: true) == expected, "split anywhere")
+    }
+
+    @Test func heartbeatsAndEmptyEventsSendNothing() {
+        #expect(events(":\n\n: keep-alive\n\n").isEmpty)
+        #expect(events("event: changed\n\n").isEmpty, "no data, no event")
+        #expect(events("event: changed\ndata: 1\n").isEmpty, "not ended yet")
+    }
+
+    @Test func anyLineEndingEndsALine() {
+        let expected = [SSEEvent(name: "changed", data: "2")]
+        #expect(events("event: changed\r\ndata: 2\r\n\r\n") == expected)
+        #expect(events("event: changed\rdata: 2\r\r") == expected)
+        #expect(events("event: changed\r\ndata: 2\r\n\r\n", byteAtATime: true) == expected)
+    }
+
+    @Test func fieldsAreReadAsTheFormatSays() {
+        #expect(events("data:a\ndata:  b\n\n") == [SSEEvent(name: "message", data: "a\n b")])
+        #expect(events("data\n\n") == [SSEEvent(name: "message", data: "")])
+        #expect(events("id: 7\nevent: changed\nunknown: x\ndata: 3\n\n") == [SSEEvent(name: "changed", data: "3")])
+        // The event name does not carry over to the next event.
+        #expect(events("event: changed\ndata: 1\n\ndata: 2\n\n").last == SSEEvent(name: "message", data: "2"))
+    }
+
+    @Test func anOverlongLineIsDropped() {
+        let long = "data: " + String(repeating: "x", count: SSEParser.maxLine + 10) + "\n"
+        #expect(events(long + "\n").isEmpty)
+        #expect(events(long + "event: changed\ndata: 1\n\n") == [SSEEvent(name: "changed", data: "1")])
+    }
+
+    @MainActor @Test func thePollSlowsDownOnlyWhileTheSignalIsLive() {
+        #expect(FleetLink.live.pollEvery(4, seen: true) == 30)
+        #expect(FleetLink.live.pollEvery(60, seen: true) == 60)
+        #expect(FleetLink.down(failures: 2).pollEvery(4, seen: true) == 4)
+        #expect(FleetLink.unsupported.pollEvery(4, seen: true) == 4)
+        #expect(FleetLink.off.pollEvery(4, seen: false) == 15)
+    }
+
+    @Test func reconnectsBackOffToThirtySeconds() {
+        #expect(FleetLink.reconnectDelay(failures: 0) == 0.5)
+        #expect((1...8).map { FleetLink.reconnectDelay(failures: $0) } == [1, 2, 4, 8, 16, 30, 30, 30])
+        #expect(FleetLink.reconnectDelay(failures: 1_000) == 30)
+    }
+
+    @Test func fetchesStayApart() {
+        let now = Date()
+        #expect(FleetLink.fetchDelay(lastFetch: nil, now: now) == 0)
+        #expect(FleetLink.fetchDelay(lastFetch: now.addingTimeInterval(-2), now: now) == 0)
+        #expect(abs(FleetLink.fetchDelay(lastFetch: now.addingTimeInterval(-0.2), now: now) - 0.3) < 0.001)
+    }
+}

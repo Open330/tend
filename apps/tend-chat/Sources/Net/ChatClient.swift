@@ -3,6 +3,7 @@
 //
 // - pairing: POST /auth/devices/request, /auth/devices/token
 // - GET /api/device (features), GET /api/device/fleet (computers + helpers)
+// - GET /api/device/events (SSE: fetch the fleet when it changed; FleetEvents.swift)
 // - POST /api/device/capture (a helper's terminal now)
 // - POST /api/device/followup, GET /api/device/followup/{id} (a reply to one
 //   helper; needs `[dashboard] allow_session_followup = true`)
