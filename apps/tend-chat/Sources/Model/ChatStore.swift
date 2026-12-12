@@ -255,8 +255,14 @@ final class ChatStore {
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
     @ObservationIgnored private var lastFetch: ContinuousClock.Instant?
-    /// The stream now open said `ready` (it reached Tend, not a proxy).
-    @ObservationIgnored private var streamReady = false
+    /// When the stream now open said `ready` (it reached Tend, not a
+    /// proxy); nil before.
+    @ObservationIgnored private var streamReadyAt: ContinuousClock.Instant?
+    /// The live signal's failures in a row and its next try, kept for the
+    /// connection: a window hidden and seen again (or the app sent to the
+    /// background and back) does not start the backoff over.
+    @ObservationIgnored private var streamFailures = 0
+    @ObservationIgnored private var streamRetryAt: ContinuousClock.Instant?
     /// Counts fleet signals, so a waiting follow-up looks again soon.
     @ObservationIgnored private var signals = 0
     /// Moves on with every connect and stop: a task holding another value
@@ -783,6 +789,8 @@ final class ChatStore {
         hasFleetEvents = nil
         link = .off
         lastFetch = nil
+        streamFailures = 0
+        streamRetryAt = nil
     }
 
     // MARK: Fetching (one loop per connection)
@@ -849,15 +857,20 @@ final class ChatStore {
     }
 
     private func watch(connection mine: Int, client: ChatClient, wake: AsyncStream<Void>.Continuation) async {
-        var failures = 0
         while owns(mine) {
-            let opened = ContinuousClock.now
-            streamReady = false
+            // A try still due from before (this task may be new after the
+            // window or app came back): wait for it.
+            if let due = streamRetryAt, due > ContinuousClock.now {
+                try? await Task.sleep(until: due, clock: .continuous)
+                guard owns(mine) else { return }
+            }
+            streamRetryAt = nil
+            streamReadyAt = nil
             do {
                 try await client.watchFleet { [weak self] event in
                     guard let self, self.owns(mine) else { return }
                     switch event.name {
-                    case "ready": self.streamReady = true
+                    case "ready": self.streamReadyAt = ContinuousClock.now
                     case "changed": self.signals += 1
                     default: return
                     }
@@ -865,11 +878,11 @@ final class ChatStore {
                     wake.yield()
                 }
                 guard owns(mine) else { return }
-                // Tend ended a stream it had opened, after a while (its
-                // lifetime): open a new one soon. Any other clean end (a
-                // proxy closing at once) backs off like a failure.
-                failures = FleetLink.cleanEndFailures(previous: failures, ready: streamReady, lasted: ContinuousClock.now - opened)
-                link = .down(failures: failures)
+                // Tend ended a stream it had opened, a while after `ready`
+                // (its lifetime): open a new one soon. Any other clean end
+                // (a proxy closing at once) backs off like a failure.
+                streamFailures = FleetLink.cleanEndFailures(previous: streamFailures, readyFor: streamReadyAt.map { ContinuousClock.now - $0 })
+                link = .down(failures: streamFailures)
             } catch {
                 guard owns(mine) else { return }
                 switch error {
@@ -881,11 +894,12 @@ final class ChatStore {
                     return
                 default:
                     // A stream that was live counts as the first failure.
-                    failures = link == .live ? 1 : failures + 1
-                    link = .down(failures: failures)
+                    streamFailures = link == .live ? 1 : streamFailures + 1
+                    link = .down(failures: streamFailures)
                 }
             }
-            try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures) * Double.random(in: 0.8...1.2)))
+            let delay = FleetLink.reconnectDelay(failures: streamFailures) * Double.random(in: 0.8...1.2)
+            streamRetryAt = ContinuousClock.now.advanced(by: .seconds(delay))
         }
     }
 
