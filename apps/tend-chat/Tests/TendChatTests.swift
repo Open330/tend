@@ -869,3 +869,125 @@ private final class Marker {}
         #expect(memo.rows([]) == [])
     }
 }
+
+@Suite struct FleetSignalTests {
+    private func events(_ text: String, byteAtATime: Bool = false) -> [SSEEvent] {
+        var parser = SSEParser()
+        let bytes = Array(text.utf8)
+        if !byteAtATime { return parser.feed(bytes) }
+        return bytes.flatMap { parser.feed([$0]) }
+    }
+
+    @Test func readsTheDashboardsFrames() {
+        let wire = "retry: 3000\nevent: ready\ndata: 0\n\n:\n\nevent: changed\ndata: 1\n\n"
+        let expected = [SSEEvent(name: "ready", data: "0"), SSEEvent(name: "changed", data: "1")]
+        #expect(events(wire) == expected)
+        #expect(events(wire, byteAtATime: true) == expected, "split anywhere")
+    }
+
+    @Test func heartbeatsAndEmptyEventsSendNothing() {
+        #expect(events(":\n\n: keep-alive\n\n").isEmpty)
+        #expect(events("event: changed\n\n").isEmpty, "no data, no event")
+        #expect(events("event: changed\ndata: 1\n").isEmpty, "not ended yet")
+    }
+
+    @Test func anyLineEndingEndsALine() {
+        let expected = [SSEEvent(name: "changed", data: "2")]
+        #expect(events("event: changed\r\ndata: 2\r\n\r\n") == expected)
+        #expect(events("event: changed\rdata: 2\r\r") == expected)
+        #expect(events("event: changed\r\ndata: 2\r\n\r\n", byteAtATime: true) == expected)
+    }
+
+    @Test func fieldsAreReadAsTheFormatSays() {
+        #expect(events("data:a\ndata:  b\n\n") == [SSEEvent(name: "message", data: "a\n b")])
+        #expect(events("data\n\n") == [SSEEvent(name: "message", data: "")])
+        #expect(events("id: 7\nevent: changed\nunknown: x\ndata: 3\n\n") == [SSEEvent(name: "changed", data: "3")])
+        // The event name does not carry over to the next event.
+        #expect(events("event: changed\ndata: 1\n\ndata: 2\n\n").last == SSEEvent(name: "message", data: "2"))
+    }
+
+    @Test func anOverlongLineIsDropped() {
+        let long = "data: " + String(repeating: "x", count: SSEParser.maxLine + 10) + "\n"
+        #expect(events(long + "\n").isEmpty)
+        #expect(events(long + "\nevent: changed\ndata: 1\n\n") == [SSEEvent(name: "changed", data: "1")])
+    }
+
+    @MainActor @Test func thePollSlowsDownOnlyWhileTheSignalIsLive() {
+        #expect(FleetLink.live.pollEvery(4, seen: true) == 30)
+        #expect(FleetLink.live.pollEvery(60, seen: true) == 60)
+        #expect(FleetLink.down(failures: 2).pollEvery(4, seen: true) == 4)
+        #expect(FleetLink.unsupported.pollEvery(4, seen: true) == 4)
+        #expect(FleetLink.off.pollEvery(4, seen: false) == 15)
+    }
+
+    @Test func reconnectsBackOffToThirtySeconds() {
+        #expect(FleetLink.reconnectDelay(failures: 0) == 0.5)
+        #expect((1...8).map { FleetLink.reconnectDelay(failures: $0) } == [1, 2, 4, 8, 16, 30, 30, 30])
+        #expect(FleetLink.reconnectDelay(failures: 1_000) == 30)
+    }
+
+    @Test func afterAFetchThePollerWaitsTheGapThenForAWake() {
+        let started = ContinuousClock.now
+        #expect(abs(FleetLink.gapLeft(after: started, now: started) - 1.5) < 0.001)
+        #expect(abs(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(0.4))) - 1.1) < 0.001)
+        #expect(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(1.5))) == 0, "a slow fetch: next wake at once")
+        #expect(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(9))) == 0)
+    }
+
+    @MainActor @Test func theTimerWakesThePollerOnlyWhenItsIntervalIsUp() {
+        let fetched = ContinuousClock.now
+        let live = FleetLink.live.pollEvery(4, seen: true)
+        let down = FleetLink.down(failures: 1).pollEvery(4, seen: true)
+        #expect(FleetLink.pollDue(lastFetch: nil, now: fetched, every: live))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(10)), every: live), "live: the signal wakes it")
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(30)), every: live))
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(4)), every: down))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(3)), every: down))
+    }
+
+    @Test func oneOverlongDataLineDropsItsEvent() {
+        let long = "data: " + String(repeating: "x", count: SSEParser.maxLine + 10) + "\n"
+        #expect(events("event: changed\n" + long + "data: 1\n\n").isEmpty)
+        #expect(events(long + "data: 1\n\nevent: changed\ndata: 2\n\n") == [SSEEvent(name: "changed", data: "2")], "the next event is read")
+    }
+
+    @Test func nothingGathersWithoutBoundOnTheReceivePath() {
+        var reader = SSEReader()
+        var most = 0
+        var events: [SSEEvent] = []
+        func receive(_ text: some Sequence<UInt8>) {
+            for byte in text {
+                events += reader.receive(byte)
+                most = max(most, reader.buffered)
+            }
+        }
+        // A megabyte without a line end, then a good event.
+        receive(repeatElement(UInt8(ascii: "x"), count: 1 << 20))
+        receive("\n\nevent: changed\ndata: 1\n\n".utf8)
+        // Many short data lines in one event: dropped whole.
+        receive(Array("data: abcdefgh\n".utf8).repeated(20_000))
+        receive("\nevent: changed\ndata: 2\n\n".utf8)
+        #expect(events == [SSEEvent(name: "changed", data: "1"), SSEEvent(name: "changed", data: "2")])
+        #expect(most <= SSEParser.maxLine + SSEParser.maxEvent + SSEReader.chunkLimit, "held at most \(most) bytes")
+    }
+
+    @Test func theReceivePathReadsAnAsyncByteStream() async throws {
+        let wire = Array("event: ready\ndata: 0\n\n:\n\n".utf8) + repeatElement(UInt8(ascii: "y"), count: 100_000) + Array("\n\nevent: changed\r\ndata: 1\r\n\r\n".utf8)
+        let bytes = AsyncStream<UInt8> { continuation in
+            for byte in wire { continuation.yield(byte) }
+            continuation.finish()
+        }
+        let got = Collected()
+        try await SSEReader.read(bytes) { got.events.append($0) }
+        let events = await MainActor.run { got.events }
+        #expect(events == [SSEEvent(name: "ready", data: "0"), SSEEvent(name: "changed", data: "1")])
+    }
+}
+
+@MainActor private final class Collected: Sendable {
+    var events: [SSEEvent] = []
+}
+
+private extension Array {
+    func repeated(_ times: Int) -> [Element] { Array((0..<times).map { _ in self }.joined()) }
+}

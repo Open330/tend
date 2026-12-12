@@ -236,7 +236,26 @@ final class ChatStore {
 
     private var demo: DemoFleet?
     private var client: ChatClient?
+    /// The connection's one fetching loop; it fetches when woken.
     private var poller: Task<Void, Never>?
+    /// Wakes the poller: the live signal, the poll timer, coming to the
+    /// front. Keeps the newest wake, so one during a fetch is not lost.
+    @ObservationIgnored private var wake: AsyncStream<Void>.Continuation?
+    /// Wakes the poller when its poll interval is up.
+    @ObservationIgnored private var ticker: Task<Void, Never>?
+    /// Reads GET /api/device/events and wakes the poller on a signal.
+    @ObservationIgnored private var stream: Task<Void, Never>?
+    /// How the live signal stands (written by the stream task).
+    @ObservationIgnored private(set) var link: FleetLink = .off
+    /// The dashboard lists `fleet_events`; nil until features are read.
+    @ObservationIgnored private var hasFleetEvents: Bool?
+    /// When the last fetch started (written by the poller).
+    @ObservationIgnored private var lastFetch: ContinuousClock.Instant?
+    /// Counts fleet signals, so a waiting follow-up looks again soon.
+    @ObservationIgnored private var signals = 0
+    /// Moves on with every connect and stop: a task holding another value
+    /// writes nothing.
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var byID: [String: Helper] = [:] {
         didSet { updateHelperEntries() }
     }
@@ -713,23 +732,12 @@ final class ChatStore {
         client = ChatClient(origin: pairing.origin, token: pairing.token)
         reset()
         _ = restore()
-        poller = Task { [weak self] in
-            await self?.loadFeatures()
-            var first = true
-            while !Task.isCancelled {
-                await self?.poll(first: first)
-                first = false
-                // Waits in steps, so coming back on screen polls soon.
-                var waited = 0.0
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    waited += 1
-                    guard let self else { return }
-                    let every = Self.pollEvery(self.prefs.pollSeconds, seen: self.seen)
-                    if waited >= every { break }
-                }
-            }
-        }
+        generation += 1
+        let mine = generation
+        let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.wake = wake
+        poller = Task { [weak self] in await self?.run(connection: mine, wakes: wakes) }
+        ticker = Task { [weak self] in await self?.tick(connection: mine, wake: wake) }
     }
 
     func signOut() {
@@ -740,8 +748,124 @@ final class ChatStore {
     }
 
     func stop() {
+        generation += 1
         poller?.cancel()
         poller = nil
+        ticker?.cancel()
+        ticker = nil
+        stream?.cancel()
+        stream = nil
+        wake?.finish()
+        wake = nil
+        hasFleetEvents = nil
+        link = .off
+        lastFetch = nil
+    }
+
+    // MARK: Fetching (one loop per connection)
+
+    /// This connection's task, not cancelled: it may write.
+    private func owns(_ connection: Int) -> Bool {
+        !Task.isCancelled && generation == connection
+    }
+
+    /// Fetch at once, then whenever woken; after each fetch wait at least
+    /// `FleetLink.minGap` from its start. A wake during the fetch or the
+    /// wait is kept, so a change after a fetch is always fetched.
+    private func run(connection mine: Int, wakes: AsyncStream<Void>) async {
+        await fetchOnce(connection: mine)
+        for await _ in wakes {
+            guard owns(mine) else { return }
+            await fetchOnce(connection: mine)
+        }
+    }
+
+    private func fetchOnce(connection mine: Int) async {
+        // A cancelled loop from an earlier connection must not fetch for
+        // this one (it may first run after this one's features arrived).
+        guard owns(mine) else { return }
+        if hasFleetEvents == nil {
+            await loadFeatures(connection: mine)
+            guard owns(mine) else { return }
+            startStream(connection: mine)
+        }
+        let started = ContinuousClock.now
+        lastFetch = started
+        await poll(first: !loaded)
+        guard owns(mine) else { return }
+        let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now)
+        if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
+    }
+
+    /// Wakes the poller when no fetch has started for its poll interval:
+    /// 30 s while the live signal is, else as set. Checks each second, so
+    /// coming back on screen polls soon.
+    private func tick(connection mine: Int, wake: AsyncStream<Void>.Continuation) async {
+        while owns(mine) {
+            try? await Task.sleep(for: .seconds(1))
+            guard owns(mine) else { return }
+            let every = link.pollEvery(prefs.pollSeconds, seen: seen)
+            if FleetLink.pollDue(lastFetch: lastFetch, now: ContinuousClock.now, every: every) { wake.yield() }
+        }
+    }
+
+    // MARK: Live fleet signal
+
+    /// Opens the live signal if the dashboard has it and the app is in
+    /// front (iOS closes it in the background).
+    private func startStream(connection mine: Int) {
+        guard stream == nil, onScreen, hasFleetEvents == true, link != .unsupported,
+              let client, let wake, generation == mine else { return }
+        stream = Task { [weak self] in await self?.watch(connection: mine, client: client, wake: wake) }
+    }
+
+    private func watch(connection mine: Int, client: ChatClient, wake: AsyncStream<Void>.Continuation) async {
+        var failures = 0
+        while owns(mine) {
+            do {
+                try await client.watchFleet { [weak self] event in
+                    guard let self, self.owns(mine) else { return }
+                    switch event.name {
+                    case "ready": break
+                    case "changed": self.signals += 1
+                    default: return
+                    }
+                    self.link = .live
+                    wake.yield()
+                }
+                guard owns(mine) else { return }
+                // The server ended it (its lifetime): open a new one soon.
+                failures = 0
+                link = .down(failures: 0)
+            } catch {
+                guard owns(mine) else { return }
+                switch error {
+                case ChatClient.StreamEnd.unsupported:
+                    link = .unsupported
+                    return
+                case ChatError.signedOut, ChatError.notAllowed:
+                    link = .off
+                    return
+                default:
+                    // A stream that was live counts as the first failure.
+                    failures = link == .live ? 1 : failures + 1
+                    link = .down(failures: failures)
+                }
+            }
+            try? await Task.sleep(for: .seconds(FleetLink.reconnectDelay(failures: failures)))
+        }
+    }
+
+    /// Up to `seconds`, or until a fleet signal (but at least one second),
+    /// so a queued follow-up shows delivered soon after it is.
+    private func waitForChange(upTo seconds: Double) async throws {
+        let start = signals
+        var waited = 0.0
+        while waited < seconds {
+            try await Task.sleep(for: .milliseconds(250))
+            waited += 0.25
+            if waited >= 1, signals != start { return }
+        }
     }
 
     private func reset() {
@@ -768,17 +892,21 @@ final class ChatStore {
         resumed = false
     }
 
-    private func loadFeatures() async {
+    private func loadFeatures(connection mine: Int) async {
         guard let client else { return }
-        if let features = try? await client.features() {
-            canReply = features.contains("followup")
-        }
+        let features = try? await client.features()
+        guard owns(mine), let features else { return }
+        canReply = features.contains("followup")
+        hasFleetEvents = features.contains("fleet_events")
     }
 
     private func poll(first: Bool) async {
         guard let client else { return }
+        let asked = generation
         do {
             let fleet = try await client.fleet()
+            // Another dashboard, the demo or signed out meanwhile.
+            guard asked == generation else { return }
             if resumed {
                 apply(fleet, first: false, stagger: true, resumedNow: true)
             } else {
@@ -787,6 +915,7 @@ final class ChatStore {
             if problem != nil, problem == lastPollProblem { problem = nil }
             lastPollProblem = nil
         } catch is CancellationError {
+        } catch where asked != generation {
         } catch ChatError.signedOut {
             problem = ChatError.signedOut.errorDescription
             stop()
@@ -810,8 +939,22 @@ final class ChatStore {
 
     private var lastPollProblem: String?
     /// iOS: the app is in front. Polls come every pollSeconds while the
-    /// app is seen, otherwise every 15 s at most.
-    @ObservationIgnored var onScreen = true
+    /// app is seen, otherwise every 15 s at most; the live signal is open
+    /// only while it is.
+    @ObservationIgnored var onScreen = true {
+        didSet {
+            guard onScreen != oldValue, client != nil else { return }
+            if onScreen {
+                startStream(connection: generation)
+                // Back in front: look now rather than at the next poll.
+                wake?.yield()
+            } else {
+                stream?.cancel()
+                stream = nil
+                if link == .live { link = .down(failures: 0) }
+            }
+        }
+    }
 
     /// Looked at by the poller itself, each second: it outlives windows.
     private var seen: Bool {
@@ -1152,7 +1295,8 @@ final class ChatStore {
         }
         do {
             var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: UUID().uuidString)
-            for _ in 0..<60 {
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 switch state.state {
                 case "delivered":
                     setDelivery(messageID, helper.id, .delivered)
@@ -1167,7 +1311,7 @@ final class ChatStore {
                     setDelivery(messageID, helper.id, .queued)
                 }
                 guard let id = state.id else { return }
-                try await Task.sleep(for: .seconds(5))
+                try await waitForChange(upTo: 5)
                 state = try await client.followupState(id: id)
             }
         } catch is CancellationError {
