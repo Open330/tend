@@ -250,7 +250,7 @@ final class ChatStore {
     /// The dashboard lists `fleet_events`; nil until features are read.
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
-    @ObservationIgnored private var lastFetch: Date?
+    @ObservationIgnored private var lastFetch: ContinuousClock.Instant?
     /// Counts fleet signals, so a waiting follow-up looks again soon.
     @ObservationIgnored private var signals = 0
     /// Moves on with every connect and stop: a task holding another value
@@ -781,16 +781,19 @@ final class ChatStore {
     }
 
     private func fetchOnce(connection mine: Int) async {
+        // A cancelled loop from an earlier connection must not fetch for
+        // this one (it may first run after this one's features arrived).
+        guard owns(mine) else { return }
         if hasFleetEvents == nil {
             await loadFeatures(connection: mine)
             guard owns(mine) else { return }
             startStream(connection: mine)
         }
-        let started = Date()
+        let started = ContinuousClock.now
         lastFetch = started
         await poll(first: !loaded)
         guard owns(mine) else { return }
-        let gap = FleetLink.gapLeft(after: started, now: Date())
+        let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now)
         if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
     }
 
@@ -802,7 +805,7 @@ final class ChatStore {
             try? await Task.sleep(for: .seconds(1))
             guard owns(mine) else { return }
             let every = link.pollEvery(prefs.pollSeconds, seen: seen)
-            if FleetLink.pollDue(lastFetch: lastFetch, now: Date(), every: every) { wake.yield() }
+            if FleetLink.pollDue(lastFetch: lastFetch, now: ContinuousClock.now, every: every) { wake.yield() }
         }
     }
 

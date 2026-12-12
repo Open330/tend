@@ -162,7 +162,7 @@ impl Watch {
     async fn next(&mut self) -> Option<Event> {
         if !self.started {
             self.started = true;
-            if !self.authorized() {
+            if Instant::now() >= self.ends_at || !self.authorized() {
                 return None;
             }
             return Some(Event::default().event("ready").data("0").retry(RETRY));

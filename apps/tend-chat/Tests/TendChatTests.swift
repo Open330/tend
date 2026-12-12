@@ -827,22 +827,22 @@ private final class Marker {}
     }
 
     @Test func afterAFetchThePollerWaitsTheGapThenForAWake() {
-        let started = Date()
+        let started = ContinuousClock.now
         #expect(abs(FleetLink.gapLeft(after: started, now: started) - 1.5) < 0.001)
-        #expect(abs(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(0.4)) - 1.1) < 0.001)
-        #expect(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(1.5)) == 0, "a slow fetch: next wake at once")
-        #expect(FleetLink.gapLeft(after: started, now: started.addingTimeInterval(9)) == 0)
+        #expect(abs(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(0.4))) - 1.1) < 0.001)
+        #expect(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(1.5))) == 0, "a slow fetch: next wake at once")
+        #expect(FleetLink.gapLeft(after: started, now: started.advanced(by: .seconds(9))) == 0)
     }
 
     @MainActor @Test func theTimerWakesThePollerOnlyWhenItsIntervalIsUp() {
-        let fetched = Date()
+        let fetched = ContinuousClock.now
         let live = FleetLink.live.pollEvery(4, seen: true)
         let down = FleetLink.down(failures: 1).pollEvery(4, seen: true)
         #expect(FleetLink.pollDue(lastFetch: nil, now: fetched, every: live))
-        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(10), every: live), "live: the signal wakes it")
-        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(30), every: live))
-        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(4), every: down))
-        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.addingTimeInterval(3), every: down))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(10)), every: live), "live: the signal wakes it")
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(30)), every: live))
+        #expect(FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(4)), every: down))
+        #expect(!FleetLink.pollDue(lastFetch: fetched, now: fetched.advanced(by: .seconds(3)), every: down))
     }
 
     @Test func oneOverlongDataLineDropsItsEvent() {

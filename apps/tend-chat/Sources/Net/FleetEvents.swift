@@ -147,14 +147,20 @@ enum FleetLink: Equatable, Sendable {
 
     /// Seconds the poller still waits after a fetch that started at
     /// `fetchStarted` before it takes the next wake.
-    static func gapLeft(after fetchStarted: Date, now: Date) -> Double {
-        max(0, minGap - now.timeIntervalSince(fetchStarted))
+    /// Times are on the monotonic clock: a wall-clock correction neither
+    /// shortens the gap nor holds back the fallback poll.
+    static func gapLeft(after fetchStarted: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Double {
+        max(0, minGap - seconds(now - fetchStarted))
     }
 
     /// The poll timer is due: no fetch has started for `every` seconds.
-    static func pollDue(lastFetch: Date?, now: Date, every: Double) -> Bool {
+    static func pollDue(lastFetch: ContinuousClock.Instant?, now: ContinuousClock.Instant, every: Double) -> Bool {
         guard let lastFetch else { return true }
-        return now.timeIntervalSince(lastFetch) >= every
+        return seconds(now - lastFetch) >= every
+    }
+
+    private static func seconds(_ duration: Duration) -> Double {
+        Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
     /// Seconds to wait before opening the stream again: soon after a stream
