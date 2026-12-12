@@ -354,33 +354,10 @@ struct NoteRunRow: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { open.toggle() }
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: symbol)
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 16)
-                    Text(run.text)
-                        .font(.rounded(.subheadline))
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    TimelineView(.everyMinute) { context in
-                        Text(shortAge(run.at, now: context.date)).font(.caption2).foregroundStyle(.tertiary)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.bold))
-                        .rotationEffect(.degrees(open ? 180 : 0))
-                        .foregroundStyle(.tertiary)
-                }
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
+            // One clock for the age on screen and the one VoiceOver reads.
+            TimelineView(.everyMinute) { context in
+                folder(now: context.date)
             }
-            .buttonStyle(.plain)
-            // What shows, the time too; folded or open as its value.
-            .accessibilityLabel(Text(verbatim: "\(run.text), \(shortAge(run.at))"))
-            .accessibilityValue(open ? Text("Expanded") : Text("Collapsed"))
-            .accessibilityHint(open ? Text("Hides the helpers") : Text("Shows which helpers"))
             if open {
                 Text(run.handles.map { "@\($0)" }.joined(separator: "  "))
                     .font(.caption)
@@ -394,6 +371,35 @@ struct NoteRunRow: View, Equatable {
         .padding(.vertical, 8)
         .background(Theme.note, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .padding(.trailing, 24)
+    }
+
+    private func folder(now: Date) -> some View {
+        let age = shortAge(run.at, now: now)
+        return Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { open.toggle() }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 16)
+                Text(run.text)
+                    .font(.rounded(.subheadline))
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(age).font(.caption2).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+                    .rotationEffect(.degrees(open ? 180 : 0))
+                    .foregroundStyle(.tertiary)
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // What shows, the time too; folded or open as its value.
+        .accessibilityLabel(Text(verbatim: "\(run.text), \(age)"))
+        .accessibilityValue(open ? Text("Expanded") : Text("Collapsed"))
+        .accessibilityHint(open ? Text("Hides the helpers") : Text("Shows which helpers"))
     }
 
     private var symbol: String {

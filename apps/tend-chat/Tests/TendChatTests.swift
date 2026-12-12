@@ -775,7 +775,7 @@ private final class Marker {}
     private let start = Date(timeIntervalSince1970: 1_000_000)
 
     private func lost(_ handle: String, host: String = "rtzr", at seconds: TimeInterval = 0) -> ChatMessage {
-        ChatMessage(id: "off-\(host)-\(handle)", line: .lostTouch(host: host, handle: handle), at: start.addingTimeInterval(seconds), thread: "\(host)/\(handle)")
+        ChatMessage(id: "off-\(host)-\(handle)-\(Int(seconds))", line: .lostTouch(host: host, handle: handle), at: start.addingTimeInterval(seconds), thread: "\(host)/\(handle)")
     }
 
     private func said(_ id: String, at seconds: TimeInterval = 0) -> ChatMessage {
@@ -798,7 +798,7 @@ private final class Marker {}
 
     @Test func oneNoteStaysAMessage() {
         let rows = NoteRuns.rows([said("a"), lost("codex-5"), said("b")])
-        #expect(rows.map(\.id) == ["a", "off-rtzr-codex-5", "b"])
+        #expect(rows.map(\.id) == ["a", "off-rtzr-codex-5-0", "b"])
         if case .message = rows[1] {} else { Issue.record("a lone note was grouped") }
     }
 
