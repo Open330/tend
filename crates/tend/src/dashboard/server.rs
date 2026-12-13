@@ -1227,6 +1227,11 @@ async fn collaboration_handler(
     };
 
     let details_included = dashboard_details_authorized(&state, &headers);
+    let external = if details_included {
+        std::collections::HashSet::new()
+    } else {
+        state.collaboration.external_request_ids().await
+    };
     let requests = page
         .requests
         .into_iter()
@@ -1235,6 +1240,7 @@ async fn collaboration_handler(
                 serde_json::to_value(request).expect("collaboration request serializes");
             if !details_included {
                 redact_collaboration_details(&mut value);
+                scrub_external_ids(&mut value, &external);
             }
             value
         })
@@ -1417,6 +1423,35 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
         state.config.auth,
         DashboardAuthMode::Token | DashboardAuthMode::PublicRead
     ) && operator_auth(state, headers).is_some()
+}
+
+/// Take every external row's id out of a row a reader who is not the
+/// operator gets, whatever field holds it (`parent_request_id`, `thread_id`,
+/// `withdrew_reply_wakes`, `system_ask.covers`, `superseded_by`, a sender
+/// follow's item, ...): an array loses the element, any other field
+/// becomes `null`. The row's own `id` is never one (external rows are not
+/// returned).
+fn scrub_external_ids(value: &mut serde_json::Value, external: &std::collections::HashSet<String>) {
+    use serde_json::Value;
+    let named = |value: &Value| value.as_str().is_some_and(|id| external.contains(id));
+    match value {
+        Value::Array(items) => {
+            items.retain(|item| !named(item));
+            for item in items {
+                scrub_external_ids(item, external);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                if named(field) {
+                    *field = Value::Null;
+                } else {
+                    scrub_external_ids(field, external);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_collaboration_details(request: &mut serde_json::Value) {
@@ -6681,6 +6716,104 @@ mod tests {
         }
     }
 
+    /// A reader who is not the operator finds no external row's id in any
+    /// field of a row it gets (a link, a withdrawn wake, a system ask's
+    /// covers, a supersession), nor matches a row by one with `q`; the
+    /// operator keeps them all.
+    #[tokio::test]
+    async fn public_history_carries_no_external_id_in_any_field() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let owner = collaboration_participant("%1", "implementer-session", "@7");
+        let assignment = collaboration
+            .external_dispatch(
+                owner.clone(),
+                Participant::external("dots-participant", "eng-secret"),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    body: "outside work".into(),
+                    expects_reply: true,
+                    task_contract: Some(crate::collaboration::TaskContract {
+                        version: 1,
+                        task_id: "T-1".into(),
+                        objective: "do it".into(),
+                        acceptance_criteria: vec!["done".into()],
+                        basis_revision: None,
+                        inputs: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let child = collaboration
+            .create(
+                owner.clone(),
+                Participant::console(owner.room.clone()),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "which repo?".into(),
+                    expects_reply: true,
+                    human_action: Some(HumanAction::Choice),
+                    parent_request_id: Some(assignment.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut other = child.clone();
+        other.id = "req_0000000000000000_7".into();
+        other.parent_request_id = None;
+        other.thread_id = Some(other.id.clone());
+        other.withdrew_reply_wakes = vec![assignment.clone()];
+        other.superseded_by = Some(assignment.clone());
+        other.system_ask = Some(crate::collaboration::system_asks::SystemAskState {
+            subject_session: "lead-1".into(),
+            covers: vec![assignment.clone(), "req_0000000000000000_8".into()],
+            ..Default::default()
+        });
+        collaboration.put_rows_for_test(&[other]).await;
+        let app = router(public_read_state("secret").with_collaboration(collaboration));
+        let get = |uri: String, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get("/api/collaboration?limit=50".into(), None).await;
+        assert_eq!(public["pagination"]["total"], 2, "{public}");
+        let text = public.to_string();
+        assert!(!text.contains(&assignment), "{text}");
+        assert!(
+            text.contains("req_0000000000000000_8"),
+            "other ids stay: {text}"
+        );
+        let owner = get("/api/collaboration?limit=50".into(), Some("Bearer secret")).await;
+        assert!(owner.to_string().contains(&assignment), "{owner}");
+        // A search by the id reads as one for an unknown id.
+        let search = |id: &str, auth| get(format!("/api/collaboration?q={id}"), auth);
+        let named = search(&assignment, None).await;
+        let unknown = search("req_0123456789abcdef_9", None).await;
+        assert_eq!(named["pagination"], unknown["pagination"], "{named}");
+        assert_eq!(named["requests"], unknown["requests"]);
+        assert!(
+            search(&assignment, Some("Bearer secret")).await["pagination"]["total"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+        );
+    }
+
     /// An agent whose last prompt is tend's wake about an external
     /// participant's work (here in the earlier wording, as a snapshot or
     /// prompt history saved before an upgrade hydrates it) keeps it for the
@@ -6821,10 +6954,9 @@ mod tests {
         state.store.hydrate(vec![agent.clone(), noticed]).await;
         let owner_board =
             crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
-        assert!(
-            owner_board.to_string().contains("muse"),
-            "the case: {owner_board}"
-        );
+        // No title or summary comes from such a prompt, for the operator
+        // either.
+        assert!(!owner_board.to_string().contains("muse"), "{owner_board}");
         let (board, _) = crate::dashboard::home::device_raw_board(
             &state,
             crate::dashboard::home::DEFAULT_LIMIT,

@@ -611,7 +611,19 @@ pub const EXTERNAL_OUTBOUND_SESSION: &str = "tend:external-outbound";
 #[must_use]
 pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
     let from = request.from.agent_session_id.as_str();
-    from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
+    from == EXTERNAL_OUTBOUND_SESSION
+        || from.starts_with(EXTERNAL_SESSION_PREFIX)
+        || wraps_external(request)
+}
+
+/// A system ask that answers for an external participant's row (a gone
+/// sender's reply-wake item about an assignment sent to one,
+/// [`system_asks::SystemAskState::external`]).
+fn wraps_external(request: &CollaborationRequest) -> bool {
+    request
+        .system_ask
+        .as_ref()
+        .is_some_and(|state| state.external)
 }
 
 /// What every progress notice about an external participant's update
@@ -646,6 +658,7 @@ pub fn involves_external(request: &CollaborationRequest) -> bool {
             || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
             || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
     }) || external_progress_notice(request)
+        || wraps_external(request)
 }
 
 /// Whether `prompt` is tend's own wake or notice about an external
@@ -681,6 +694,13 @@ pub fn external_wake_prompt(prompt: &str) -> bool {
                     .next()
                     .is_none_or(|c| !(c == '%' || c.is_alphanumeric()))
             }))
+}
+
+/// `prompt` as text a view may derive a title, message or preview from:
+/// none when it is an external wake prompt ([`external_wake_prompt`]).
+#[must_use]
+pub fn shown_prompt(prompt: Option<&str>) -> Option<&str> {
+    prompt.filter(|prompt| !external_wake_prompt(prompt))
 }
 
 /// Take `last_prompt` out of a serialized agent row (or every row of an
@@ -720,7 +740,8 @@ fn not_external_clause() -> String {
          OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
          OR (kind = 'notice' AND COALESCE(json_extract(payload, '$.from.console'), 0) = 1 \
              AND substr(COALESCE(json_extract(payload, '$.body'), ''), 1, 6) = '[tend:' \
-             AND instr(COALESCE(json_extract(payload, '$.body'), ''), '{EXTERNAL_NOTICE_MARK}') > 0))",
+             AND instr(COALESCE(json_extract(payload, '$.body'), ''), '{EXTERNAL_NOTICE_MARK}') > 0) \
+         OR COALESCE(json_extract(payload, '$.system_ask.external'), 0) = 1)",
         n = EXTERNAL_SESSION_PREFIX.len(),
     )
 }
@@ -3019,10 +3040,26 @@ fn collaboration_search_paths() -> &'static [&'static str] {
     ]
 }
 
-fn collaboration_search_text(request: &CollaborationRequest, bodies: bool) -> String {
-    let value = serde_json::to_value(request).expect("collaboration request serializes");
-    let mut fields = collaboration_search_paths()
+/// The search paths a reader matches: one who is not the operator never
+/// matches a row by its link to another (`thread_id`, `parent_request_id`),
+/// which can name an external row that reader does not get
+/// ([`CollaborationQuery::hide_external`]).
+fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
+    collaboration_search_paths()
         .iter()
+        .copied()
+        .filter(move |path| {
+            !hide_external || !matches!(*path, "$.thread_id" | "$.parent_request_id")
+        })
+}
+
+fn collaboration_search_text(
+    request: &CollaborationRequest,
+    bodies: bool,
+    hide_external: bool,
+) -> String {
+    let value = serde_json::to_value(request).expect("collaboration request serializes");
+    let mut fields = searched_paths(hide_external)
         .filter_map(|path| {
             value.pointer(&format!(
                 "/{}",
@@ -3061,8 +3098,7 @@ fn append_search_query_filters(
         }
     }
     if let Some(search) = &query.search {
-        let mut fields = collaboration_search_paths()
-            .iter()
+        let mut fields = searched_paths(query.hide_external)
             .map(|path| format!("COALESCE(CAST(json_extract(payload, '{path}') AS TEXT), '')"))
             .collect::<Vec<_>>();
         if query.search_bodies {
@@ -3399,7 +3435,7 @@ fn request_matches_query(request: &CollaborationRequest, query: &CollaborationQu
         })
         && query.request_id.as_ref().is_none_or(|id| request.id == *id)
         && query.search.as_ref().is_none_or(|search| {
-            collaboration_search_text(request, query.search_bodies)
+            collaboration_search_text(request, query.search_bodies, query.hide_external)
                 .to_ascii_lowercase()
                 .contains(&search.to_ascii_lowercase())
         })
@@ -3663,6 +3699,35 @@ impl CollaborationStore {
         let mut requests = requests;
         for request in requests.values_mut() {
             request.normalize_loaded_reply_wake();
+        }
+        // System asks written before they carried it: one that answers for
+        // an external participant's row is an external row itself.
+        let wrapping: Vec<String> = requests
+            .values()
+            .filter(|request| {
+                request
+                    .system_ask
+                    .as_ref()
+                    .is_some_and(|state| !state.external)
+                    && system_asks::wraps_external(request, |id| requests.get(id))
+            })
+            .map(|request| request.id.clone())
+            .collect();
+        for id in &wrapping {
+            if let Some(state) = requests
+                .get_mut(id)
+                .and_then(|request| request.system_ask.as_mut())
+            {
+                state.external = true;
+            }
+        }
+        if let (Some(database), false) = (&database, wrapping.is_empty()) {
+            database.with_connection(|connection| {
+                for id in &wrapping {
+                    write_request(connection, &requests[id], false)?;
+                }
+                Ok(())
+            })?;
         }
         let (changes, _) = watch::channel(0);
         let store = Arc::new(Self {
@@ -5330,15 +5395,7 @@ impl CollaborationStore {
         // parent or thread filter on one reads as on an unknown id, and an
         // ordinary row's link to one (a human escalation under an external
         // assignment) is left out.
-        let linked: HashSet<String> = self
-            .requests
-            .read()
-            .await
-            .values()
-            .filter(|request| involves_external(request))
-            .flat_map(|request| [Some(request.id.clone()), request.thread_id.clone()])
-            .flatten()
-            .collect();
+        let linked = self.external_request_ids().await;
         let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
         if probes.into_iter().flatten().any(|id| linked.contains(id)) {
             return Ok(CollaborationPage {
@@ -5368,6 +5425,20 @@ impl CollaborationStore {
             }
         }
         Ok(page)
+    }
+
+    /// The ids of every external row ([`involves_external`]): what a reader
+    /// who is not the operator never learns, through a link, a filter or
+    /// any field of a row it does get. A thread rooted at an external row
+    /// carries its id.
+    pub async fn external_request_ids(&self) -> HashSet<String> {
+        self.requests
+            .read()
+            .await
+            .values()
+            .filter(|request| involves_external(request))
+            .map(|request| request.id.clone())
+            .collect()
     }
 
     async fn query_page_locked(

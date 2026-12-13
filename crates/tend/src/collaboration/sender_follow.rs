@@ -207,6 +207,9 @@ pub(super) fn gone_sender_action(
     action.closure = None;
     action.system_ask = Some(super::system_asks::SystemAskState {
         subject_session: parent.from.agent_session_id.clone(),
+        // About an assignment sent to an external participant: an external
+        // row itself.
+        external: super::involves_external(parent),
         ..super::system_asks::SystemAskState::default()
     });
     action.status = RequestStatus::Queued;
@@ -316,6 +319,7 @@ impl CollaborationStore {
             if !state.covers.iter().any(|id| id == request_id) {
                 state.covers.push(request_id.to_owned());
             }
+            state.external |= super::involves_external(parent);
             let covers = state.covers.clone();
             let own = {
                 let requests = self.requests.read().await;
@@ -930,5 +934,85 @@ mod tests {
             sender_whereabouts(&request, std::slice::from_ref(&successor), &[], &panes),
             SenderWhereabouts::Successor(Box::new(successor))
         );
+    }
+
+    /// A gone sender's item about an assignment sent to an external
+    /// participant is an external row: hidden from devices and from anyone
+    /// but the operator, alone or once it takes such a reply, and so on
+    /// load for an item written before it carried that.
+    #[tokio::test]
+    async fn a_gone_senders_item_about_an_external_assignment_is_external() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.sqlite3");
+        let store = CollaborationStore::load(CollaborationOptions {
+            path: Some(path.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let lead = participant("lead-1", "%1", None);
+        let ordinary = replied(&store, &lead).await;
+        let outside = replied(&store, &lead).await;
+        let gone = |id: &str, external: bool| {
+            let store = Arc::clone(&store);
+            let id = id.to_owned();
+            async move {
+                let mut row = row(&store, &id).await;
+                row.reply.as_mut().unwrap().at -= SENDER_GONE_GRACE;
+                if external {
+                    // As an assignment sent to an external participant.
+                    row.to = Participant::external("dots", "eng-1");
+                }
+                store.commit_request_rows(&[row]).await.unwrap();
+            }
+        };
+        gone(&ordinary, false).await;
+        gone(&outside, true).await;
+        assert!(super::super::involves_external(
+            &row(&store, &outside).await
+        ));
+        let item = store.report_gone_sender(&ordinary).await.unwrap().unwrap();
+        assert!(!super::super::involves_external(&item));
+        assert!(!super::super::hidden_from_devices(&item));
+        // The external reply joins the same item, which becomes external.
+        let joined = store.report_gone_sender(&outside).await.unwrap().unwrap();
+        assert_eq!(joined.id, item.id);
+        let item = row(&store, &item.id).await;
+        assert!(item.system_ask.as_ref().unwrap().external);
+        assert!(super::super::involves_external(&item));
+        assert!(super::super::hidden_from_devices(&item));
+        let console = Participant::console(lead.room.clone());
+        let hidden = store
+            .query_for(
+                &console,
+                super::super::RequestMailbox::All,
+                super::super::MailboxScope::All,
+                &super::super::CollaborationQuery {
+                    hide_external: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hidden
+            .requests
+            .iter()
+            .all(|r| r.id != item.id && r.id != outside));
+        assert_eq!(hidden.total, 1, "only the ordinary request");
+
+        // Written before the flag: set on load from what it covers.
+        let mut old = item.clone();
+        old.system_ask.as_mut().unwrap().external = false;
+        store.commit_request_rows(&[old]).await.unwrap();
+        drop(store);
+        let reloaded = CollaborationStore::load(CollaborationOptions {
+            path: Some(path),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let item = row(&reloaded, &item.id).await;
+        assert!(item.system_ask.as_ref().unwrap().external);
+        assert!(super::super::hidden_from_devices(&item));
     }
 }

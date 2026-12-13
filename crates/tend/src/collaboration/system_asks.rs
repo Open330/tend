@@ -93,6 +93,28 @@ pub struct SystemAskState {
     /// (`start_failed.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<Box<super::start_failed::StartAttempt>>,
+    /// The item answers for an external participant's row (a gone
+    /// sender's reply-wake item about an assignment sent to one): it is an
+    /// external row itself ([`super::involves_external`]), so only the
+    /// operator sees or decides it. Set when the item is made, takes such a
+    /// reply, or is refreshed, and on load for items written before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+}
+
+/// Whether `row`, a system ask, answers for an external participant's row:
+/// its own original request or one it covers is one. Looked up in `get`.
+pub(super) fn wraps_external<'a>(
+    row: &CollaborationRequest,
+    get: impl Fn(&str) -> Option<&'a CollaborationRequest>,
+) -> bool {
+    row.system_ask.as_ref().is_some_and(|state| {
+        row.parent_request_id
+            .iter()
+            .chain(state.covers.iter())
+            .filter_map(|id| get(id))
+            .any(super::involves_external)
+    })
 }
 
 /// The audit record of a system ask closed without an answer.
@@ -725,6 +747,11 @@ fn refresh(view: &mut View<'_>, ask: &OpenAsk, mut waiting: Vec<String>) {
     });
     state.covers = waiting;
     let covers = state.covers.clone();
+    if wraps_external(&row, |id| view.get(id)) {
+        if let Some(state) = row.system_ask.as_mut() {
+            state.external = true;
+        }
+    }
     if ask.kind == SystemAskKind::Recovery {
         if let Some(lead) = lead.as_deref().and_then(|id| view.get(id)) {
             if let Some(info) = lead.interruption.clone() {

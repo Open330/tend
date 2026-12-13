@@ -1126,3 +1126,28 @@ fn folds_only_a_unique_question_from_the_exact_pane_episode() {
     independent["request_id"] = json!("Q2");
     assert_eq!(build(vec![ask, independent]).len(), 3);
 }
+
+/// A finished agent's title and review detail never come from tend's
+/// external wake prompt (what "Looks Good" saves as its summary and returns
+/// to a device); an ordinary prompt still titles it.
+#[test]
+fn titles_and_review_details_never_come_from_an_external_wake() {
+    let wake = "[tend] 2 external assignments have a new question from @muse (dispatch-secret-1).";
+    for (prompt, shown) in [(wake, false), ("port the parser", true)] {
+        let b = board(BoardInput {
+            hosts: vec![host(
+                "here",
+                true,
+                vec![agent("a", "%1", "idle", prompt, 30)],
+                vec![pane("%1", "/repo")],
+            )],
+            ..BoardInput::default()
+        });
+        let text = b["lanes"].to_string();
+        assert_eq!(text.contains("port the parser"), shown, "{text}");
+        assert!(
+            !text.contains("secret-1") && !text.contains("muse"),
+            "{text}"
+        );
+    }
+}

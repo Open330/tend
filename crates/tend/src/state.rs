@@ -510,6 +510,17 @@ impl Agent {
         })
     }
 
+    /// The last prompt as text a view may show: none when it is one of
+    /// tend's external wake prompts
+    /// ([`crate::collaboration::external_wake_prompt`]), which name an
+    /// external participant and their assignment. Every title, message,
+    /// preview or summary derived from the prompt reads it through this
+    /// (the raw field stays for pane matching and the operator's records).
+    #[must_use]
+    pub fn shown_prompt(&self) -> Option<&str> {
+        crate::collaboration::shown_prompt(self.last_prompt.as_deref())
+    }
+
     /// The question this agent is waiting on the person to answer: set only
     /// while the row is `Idle`, so a stale marker on a row another writer
     /// moved on is never read.

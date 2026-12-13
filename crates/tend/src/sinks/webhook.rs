@@ -423,8 +423,7 @@ fn format_message(transition: &Transition) -> String {
     };
 
     let snippet = agent
-        .last_prompt
-        .as_deref()
+        .shown_prompt()
         .or(agent.last_notification.as_deref())
         .map(truncate_snippet)
         .unwrap_or_default();

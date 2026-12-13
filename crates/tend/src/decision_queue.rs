@@ -392,12 +392,12 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
     }
 }
 
-fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
+pub(crate) fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
     let asked = agent.awaiting_reply();
     let message = asked
         .map(|reply| reply.question.as_str())
         .or(agent.last_notification.as_deref())
-        .or(agent.last_prompt.as_deref())
+        .or(agent.shown_prompt())
         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
         .map(|line| {
             let line = line.trim();
@@ -988,5 +988,26 @@ mod tests {
         assert_eq!(json["kind"], "human_answer");
         assert_eq!(json["request_id"], "rq_1");
         assert!(matches!(&history.items[1], DecidedItem::Review(r) if r.id == "rv_old"));
+    }
+
+    /// A waiting agent whose last prompt is tend's external wake has no
+    /// message from it: the wake names the assignment and participant. An
+    /// ordinary prompt is still the message.
+    #[test]
+    fn a_waiting_agents_message_is_never_an_external_wake() {
+        let mut waiting = agent("w", "waiting_input", "2026-01-01T00:00:00Z");
+        waiting.last_notification = None;
+        waiting.last_prompt = Some(
+            "[tend:dispatch-secret-1] Completed reply from an external participant is ready."
+                .into(),
+        );
+        let entry = agent_entry(&waiting);
+        assert!(entry.message.is_none(), "{entry:?}");
+        assert!(!serde_json::to_string(&entry).unwrap().contains("secret-1"));
+        waiting.last_prompt = Some("port the parser".into());
+        assert_eq!(
+            agent_entry(&waiting).message.as_deref(),
+            Some("port the parser")
+        );
     }
 }

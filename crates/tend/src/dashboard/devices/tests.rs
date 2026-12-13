@@ -2039,6 +2039,7 @@ async fn mailbox_with_a_closure() -> Arc<crate::collaboration::CollaborationStor
         subject_session: "a".into(),
         covers: Vec::new(),
         start: None,
+        external: false,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),

@@ -209,7 +209,7 @@ fn render(_app: &str, t: &Transition) -> (String, String) {
         .agent
         .last_notification
         .as_deref()
-        .or(t.agent.last_prompt.as_deref())
+        .or(t.agent.shown_prompt())
         .unwrap_or("");
     let detail = truncate(detail, BODY_TRUNCATE);
     let body = if detail.is_empty() {

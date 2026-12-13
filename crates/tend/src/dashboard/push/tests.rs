@@ -1696,3 +1696,32 @@ async fn external_cards_make_no_push() {
     assert!(!body.contains("external"), "{body}");
     assert_eq!(sent[0].body["aps"]["badge"], 1, "{body}");
 }
+
+/// A push for a waiting agent never previews tend's external wake prompt:
+/// the queue entry it is built from has no message from it.
+#[test]
+fn a_waiting_agents_push_never_previews_an_external_wake() {
+    let mut agent: crate::Agent = serde_json::from_value(json!({
+        "kind": "codex", "session_id": "w", "pane": "%1", "state": "waiting_input",
+        "state_entered_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:00Z",
+        "last_activity_at": "2026-01-01T00:00:00Z",
+        "last_prompt": "[tend] 2 external assignments have a new question from @muse (dispatch-secret-1).",
+    }))
+    .unwrap();
+    let item = serde_json::to_value(crate::decision_queue::PendingItem::AgentWaiting(
+        crate::decision_queue::agent_entry(&agent),
+    ))
+    .unwrap();
+    let pushed = entry(&item).expect("a waiting agent is pushed");
+    let text = format!("{pushed:?}");
+    assert!(
+        !text.contains("secret-1") && !text.contains("muse"),
+        "{text}"
+    );
+    agent.last_prompt = Some("port the parser".into());
+    let item = serde_json::to_value(crate::decision_queue::PendingItem::AgentWaiting(
+        crate::decision_queue::agent_entry(&agent),
+    ))
+    .unwrap();
+    assert!(format!("{:?}", entry(&item).unwrap()).contains("port the parser"));
+}
