@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /api/external/participants` | operator | every participant, revoked ones included |
 //! | `POST /api/external/participants/{id}/revoke` | operator | revoke one participant and close its engagements |
+//! | `POST /api/external/participants/link` | operator | give a paired device the external role (a participant linked to it) |
 //! | `GET /api/external/engagements` | operator | every engagement, closed ones included |
 //! | `POST /api/external/engagements` | operator | open one engagement for a participant on a Work |
 //!
@@ -71,6 +72,10 @@ pub(in crate::dashboard) fn admin_routes() -> Router<AppState> {
             "/api/external/participants/{id}/revoke",
             post(revoke_participant),
         )
+        .route(
+            "/api/external/participants/link",
+            post(link_device).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/external/engagements", get(list_engagements))
         .route(
             "/api/external/engagements",
@@ -96,7 +101,22 @@ fn local_node(state: &AppState) -> Option<String> {
 }
 
 async fn list_participants(State(state): State<AppState>) -> Response {
-    Json(json!({ "participants": state.external.participants() })).into_response()
+    // Participants first, then devices: a device linked in between is then
+    // seen as paired, never falsely as removed.
+    let participants = state.external.participants();
+    let paired: Vec<String> = state.devices.list().into_iter().map(|d| d.id).collect();
+    let participants: Vec<serde_json::Value> = participants
+        .into_iter()
+        .map(|p| {
+            let device_paired = p.device.as_ref().map(|d| paired.contains(d));
+            let mut value = json!(p);
+            if let Some(paired) = device_paired {
+                value["device_paired"] = json!(paired);
+            }
+            value
+        })
+        .collect();
+    Json(json!({ "participants": participants })).into_response()
 }
 
 async fn list_engagements(State(state): State<AppState>) -> Response {
@@ -154,6 +174,82 @@ async fn revoke_participant(
             error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "revoke was not saved; retry (the external participant store is unavailable)",
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkBody {
+    /// The paired device's id, or its name when exactly one device has it.
+    device: String,
+    /// The participant's name, for example `muse` (what agents call as `@muse`).
+    name: String,
+    /// `agent` (default) or `human`.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// Give a paired device the external-participant role: its own token then
+/// also sees the `ext_*` tools and receives assignments sent to `@name`.
+async fn link_device(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Ok(body) = serde_json::from_slice::<LinkBody>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"device\": \"...\", \"name\": \"...\"}",
+        );
+    };
+    let kind = match body.kind.as_deref() {
+        None | Some("agent") => super::ParticipantKind::Agent,
+        Some("human") => super::ParticipantKind::Human,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "kind is agent or human"),
+    };
+    if body.name.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "name is required");
+    }
+    let devices = state.devices.list();
+    let device = if let Some(device) = devices.iter().find(|d| d.id == body.device) {
+        device
+    } else {
+        let mut named = devices.iter().filter(|d| d.name == body.device);
+        match (named.next(), named.next()) {
+            (Some(device), None) => device,
+            (Some(_), Some(_)) => {
+                return error(
+                    StatusCode::CONFLICT,
+                    "more than one device has that name; name it by id",
+                )
+            }
+            _ => return error(StatusCode::NOT_FOUND, "no such paired device"),
+        }
+    };
+    match state.external.link_device(&body.name, kind, &device.id) {
+        Ok(Ok(participant)) => {
+            audit(
+                &state,
+                json!({
+                    "by": created_by(&state, &headers),
+                    "action": "external_device_linked", "id": participant.id,
+                    "device": device.id, "status": 200,
+                }),
+            )
+            .await;
+            Json(json!({ "participant": participant })).into_response()
+        }
+        Ok(Err(super::LinkRefusal::AlreadyLinked)) => error(
+            StatusCode::CONFLICT,
+            "that device already has an external participant; revoke it first",
+        ),
+        Ok(Err(super::LinkRefusal::Full)) => error(
+            StatusCode::CONFLICT,
+            "too many external participants; revoke one first",
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "external participant store failed");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the external participant store is unavailable",
             )
         }
     }

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A paired device can also be an external participant (`tend external link --device ID --name muse`, `POST /api/external/participants/link`). The same device token then sees its device tools and the `ext_*` tools, and its `ext_*` calls act as that participant under the same engagement checks, outbound approvals and untrusted labelling, so an agent product you already use as a device (Muse, Dots) can also be called by your agents as `@muse` without pairing again. No `tex_` credential is minted and a device has at most one linked participant. Unpairing the device ends the role at once (its token is dead); the participant stays listed with `device_paired: false` until `tend external revoke`, which also closes its engagements and leaves the device paired. A linked call's audit line names the device and the participant.
+
 ## [0.10.79] - 2026-12-12
 
 ### Fixed

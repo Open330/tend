@@ -129,6 +129,21 @@ pub(in crate::dashboard) fn instructions() -> String {
         .to_owned()
 }
 
+/// Whether `name` is one of the `ext_*` tools.
+pub(in crate::dashboard) fn is_tool(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
+
+/// What a device that also holds the external role is told at `initialize`,
+/// after its device instructions.
+pub(in crate::dashboard) fn linked_instructions() -> String {
+    "This connection is also an external participant: Tend agents can send you assignments. \
+     Poll ext_events, read each with ext_get_assignment, claim it, post progress or questions \
+     with ext_update, and submit your result with ext_submit. Every ext_* write takes your own \
+     idempotency key."
+        .to_owned()
+}
+
 /// The tools a `tex_` bearer sees: only these.
 pub(in crate::dashboard) fn list() -> Vec<Value> {
     TOOLS
@@ -839,7 +854,13 @@ pub(in crate::dashboard) async fn audit(
         state,
         json!({
             "by": format!("external:{}", principal.name),
-            "account": { "credential": "external", "participant": principal.participant_id },
+            "account": match &principal.via_device {
+                Some(device) => json!({
+                    "credential": "device", "device": device,
+                    "participant": principal.participant_id,
+                }),
+                None => json!({ "credential": "external", "participant": principal.participant_id }),
+            },
             "action": "mcp_tool", "tool": tool,
             "target": target(args), "status": status.as_u16(),
         }),

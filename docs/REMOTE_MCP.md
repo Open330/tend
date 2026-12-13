@@ -430,6 +430,31 @@ approval rule, never straight onto the request. On the dashboard, Home's
 what waits for approval, the participants' questions, and their results.
 The Mac app does not show the External group yet.
 
+**A device that is also an external participant.** When you use an agent
+product yourself (it is already paired as one of your devices, with its own
+scope) and also want your agents to call it as `@name`, give that device the
+external role instead of pairing it a second time:
+
+```sh
+tend external link --device DEVICE_ID --name muse
+```
+
+(`POST /api/external/participants/link` with `{"device", "name", "kind"}`,
+operator only.) The same device token then lists its device tools **and** the
+`ext_*` tools; its `ext_*` calls act as participant `muse`, under exactly the
+engagement checks, outbound approvals and untrusted labelling above. No
+`tex_` credential is minted for it. A device has at most one linked
+participant (`409` otherwise). Unpairing the device ends the role at once
+(its token no longer authenticates); the participant row stays, listed with
+`device_paired: false`, until you revoke it with `tend external revoke`,
+which also closes its engagements. Revoking ends only the external role and
+leaves the device paired. A linked call's audit line names the device
+(`credential: "device"`) and the participant. As with any device tool, a call
+already admitted when the device is removed may still finish; every later
+call is refused (accepted by the owner). This deliberately joins the two
+roles on one token: a leaked device token now also carries the participant's
+engagements, so link only a device whose scope you would trust with them.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |

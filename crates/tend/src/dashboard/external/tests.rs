@@ -1881,3 +1881,53 @@ mod oauth_e2e {
         assert!(st.external.participants().is_empty());
     }
 }
+
+#[test]
+fn a_device_link_survives_a_restart_and_an_older_store_gains_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    {
+        // A store written before device links existed: no `device_links` table.
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        approve(&ext, "dots");
+        drop(ext);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE device_links", [])
+            .unwrap();
+    }
+    let linked = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let participant = ext
+            .link_device("muse", ParticipantKind::Agent, "dev_1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(participant.device.as_deref(), Some("dev_1"));
+        assert!(matches!(
+            ext.link_device("muse2", ParticipantKind::Agent, "dev_1")
+                .unwrap(),
+            Err(super::LinkRefusal::AlreadyLinked)
+        ));
+        participant.id
+    };
+    let reopened = rt.block_on(External::open(Some(path))).unwrap();
+    let principal = reopened
+        .principal_for_device("dev_1")
+        .expect("still linked");
+    assert_eq!(principal.participant_id, linked);
+    assert_eq!(principal.name, "muse");
+    assert!(reopened.principal_for_device("dev_2").is_none());
+    // The approved (credentialed) participant is not linked to any device.
+    assert_eq!(
+        reopened
+            .participants()
+            .iter()
+            .filter(|p| p.device.is_some())
+            .count(),
+        1
+    );
+    // A revoked link no longer names a principal.
+    reopened.revoke_participant(&linked).unwrap();
+    assert!(reopened.principal_for_device("dev_1").is_none());
+}

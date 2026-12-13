@@ -609,6 +609,7 @@ impl Relay {
         let principal = ExternalPrincipal {
             participant_id: participant_id.to_owned(),
             name: participant_name.to_owned(),
+            via_device: None,
         };
         // The engagement is pinned to one host at open time; assert that host
         // to A's gate. A Work the caller does not expect is `Unknown`.

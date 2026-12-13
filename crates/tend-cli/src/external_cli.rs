@@ -45,6 +45,22 @@ enum ExternalCmd {
         #[arg(long, value_enum, default_value_t = Kind::Agent)]
         kind: Kind,
     },
+    /// Give an already paired device the external role, so the same
+    /// connection keeps its device tools and also receives assignments sent
+    /// to `@NAME` (through the `ext_*` tools). No reconnect is needed.
+    /// `tend external revoke NAME` ends the role; unpairing the device stops
+    /// it at once (revoke the leftover row afterwards).
+    Link {
+        /// The paired device's id, or its name when only one device has it.
+        #[arg(long)]
+        device: String,
+        /// The participant's name, for example `muse` (agents call `@muse`).
+        #[arg(long)]
+        name: String,
+        /// The participant's kind.
+        #[arg(long, value_enum, default_value_t = Kind::Agent)]
+        kind: Kind,
+    },
     /// Revoke a participant by id or name: its tokens stop working and its
     /// engagements close.
     Revoke {
@@ -283,6 +299,7 @@ pub async fn run(args: Args, cfg: &Config, _config_path: Option<&std::path::Path
             name,
             kind,
         } => approve(cfg, &user_code, &name, kind).await,
+        ExternalCmd::Link { device, name, kind } => link(cfg, &device, &name, kind).await,
         ExternalCmd::Revoke { who } => revoke(cfg, &who).await,
         ExternalCmd::Engage {
             work,
@@ -442,10 +459,17 @@ async fn list(cfg: &Config) -> Result<()> {
         "ID", "NAME", "KIND", "CREATED"
     );
     for p in participants {
-        let state = match p.get("revoked_at").and_then(Value::as_i64) {
+        let mut state = match p.get("revoked_at").and_then(Value::as_i64) {
             Some(at) => format!("revoked {}", when(at)),
             None => "live".to_owned(),
         };
+        if let Some(device) = p.get("device").and_then(Value::as_str) {
+            state = if p.get("device_paired").and_then(Value::as_bool) == Some(false) {
+                format!("{state} (device {device} removed)")
+            } else {
+                format!("{state} (device {device})")
+            };
+        }
         println!(
             "{:<40}  {:<16}  {:<6}  {:<20}  {}",
             p["id"].as_str().unwrap_or("?"),
@@ -478,6 +502,25 @@ async fn approve(cfg: &Config, user_code: &str, name: &str, kind: Kind) -> Resul
         approved["name"].as_str().unwrap_or(name),
         approved["principal"].as_str().unwrap_or("external"),
         kind.as_str()
+    );
+    Ok(())
+}
+
+async fn link(cfg: &Config, device: &str, name: &str, kind: Kind) -> Result<()> {
+    let body = serde_json::json!({ "device": device, "name": name, "kind": kind.as_str() });
+    let value = call(
+        cfg,
+        reqwest::Method::POST,
+        "/api/external/participants/link",
+        Some(body),
+    )
+    .await?;
+    let participant = &value["participant"];
+    println!(
+        "linked {} ({}) to device {}",
+        participant["name"].as_str().unwrap_or(name),
+        participant["id"].as_str().unwrap_or("?"),
+        participant["device"].as_str().unwrap_or(device)
     );
     Ok(())
 }
