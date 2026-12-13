@@ -75,6 +75,11 @@ impl CollaborationStore {
             .get(id)
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(id.into()))?;
+        if super::is_owner_only_external(&row) {
+            return Err(CollaborationError::InvalidDecision(
+                "an external participant's card is decided on the dashboard; it cannot wait outside Tend".into(),
+            ));
+        }
         if !row.needs_human_response()
             || row.fyi
             || row.interruption.is_some()

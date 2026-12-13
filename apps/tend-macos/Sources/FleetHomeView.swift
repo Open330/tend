@@ -724,6 +724,10 @@ struct FleetHomeView: View {
             let cantAnswer = cantAnswerGroup
             let fyi = fyiGroup
             let turn = decisionFeed.turn?.cards ?? [:]
+            // External participants' cards are their own group, decided on
+            // the dashboard; still Your turn, so still in its number.
+            let external = FleetExternal.items(decisions)
+            let decisions = decisions.filter { !$0.isExternal }
             let older = decisions.filter { turn[$0.id]?.older == true }
             let olderFYI = FleetFYI.items(filteredDecisions).filter {
                 turn[$0.id]?.lane == "fyi" && turn[$0.id]?.older == true
@@ -734,7 +738,7 @@ struct FleetHomeView: View {
             let waiting = filteredDecisions.filter { turn[$0.id]?.lane == "waiting_on_you" }
             let account = turnWorks.filter { turn[$0.id]?.lane == "needs_account" }
             if FleetBoard.showsEmptyBoard(
-                visible: works.count + decisions.count + deferred.count + waiting.count + account.count + backlog.count + queued.count
+                visible: works.count + decisions.count + external.count + deferred.count + waiting.count + account.count + backlog.count + queued.count
                     + olderFYI.count + problem + (cantAnswer == nil ? 0 : 1) + (fyi == nil ? 0 : 1),
                 reviewed: reviewedCount
             ) {
@@ -758,6 +762,7 @@ struct FleetHomeView: View {
                             lane: lane,
                             works: works.filter { $0.lane == lane },
                             decisions: lane == .needsYou ? decisions : [],
+                            external: lane == .needsYou ? external : [],
                             number: numbers[lane],
                             decisionCard: { decisionCard($0) { revisionTarget = $0 } },
                             decisionProblem: lane == .needsYou ? decisionNote : nil,
@@ -873,6 +878,9 @@ struct FleetLaneColumn: View {
     /// The daemon's decisions, in Your turn only, among the Work cards by
     /// how long each waits.
     var decisions: [FleetDecision] = []
+    /// External participants' cards (`FleetExternal`), in their own group
+    /// in Your turn: read-only here, decided on the dashboard.
+    var external: [FleetDecision] = []
     /// The header's number (`FleetBoard.counts`); without one, the cards
     /// given.
     var number: FleetLaneNumber?
@@ -1034,7 +1042,7 @@ struct FleetLaneColumn: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 4)
                     }
-                    if works.isEmpty && decisions.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty {
+                    if works.isEmpty && decisions.isEmpty && external.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty {
                         Text(empty)
                             .font(TendType.detail)
                             .foregroundStyle(TendInk.secondary(colorScheme))
@@ -1056,6 +1064,7 @@ struct FleetLaneColumn: View {
                         let groups = FleetBoard.byProject(items, cards: triageCards, workProjectIDs: workProjectIDs)
                         if turnFilter != .all && items.isEmpty && olderAsks.isEmpty
                             && overdue.isEmpty && deferred.isEmpty && account.isEmpty && waiting.isEmpty
+                            && !self.external.contains(where: { matches(.decision($0)) })
                             && !(works.isEmpty && decisions.isEmpty && self.deferred.isEmpty && self.account.isEmpty) {
                             Text("No matching decisions")
                                 .font(TendType.detail)
@@ -1096,6 +1105,11 @@ struct FleetLaneColumn: View {
                                     ForEach(items) { item in turnCard(item) }
                                 }
                             }
+                        }
+                        let external = self.external.filter { matches(.decision($0)) }
+                        if !external.isEmpty {
+                            FleetExternalGroupHeader(count: external.count)
+                            ForEach(external) { turnCard(.decision($0)) }
                         }
                         let olderFYI = turnFilter == .all ? self.olderFYI : nil
                         let olderItems = olderAsks + (olderFYI?.decisions ?? [])
@@ -1240,8 +1254,12 @@ struct FleetLaneColumn: View {
                 } else {
                     decisionCard?(decision)
                 }
-                outside(decision.id)
-                later(decision.id)
+                // An external card is decided on the dashboard: no waiting
+                // outside, no Later from here (tendd refuses both too).
+                if !decision.isExternal {
+                    outside(decision.id)
+                    later(decision.id)
+                }
             case .work(let work):
                 workCard(work)
                 if let answerDialog, let target = TendDialogHandoff.target(work) {

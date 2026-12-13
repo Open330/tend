@@ -538,6 +538,12 @@ final class FleetDecisionFeed: ObservableObject {
 
     /// A question on a host that only lets this Mac look is answered there.
     private func writable(_ decision: FleetDecision) -> Bool {
+        // An external participant's card is decided only on the dashboard,
+        // under the owner's sign-in; tendd refuses it over its socket too.
+        if decision.isExternal {
+            failures[decision.id] = Self.externalRefusal
+            return false
+        }
         guard decision.observeOnly else { return true }
         failures[decision.id] = String(localized: "Decide this on \(decision.host.alias).")
         return false
@@ -1222,12 +1228,14 @@ struct FleetDecisionCard: View {
             if let openAsker {
                 Button("Open Agent", action: openAsker)
             }
-            if let link = dashboardLink {
+            if decision.isExternal, let link = dashboardLink {
+                Button("Open in Browser") { NSWorkspace.shared.open(link) }
+            } else if let link = dashboardLink {
                 Button("Open Review in Browser") { NSWorkspace.shared.open(link) }
             } else if canWithdraw {
                 Button("Withdraw") { Task { _ = await decide(.withdrawn, nil) } }
             }
-            if decline != nil {
+            if decline != nil, !decision.isExternal {
                 Button("Decline Question…") { compose(.decline) }
             }
         }
@@ -1273,6 +1281,9 @@ struct FleetDecisionCard: View {
             if let verification = decision.verification {
                 FleetVerificationChecks(verification: verification)
             }
+            if let external = decision.external {
+                FleetExternalMark(kind: external)
+            }
             Text(verbatim: decision.title)
                 .font(TendType.section)
                 .lineLimit(4)
@@ -1304,6 +1315,9 @@ struct FleetDecisionCard: View {
             }
             .font(TendType.label)
             .foregroundStyle(TendInk.state(.orange, colorScheme))
+            if let external = decision.external {
+                FleetExternalMark(kind: external)
+            }
             Text(verbatim: decision.title)
                 .font(TendType.cardTitle)
                 .foregroundStyle(TendInk.label(colorScheme))
@@ -1436,6 +1450,7 @@ struct FleetDecisionCard: View {
     /// review item.
     private var dashboardLink: URL? {
         guard let dashboard else { return nil }
+        if decision.isExternal { return FleetExternal.link(decision, dashboard: dashboard) }
         if decision.recoversStartOnDashboard, case .humanRequest(let id) = decision.source {
             return TendDashboardLink.item(id, host: decision.host.alias, on: dashboard)
         }
@@ -1447,7 +1462,32 @@ struct FleetDecisionCard: View {
     /// this Mac look: the person decides it on that host, or (a review of a
     /// host Home decides for) on the dashboard under its sign-in. This app never decides it
     /// itself; one line says where, with the dashboard when tendd names one.
+    @ViewBuilder
     private var dashboardAction: some View {
+        if decision.isExternal {
+            externalAction
+        } else {
+            elsewhereAction
+        }
+    }
+
+    /// An external card: decided on the dashboard, never here.
+    private var externalAction: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: FleetExternal.whereToDecide(decision))
+                .font(TendType.detail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let link = dashboardLink {
+                Button("Open in Browser") { NSWorkspace.shared.open(link) }
+                    .buttonStyle(.tendSecondary)
+                    .help("Opens the dashboard in your browser. Sign in if prompted to return to this card.")
+                    .accessibilityIdentifier("tend.home.externalOpen")
+            }
+        }
+    }
+
+    private var elsewhereAction: some View {
         VStack(alignment: .leading, spacing: 6) {
             if decision.recoversStartOnDashboard, let link = dashboardLink {
                 Button("Open Recovery in Browser") { NSWorkspace.shared.open(link) }
