@@ -6858,6 +6858,208 @@ mod tests {
         assert_ne!(super::super::home::linked_operator(&state, &other), "owner");
     }
 
+    const DEVICE_ROUTES: [&str; 6] = [
+        "/api/decisions?limit=1",
+        "/api/decisions",
+        "/api/decisions/history?limit=1",
+        "/api/decisions/history?closures=true",
+        "/api/device/home",
+        "/api/decisions/turn",
+    ];
+    /// A device answer without `generated_at`, with `external_waiting` taken
+    /// out and summed.
+    fn normalize_device_answer(value: &mut Value, waiting: &mut u64) {
+        match value {
+            Value::Object(object) => {
+                object.remove("generated_at");
+                if let Some(count) = object.remove("external_waiting") {
+                    *waiting += count.as_u64().unwrap_or(0);
+                }
+                object
+                    .values_mut()
+                    .for_each(|v| normalize_device_answer(v, waiting));
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|v| normalize_device_answer(v, waiting)),
+            _ => {}
+        }
+    }
+
+    /// A paired device's answers are the same with or without external cards
+    /// waiting or decided — page, `truncated`, counts, coverage, groups,
+    /// project revisions, history — on `/api/decisions`,
+    /// `/api/decisions/history`, `/api/device/home` and `/api/decisions/turn`.
+    /// Only `external_waiting` may differ, and only for a device whose person
+    /// the cards are for: the owner's phone (the host's console owner is every
+    /// question's recipient) counts them; a phone approved with the token
+    /// (no person) sees cards assigned to someone else and counts none.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, read before and after
+    async fn device_responses_are_the_same_with_or_without_external_cards() {
+        use crate::collaboration::{
+            ApprovalCredential, ApprovalDecision, HumanAction, NewRequest, OperatorApproval,
+        };
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login);
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let state = state_from(cfg).with_collaboration(Arc::clone(&collaboration));
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_phone = matrix_device_approved_by(&app, Some("operate"), &session).await;
+        let token_phone = matrix_device_approved_by(&app, Some("operate"), &bearer).await;
+        let console = super::super::external_work::relay_console;
+        let sender = |session: &str| {
+            let mut from = console();
+            from.console = false;
+            from.agent_session_id = session.into();
+            from.pane = "%7".into();
+            from
+        };
+        // All in one workspace, so a project revision on the ordinary card
+        // would move if the external ones counted towards it.
+        let ask = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Approval),
+            body: body.into(),
+            workspace_id: Some("shared-ws".into()),
+            work_id: Some("w1".into()),
+            ..NewRequest::default()
+        };
+        let decide = |id: String| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                collaboration
+                    .reply_with_operator_approval(
+                        &console(),
+                        &id,
+                        "Recorded.".into(),
+                        OperatorApproval {
+                            decision: ApprovalDecision::Approved,
+                            recorded_by: "owner".into(),
+                            credential: ApprovalCredential::OperatorToken,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        // Ordinary work: an open question and a decided one.
+        // A choice (not an approval), so it carries a project revision.
+        let choice = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Choice),
+            expects_reply: true,
+            ..ask(body)
+        };
+        let open = collaboration
+            .create(sender("sess-a"), console(), choice("Merge it?"))
+            .await
+            .unwrap();
+        let done = collaboration
+            .create(sender("sess-b"), console(), ask("Ship it?"))
+            .await
+            .unwrap();
+        decide(done.id).await;
+        let read = |token: String| {
+            let app = app.clone();
+            async move {
+                let mut answers = Vec::new();
+                for route in DEVICE_ROUTES {
+                    let headers = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+                    let response = matrix_call(&app, "GET", route, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{route}");
+                    let mut body = body_json(response).await;
+                    let mut waiting = 0;
+                    normalize_device_answer(&mut body, &mut waiting);
+                    answers.push((route, body, waiting));
+                }
+                answers
+            }
+        };
+        let before = (
+            read(owner_phone.clone()).await,
+            read(token_phone.clone()).await,
+        );
+        assert!(
+            before.0[1].1.to_string().contains(&open.id),
+            "the phone sees ordinary work"
+        );
+        assert!(
+            before.0[5].1.to_string().contains("project_revision"),
+            "the turn board carries a project revision to compare: {}",
+            before.0[5].1
+        );
+        // External cards: an external participant's question, one nobody can
+        // answer any more, and a decided outbound approval (newest decision).
+        let question = collaboration
+            .create(
+                sender("external:dots"),
+                console(),
+                choice("secret question"),
+            )
+            .await
+            .unwrap();
+        let gone = collaboration
+            .create(sender("external:muse"), console(), ask("secret gone"))
+            .await
+            .unwrap();
+        collaboration
+            .fold_for_test(
+                &gone.id,
+                crate::collaboration::subject_check::GoneCause::Ended,
+            )
+            .await;
+        let approval = collaboration
+            .create(
+                sender(crate::collaboration::EXTERNAL_OUTBOUND_SESSION),
+                console(),
+                ask("secret send"),
+            )
+            .await
+            .unwrap();
+        decide(approval.id.clone()).await;
+        // The owner still sees them.
+        let owner =
+            body_json(matrix_call(&app, "GET", "/api/decisions", &bearer, None).await).await;
+        assert!(owner.to_string().contains(&question.id), "{owner}");
+        let after = (read(owner_phone).await, read(token_phone).await);
+        for (phone, (before, after)) in [
+            ("owner phone", (&before.0, &after.0)),
+            ("token phone", (&before.1, &after.1)),
+        ] {
+            for ((route, was, waited), (_, now, waits)) in before.iter().zip(after.iter()) {
+                assert_eq!(was, now, "{phone} {route}: the answer changed");
+                for id in [&question.id, &gone.id, &approval.id] {
+                    assert!(
+                        !now.to_string().contains(id.as_str()),
+                        "{phone} {route}: {now}"
+                    );
+                }
+                assert_eq!(*waited, 0, "{phone} {route}");
+                let expected = match (phone, *route) {
+                    ("owner phone", r) if !r.starts_with("/api/decisions/history") => 2,
+                    _ => 0,
+                };
+                assert_eq!(*waits, expected, "{phone} {route}: external_waiting");
+            }
+        }
+    }
+
     fn cache_control(response: &Response) -> Option<&str> {
         response
             .headers()

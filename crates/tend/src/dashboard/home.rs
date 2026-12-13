@@ -241,12 +241,34 @@ pub(crate) async fn scoped_board(
         .await
 }
 
-/// [`scoped_board`] for a projection that may reach a paired device
-/// (`devices::turn_board` / the device Home). Without a person, it also
-/// records which external cards their host assigned to nobody, read before
-/// the per-person projection drops `turn_people` (`external_unassigned`, read
-/// only by the device projection, which never copies it out): a device with
-/// no person may count only those.
+/// The board a paired device sees, unprojected: built like [`board`] but
+/// from queue sections without external cards (this host's left out at the
+/// source, a Fleet host's stripped), so its counts, coverage, `truncated`,
+/// project activity and groups are what they would be without them. Also
+/// the full sections, to count external cards from. Not cached: the shared
+/// board is the operator's.
+pub(in crate::dashboard) async fn device_raw_board(
+    state: &AppState,
+    limit: usize,
+) -> (Value, Vec<Value>) {
+    let (hosts, (mut visible, full)) = tokio::join!(
+        board_hosts(state),
+        super::decisions::device_queue_sections(state, limit)
+    );
+    visible
+        .iter_mut()
+        .for_each(super::external_work::strip_external_from_section);
+    let input = state.home_sources.gather(hosts, visible).await;
+    let draft = home_board::draft(&input);
+    let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    (draft.finish(reviewed.as_ref()), full)
+}
+
+/// The board for a paired device's `/api/device/home` and
+/// `/api/decisions/turn`: [`device_raw_board`] projected for the device's
+/// person without writing operator state, plus how many external cards wait
+/// per host for this device (`external_counts`, read only by the device
+/// projection, which never copies it out).
 pub(in crate::dashboard) async fn device_board_source(
     state: &AppState,
     limit: usize,
@@ -254,17 +276,14 @@ pub(in crate::dashboard) async fn device_board_source(
     decide_only: bool,
     person: Option<&str>,
 ) -> Value {
-    let board = shared_board(state, limit).await;
-    let unassigned = person
-        .is_none()
-        .then(|| super::external_work::unassigned_external_cards(&board));
+    let (board, full) = device_raw_board(state, limit).await;
+    let now = time::OffsetDateTime::now_utc();
+    let counts = super::decisions::external_counts(&full, person, decide_only, now);
     let mut scoped = state
         .home_sources
-        .operator_board(board, actor, decide_only, person)
+        .device_view(board, actor, decide_only, person)
         .await;
-    if let Some(ids) = unassigned {
-        scoped["external_unassigned"] = json!(ids);
-    }
+    scoped["external_counts"] = json!(counts);
     scoped
 }
 

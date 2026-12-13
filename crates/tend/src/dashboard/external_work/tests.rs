@@ -1896,86 +1896,33 @@ async fn a_device_cannot_read_the_external_participant_lists() {
 
 /// Two operators share a host: an external question assigned to alice (the
 /// host's turn audience) and one assigned to nobody. Each paired device's
-/// count says only what that person would see — on the board routes
-/// (`/api/device/home`, `/api/decisions/turn`: Home's per-person projection,
-/// then the device projection) and on `/api/decisions` (`scope_queue`, then
-/// the count) — so bob's phone never learns alice's external item exists.
-#[tokio::test]
-async fn the_external_count_follows_per_person_scoping() {
-    let env = env().await;
+/// count (`decisions::external_counts`, used by `/api/decisions` and the
+/// device boards) says only what that device would see: alice's phone 1,
+/// bob's 0, a phone with no person only the unassigned one.
+#[test]
+fn the_external_count_follows_per_person_scoping() {
     let external = format!("{}dots", crate::collaboration::EXTERNAL_SESSION_PREFIX);
     let entry = |id: &str| {
         json!({"kind": "human_request", "request_id": id, "from_session_id": external,
                "body": "secret external text", "created_at": "2026-12-01T00:00:00Z"})
     };
     let people = json!({"human_request:req_alice": ["alice"]});
-    // The board, as Home builds it before the per-person projection.
-    let card = |id: &str| {
-        json!({"type": "decision", "id": id, "authority": id, "host": "here", "local": true,
-               "actionable": true, "attention": "decide", "since": "2026-12-01T00:00:00Z",
-               "entry": entry(id)})
-    };
-    let board = json!({
-        "decision_hosts": [{"alias": "here", "local": true, "control": true, "turn_people": people}],
-        "lanes": {"needs_you": {"count": 2, "groups": [{"items": [card("req_alice"), card("req_nobody")]}]}},
-    });
-    let device_count =
-        |projected: &Value| projected["decision_hosts"][0]["external_waiting"].clone();
-    for (person, expected) in [("alice", 1), ("bob", 0)] {
-        let scoped = env
-            .state
-            .home_sources
-            .operator_board(board.clone(), person, true, Some(person))
-            .await;
-        let projected = crate::dashboard::devices::turn_board(&scoped, true);
-        assert_eq!(device_count(&projected), expected, "{person}: {projected}");
-        assert!(
-            !projected.to_string().contains("secret external text"),
-            "{person}: {projected}"
-        );
-    }
-    // A device with no person (approved with the token): only the card its
-    // host assigned to nobody counts, never alice's — as
-    // `home::device_board_source` records it before the projection.
-    let unassigned = super::unassigned_external_cards(&board);
-    assert_eq!(unassigned, vec!["req_nobody".to_owned()]);
-    let mut unscoped = env
-        .state
-        .home_sources
-        .operator_board(board.clone(), "owner", true, None)
-        .await;
-    unscoped["external_unassigned"] = json!(unassigned);
-    let projected = crate::dashboard::devices::turn_board(&unscoped, true);
-    assert_eq!(device_count(&projected), 1, "{projected}");
-    assert!(
-        projected.get("external_unassigned").is_none(),
-        "the id list never leaves: {projected}"
-    );
-    // And an unscoped board without that list counts nothing.
-    let bare = env
-        .state
-        .home_sources
-        .operator_board(board.clone(), "owner", true, None)
-        .await;
-    assert_eq!(
-        device_count(&crate::dashboard::devices::turn_board(&bare, true)),
-        0
-    );
-    // `/api/decisions`: with a person, after `scope_queue`; without one,
-    // before it (it drops `turn_people`), unassigned cards only.
-    let section = json!({"alias": "here", "local": true, "control": true, "queue": {
-        "turn_people": people, "items": [entry("req_alice"), entry("req_nobody")],
-    }});
-    assert_eq!(super::count_external_for_device(&section, false), 1);
+    let full = vec![
+        json!({"alias": "here", "local": true, "control": true, "queue": {
+            "turn_people": people, "items": [entry("req_alice"), entry("req_nobody")],
+        }}),
+    ];
     let now = time::OffsetDateTime::now_utc();
-    for (person, expected) in [("alice", 1), ("bob", 0)] {
-        let mut host = section.clone();
-        crate::home_board::scope_queue(&mut host, Some(person), true, now);
-        assert_eq!(
-            super::count_external_for_device(&host, true),
-            expected,
-            "{person}: {host}"
-        );
+    for (person, expected) in [(Some("alice"), 1), (Some("bob"), 0), (None, 1)] {
+        for decide_only in [true, false] {
+            let counts =
+                crate::dashboard::decisions::external_counts(&full, person, decide_only, now);
+            assert_eq!(
+                counts.get("here"),
+                Some(&expected),
+                "{person:?} {decide_only}"
+            );
+        }
     }
 }
 

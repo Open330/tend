@@ -103,6 +103,18 @@ impl HomeSources {
         self.later.claim_older_suggestion(actor).await
     }
 
+    /// A paired device's projection: like [`Self::operator_board`], but it
+    /// writes nothing (its board leaves external cards out).
+    pub(crate) async fn device_view(
+        &self,
+        board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
+        self.later.view(board, actor, decide_only, person).await
+    }
+
     pub(crate) async fn preview_turn(&self, board: Value, actor: &str) -> Value {
         self.later.preview(board, actor).await
     }

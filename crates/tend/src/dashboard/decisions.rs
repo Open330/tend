@@ -78,6 +78,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -279,25 +280,25 @@ pub(super) async fn queue_handler(
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    // A device's page is filled without external cards (which it never gets).
-    let mut hosts = if device.is_some() {
-        let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
-        let first = queue_sections(&state, page + 1).await;
-        device_page(page, "queue", first, |section, n| {
-            reread_queue_section(&state, section, n)
-        })
-        .await
-    } else {
-        queue_sections(&state, limit).await
-    };
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
     let decide_only = !can_allow_permission(device.as_deref());
     let now = time::OffsetDateTime::now_utc();
+    // A device's queue is read without external cards (which it never gets):
+    // this host's at the source, a Fleet host's page filled past them. Their
+    // number per host comes from the full read.
+    let (mut hosts, counts) = if device.is_some() {
+        let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
+        let (first, full) = device_queue_sections(&state, page + 1).await;
+        let counts = external_counts(&full, person.as_deref(), decide_only, now);
+        let hosts = device_page(page, "queue", first, |section, n| {
+            reread_queue_section(&state, section, n)
+        })
+        .await;
+        (hosts, counts)
+    } else {
+        (queue_sections(&state, limit).await, HashMap::new())
+    };
     for host in &mut hosts {
-        // A device without a person may count only external cards its host
-        // assigned to nobody: read before `scope_queue` drops `turn_people`.
-        let unassigned = (device.is_some() && person.is_none())
-            .then(|| super::external_work::count_external_for_device(host, false));
         crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
         // Approvals of outbound sends and external participants' messages
         // form the queue's External group.
@@ -309,8 +310,8 @@ pub(super) async fn queue_handler(
         // It gets only how many were removed (`external_waiting`), so the app
         // can say some wait on the web or Mac: no names, text or recipients.
         if device.is_some() {
-            let waiting = unassigned
-                .unwrap_or_else(|| super::external_work::count_external_for_device(host, true));
+            let alias = host["alias"].as_str().unwrap_or_default();
+            let waiting = counts.get(alias).copied().unwrap_or(0);
             super::external_work::strip_external_from_section(host);
             host["external_waiting"] = json!(waiting);
         }
@@ -327,7 +328,7 @@ pub(super) async fn queue_handler(
 /// returns it (Home's board interleaves these into Your turn).
 pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
     let fleet_hosts = fleet_hosts(state).await;
-    let mut hosts = vec![local_queue_section(state, local_alias(&fleet_hosts), limit).await];
+    let mut hosts = vec![local_queue_section(state, local_alias(&fleet_hosts), limit, false).await];
     if let Some(fleet) = &state.fleet {
         let sections = futures::future::join_all(
             fleet_hosts
@@ -341,15 +342,82 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
     hosts
 }
 
-/// This host's queue section, as [`queue_sections`] lists it first.
-async fn local_queue_section(state: &AppState, alias: String, limit: usize) -> serde_json::Value {
+/// The queue sections for a paired device: this host's read without
+/// external cards (so its page, `truncated` and unanswerable count are what
+/// they would be without them), then the Fleet hosts' as they answer (their
+/// external cards are stripped by the caller). Also the full sections, with
+/// this host's read as the operator gets it (its largest page), to count
+/// external cards from.
+pub(in crate::dashboard) async fn device_queue_sections(
+    state: &AppState,
+    limit: usize,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let (visible, full) = tokio::join!(
+        local_queue_section(state, alias.clone(), limit, true),
+        // The count is of every external card waiting here (up to the
+        // largest page), not only those within this page.
+        local_queue_section(state, alias, crate::decision_queue::MAX_QUEUE_LIMIT, false),
+    );
+    let mut remote = Vec::new();
+    if let Some(fleet) = &state.fleet {
+        remote = futures::future::join_all(
+            fleet_hosts
+                .into_iter()
+                .filter(|host| !host.local)
+                .map(|host| remote_queue_section(state, fleet, host, limit)),
+        )
+        .await;
+    }
+    let visible = std::iter::once(visible)
+        .chain(remote.iter().cloned())
+        .collect();
+    let full = std::iter::once(full).chain(remote).collect();
+    (visible, full)
+}
+
+/// Per host alias, how many external cards wait for this device, from the
+/// full sections: with a person, those `scope_queue` marks `mine: true`;
+/// without one, those the host assigned to nobody (read before `scope_queue`
+/// drops `turn_people`).
+pub(in crate::dashboard) fn external_counts(
+    full: &[serde_json::Value],
+    person: Option<&str>,
+    decide_only: bool,
+    now: time::OffsetDateTime,
+) -> HashMap<String, usize> {
+    full.iter()
+        .map(|section| {
+            let count = if person.is_some() {
+                let mut scoped = section.clone();
+                crate::home_board::scope_queue(&mut scoped, person, decide_only, now);
+                super::external_work::count_external_for_device(&scoped, true)
+            } else {
+                super::external_work::count_external_for_device(section, false)
+            };
+            let alias = section["alias"].as_str().unwrap_or_default().to_owned();
+            (alias, count)
+        })
+        .collect()
+}
+
+/// This host's queue section, as [`queue_sections`] lists it first; with
+/// `hide_external`, a paired device's (without external cards).
+async fn local_queue_section(
+    state: &AppState,
+    alias: String,
+    limit: usize,
+    hide_external: bool,
+) -> serde_json::Value {
     let agents = state.store.snapshot().await;
-    let mut local = crate::decision_queue::read_pending(
+    let mut local = crate::decision_queue::read_pending_for(
         &state.reviews,
         &state.collaboration,
         &agents,
         limit,
         true,
+        hide_external,
     )
     .await;
     super::turn_people::enrich(state, &mut local, None).await;
@@ -405,7 +473,7 @@ async fn reread_queue_section(
 ) -> Option<serde_json::Value> {
     if section["local"] == true {
         let alias = section["alias"].as_str()?.to_owned();
-        return Some(local_queue_section(state, alias, limit).await);
+        return Some(local_queue_section(state, alias, limit, true).await);
     }
     let fleet = state.fleet.as_ref()?;
     let host = section_host(state, &section).await?;
@@ -439,14 +507,15 @@ pub(in crate::dashboard) async fn device_history_json(
     include_closures: bool,
 ) -> serde_json::Value {
     let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
-    let first = history_json(state, page + 1, include_closures).await["hosts"]
+    let first = history_json_for(state, page + 1, include_closures, true).await["hosts"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     let mut hosts = device_page(page, "history", first, |section, n| async move {
         if section["local"] == true {
             return Some(
-                local_history_section(state, section["alias"].clone(), n, include_closures).await,
+                local_history_section(state, section["alias"].clone(), n, include_closures, true)
+                    .await,
             );
         }
         let fleet = state.fleet.as_ref()?;
@@ -559,10 +628,22 @@ pub(in crate::dashboard) async fn history_json(
     limit: usize,
     include_closures: bool,
 ) -> serde_json::Value {
+    history_json_for(state, limit, include_closures, false).await
+}
+
+/// [`history_json`]; with `hide_external`, this host's history is read
+/// without external cards (a paired device's).
+async fn history_json_for(
+    state: &AppState,
+    limit: usize,
+    include_closures: bool,
+    hide_external: bool,
+) -> serde_json::Value {
     let fleet_hosts = fleet_hosts(state).await;
     let covers = local_alias(&fleet_hosts);
-    let mut hosts =
-        vec![local_history_section(state, json!(covers), limit, include_closures).await];
+    let mut hosts = vec![
+        local_history_section(state, json!(covers), limit, include_closures, hide_external).await,
+    ];
     if let Some(fleet) = &state.fleet {
         let sections = futures::future::join_all(
             fleet_hosts
@@ -583,13 +664,15 @@ async fn local_history_section(
     alias: serde_json::Value,
     limit: usize,
     include_closures: bool,
+    hide_external: bool,
 ) -> serde_json::Value {
-    let history = crate::decision_queue::read_history(
+    let history = crate::decision_queue::read_history_for(
         &state.reviews,
         &state.collaboration,
         limit,
         true,
         include_closures,
+        hide_external,
     )
     .await;
     json!({

@@ -49,7 +49,7 @@ static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The outbound relay's synthetic sender: approval cards come from it, and
 /// a card from anyone else is never carried out.
-pub(in crate::dashboard) const OUTBOUND_SESSION: &str = "tend:external-outbound";
+pub(in crate::dashboard) const OUTBOUND_SESSION: &str = collaboration::EXTERNAL_OUTBOUND_SESSION;
 /// Storage beside the participant store (`external.sqlite3`).
 const DEFAULT_STORAGE_PATH: &str = "tend/dashboard-external/outbound.sqlite3";
 /// The largest payload P1 sends (no uploads; it must fit one approval card).
@@ -2212,78 +2212,6 @@ pub(in crate::dashboard) fn count_external_for_device(section: &Value, person: b
             }
         })
         .count()
-}
-
-/// Ids of the external cards on a board, before Home's per-person projection,
-/// that their host assigns to nobody: what a device without a person may
-/// count (the projection drops `turn_people`, so this is read first).
-pub(in crate::dashboard) fn unassigned_external_cards(board: &Value) -> Vec<String> {
-    let audiences: std::collections::HashMap<&str, &Value> = board["decision_hosts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|host| Some((host.get("alias")?.as_str()?, host.get("turn_people")?)))
-        .collect();
-    let mut ids = Vec::new();
-    for lane in ["needs_you", "fyi"] {
-        for card in lane_cards(board, lane) {
-            let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
-            if is_external_item(card) && !assigned(&card["entry"], audiences.get(host).copied()) {
-                if let Some(id) = card.get("id").and_then(Value::as_str) {
-                    ids.push(id.to_owned());
-                }
-            }
-        }
-    }
-    ids
-}
-
-/// The board lanes that hold cards still waiting on the person (a card is in
-/// exactly one of them; `dismissed` holds cards already marked seen).
-const WAITING_LANES: [&str; 5] = [
-    "needs_you",
-    "fyi",
-    "deferred",
-    "needs_account",
-    "waiting_on_you",
-];
-
-fn lane_cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
-    board
-        .pointer(&format!("/lanes/{lane}/groups"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|group| group.get("items").and_then(Value::as_array))
-        .flatten()
-}
-
-/// Per host alias, how many external cards wait on a board already projected
-/// for the requesting device. With a person, the cards the projection marked
-/// `mine: true`; without one, only the cards in `unassigned` (from
-/// [`unassigned_external_cards`] on the board before projection). Call it
-/// before the strip.
-pub(in crate::dashboard) fn board_external_waiting(
-    board: &Value,
-    unassigned: Option<&[String]>,
-) -> std::collections::HashMap<String, usize> {
-    let mut waiting = std::collections::HashMap::new();
-    for lane in WAITING_LANES {
-        for card in lane_cards(board, lane) {
-            let counts = match unassigned {
-                Some(ids) => card
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| ids.iter().any(|known| known == id)),
-                None => card.get("mine") == Some(&Value::Bool(true)),
-            };
-            if is_external_item(card) && counts {
-                let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
-                *waiting.entry(host.to_owned()).or_insert(0) += 1;
-            }
-        }
-    }
-    waiting
 }
 
 /// Strip external/outbound cards from a projected board's lanes and take them

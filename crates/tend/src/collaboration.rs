@@ -601,6 +601,18 @@ pub const EXTERNAL_ROOM_HOST: &str = "external";
 /// (`pending-pane:`/`pending-launch:`) and console (`console`) namespaces, so
 /// pane adoption, successor scans and launch resolution never match it.
 pub const EXTERNAL_SESSION_PREFIX: &str = "external:";
+/// Agent-session-id of the outbound relay, the sender of the owner's approval
+/// cards for what goes out to an external participant.
+pub const EXTERNAL_OUTBOUND_SESSION: &str = "tend:external-outbound";
+
+/// An external participant's message or an outbound approval card: what a
+/// paired device never receives. Its reads leave these out before the page
+/// is cut, so nothing about them (a page slot, `more`, a count) shows.
+#[must_use]
+pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
+    let from = request.from.agent_session_id.as_str();
+    from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
+}
 
 /// A mailbox endpoint that is an external participant's engagement rather than
 /// a pane-hosted agent or the operator console. It is keyed by participant and

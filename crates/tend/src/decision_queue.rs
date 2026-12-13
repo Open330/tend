@@ -440,12 +440,27 @@ pub async fn read_pending(
     limit: usize,
     operator: bool,
 ) -> PendingQueue {
+    read_pending_for(reviews, collaboration, agents, limit, operator, false).await
+}
+
+/// [`read_pending`]; with `hide_external`, the queue a paired device gets:
+/// external participants' messages and outbound approval cards are left out
+/// at the source, so the page, `truncated` and the unanswerable count are
+/// what they would be without them.
+pub async fn read_pending_for(
+    reviews: &crate::review::ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    agents: &[Agent],
+    limit: usize,
+    operator: bool,
+    hide_external: bool,
+) -> PendingQueue {
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
     let human = if operator {
         collaboration
-            .open_human_requests_folded(limit)
+            .open_human_requests_folded_for(limit, hide_external)
             .await
             .map(|page| (vec![page], false))
     } else {
@@ -506,18 +521,43 @@ pub async fn read_history(
     operator: bool,
     include_closures: bool,
 ) -> DecisionHistory {
+    read_history_for(
+        reviews,
+        collaboration,
+        limit,
+        operator,
+        include_closures,
+        false,
+    )
+    .await
+}
+
+/// [`read_history`]; with `hide_external`, without external participants'
+/// messages and outbound approval cards, left out at the source.
+pub async fn read_history_for(
+    reviews: &crate::review::ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    limit: usize,
+    operator: bool,
+    include_closures: bool,
+    hide_external: bool,
+) -> DecisionHistory {
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
     let answered = if operator {
-        collaboration.answered_human_requests(limit).await
+        collaboration
+            .answered_human_requests_for(limit, hide_external)
+            .await
     } else {
         Err(crate::collaboration::CollaborationError::ScopeDenied)
     };
     let answered = human_source(answered, &mut truncated, &mut unavailable);
     let closed = if operator && include_closures {
         human_source(
-            collaboration.closed_system_asks(limit).await,
+            collaboration
+                .closed_system_asks_for(limit, hide_external)
+                .await,
             &mut truncated,
             &mut unavailable,
         )

@@ -1186,17 +1186,14 @@ pub(super) fn project_board(board: &Value, history: Option<&Value>, device: bool
     // The HISTORY (decided items) is stripped the same way, so a declined or
     // answered external card never reaches a device's "decided" list either.
     let mut owned = board.clone();
-    // Before stripping, how many of those cards this device's person would
-    // see, per host: only that number goes out
-    // (`decision_hosts[].external_waiting`). Without a person, only cards the
-    // host assigned to nobody, as listed before the per-person projection
-    // (`external_unassigned`, set by `home::device_board_source`); with
-    // neither, the cards marked `mine: true` (none on an unscoped board).
-    let unassigned: Option<Vec<String>> = owned
-        .get("external_unassigned")
-        .and_then(|ids| serde_json::from_value(ids.clone()).ok());
-    let external_waiting = device.then(|| {
-        crate::dashboard::external_work::board_external_waiting(&owned, unassigned.as_deref())
+    // How many external cards wait for this device, per host: only that
+    // number goes out (`decision_hosts[].external_waiting`), as counted by
+    // `home::device_board_source` (none known: 0).
+    let external_waiting: Option<std::collections::HashMap<String, usize>> = device.then(|| {
+        owned
+            .get("external_counts")
+            .and_then(|counts| serde_json::from_value(counts.clone()).ok())
+            .unwrap_or_default()
     });
     // For a device the strip also takes the cards out of lane counts,
     // `counts` and the hosts' `unanswerable_count`, and drops groups it

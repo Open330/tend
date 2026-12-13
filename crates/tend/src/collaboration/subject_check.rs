@@ -1532,6 +1532,18 @@ impl CollaborationStore {
         &self,
         limit: usize,
     ) -> Result<FoldedPage, CollaborationError> {
+        self.open_human_requests_folded_for(limit, false).await
+    }
+
+    /// [`Self::open_human_requests_folded`]; with `hide_external`, without
+    /// what a paired device never receives
+    /// ([`super::hidden_from_devices`]), left out before the page is cut and
+    /// the unanswerable counted.
+    pub async fn open_human_requests_folded_for(
+        &self,
+        limit: usize,
+        hide_external: bool,
+    ) -> Result<FoldedPage, CollaborationError> {
         self.ensure_enabled()?;
         let now = OffsetDateTime::now_utc();
         let requests = self.requests.read().await;
@@ -1540,6 +1552,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 request.needs_human_response()
+                    && !(hide_external && super::hidden_from_devices(request))
                     && !crate::decision_queue::is_seen_fyi(request)
                     && super::protected_review::handoff_pending(&requests, request)
             })

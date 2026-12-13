@@ -113,16 +113,19 @@ pub(super) async fn batch_handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match batch(&state, &actor, decide_only, request).await {
+    match batch(&state, &actor, decide_only, device.is_some(), request).await {
         Ok(receipts) => Json(receipts).into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
     }
 }
 
+/// `device`: a paired device's batch, checked against the board it was shown
+/// (without external cards, so its project revisions are that board's).
 pub(crate) async fn batch(
     state: &AppState,
     actor: &str,
     decide_only: bool,
+    device: bool,
     request: Batch,
 ) -> Result<Vec<Receipt>, String> {
     use std::collections::{HashMap, HashSet};
@@ -133,11 +136,21 @@ pub(crate) async fn batch(
     {
         return Err("select from 1 to 200 distinct cards".into());
     }
-    let raw = home::board(state, home::DEFAULT_LIMIT).await;
-    let board = state
-        .home_sources
-        .operator_board(raw.clone(), actor, decide_only, None)
-        .await;
+    let (raw, board) = if device {
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT).await;
+        let board = state
+            .home_sources
+            .device_view(raw.clone(), actor, decide_only, None)
+            .await;
+        (raw, board)
+    } else {
+        let raw = home::board(state, home::DEFAULT_LIMIT).await;
+        let board = state
+            .home_sources
+            .operator_board(raw.clone(), actor, decide_only, None)
+            .await;
+        (raw, board)
+    };
     let Action::Waiting(plan) = request.action else {
         return state
             .home_sources

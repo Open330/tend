@@ -121,6 +121,41 @@ impl Store {
         board
     }
 
+    /// [`Self::apply`] without writing operator state: a paired device's view,
+    /// built from a board without external cards. Its project activity is
+    /// not the operator's, so it must never record wakes from it.
+    pub(super) async fn view(
+        &self,
+        mut board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
+        let activity = Activity::read(&board);
+        if let Some(fields) = board.as_object_mut() {
+            fields.remove("project_activity");
+        }
+        let now = OffsetDateTime::now_utc();
+        let mut marks = self
+            .operators
+            .lock()
+            .await
+            .get(actor)
+            .cloned()
+            .unwrap_or_default();
+        record_wakes(&mut marks, &activity, now);
+        apply_projection(
+            &mut board,
+            Some(&marks),
+            decide_only,
+            person,
+            now,
+            &activity,
+            self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
+        );
+        board
+    }
+
     /// Counts-only diagnostics sample clock and activity without writing operator state.
     pub(super) async fn preview(&self, mut board: Value, actor: &str) -> Value {
         let activity = Activity::read(&board);

@@ -233,7 +233,7 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::batch(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
