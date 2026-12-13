@@ -1224,11 +1224,13 @@ private final class Marker {}
 /// A real change shows once, however often the chat fetches the same Fleet.
 @MainActor
 @Suite struct OnceDeliveredTests {
-    private func fleet(state: String, response: String? = nil, notification: String? = nil, generated: String) throws -> WireFleet {
+    /// `asking`: Tend's `awaiting_reply` is set (what makes a question).
+    private func fleet(state: String, response: String? = nil, notification: String? = nil, asking: Bool = false, generated: String) throws -> WireFleet {
         var agent: [String: Any] = ["agent_session_id": "a", "kind": "claude_code", "pane": "%1", "state": state, "tmux_session": "w1",
                                     "state_entered_at": "2026-12-14T00:00:00Z", "last_activity_at": generated]
         if let response { agent["last_response"] = response }
         if let notification { agent["last_notification"] = notification }
+        if asking { agent["awaiting_reply"] = ["question": notification ?? "", "since": "2026-12-14T00:00:00Z"] }
         let json: [String: Any] = ["generated_at": generated, "hosts": [["alias": "h", "state": "online", "last_seen_at": generated, "remote": ["agents": [agent]]]]]
         return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
     }
@@ -1245,9 +1247,9 @@ private final class Marker {}
         store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
         // A question in Tend's real states, fetched again and again
         // (signals, polls, a reconnect) with only clocks moving.
-        #expect(store.applyBenchmarkFleet(try fleet(state: waiting, notification: "Should I merge now?", generated: at(2))))
+        #expect(store.applyBenchmarkFleet(try fleet(state: waiting, notification: "Should I merge now?", asking: true, generated: at(2))))
         for second in 3...6 {
-            #expect(!store.applyBenchmarkFleet(try fleet(state: waiting, notification: "Should I merge now?", generated: at(second))), "nothing new")
+            #expect(!store.applyBenchmarkFleet(try fleet(state: waiting, notification: "Should I merge now?", asking: true, generated: at(second))), "nothing new")
         }
         #expect(count(store, "Should I merge now?") == 1)
         #expect(store.helpers.first?.state == .needsYou)
@@ -1262,10 +1264,10 @@ private final class Marker {}
     @Test func anAnswerWhileStillAskingShowsOnce() throws {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
-        store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Tests pass.\n\nShip it?", generated: at(2)))
+        store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Tests pass.\n\nShip it?", asking: true, generated: at(2)))
         // Still asking: a new response, fetched twice.
         for second in 3...4 {
-            store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Shipped to staging.\n\nPromote to prod?", generated: at(second)))
+            store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Shipped to staging.\n\nPromote to prod?", asking: true, generated: at(second)))
         }
         #expect(count(store, "Shipped to staging.\n\nPromote to prod?") == 1, "the answer, once")
     }
