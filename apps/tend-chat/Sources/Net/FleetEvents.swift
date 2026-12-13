@@ -157,8 +157,8 @@ enum FleetLink: Equatable, Sendable {
     /// `fetchStarted` before it takes the next wake.
     /// Times are on the monotonic clock: a wall-clock correction neither
     /// shortens the gap nor holds back the fallback poll.
-    static func gapLeft(after fetchStarted: ContinuousClock.Instant, now: ContinuousClock.Instant) -> Double {
-        max(0, minGap - seconds(now - fetchStarted))
+    static func gapLeft(after fetchStarted: ContinuousClock.Instant, now: ContinuousClock.Instant, gap: Double = minGap) -> Double {
+        max(0, gap - seconds(now - fetchStarted))
     }
 
     /// The poll timer is due: no fetch has started for `every` seconds.
@@ -167,7 +167,7 @@ enum FleetLink: Equatable, Sendable {
         return seconds(now - lastFetch) >= every
     }
 
-    private static func seconds(_ duration: Duration) -> Double {
+    static func seconds(_ duration: Duration) -> Double {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 
@@ -176,6 +176,28 @@ enum FleetLink: Equatable, Sendable {
     static func reconnectDelay(failures: Int) -> Double {
         guard failures > 0 else { return 0.5 }
         return min(30, pow(2, Double(min(failures, 6) - 1)))
+    }
+}
+
+/// How long the poller waits after a fetch before the next one. Signals
+/// that never stop (a dashboard that signals every small change, a burst
+/// of real ones) would have it fetch every 1.5 s; each wake already
+/// waiting when the wait ends stretches the next wait (1.5, 3, then 4 s,
+/// no slower than the old 4 s poll), and a wake it had to wait for brings
+/// it back to 1.5 s, so a change after a quiet spell shows at once.
+struct FleetPacer: Equatable, Sendable {
+    static let gaps: [Double] = [FleetLink.minGap, 3, 4]
+    /// A wake that came within this of the wait's end was already there.
+    static let quiet: Double = 0.25
+
+    private(set) var streak = 0
+
+    /// Seconds from a fetch's start to the next.
+    var gap: Double { Self.gaps[streak] }
+
+    /// A wake taken `waited` seconds after the last wait ended.
+    mutating func woke(after waited: Double) {
+        streak = waited < Self.quiet ? min(streak + 1, Self.gaps.count - 1) : 0
     }
 }
 

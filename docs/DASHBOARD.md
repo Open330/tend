@@ -806,8 +806,12 @@ is served; an older dashboard answers 404 and the app keeps polling.
   carries a host, agent, revision or time.
 - **Source**: the Fleet cache `/api/device/fleet` reads, through its own
   change broadcast; every host insert or visible change is published there.
-  Mailbox-only notices are skipped. A receiver that falls behind counts as
-  a change.
+  Each stream keeps, per host, a fingerprint of what `/api/device/fleet`
+  answers for it, without the host's `last_seen_at` and each agent's
+  `last_activity_at`, and signals only when that fingerprint changes (a
+  host added or gone included). Mailbox-only notices are skipped without a
+  look; after a receiver falls behind, every host is compared again. Any
+  update also re-authorizes the device, so a revoked one ends then.
 - **Coalesced**: the first change after 200 ms of quiet is sent at once;
   more in the same 200 ms become one signal at its end (at most five a
   second).
@@ -827,7 +831,11 @@ Tend Chat fetches from one loop per connection: after each fetch it waits
 at least 1.5 s, then for the first of a signal, its poll timer (30 s while
 the signal is live, else its set interval) or the app coming to the front.
 A signal during the fetch or the wait is kept, so the change after it is
-always fetched. On iPhone it closes the stream in the background.
+always fetched. While signals never stop (a wake is already waiting each
+time the wait ends), the wait grows to 3 and then 4 s, no more often than
+the 4 s poll; a wake it has to wait for brings it back to 1.5 s. On iPhone
+it closes the stream in the background; on a Mac, while no window is
+visible.
 
 What is signalled, and what only a poll picks up:
 
@@ -837,9 +845,13 @@ What is signalled, and what only a poll picks up:
   the next `[fleet] refresh_secs` scan, and are signalled then. (Feeding
   the local store's other changes to the Fleet cache sooner is a planned
   follow-up.)
-- Timestamp-only changes are never signalled: a host's `last_seen_at`
-  moving without a state change, and the snapshot's `generated_at`, which
-  is new on every read. A poll picks them up.
+- Changes a device does not read, or reads only as a time, are never
+  signalled: relay latency, panes and other fields outside the device cut,
+  a host's `last_seen_at`, an agent's `last_activity_at` (in a busy Fleet
+  these tick nonstop), and the snapshot's `generated_at`, which is new on
+  every read. A poll picks them up. A host update costs one fingerprint
+  per open stream (about 0.5 ms for a host of 50 agents with 2 KiB answers,
+  release build).
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet

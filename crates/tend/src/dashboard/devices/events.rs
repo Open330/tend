@@ -6,17 +6,23 @@
 //! `/api/device/fleet` reads may have changed, numbered per connection.
 //! The source is the same `FleetStore` that route reads, through its own
 //! broadcast (`FleetStore::subscribe`): every host insert or visible change
-//! publishes there. Mailbox-only notices (no host content changed) are
-//! skipped, and timestamp-only changes are never published (a host's
-//! `last_seen_at` moving alone, the snapshot's `generated_at`): a poll picks
-//! those up. On the wire (`text/event-stream`):
+//! publishes there. Each stream keeps, per host, a fingerprint of what the
+//! device reads of it (the route's own cut), without the fields that move
+//! on their own: the host's `last_seen_at` and each agent's
+//! `last_activity_at`. An update whose host fingerprint is unchanged sends
+//! nothing, so a busy Fleet whose agents only tick their activity clocks
+//! (and hosts their relay pings, latency, panes the device never sees) is
+//! quiet; a question, an answer, a state, an agent coming or going is
+//! signalled once. Mailbox-only notices are skipped without a look; the
+//! app's slow poll picks up the timestamps. On the wire
+//! (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
 //! - `event: changed` / `data: <n>`: fetch again. Bursts are coalesced: the
 //!   first change after a quiet [`COALESCE`] is sent at once, later ones in
-//!   the same window are folded into one signal at its end. A lagged
-//!   receiver is a change too.
+//!   the same window are folded into one signal at its end. After a lagged
+//!   receiver every host is looked at again.
 //! - `:` comment lines every [`HEARTBEAT`], so proxies (a Cloudflare
 //!   tunnel) keep the connection open and the client notices a dead one.
 //!
@@ -36,7 +42,7 @@
 //! yielded without the authorization check right before it.
 use super::{DeviceAuth, Devices, Scope};
 use crate::dashboard::server::AppState;
-use crate::fleet::FleetUpdate;
+use crate::fleet::{FleetHostSnapshot, FleetStore, FleetUpdate};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -47,7 +53,7 @@ use axum::{
     Extension,
 };
 use futures::stream::{self, Stream};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -126,6 +132,36 @@ fn visible(update: &FleetUpdate) -> bool {
     update.resync || update.mailbox_revision.is_none()
 }
 
+/// What a device reads of one host (absent counts too), less the fields
+/// that move on their own: two equal fingerprints answer the same to
+/// `/api/device/fleet` but for timestamps.
+pub(super) fn fingerprint(host: Option<&FleetHostSnapshot>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let seen = host
+        .and_then(|host| serde_json::to_value(host).ok())
+        .map(|host| super::operate::cut(&json!({ "hosts": [host] })));
+    match seen {
+        Some(mut seen) => {
+            if let Some(host) = seen["hosts"].get_mut(0).and_then(Value::as_object_mut) {
+                host.remove("last_seen_at");
+                if let Some(agents) = host
+                    .get_mut("remote")
+                    .and_then(|remote| remote.get_mut("agents"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for agent in agents.iter_mut().filter_map(Value::as_object_mut) {
+                        agent.remove("last_activity_at");
+                    }
+                }
+            }
+            seen["hosts"].to_string().hash(&mut hasher);
+        }
+        None => "absent".hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
 /// When to send a `changed` signal for a change seen at `now`: at once
 /// after a quiet window, else at the end of the current one.
 pub(super) fn due(last_signal: Option<Instant>, now: Instant) -> Instant {
@@ -141,6 +177,9 @@ struct Watch {
     credential: HeaderMap,
     device: String,
     updates: broadcast::Receiver<FleetUpdate>,
+    store: Arc<FleetStore>,
+    /// Per host, the fingerprint last signalled (or seen before `ready`).
+    seen: HashMap<String, u64>,
     /// A change not yet signalled, and when its signal is due.
     pending: Option<Instant>,
     last_signal: Option<Instant>,
@@ -158,6 +197,25 @@ impl Watch {
             .is_some_and(|auth| auth.id == self.device && auth.scope == Scope::Operate)
     }
 
+    /// Whether `host` now reads differently to the device; remembers it.
+    async fn host_changed(&mut self, host: &str) -> bool {
+        let now = fingerprint(self.store.host_snapshot(host).await.as_ref());
+        self.seen.insert(host.to_owned(), now) != Some(now)
+    }
+
+    /// Every host looked at again (first, and after a lag): whether any
+    /// reads differently, one gone included.
+    async fn all_changed(&mut self) -> bool {
+        let snapshot = self.store.snapshot_selected(None).await;
+        let mut now = HashMap::with_capacity(snapshot.hosts.len());
+        for host in &snapshot.hosts {
+            now.insert(host.alias.clone(), fingerprint(Some(host)));
+        }
+        let changed = now != self.seen;
+        self.seen = now;
+        changed
+    }
+
     /// The next frame, or `None` when the stream ends.
     async fn next(&mut self) -> Option<Event> {
         if !self.started {
@@ -165,6 +223,9 @@ impl Watch {
             if Instant::now() >= self.ends_at || !self.authorized() {
                 return None;
             }
+            // Before `ready`: the app fetches after it, so it holds at
+            // least this, and a change after it differs from it.
+            self.all_changed().await;
             return Some(Event::default().event("ready").data("0").retry(RETRY));
         }
         loop {
@@ -189,15 +250,22 @@ impl Watch {
                     self.next_heartbeat = Instant::now() + HEARTBEAT;
                     return Some(Event::default().comment(""));
                 }
-                received = self.updates.recv() => match received {
-                    Ok(update) if !visible(&update) => {}
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if self.pending.is_none() {
-                            self.pending = Some(due(self.last_signal, Instant::now()));
-                        }
+                received = self.updates.recv() => {
+                    // Any update: a device that lost access ends here, as
+                    // soon as it would have with a signal.
+                    if !self.authorized() {
+                        return None;
                     }
-                    Err(RecvError::Closed) => return None,
-                },
+                    let changed = match received {
+                        Ok(update) if !visible(&update) => false,
+                        Ok(update) if !update.resync => self.host_changed(&update.host).await,
+                        Ok(_) | Err(RecvError::Lagged(_)) => self.all_changed().await,
+                        Err(RecvError::Closed) => return None,
+                    };
+                    if changed && self.pending.is_none() {
+                        self.pending = Some(due(self.last_signal, Instant::now()));
+                    }
+                }
             }
         }
     }
@@ -230,6 +298,8 @@ pub(super) async fn events(
     let now = Instant::now();
     let watch = Watch {
         updates: fleet.store.subscribe(),
+        store: fleet.store.clone(),
+        seen: HashMap::new(),
         state: state.clone(),
         credential,
         device: device.id,

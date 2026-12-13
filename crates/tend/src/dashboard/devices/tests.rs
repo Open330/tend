@@ -2740,11 +2740,14 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
 
     // A mailbox notice changes nothing the device reads: no signal.
     store.notify_mailbox("mini", 7).await;
-    // A burst right after: folded into one signal at the window's end.
+    // A burst right after (an answer being written): folded into one
+    // signal at the window's end.
     let burst_at = std::time::Instant::now();
     for i in 0..50 {
         store
-            .mutate_host("mini", |host| host.latency_ms = Some(i))
+            .mutate_host("mini", |host| {
+                host.remote.as_mut().unwrap().agents[0].last_response = Some(format!("part {i}"));
+            })
             .await;
     }
     let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
@@ -2760,6 +2763,215 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     // A mailbox notice alone, after a quiet window, still sends nothing.
     store.notify_mailbox("mini", 8).await;
     assert!(frames.next(Duration::from_millis(400)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_stay_quiet_while_only_clocks_and_pings_move() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+
+    // What moves on its own in a busy Fleet: an agent's activity clock,
+    // the host's last contact and relay latency, a pane the device never
+    // reads. None of it is a signal.
+    for i in 0..40i64 {
+        store
+            .mutate_host("mini", |host| {
+                let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000 + i);
+                host.remote.as_mut().unwrap().agents[0].last_activity_at = at;
+                host.last_seen_at = Some(at);
+                host.latency_ms = Some(i.unsigned_abs());
+            })
+            .await;
+    }
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+
+    // An answer arriving is signalled once; the same answer upserted again
+    // (a relay resending the host) is not.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("done".into());
+        })
+        .await;
+    let first = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(first, "event: changed\ndata: 1");
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("done".into());
+        })
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+
+    // A state change and a question are real changes too.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].state = crate::event::AgentState::Idle;
+        })
+        .await;
+    let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(second, "event: changed\ndata: 2");
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_notification =
+                Some("Claude is waiting for your input".into());
+        })
+        .await;
+    let third = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(third, "event: changed\ndata: 3");
+}
+
+#[tokio::test]
+async fn device_events_signal_a_new_host_and_a_host_gone() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+
+    let mut other = store.host_snapshot("mini").await.unwrap();
+    other.alias = "rtzr".into();
+    store.upsert_host(other).await;
+    let added = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(added, "event: changed\ndata: 1");
+    // The same host sent again reads the same: nothing.
+    let same = store.host_snapshot("rtzr").await.unwrap();
+    store.upsert_host(same).await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+/// A busy synthetic Fleet (4 hosts, 200 agents) whose agents tick their
+/// activity clocks nonstop, with three real changes in it: how many
+/// signals a device gets, with the old rule (any host update) beside it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one measured scenario, read top to bottom
+async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let template = store.host_snapshot("mini").await.unwrap();
+    let agent = template.remote.as_ref().unwrap().agents[0].clone();
+    for (h, alias) in ["mini", "mbp", "rtzr", "local"].iter().enumerate() {
+        let mut host = template.clone();
+        host.alias = (*alias).into();
+        let remote = host.remote.as_mut().unwrap();
+        remote.agents = (0..50)
+            .map(|i| {
+                let mut agent = agent.clone();
+                agent.session_id = format!("s-{h}-{i}");
+                agent
+            })
+            .collect();
+        store.upsert_host(host).await;
+    }
+    // What a fingerprint costs per update: one host of 50 agents, each
+    // with a 2 KiB answer.
+    store
+        .mutate_host("mini", |host| {
+            for agent in &mut host.remote.as_mut().unwrap().agents {
+                agent.last_response = Some("x".repeat(2048));
+            }
+        })
+        .await;
+    let host = store.host_snapshot("mini").await.unwrap();
+    let timed = std::time::Instant::now();
+    for _ in 0..100 {
+        std::hint::black_box(super::events::fingerprint(Some(&host)));
+    }
+    eprintln!(
+        "fingerprint of a 50-agent host: {:?} each",
+        timed.elapsed() / 100
+    );
+
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+
+    // The old rule's count: every visible host update, coalesced the same.
+    let mut updates = store.subscribe();
+    let old_signals = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = old_signals.clone();
+    let old = tokio::spawn(async move {
+        let mut last: Option<tokio::time::Instant> = None;
+        let mut pending: Option<tokio::time::Instant> = None;
+        loop {
+            let wait = pending.map(tokio::time::sleep_until);
+            tokio::select! {
+                () = async { wait.unwrap().await }, if pending.is_some() => {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    last = Some(tokio::time::Instant::now());
+                    pending = None;
+                }
+                update = updates.recv() => match update {
+                    Ok(update) if update.mailbox_revision.is_some() && !update.resync => {}
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if pending.is_none() {
+                            pending = Some(super::events::due(last, tokio::time::Instant::now()));
+                        }
+                    }
+                    Err(_) => return,
+                },
+            }
+        }
+    });
+
+    // 6 s: every 50 ms one host's agents tick their clocks; at 1, 3 and
+    // 5 s an agent answers.
+    let started = std::time::Instant::now();
+    let churn = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            let hosts = ["mini", "mbp", "rtzr", "local"];
+            for tick in 0..120i64 {
+                let alias = hosts[usize::try_from(tick % 4).unwrap()];
+                store
+                    .mutate_host(alias, |host| {
+                        let at = time::OffsetDateTime::UNIX_EPOCH
+                            + time::Duration::milliseconds(tick * 50);
+                        for agent in &mut host.remote.as_mut().unwrap().agents {
+                            agent.last_activity_at = at;
+                        }
+                        host.last_seen_at = Some(at);
+                    })
+                    .await;
+                if tick % 40 == 20 {
+                    store
+                        .mutate_host(alias, |host| {
+                            host.remote.as_mut().unwrap().agents[7].last_response =
+                                Some(format!("answer {tick}"));
+                        })
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let mut latencies = Vec::new();
+    let mut new_signals = 0u32;
+    while started.elapsed() < Duration::from_millis(6500) {
+        let Ok(Some(frame)) = frames.next(Duration::from_millis(500)).await else {
+            continue;
+        };
+        if frame.starts_with("event: changed") {
+            new_signals += 1;
+            latencies.push(started.elapsed());
+        }
+    }
+    churn.await.unwrap();
+    old.abort();
+    let old_signals = old_signals.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "busy fleet 200 agents, 6 s: new rule {new_signals} signals at {latencies:?}; old rule {old_signals} signals"
+    );
+    assert_eq!(new_signals, 3, "{latencies:?}");
+    for (latency, expected) in latencies.iter().zip([1.0, 3.0, 5.0]) {
+        let late = latency.as_secs_f64() - expected;
+        assert!((-0.2..0.6).contains(&late), "{latencies:?}");
+    }
 }
 
 #[tokio::test]

@@ -1091,6 +1091,149 @@ private final class Marker {}
     }
 }
 
+/// How often the chat fetches, and how late a change shows, under the
+/// signal streams a busy Fleet makes: the same FleetPacer and gaps the
+/// poller uses, run on a virtual clock.
+@Suite struct FleetPacingTests {
+    struct Outcome {
+        var fetchesPerMinute: Double
+        /// Seconds from a real change to the end of the fetch that shows it.
+        var latencies: [Double]
+        var p50: Double { latencies.sorted()[latencies.count / 2] }
+        var p95: Double { latencies.sorted()[min(latencies.count - 1, latencies.count * 95 / 100)] }
+        var worst: Double { latencies.max() ?? 0 }
+    }
+
+    /// The poller's loop: fetch, wait the gap from its start, then take a
+    /// wake (a signal kept since the fetch started, or the poll timer).
+    static func run(signals: [Double], changes: [Double], until end: Double, pollEvery: Double, paced: Bool, fetch: Double = 0.3) -> Outcome {
+        var pacer = FleetPacer()
+        var fetches: [Double] = []
+        var next = 0
+        var t = 0.0
+        while t < end {
+            fetches.append(t)
+            let gap = paced ? pacer.gap : FleetLink.minGap
+            let rested = t + max(gap, fetch)
+            while next < signals.count, signals[next] <= t { next += 1 }
+            let signal = next < signals.count ? signals[next] : .infinity
+            let wake = min(signal, t + pollEvery)
+            let at = max(wake, rested)
+            if paced { pacer.woke(after: at - rested) }
+            t = at
+        }
+        let latencies = changes.compactMap { change in
+            fetches.first { $0 >= change }.map { $0 - change + fetch }
+        }
+        return Outcome(fetchesPerMinute: Double(fetches.count) / (end / 60), latencies: latencies)
+    }
+
+    /// Real changes (a question, an answer, a state) about every 12 s.
+    static let changes: [Double] = {
+        var seed: UInt64 = 42
+        var t = 0.0
+        var out: [Double] = []
+        while t < 590 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            t += 2 + Double(seed >> 33) / Double(1 << 31) * 20
+            out.append(t)
+        }
+        return out
+    }()
+
+    /// v0.10.81 in a busy Fleet: a coalesced signal every 0.2 s or so,
+    /// whatever changed (activity clocks), real changes among them.
+    static let noisy: [Double] = (Array(stride(from: 0.1, to: 600, by: 0.18)) + changes).sorted()
+    /// The new dashboard: a signal per real change, 50 ms after it.
+    static let quiet: [Double] = changes.map { $0 + 0.05 }
+
+    @Test func pacingComparedOnABusyFleet() {
+        let end = 600.0
+        let rows: [(String, Outcome)] = [
+            ("0.7.5 + v0.10.81 (live, noisy)", Self.run(signals: Self.noisy, changes: Self.changes, until: end, pollEvery: FleetLink.livePoll, paced: false)),
+            ("new app + v0.10.81 (live, noisy)", Self.run(signals: Self.noisy, changes: Self.changes, until: end, pollEvery: FleetLink.livePoll, paced: true)),
+            ("new app + new server (live)", Self.run(signals: Self.quiet, changes: Self.changes, until: end, pollEvery: FleetLink.livePoll, paced: true)),
+            ("0.7.5 + new server (live)", Self.run(signals: Self.quiet, changes: Self.changes, until: end, pollEvery: FleetLink.livePoll, paced: false)),
+            ("no fleet_events, 4 s poll", Self.run(signals: [], changes: Self.changes, until: end, pollEvery: 4, paced: true)),
+            ("window hidden, 15 s poll", Self.run(signals: [], changes: Self.changes, until: end, pollEvery: 15, paced: true)),
+        ]
+        for (name, outcome) in rows {
+            print(String(format: "PACING %@: %.1f fetches/min, shown after p50 %.2f s, p95 %.2f s, worst %.2f s", name, outcome.fetchesPerMinute, outcome.p50, outcome.p95, outcome.worst))
+        }
+        let old = rows[0].1, pacedNoisy = rows[1].1, quiet = rows[2].1, polling = rows[4].1
+        // The model reproduces what jiun-mbp showed: a fetch every 1.5-2 s.
+        #expect((30...41).contains(old.fetchesPerMinute))
+        // Against today's dashboard: no more often than the old 4 s poll,
+        // and a change never later than one poll.
+        #expect(pacedNoisy.fetchesPerMinute <= polling.fetchesPerMinute + 0.5)
+        #expect(pacedNoisy.worst <= 4.3 + 0.01)
+        // With the new dashboard: a fraction of the fetches, shown at once.
+        #expect(quiet.fetchesPerMinute < old.fetchesPerMinute / 4)
+        #expect(quiet.p95 < 1)
+        #expect(quiet.worst <= FleetLink.minGap + 0.3 + 0.06)
+    }
+
+    @Test func aBurstOfRealChangesStretchesTheWaitThenItComesBack() {
+        // 20 s of a change every 0.5 s, then one alone after a quiet spell.
+        let burst = Array(stride(from: 1.0, to: 21, by: 0.5))
+        let outcome = Self.run(signals: burst + [40], changes: burst + [40], until: 60, pollEvery: FleetLink.livePoll, paced: true)
+        #expect(outcome.worst <= 4.3 + 0.01, "never later than the old poll")
+        #expect(abs(outcome.latencies.last! - 0.3) < 0.01, "after the quiet spell it shows at once")
+        // About a fetch per 4 s through the burst, not one per 1.5 s.
+        #expect(outcome.fetchesPerMinute < 10)
+    }
+
+    @Test func thePacerStretchesOnlyWhileWakesKeepWaiting() {
+        var pacer = FleetPacer()
+        #expect(pacer.gap == 1.5)
+        pacer.woke(after: 0)
+        #expect(pacer.gap == 3)
+        pacer.woke(after: 0.1)
+        #expect(pacer.gap == 4)
+        pacer.woke(after: 0)
+        #expect(pacer.gap == 4, "no slower than the old poll")
+        pacer.woke(after: 2.5)
+        #expect(pacer.gap == 1.5, "a wake it waited for: back at once")
+        // Polling without the signal (timer every 4 s): never stretches.
+        for _ in 0..<5 { pacer.woke(after: 4 - 1.5) }
+        #expect(pacer.gap == 1.5)
+    }
+}
+
+/// A real change shows once, however often the chat fetches the same Fleet.
+@MainActor
+@Suite struct OnceDeliveredTests {
+    private func fleet(state: String, response: String? = nil, notification: String? = nil, generated: String) throws -> WireFleet {
+        var agent: [String: Any] = ["agent_session_id": "a", "kind": "claude_code", "pane": "%1", "state": state, "tmux_session": "w1",
+                                    "state_entered_at": "2026-12-14T00:00:00Z", "last_activity_at": generated]
+        if let response { agent["last_response"] = response }
+        if let notification { agent["last_notification"] = notification }
+        let json: [String: Any] = ["generated_at": generated, "hosts": [["alias": "h", "state": "online", "last_seen_at": generated, "remote": ["agents": [agent]]]]]
+        return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    private func count(_ store: ChatStore, _ text: String) -> Int {
+        store.messages.filter { $0.text == text }.count
+    }
+
+    @Test func aQuestionAndAnAnswerShowOnceAcrossRepeatedFetches() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: "2026-12-14T00:00:01Z"))
+        // A question: fetched again and again (signals, polls, a reconnect).
+        for second in 2...6 {
+            store.applyBenchmarkFleet(try fleet(state: "waiting", notification: "Should I merge now?", generated: "2026-12-14T00:00:0\(second)Z"))
+        }
+        #expect(count(store, "Should I merge now?") == 1)
+        // Then the answer, fetched again with only clocks moving.
+        for second in 7...9 {
+            store.applyBenchmarkFleet(try fleet(state: "idle", response: "Merged #12.", generated: "2026-12-14T00:00:0\(second)Z"))
+        }
+        #expect(count(store, "Merged #12.") == 1)
+        #expect(store.helpers.first?.state == .finished || store.helpers.first?.state == .idle)
+    }
+}
+
+
 @MainActor private final class Collected: Sendable {
     var events: [SSEEvent] = []
 }

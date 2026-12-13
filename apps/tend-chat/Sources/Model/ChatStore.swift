@@ -801,17 +801,22 @@ final class ChatStore {
     }
 
     /// Fetch at once, then whenever woken; after each fetch wait at least
-    /// `FleetLink.minGap` from its start. A wake during the fetch or the
-    /// wait is kept, so a change after a fetch is always fetched.
+    /// the pacer's gap from its start (1.5 s, longer while wakes never stop).
+    /// A wake during the fetch or the wait is kept, so a change after a
+    /// fetch is always fetched.
     private func run(connection mine: Int, wakes: AsyncStream<Void>) async {
-        await fetchOnce(connection: mine)
+        var pacer = FleetPacer()
+        await fetchOnce(connection: mine, gap: pacer.gap)
+        var rested = ContinuousClock.now
         for await _ in wakes {
             guard owns(mine) else { return }
-            await fetchOnce(connection: mine)
+            pacer.woke(after: FleetLink.seconds(ContinuousClock.now - rested))
+            await fetchOnce(connection: mine, gap: pacer.gap)
+            rested = ContinuousClock.now
         }
     }
 
-    private func fetchOnce(connection mine: Int) async {
+    private func fetchOnce(connection mine: Int, gap minimum: Double) async {
         // A cancelled loop from an earlier connection must not fetch for
         // this one (it may first run after this one's features arrived).
         guard owns(mine) else { return }
@@ -824,7 +829,7 @@ final class ChatStore {
         lastFetch = started
         await poll(first: !loaded)
         guard owns(mine) else { return }
-        let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now)
+        let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now, gap: minimum)
         if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
     }
 
