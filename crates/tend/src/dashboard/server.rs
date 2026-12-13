@@ -579,6 +579,11 @@ pub fn router(state: AppState) -> Router {
         // Remote MCP and its OAuth endpoints: none unless `remote_mcp`.
         .merge(super::remote_mcp::routes(&state))
         .with_state(state.clone())
+        // Inside compression, so it reads the JSON as written.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            external_redaction_middleware,
+        ))
         // JSON compresses 4–13× (`/api/home` 584 KB → 141 KB gzipped), and
         // only a CDN in front of tendd would otherwise do it: LAN and
         // loopback clients got raw bytes. The default predicate leaves the
@@ -1437,6 +1442,93 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
         state.config.auth,
         DashboardAuthMode::Token | DashboardAuthMode::PublicRead
     ) && operator_auth(state, headers).is_some()
+}
+
+/// The most a JSON response is read back for redaction. Responses are
+/// bounded well below this; one past it is refused rather than sent as is.
+const REDACTION_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// For any reader but the operator (a paired device or remote MCP client, a
+/// viewer, a `public_read` visitor, auth-off mode; an external participant
+/// reads its own scoped projection), every JSON response
+/// passes through the one external-id redactor
+/// ([`crate::collaboration::redact`]): any string naming one of this host's
+/// external rows (whole, or cut short at a string's end) reads
+/// `[external]`. The backstop under every per-field rule. Event streams are
+/// not JSON bodies and scrub each frame themselves.
+async fn external_redaction_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    // The operator reads everything; an external participant's own tools
+    // (`ext_*`) are scoped to its own engagements and need its rows' ids.
+    let exempt = dashboard_details_authorized(&state, req.headers())
+        || state
+            .external
+            .authenticate(
+                req.headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+            )
+            .is_some();
+    if exempt {
+        return next.run(req).await;
+    }
+    // An id the caller sent itself (in the path, query or body) it already
+    // knows: it comes back as sent, so an answer about an external row reads
+    // exactly as one about an unknown id (no `[external]` to tell them
+    // apart).
+    let (request_parts, request_body) = req.into_parts();
+    let Ok(request_bytes) = axum::body::to_bytes(request_body, REDACTION_BODY_LIMIT).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let sent = format!(
+        "{} {}",
+        request_parts.uri,
+        String::from_utf8_lossy(&request_bytes)
+    );
+    let response = next
+        .run(Request::from_parts(
+            request_parts,
+            Body::from(request_bytes),
+        ))
+        .await;
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, REDACTION_BODY_LIMIT).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut ids = state.collaboration.external_request_ids().await;
+    for word in sent.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
+        ids.remove(word);
+    }
+    if ids.is_empty() {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        // Not JSON after all: no id may pass in it either.
+        let text = String::from_utf8_lossy(&bytes);
+        let redacted = crate::collaboration::redact::redact_text(&text, &ids);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(
+            parts,
+            Body::from(redacted.unwrap_or_else(|| text.into_owned())),
+        );
+    };
+    crate::collaboration::redact::redact_value(&mut value, &ids);
+    let Ok(out) = serde_json::to_vec(&value) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(out))
 }
 
 /// Take every external row's id out of a row a reader who is not the
@@ -4188,6 +4280,7 @@ mod tests {
             FLEET_DECISION_QUEUE_CAPABILITY.into(),
             FLEET_DECISION_OLDER_CAPABILITY.into(),
             crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
         ];
         store.upsert_host(host).await;
         let (fleet, mut commands) = FleetRuntime::new(store);
@@ -4296,8 +4389,10 @@ mod tests {
                 FLEET_DECISION_OLDER_CAPABILITY.into(),
             ];
             if filters {
-                host.capabilities
-                    .push(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+                host.capabilities.extend([
+                    crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                    crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+                ]);
             }
             host
         };
@@ -4383,6 +4478,7 @@ mod tests {
         host.capabilities = vec![
             FLEET_DECISION_QUEUE_CAPABILITY.into(),
             crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
         ];
         store.upsert_host(host).await;
         let (fleet, mut commands) = FleetRuntime::new(store);
@@ -4852,6 +4948,7 @@ mod tests {
         host.capabilities = vec![
             crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
             crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
         ];
         fleet.upsert_host(host).await;
         let (runtime, mut commands) = FleetRuntime::new(fleet);
@@ -7902,10 +7999,14 @@ mod tests {
             cwd: None,
         };
         let (reading, plain) = (agent("reading-ext", "%31"), agent("plain-card", "%32"));
+        // A message shortened inside the id (240 characters): classified
+        // before it is cut, or its cut-off start is redacted.
+        let cut = agent("cut-ext", "%33");
         let at = time::OffsetDateTime::now_utc();
         for (id, message) in [
             (&reading, format!("Run tend msg wait {external}?")),
             (&plain, "Run cargo test?".to_owned()),
+            (&cut, format!("{} {external}", "a".repeat(228))),
         ] {
             state
                 .store
@@ -7965,6 +8066,11 @@ mod tests {
             Some(crate::decision_queue::GENERIC_WAITING_MESSAGE)
         );
         assert!(entry.provider_approvals.is_empty(), "{entry:?}");
+        let entry = waiting(&device, "cut-ext");
+        assert!(
+            !entry.message.as_deref().unwrap().contains(&external[..10]),
+            "{entry:?}"
+        );
         let entry = waiting(&device, "plain-card");
         assert_eq!(entry.message.as_deref(), Some("Run cargo test?"));
         assert_eq!(entry.provider_approvals.len(), 1, "{entry:?}");
@@ -8789,8 +8895,10 @@ mod tests {
                 crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
             ];
             if alias == "new" {
-                host.capabilities
-                    .push(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+                host.capabilities.extend([
+                    crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                    crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+                ]);
             }
             fleet.upsert_host(host).await;
         }

@@ -173,6 +173,7 @@ pub(in crate::dashboard) fn filters_external(host: &crate::fleet::FleetHostSnaps
     let has = |capability: &str| host.capabilities.iter().any(|c| c == capability);
     has(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
         && has(crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
+        && has(crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY)
 }
 
 /// Whether a paired device's decisions may go to `host`

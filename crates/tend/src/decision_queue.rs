@@ -557,11 +557,14 @@ pub async fn read_pending_for(
             }
         }
     }
-    if let Some(ids) = &device_ids {
-        hide_external_agent_text(&mut queue, ids);
-    }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
+    if let Some(ids) = &device_ids {
+        hide_external_agent_text(&mut queue, ids);
+        // Then every text left (a question's body, `decision.needed`, its
+        // updates) loses any external row's id, cut short or whole.
+        crate::collaboration::redact::redact_typed(&mut queue, ids);
+    }
     queue
 }
 
@@ -647,16 +650,20 @@ pub async fn read_history_for(
     } else {
         Vec::new()
     };
+    let device_ids = if hide_external {
+        Some(collaboration.external_request_ids().await)
+    } else {
+        None
+    };
     let decided = match reviews.decided(limit).await {
         Ok(mut page) => {
             truncated |= page.has_more;
             // A summary stored from an external wake prompt (before an
             // upgrade) or naming an external row never reaches a device.
-            if hide_external {
-                let ids = collaboration.external_request_ids().await;
+            if let Some(ids) = &device_ids {
                 page.items
                     .iter_mut()
-                    .for_each(|item| item.hide_external_summary(&ids));
+                    .for_each(|item| item.hide_external_summary(ids));
             }
             page.items
         }
@@ -668,6 +675,10 @@ pub async fn read_history_for(
     let mut history = assemble_history_with_closures(decided, &answered, &closed, limit);
     history.truncated |= truncated;
     history.unavailable = unavailable;
+    // Every other text (an answer, a question naming an external row) too.
+    if let Some(ids) = &device_ids {
+        crate::collaboration::redact::redact_typed(&mut history, ids);
+    }
     history
 }
 

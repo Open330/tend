@@ -3690,6 +3690,12 @@ pub struct CollaborationStore {
     /// reply) under the transaction lock, so a revoked/expired engagement cannot
     /// be written to even by a call that raced the close.
     external_closed_endpoints: std::sync::Mutex<HashMap<String, String>>,
+    /// The ids of external rows retention has removed, kept for good
+    /// (`collaboration_external_tombstones`): text stored elsewhere (a
+    /// review summary, an Undo title) can still name one, and readers other
+    /// than the operator must keep not learning it
+    /// ([`Self::external_request_ids`]).
+    external_tombstones: std::sync::Mutex<HashSet<String>>,
 }
 
 impl CollaborationStore {
@@ -3730,6 +3736,7 @@ impl CollaborationStore {
             external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
+            external_tombstones: std::sync::Mutex::new(HashSet::new()),
             changes,
         })
     }
@@ -3840,6 +3847,12 @@ impl CollaborationStore {
                 Ok(())
             })?;
         }
+        let tombstones = match &database {
+            Some(database) => database.with_connection(|connection| {
+                external::load_tombstones(connection).map_err(CollaborationError::Database)
+            })?,
+            None => HashSet::new(),
+        };
         let (changes, _) = watch::channel(0);
         let store = Arc::new(Self {
             opts: options,
@@ -3867,6 +3880,7 @@ impl CollaborationStore {
             external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
+            external_tombstones: std::sync::Mutex::new(tombstones),
             changes,
         });
         store.apply_retention().await?;
@@ -5588,14 +5602,20 @@ impl CollaborationStore {
     /// who is not the operator never learns, through a link, a filter or
     /// any field of a row it does get. A thread rooted at an external row
     /// carries its id.
+    ///
+    /// Includes the external rows retention has removed (tombstones), so a
+    /// text stored elsewhere that names one never shows it again.
     pub async fn external_request_ids(&self) -> HashSet<String> {
-        self.requests
+        let mut ids: HashSet<String> = self
+            .requests
             .read()
             .await
             .values()
             .filter(|request| involves_external(request))
             .map(|request| request.id.clone())
-            .collect()
+            .collect();
+        ids.extend(self.external_tombstones.lock().unwrap().iter().cloned());
+        ids
     }
 
     async fn query_page_locked(
@@ -5673,7 +5693,15 @@ impl CollaborationStore {
         if request_ids.is_empty() {
             return Ok(0);
         }
-        self.delete_requests(&request_ids)?;
+        let external = {
+            let requests = self.requests.read().await;
+            request_ids
+                .iter()
+                .filter(|id| requests.get(*id).is_some_and(involves_external))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        self.delete_requests_keeping(&request_ids, &external)?;
         let mut requests = self.requests.write().await;
         for request_id in &request_ids {
             requests.remove(request_id);
@@ -7507,15 +7535,33 @@ impl CollaborationStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn delete_requests(&self, request_ids: &[String]) -> Result<(), CollaborationError> {
+        self.delete_requests_keeping(request_ids, &[])
+    }
+
+    /// Delete `request_ids`, keeping the ids of the external rows among them
+    /// (`external`) as tombstones in the same transaction
+    /// ([`Self::external_request_ids`]).
+    fn delete_requests_keeping(
+        &self,
+        request_ids: &[String],
+        external: &[String],
+    ) -> Result<(), CollaborationError> {
         if !request_ids.is_empty() {
             self.read_revision.fetch_add(1, Ordering::SeqCst);
         }
         let Some(database) = &self.database else {
+            self.external_tombstones
+                .lock()
+                .unwrap()
+                .extend(external.iter().cloned());
             return Ok(());
         };
         database.with_connection(|connection| {
             let transaction = connection.transaction()?;
+            external::record_tombstones(&transaction, external)
+                .map_err(CollaborationError::Database)?;
             {
                 let mut statement =
                     transaction.prepare("DELETE FROM collaboration_requests WHERE id = ?1")?;
@@ -7533,6 +7579,10 @@ impl CollaborationStore {
             external::delete_keys_for_requests(&transaction, request_ids)
                 .map_err(CollaborationError::Database)?;
             transaction.commit()?;
+            self.external_tombstones
+                .lock()
+                .unwrap()
+                .extend(external.iter().cloned());
             Ok(())
         })
     }
@@ -13585,6 +13635,7 @@ mod purpose_promote_tests;
 #[cfg(test)]
 mod recipient_slot_tests;
 mod recovery;
+pub mod redact;
 mod retirement;
 pub mod sender_follow;
 pub mod start_failed;

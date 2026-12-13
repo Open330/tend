@@ -3093,3 +3093,52 @@ async fn hidden_external_rows_leave_no_links_or_filters_behind() {
         assert_eq!(read(false, None, Some(thread)).await.total, 2);
     }
 }
+
+/// Retention removes an external row, but its id stays known as external
+/// (a durable tombstone, across a reload): a review summary or title stored
+/// elsewhere that names it keeps reading redacted for anyone but the
+/// operator.
+#[tokio::test]
+async fn a_pruned_external_rows_id_stays_external() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options.clone()).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    let dispatched = store
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
+        .await
+        .unwrap();
+    let attempt = dispatched.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &dispatched.id, &attempt, None)
+        .await
+        .unwrap();
+    store
+        .external_cancel(&endpoint, &dispatched.id, None)
+        .await
+        .unwrap();
+    assert!(store.external_request_ids().await.contains(&dispatched.id));
+    let pruned = store
+        .prune_history(OffsetDateTime::now_utc() + time::Duration::days(3650))
+        .await
+        .unwrap();
+    assert!(pruned >= 1);
+    assert!(store.external_request_ids().await.contains(&dispatched.id));
+    drop(store);
+    let reloaded = CollaborationStore::load(options).await.unwrap();
+    let ids = reloaded.external_request_ids().await;
+    assert!(ids.contains(&dispatched.id), "{ids:?}");
+    let summary = format!("Looks good: {}", dispatched.id);
+    assert_eq!(
+        super::redact::redact_text(&summary, &ids).as_deref(),
+        Some("Looks good: [external]")
+    );
+}

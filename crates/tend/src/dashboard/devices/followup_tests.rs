@@ -99,6 +99,7 @@ pub(in crate::dashboard) async fn with_decision_queue(store: &FleetStore) {
     host.capabilities.extend([
         crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.to_owned(),
         crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.to_owned(),
+        crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.to_owned(),
     ]);
     store.upsert_host(host).await;
 }

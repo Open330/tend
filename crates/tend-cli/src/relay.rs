@@ -135,6 +135,13 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 .any(|d| d == tend::decision_queue::DEVICE_DECISIONS_CAPABILITY)
                     })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
+                    // Its daemon must redact the device reads it answers.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DEVICE_REDACTION_CAPABILITY
+                            || daemon.capabilities.iter().any(|d| {
+                                d == tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY
+                            })
+                    })
                     // Its daemon must classify its agents' public fields.
                     .filter(|c| {
                         **c != tend::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY

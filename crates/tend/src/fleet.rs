@@ -132,6 +132,14 @@ pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
 /// them only to a relay that advertises this; for any other it strips those
 /// cards after the read (they can then still take page slots there).
 pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_external_filter_v1";
+/// Relay capability: its daemon redacts the device reads it answers and
+/// classifies their text at the source
+/// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
+/// Advertised only over such a daemon. A paired device reads a host's
+/// decisions, history and Older titles only from a relay with this and
+/// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`] in its live hello; the
+/// Fleet manager refuses a device-flagged read to any other at dispatch.
+pub const FLEET_DEVICE_REDACTION_CAPABILITY: &str = "fleet_device_redaction_v1";
 /// Relay capability: a paired device's decisions are safe to send to this
 /// host. Its relay answers [`RelayRequest::CollaborationGet`] with `peek`
 /// without marking a reply read, and its daemon reads a relayed device
@@ -204,6 +212,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+    FLEET_DEVICE_REDACTION_CAPABILITY,
     FLEET_DEVICE_DECISIONS_CAPABILITY,
     FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,

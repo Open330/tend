@@ -805,6 +805,14 @@ host's external rows), computed as the record is written. `snapshot` takes
 the same flag and writes each agent the same way. A Fleet relay uses both;
 the field is never stored on a row.
 
+`device_redaction_v1` (hello capability): a `decision_queue` with
+`external: "hide"`, a `decision_history` with `hide_external`, and Bulk Older
+for the `ios` surface are answered with every string redacted: each
+whole-token occurrence of one of this host's external row ids (tombstones of
+pruned ones included), or a string's cut-off last word that starts one,
+reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v1`
+only over such a daemon.
+
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:
 

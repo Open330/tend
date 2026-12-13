@@ -949,12 +949,24 @@ fn device_filter_refusal(
     hello: &RelayHello,
     operation: &FleetOperation,
 ) -> Option<String> {
-    let FleetOperation::ReviewSubmissionCheck { device: true, .. } = operation else {
-        return None;
+    let device = match operation {
+        FleetOperation::ReviewSubmissionCheck { device, .. } => *device,
+        FleetOperation::DecisionQueue { external, .. } => {
+            *external == tend::collaboration::ExternalCards::Hide
+        }
+        FleetOperation::DecisionHistory { hide_external, .. } => *hide_external,
+        FleetOperation::DecisionOlder { action } => {
+            action.surface == tend::collaboration_audit::DEVICE_SURFACE
+        }
+        _ => false,
     };
+    if !device {
+        return None;
+    }
     let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
     if has(tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
         && has(tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
+        && has(tend::fleet::FLEET_DEVICE_REDACTION_CAPABILITY)
     {
         return None;
     }
@@ -3719,6 +3731,56 @@ mod tests {
         );
         assert!(device_filter_refusal("remote", &checks_only, &receipt(false)).is_none());
         assert!(device_filter_refusal("remote", &current, &receipt(true)).is_none());
+        // Every device read (queue, history, Bulk Older, receipt) needs the
+        // live relay to redact at its source too: one that only filters
+        // (an earlier build of this change) is refused; the owner's reads
+        // still go.
+        let filters_only = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            tend::fleet::FLEET_DECISION_OLDER_CAPABILITY,
+        ]);
+        let older_action = |surface: &str| tend::collaboration::older::OnHost {
+            node_id: None,
+            items: Vec::new(),
+            confirm: false,
+            actor: "person".into(),
+            surface: surface.into(),
+        };
+        let reads = |device: bool| {
+            vec![
+                FleetOperation::DecisionQueue {
+                    limit: 10,
+                    external: if device {
+                        tend::collaboration::ExternalCards::Hide
+                    } else {
+                        tend::collaboration::ExternalCards::Include
+                    },
+                },
+                FleetOperation::DecisionHistory {
+                    limit: 10,
+                    include_closures: false,
+                    hide_external: device,
+                },
+                FleetOperation::DecisionOlder {
+                    action: older_action(if device { "ios" } else { "web" }),
+                },
+                receipt(device),
+            ]
+        };
+        for operation in reads(true) {
+            let refusal = device_filter_refusal("remote", &filters_only, &operation)
+                .unwrap_or_else(|| panic!("{operation:?}"));
+            assert!(
+                refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+                "{refusal}"
+            );
+            assert!(device_filter_refusal("remote", &current, &operation).is_none());
+        }
+        for operation in reads(false) {
+            assert!(device_filter_refusal("remote", &filters_only, &operation).is_none());
+        }
         // A device's Seen, Keep, Close all and answer likewise, checked at
         // dispatch against the relay connected now; the operator's still go.
         for device in [false, true] {

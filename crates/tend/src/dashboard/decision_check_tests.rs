@@ -773,9 +773,10 @@ async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
     ]);
     let mut filtering = old.clone();
     filtering.alias = "filtering".into();
-    filtering
-        .capabilities
-        .push(FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+    filtering.capabilities.extend([
+        FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+        crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+    ]);
     let mut exact = old.clone();
     exact.alias = "exact".into();
     exact.capabilities.push(SUBMISSION_CHECK_CAPABILITY.into());

@@ -4173,3 +4173,125 @@ async fn an_answer_forgets_the_device_board() {
     let (_, turn) = env.get("/api/decisions/turn", &device).await;
     assert_eq!(waiting(&turn), 1, "{turn}");
 }
+
+/// An ordinary question whose free text names an external row (here
+/// `decision.needed`, "Can I proceed with <id>?", and the owner's answer)
+/// never shows the id to a reader other than the owner: the device queue,
+/// the device history and the public collaboration read all say
+/// `[external]`; the owner reads it as written.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // three readers and the owner
+async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_owner() {
+    use crate::collaboration::HumanAction;
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let external = sent["id"].as_str().unwrap().to_owned();
+    let question = env
+        .state
+        .collaboration
+        .create(
+            agent(None),
+            relay_console(),
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: "Ready to ship the parser.".into(),
+                decision: Some(crate::decision::Decision {
+                    needed: Some(format!("Can I proceed with {external}?")),
+                    ..crate::decision::Decision::default()
+                }),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let text = queue.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("Can I proceed with [external]?"), "{text}");
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(owner
+        .to_string()
+        .contains(&format!("Can I proceed with {external}?")));
+    // The source read itself (what a Fleet host answers a device) is redacted.
+    let agents = env.state.store.snapshot().await;
+    let source = crate::decision_queue::read_pending_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        &agents,
+        50,
+        true,
+        crate::collaboration::ExternalCards::Hide,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(
+        text.contains(&question) && !text.contains(&external),
+        "{text}"
+    );
+
+    let (status, answered) = env
+        .post(
+            &format!("/api/decisions/requests/{question}"),
+            TOKEN,
+            &json!({"answer": format!("Yes, after {external}"), "approval": "approved"}),
+        )
+        .await;
+    assert!(status.is_success(), "{answered}");
+    let (status, history) = env.get("/api/decisions/history", &device).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let text = history.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("[external]"), "{text}");
+    let source = crate::decision_queue::read_history_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        50,
+        true,
+        false,
+        true,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(
+        text.contains(&question) && !text.contains(&external),
+        "{text}"
+    );
+
+    let mut config = (*env.state.config).clone();
+    config.auth = crate::config::DashboardAuthMode::PublicRead;
+    let mut public_state = env.state.clone();
+    public_state.config = Arc::new(config);
+    let response = router(public_state)
+        .oneshot(
+            Request::get("/api/collaboration?limit=100")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 1 << 22)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+}
