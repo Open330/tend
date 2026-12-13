@@ -1100,7 +1100,9 @@ pub struct ReplyWakeBatch {
     /// Reserved replies, oldest reply first.
     pub requests: Vec<CollaborationRequest>,
     /// Further owed replies for the same sender that did not fit this batch.
-    /// They stay owed and are offered by a later batch.
+    /// They stay owed and are offered by a later batch. A reply wake counts
+    /// only ordinary ones (an external participant's reply is never
+    /// counted ahead of the batch that names it).
     pub remaining: usize,
 }
 
@@ -6704,7 +6706,16 @@ impl CollaborationStore {
                 return Ok(None);
             }
             owed.sort();
-            let remaining = owed.len().saturating_sub(REPLY_WAKE_BATCH_LIMIT);
+            // Only ordinary replies past the batch are counted: the prompt
+            // says how many more follow, and a count that included an
+            // external participant's reply would tell anyone who reads the
+            // agent's last prompt that one exists (each external reply is
+            // marked in the batch that carries it instead).
+            let remaining = owed
+                .iter()
+                .skip(REPLY_WAKE_BATCH_LIMIT)
+                .filter(|(_, id)| requests.get(id).is_some_and(|r| !involves_external(r)))
+                .count();
             let token = self.reply_wake_tokens.fetch_add(1, Ordering::Relaxed);
             let reserved: Vec<_> = owed
                 .into_iter()

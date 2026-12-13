@@ -169,7 +169,7 @@ fn approval_dashboard_url(value: &str) -> Option<url::Url> {
 /// relay's own queue read, so a host that does not send that
 /// (`fleet_decision_queue_v1`, read from its mailbox instead) does not
 /// filter either.
-fn filters_external(host: &crate::fleet::FleetHostSnapshot) -> bool {
+pub(in crate::dashboard) fn filters_external(host: &crate::fleet::FleetHostSnapshot) -> bool {
     let has = |capability: &str| host.capabilities.iter().any(|c| c == capability);
     has(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
         && has(crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY)

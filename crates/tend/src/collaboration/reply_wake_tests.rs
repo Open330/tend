@@ -195,6 +195,44 @@ async fn a_batch_is_bounded_and_the_overflow_stays_owed() {
     assert_eq!(rest.remaining, 0);
 }
 
+/// The overflow count a wake prompt states ("N more will follow") counts
+/// only ordinary replies: an external participant's reply past the batch
+/// would otherwise show through an unmarked prompt. It is still owed, and
+/// the later batch that names it marks it.
+#[tokio::test]
+async fn an_external_reply_past_the_batch_is_not_counted() {
+    let pair = Pair::new();
+    for index in 0..REPLY_WAKE_BATCH_LIMIT {
+        pair.answered(&format!("question {index}")).await;
+    }
+    let outside = pair.answered("assignment").await;
+    let mut row = pair.store.requests.read().await[&outside.id].clone();
+    row.to = Participant::external("dots", "eng-1");
+    pair.store.commit_request_rows(&[row]).await.unwrap();
+    assert!(super::involves_external(
+        &pair.store.requests.read().await[&outside.id]
+    ));
+    let batch = pair.reserve().await.unwrap();
+    assert_eq!(batch.requests.len(), REPLY_WAKE_BATCH_LIMIT);
+    assert_eq!(batch.remaining, 0, "the external reply is not counted");
+    pair.store.complete_reply_wakes(&batch, true).await.unwrap();
+    // One ordinary reply more past the batch is counted, the external not.
+    let pair = Pair::new();
+    for index in 0..=REPLY_WAKE_BATCH_LIMIT {
+        pair.answered(&format!("question {index}")).await;
+    }
+    let outside = pair.answered("assignment").await;
+    let mut row = pair.store.requests.read().await[&outside.id].clone();
+    row.to = Participant::external("dots", "eng-1");
+    pair.store.commit_request_rows(&[row]).await.unwrap();
+    let batch = pair.reserve().await.unwrap();
+    assert_eq!(batch.remaining, 1);
+    pair.store.complete_reply_wakes(&batch, true).await.unwrap();
+    let rest = pair.reserve().await.unwrap();
+    assert_eq!(rest.requests.len(), 2, "the external reply stays owed");
+    assert!(ids(&rest).contains(&outside.id.as_str()));
+}
+
 #[tokio::test]
 async fn a_failed_attempt_leaves_the_wake_owed() {
     let pair = Pair::new();

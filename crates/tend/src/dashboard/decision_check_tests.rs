@@ -746,3 +746,139 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
         super::check_submission(&state, &check(&f.question, None), &mine, true).await;
     assert!(ordinary.to_string().contains("SECRET"), "{ordinary}");
 }
+
+/// A paired device's review receipt check over Fleet goes only to a host
+/// whose decision reads leave external cards out at the source, as every
+/// other device read: an older host, or one that checks receipts but does not
+/// filter, reads as unknown and is not asked. On a filtering host without
+/// the exact check, the fallback lists are read without external cards. The
+/// owner's check reads an older host's whole lists, as before.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one matrix: three hosts, device and owner
+async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
+    use crate::collaboration::ExternalCards;
+    use crate::decision::SUBMISSION_CHECK_CAPABILITY;
+    use crate::decision_queue::{read_history_for, read_pending_for};
+    use crate::fleet::{
+        FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY, FLEET_DECISION_HISTORY_CAPABILITY,
+        FLEET_DECISION_QUEUE_CAPABILITY,
+    };
+
+    let remote = fixture().await;
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let mut old = fleet_host("old");
+    old.capabilities.extend([
+        FLEET_DECISION_QUEUE_CAPABILITY.into(),
+        FLEET_DECISION_HISTORY_CAPABILITY.into(),
+    ]);
+    let mut filtering = old.clone();
+    filtering.alias = "filtering".into();
+    filtering
+        .capabilities
+        .push(FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+    let mut exact = old.clone();
+    exact.alias = "exact".into();
+    exact.capabilities.push(SUBMISSION_CHECK_CAPABILITY.into());
+    for host in [old, filtering, exact] {
+        store.upsert_host(host).await;
+    }
+    let (runtime, mut commands) = FleetRuntime::new(store);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&asked);
+    let reviews = remote.state.reviews.clone();
+    let mailbox = Arc::clone(&remote.mailbox);
+    let relay = tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let host = command.host.clone();
+            let result = match command.operation {
+                FleetOperation::DecisionQueue { limit, external } => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{host}:queue:{external:?}"));
+                    FleetCommandResult::decision_queue(
+                        read_pending_for(&reviews, &mailbox, &[], limit, true, external).await,
+                    )
+                }
+                FleetOperation::DecisionHistory {
+                    limit,
+                    hide_external,
+                    ..
+                } => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{host}:history:{hide_external}"));
+                    FleetCommandResult::decision_history(
+                        read_history_for(&reviews, &mailbox, limit, true, false, hide_external)
+                            .await,
+                    )
+                }
+                other => panic!("unexpected Fleet operation {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+    });
+    let state = dashboard().with_fleet(Some(runtime));
+    let receipt = async |host: &str, device: bool| {
+        let check = super::SubmissionCheck {
+            kind: super::CheckKind::Review,
+            id: remote.review.clone(),
+            host: Some(host.into()),
+            host_node: None,
+            submission: K1.into(),
+            generation: Some(1),
+        };
+        let mine = Submission {
+            key: K1.into(),
+            actor: if device { "device:phone" } else { "web:token" }.into(),
+            by: None,
+        };
+        let (status, body) = super::check_submission(&state, &check, &mine, device).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["receipt"].clone()
+    };
+    for host in ["old", "exact"] {
+        assert_eq!(
+            receipt(host, true).await,
+            json!({"state": "unknown"}),
+            "{host}"
+        );
+    }
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    assert_eq!(
+        receipt("filtering", true).await,
+        json!({"state": "pending", "generation": 1})
+    );
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [format!("filtering:queue:{:?}", ExternalCards::Hide)]
+    );
+    // Past the queue (decided), the fallback reads the history, filtered.
+    asked.lock().unwrap().clear();
+    let (status, _) = post(
+        &remote.state,
+        &format!("/api/decisions/reviews/{}", remote.review),
+        &json!({"disposition": "accepted", "generation": 1, "submission": K2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    receipt("filtering", true).await;
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [
+            format!("filtering:queue:{:?}", ExternalCards::Hide),
+            "filtering:history:true".to_owned()
+        ]
+    );
+    // The owner reads an older host's whole lists.
+    asked.lock().unwrap().clear();
+    receipt("old", false).await;
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [
+            format!("old:queue:{:?}", ExternalCards::Include),
+            "old:history:false".to_owned()
+        ]
+    );
+    drop(state);
+    relay.await.unwrap();
+}
