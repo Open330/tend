@@ -100,10 +100,12 @@ enum NoteRuns {
     /// a new run, so a run counts helpers, each once, and the reconnect
     /// stays in the history.
     /// `foldWaiting` (Tend's room) also folds helpers that only say they
-    /// wait, but only before `unreadFrom`: a wait you have not seen keeps
-    /// its card. `unreadFrom` also starts a run of its own, so the "new"
-    /// line above a run never covers notes already read.
-    static func rows(_ messages: [ChatMessage], foldWaiting: Bool = false, unreadFrom: String? = nil) -> [ChatRow] {
+    /// wait, but only before `unreadFrom` and `unreadNow` (the first
+    /// unread now, which may be later than the line drawn when the room
+    /// opened): a wait you have not seen keeps its card. `unreadFrom` also
+    /// starts a run of its own, so the "new" line above a run never covers
+    /// notes already read.
+    static func rows(_ messages: [ChatMessage], foldWaiting: Bool = false, unreadFrom: String? = nil, unreadNow: String? = nil) -> [ChatRow] {
         var rows: [ChatRow] = []
         rows.reserveCapacity(messages.count)
         var run: [ChatMessage] = []
@@ -123,7 +125,7 @@ enum NoteRuns {
 
         var unseen = false
         for message in messages {
-            if message.id == unreadFrom { unseen = true }
+            if message.id == unreadFrom || message.id == unreadNow { unseen = true }
             let kind = kind(of: message, foldWaiting: foldWaiting && !unseen)
             let helper = message.thread ?? message.id
             if let kind, kind == runKind, message.id != unreadFrom, let last = run.last, message.at.timeIntervalSince(last.at) <= gap,
@@ -152,16 +154,18 @@ enum NoteRuns {
         private let foldWaiting: Bool
         private var input: [ChatMessage] = []
         private var unread: String?
+        private var unreadNow: String?
         private var output: [ChatRow] = []
 
         init(foldWaiting: Bool = false) { self.foldWaiting = foldWaiting }
 
-        func rows(_ messages: [ChatMessage], unreadFrom: String? = nil) -> [ChatRow] {
+        func rows(_ messages: [ChatMessage], unreadFrom: String? = nil, unreadNow: String? = nil) -> [ChatRow] {
             // Arrays sharing storage compare equal at once.
-            if messages == input, unreadFrom == unread { return output }
+            if messages == input, unreadFrom == unread, unreadNow == self.unreadNow { return output }
             input = messages
             unread = unreadFrom
-            output = NoteRuns.rows(messages, foldWaiting: foldWaiting, unreadFrom: unreadFrom)
+            self.unreadNow = unreadNow
+            output = NoteRuns.rows(messages, foldWaiting: foldWaiting, unreadFrom: unreadFrom, unreadNow: unreadNow)
             return output
         }
     }

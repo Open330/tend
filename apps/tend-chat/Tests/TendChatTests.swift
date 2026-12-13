@@ -926,6 +926,12 @@ private final class Marker {}
         #expect(rows[1].id == "ask-c-2" && rows[2].id == "ask-d-3")
     }
 
+    @Test func waitsArrivingAfterTheLineWasDrawnKeepTheirCards() {
+        // The room opened with nothing new (no line); two waits came since.
+        let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("c", at: 2)], foldWaiting: true, unreadFrom: nil, unreadNow: "ask-b-1")
+        #expect(rows.map(\.id) == ["ask-a-0", "ask-b-1", "ask-c-2"])
+    }
+
     @Test func aNoteRunStartsAtTheFirstUnread() throws {
         let rows = NoteRuns.rows([lost("a"), lost("b", at: 1), lost("c", at: 2)], unreadFrom: lost("b", at: 1).id)
         #expect(rows.count == 2)

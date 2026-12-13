@@ -30,7 +30,7 @@ struct TendRoom: View {
         let main = store.mainMessages
         // Like notes in a row ("lost touch" per helper) as one line; the
         // same messages give the same rows without another pass.
-        let rows = runs.rows(main, unreadFrom: unreadFrom)
+        let rows = runs.rows(main, unreadFrom: unreadFrom, unreadNow: store.news[ChatHome.tend]?.firstUnread)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
