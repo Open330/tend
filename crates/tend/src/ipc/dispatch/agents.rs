@@ -266,7 +266,11 @@ async fn snapshot(
 ) -> Result<Flow, RuntimeError> {
     let store = &ctx.store;
     let kind = &mut turn.kind;
-    let RequestBody::Snapshot { launch_identity } = body else {
+    let RequestBody::Snapshot {
+        launch_identity,
+        public_omissions,
+    } = body
+    else {
         unreachable!("dispatch routed another request to snapshot")
     };
     let response = {
@@ -277,8 +281,26 @@ async fn snapshot(
         } else {
             None
         };
+        let omit = if public_omissions {
+            let ids = ctx.collaboration.external_request_ids().await;
+            Some(
+                agents
+                    .iter()
+                    .filter_map(|agent| {
+                        let value = serde_json::to_value(agent).ok()?;
+                        Some((
+                            agent.session_id.clone(),
+                            crate::collaboration::public_omissions(&value, &ids),
+                        ))
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let mut response = Response::with_agents(agents);
         response.launch_identities = identities;
+        response.agent_public_omit = omit;
         response
     };
     Ok(Flow::Respond(response))

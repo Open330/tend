@@ -1138,19 +1138,29 @@ pub(super) async fn review_handler(
     let sources = state.clone();
     decision_submit::detached(
         &sources,
-        review_decide(state, headers, id, decision, submission, by, account),
+        review_decide(
+            state,
+            headers,
+            id,
+            decision,
+            submission,
+            (by, account),
+            device.is_some(),
+        ),
     )
     .await
 }
 
+/// `device`: a paired device decides, and gets the review back only as it
+/// may read it ([`device_review_body`]).
 async fn review_decide(
     state: AppState,
     headers: HeaderMap,
     id: String,
     decision: ReviewDecision,
     submission: Option<Submission>,
-    by: String,
-    account: serde_json::Value,
+    (by, account): (String, serde_json::Value),
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     let note = crate::review::decision_note(decision.option.as_deref(), decision.note.as_deref());
     if note
@@ -1169,10 +1179,13 @@ async fn review_decide(
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
         .map(str::to_owned);
     let mine = submission.as_ref();
-    let (status, outcome, body) = match &remote {
+    let (status, outcome, mut body) = match &remote {
         Some(alias) => review_remote(&state, &hosts, alias, &id, &decision, &by, mine).await,
         None => review_local(&state, &id, &decision, note, &by, mine).await,
     };
+    if device {
+        device_review_body(&state, &mut body, remote.is_some()).await;
+    }
     audit(
         state.decision_audit.as_ref(),
         json!({
@@ -1185,6 +1198,38 @@ async fn review_decide(
     )
     .await;
     (status, body)
+}
+
+/// A review decision's answer as a paired device reads it: a review from a
+/// Fleet host, whose external rows this host cannot tell, is left out (the
+/// receipt says how it ended); this host's has a summary stored from an
+/// external wake prompt or naming an external row replaced by a generic one
+/// ([`crate::review::ReviewItem::hide_external_summary`]).
+pub(in crate::dashboard) async fn device_review_body(
+    state: &AppState,
+    body: &mut serde_json::Value,
+    remote: bool,
+) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if remote {
+        object.remove("review");
+        return;
+    }
+    let Some(review) = object.get_mut("review") else {
+        return;
+    };
+    if let Ok(mut item) = serde_json::from_value::<crate::review::ReviewItem>(review.clone()) {
+        let ids = state.collaboration.external_request_ids().await;
+        item.hide_external_summary(&ids);
+        if let Ok(value) = serde_json::to_value(item) {
+            *review = value;
+        }
+    } else {
+        // Not a review this build reads: nothing of it goes out.
+        object.remove("review");
+    }
 }
 
 fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, serde_json::Value) {

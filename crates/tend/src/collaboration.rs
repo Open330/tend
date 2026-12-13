@@ -728,8 +728,10 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
     }
 }
 
-/// Whether `text` names one of `ids` as a whole word (an id is made of
-/// letters, digits, `_`, `-` and `:`), so `req_1` is not found in `req_10`.
+/// Whether `text` names one of `ids` as a whole token: a request id is made
+/// of ASCII letters, digits, `_` and `-` (`req_<hex>_<n>`,
+/// `dispatch-<uuid>`), so `[tend:req_1]` and `request:req_1` name `req_1`,
+/// and `req_10` does not.
 #[must_use]
 pub fn mentions_any<S: std::hash::BuildHasher>(
     text: &str,
@@ -737,7 +739,7 @@ pub fn mentions_any<S: std::hash::BuildHasher>(
 ) -> bool {
     !ids.is_empty()
         && text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':')))
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
             .any(|word| !word.is_empty() && ids.contains(word))
 }
 
@@ -752,6 +754,34 @@ pub fn stale_external_text<S: std::hash::BuildHasher>(
     ids: &std::collections::HashSet<String, S>,
 ) -> bool {
     external_wake_prompt(text) || mentions_any(text, ids)
+}
+
+/// `hello` capability: `snapshot` takes `public_omissions` and answers, per
+/// agent, the fields a reader other than the operator never gets
+/// ([`public_omissions`]), so a Fleet relay can send its host's public agent
+/// view (`fleet_agent_public_view_v1`).
+pub const AGENT_PUBLIC_VIEW_CAPABILITY: &str = "agent_public_view_v1";
+
+/// The top-level fields of a serialized agent row that a reader other than
+/// the operator never gets: an external wake prompt ([`omit_external_wake`])
+/// and any field whose text names an external row (`ids`,
+/// [`omit_external_mentions`]), a whole field even when only part of it
+/// names one (`awaiting_reply` whose question names one).
+#[must_use]
+pub fn public_omissions<S: std::hash::BuildHasher>(
+    agent: &serde_json::Value,
+    ids: &std::collections::HashSet<String, S>,
+) -> Vec<String> {
+    let mut public = agent.clone();
+    omit_external_wake(&mut public);
+    omit_external_mentions(&mut public, ids);
+    agent
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(field, value)| public.get(field.as_str()) != Some(value))
+        .map(|(field, _)| field.clone())
+        .collect()
 }
 
 /// Take out of a serialized response, at any depth, every string that names
@@ -13342,6 +13372,56 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The fields a reader other than the operator never gets: an external
+    /// wake prompt, and any field naming an external row, whole (a nested
+    /// question too); the rest stay.
+    #[test]
+    fn public_omissions_name_the_fields_to_leave_out() {
+        let ids: std::collections::HashSet<String> = ["req_ab_1".to_owned()].into();
+        let agent = serde_json::json!({
+            "agent_session_id": "s1",
+            "state": "idle",
+            "last_prompt": "[tend:req_zz_9] Completed reply from an external participant is ready.",
+            "pending_command": "tend msg wait req_ab_1",
+            "awaiting_reply": {"question": "reply to [tend:req_ab_1]?"},
+            "last_response": "about req_ab_10, not the external one",
+        });
+        let mut omitted = super::public_omissions(&agent, &ids);
+        omitted.sort();
+        assert_eq!(
+            omitted,
+            ["awaiting_reply", "last_prompt", "pending_command"]
+        );
+    }
+
+    /// An id is matched as a whole token, whatever surrounds it: brackets,
+    /// a `request:` prefix, quotes; never inside a longer id.
+    #[test]
+    fn mentions_match_whole_request_ids_only() {
+        let ids: std::collections::HashSet<String> =
+            ["req_ab_1".to_owned(), "dispatch-1f2e".to_owned()].into();
+        for text in [
+            "[tend:req_ab_1] ready",
+            "request:req_ab_1",
+            "tend msg wait req_ab_1",
+            "`req_ab_1`",
+            "(req_ab_1)",
+            "dispatch-1f2e: done",
+            "[tend:dispatch-1f2e]",
+        ] {
+            assert!(super::mentions_any(text, &ids), "{text}");
+        }
+        for text in [
+            "req_ab_10",
+            "xreq_ab_1",
+            "req_ab_1x",
+            "dispatch-1f2e9",
+            "req_ab",
+        ] {
+            assert!(!super::mentions_any(text, &ids), "{text}");
+        }
     }
 
     #[tokio::test]

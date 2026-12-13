@@ -55,6 +55,10 @@ pub(super) enum RequestBody {
     Snapshot {
         #[serde(default)]
         launch_identity: bool,
+        /// Also say, per agent, which fields a reader other than the
+        /// operator never gets (a Fleet relay's public agent view).
+        #[serde(default)]
+        public_omissions: bool,
     },
     InvalidateAgentDirectory,
     AgentFind {
@@ -1484,6 +1488,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
     crate::decision_queue::DEVICE_DECISIONS_CAPABILITY,
+    collaboration::AGENT_PUBLIC_VIEW_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
     crate::decision::SUBMISSION_CHECK_CAPABILITY,
@@ -1586,6 +1591,11 @@ pub(super) const STOP_CAPABILITY: &str = "stop";
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_identities: Option<Arc<BTreeMap<String, crate::launch_identity::LaunchIdentity>>>,
+    /// `snapshot` with `public_omissions` ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]):
+    /// per agent session, the fields a reader other than the operator never
+    /// gets ([`crate::collaboration::public_omissions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_public_omit: Option<BTreeMap<String, Vec<String>>>,
     pub ok: bool,
     pub protocol: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1901,6 +1911,7 @@ impl Response {
             error: None,
             agents: None,
             launch_identities: None,
+            agent_public_omit: None,
             agent_locations: None,
             prompts: None,
             health: None,

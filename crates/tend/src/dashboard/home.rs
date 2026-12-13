@@ -40,9 +40,19 @@ pub(super) struct HomeQuery {
 /// Every host's agents and panes: the Fleet snapshot when Fleet runs (it
 /// always lists this host), else this host from its own registry.
 async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
+    board_hosts_for(state, false).await
+}
+
+/// [`board_hosts`]; `public` (a paired device's board) reads another Fleet
+/// host's agents as that host classifies them, or without free text
+/// ([`crate::fleet::public_remote_agents`]).
+async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
     if let Some(fleet) = &state.fleet {
         let snapshot = fleet.store.snapshot_selected(None).await;
-        if let Ok(value) = serde_json::to_value(&snapshot) {
+        if let Ok(mut value) = serde_json::to_value(&snapshot) {
+            if public {
+                crate::fleet::public_remote_agents(&mut value);
+            }
             let hosts: Vec<BoardHost> = value
                 .get("hosts")
                 .and_then(Value::as_array)
@@ -262,7 +272,7 @@ pub(in crate::dashboard) async fn device_raw_board(
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
     let (mut hosts, (mut visible, full)) = tokio::join!(
-        board_hosts(state),
+        board_hosts_for(state, true),
         super::decisions::device_queue_sections(state, limit, count)
     );
     // A device's agent lines never read an external wake prompt, nor any

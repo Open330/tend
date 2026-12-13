@@ -214,7 +214,10 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
     match serde_json::to_value(&snapshot) {
-        Ok(value) => {
+        Ok(mut value) => {
+            // Another Fleet host's agents as that host classifies them, or
+            // without free text ([`crate::fleet::public_remote_agents`]).
+            crate::fleet::public_remote_agents(&mut value);
             // Nor any field naming an external row of this host.
             let mut cut = cut(&value);
             let ids = state.collaboration.external_request_ids().await;

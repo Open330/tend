@@ -205,6 +205,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
     FLEET_DEVICE_DECISIONS_CAPABILITY,
+    FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
@@ -508,6 +509,109 @@ pub struct RemoteSnapshot {
         skip_serializing_if = "crate::home_board::ProjectObservation::is_empty"
     )]
     pub projects: crate::home_board::ProjectObservation,
+    /// Per agent session, the fields a reader other than the operator never
+    /// gets, as the host itself classifies them
+    /// ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]). Empty from an older relay,
+    /// whose agents such a reader gets without any free text
+    /// ([`public_remote_agents`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub public_omit: BTreeMap<String, Vec<String>>,
+}
+
+/// `hello` capability: the relay's snapshot and each transition say, per
+/// agent, which fields a reader other than the operator never gets
+/// ([`RemoteSnapshot::public_omit`], classified by that host's own tendd:
+/// its external wake prompts and any field naming one of its external rows).
+/// Advertised only over a daemon with
+/// [`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`].
+pub const FLEET_AGENT_PUBLIC_VIEW_CAPABILITY: &str = "fleet_agent_public_view_v1";
+
+/// The fields of a Fleet host's agent row that carry no text an agent or a
+/// participant wrote: what a reader other than the operator gets of an agent
+/// on a host that does not classify its own ([`public_remote_agents`]).
+const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
+    "kind",
+    "agent_session_id",
+    "surface",
+    "pane",
+    "tmux_socket",
+    "tmux_session",
+    "cwd",
+    "pid",
+    "state",
+    "model",
+    "context_used_pct",
+    "rate_limited_until",
+    "rate_limit_scope",
+    "started_at",
+    "last_activity_at",
+    "state_entered_at",
+    "last_event_at",
+    "last_prompt_at",
+    "last_response_at",
+    "working_unverified_since",
+];
+
+/// A serialized Fleet snapshot (its `hosts`), or one host, as a reader other
+/// than the operator gets its other hosts' agents: from a host that
+/// classifies its own ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]), each agent
+/// without the fields that host lists for it, and without any free text when
+/// it lists nothing for that agent (a transition whose list could not be
+/// read); from any other host, without any free text
+/// ([`STRUCTURAL_AGENT_FIELDS`] only). This host's own row is left to its
+/// own scrub. The per-agent lists are taken out either way.
+pub fn public_remote_agents(value: &mut serde_json::Value) {
+    if let Some(hosts) = value
+        .get_mut("hosts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        hosts.iter_mut().for_each(public_remote_agents);
+        return;
+    }
+    let Some(host) = value.as_object_mut() else {
+        return;
+    };
+    let capable = host
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter()
+                .any(|c| c.as_str() == Some(FLEET_AGENT_PUBLIC_VIEW_CAPABILITY))
+        });
+    let local = host.get("local") == Some(&serde_json::Value::Bool(true));
+    let Some(remote) = host
+        .get_mut("remote")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let omit = remote.remove("public_omit").unwrap_or_default();
+    if local {
+        return;
+    }
+    for agent in remote
+        .get_mut("agents")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let Some(row) = agent.as_object_mut() else {
+            continue;
+        };
+        let listed = row
+            .get("agent_session_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|session| omit.get(session))
+            .and_then(serde_json::Value::as_array);
+        match listed {
+            Some(fields) if capable => {
+                for field in fields.iter().filter_map(serde_json::Value::as_str) {
+                    row.remove(field);
+                }
+            }
+            _ => row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str())),
+        }
+    }
 }
 
 /// How long an accepted task stays in [`RemoteSnapshot::owned_tasks`]:
@@ -947,6 +1051,11 @@ pub enum RelayFrame {
     Transition {
         revision: u64,
         transition: Transition,
+        /// The fields of this transition's agent a reader other than the
+        /// operator never gets ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]);
+        /// absent from an older relay, or when its daemon could not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_omit: Option<Vec<String>>,
     },
     Keepalive {
         revision: u64,
@@ -2186,7 +2295,13 @@ impl FleetStore {
         let _ = self.updates.send(update);
     }
 
-    pub async fn apply_transition(&self, alias: &str, revision: u64, transition: Transition) {
+    pub async fn apply_transition(
+        &self,
+        alias: &str,
+        revision: u64,
+        transition: Transition,
+        public_omit: Option<Vec<String>>,
+    ) {
         self.mutate_host(alias, |host| {
             let Some(remote) = host.remote.as_mut() else {
                 host.state = FleetHostState::Degraded;
@@ -2204,6 +2319,18 @@ impl FleetStore {
                 ));
             }
             let incoming = transition.agent.as_ref();
+            // An agent whose list did not come has none: such a reader gets
+            // it without free text until one does.
+            match public_omit {
+                Some(fields) => {
+                    remote
+                        .public_omit
+                        .insert(incoming.session_id.clone(), fields);
+                }
+                None => {
+                    remote.public_omit.remove(&incoming.session_id);
+                }
+            }
             if let Some(existing) = remote.agents.iter_mut().find(|agent| {
                 agent.kind == incoming.kind && agent.session_id == incoming.session_id
             }) {
@@ -2513,6 +2640,66 @@ fn valid_dns_subdomain(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A host classifies its agents' public fields, and a transition
+    /// replaces its agent's list; one without a list drops it, so the agent
+    /// reads without free text until one comes.
+    #[tokio::test]
+    async fn a_transition_carries_its_agents_public_fields() {
+        async fn public(store: &FleetStore) -> serde_json::Value {
+            let mut value = serde_json::to_value(store.snapshot_selected(None).await).unwrap();
+            public_remote_agents(&mut value);
+            value["hosts"][0]["remote"]["agents"][0].clone()
+        }
+        let store = FleetStore::new();
+        let mut host: FleetHostSnapshot = serde_json::from_value(serde_json::json!({
+            "alias": "mini", "local": false, "ssh_target": "mini", "labels": {}, "annotations": {},
+            "mode": "observe", "state": "online",
+            "capabilities": [FLEET_AGENT_PUBLIC_VIEW_CAPABILITY],
+        }))
+        .unwrap();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "kind": "claude_code", "agent_session_id": "s1", "pane": "%1", "state": "working",
+            "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+            "state_entered_at": "2026-12-14T00:00:00Z",
+            "pending_command": "tend msg wait dispatch-x", "last_response": "done",
+        }))
+        .unwrap();
+        host.remote = Some(
+            serde_json::from_value(serde_json::json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z", "agents": [agent],
+                "panes": [], "sessions": [], "backends": [],
+                "public_omit": {"s1": ["pending_command"]},
+            }))
+            .unwrap(),
+        );
+        store.upsert_host(host).await;
+        let transition = |agent: &Agent| Transition {
+            from: crate::AgentState::Idle,
+            to: crate::AgentState::Working,
+            agent: std::sync::Arc::new(agent.clone()),
+        };
+        let row = public(&store).await;
+        assert!(row.get("pending_command").is_none(), "{row}");
+        assert_eq!(row["last_response"], "done");
+        store
+            .apply_transition(
+                "mini",
+                2,
+                transition(&agent),
+                Some(vec!["last_response".into()]),
+            )
+            .await;
+        let row = public(&store).await;
+        assert!(row.get("last_response").is_none(), "{row}");
+        assert_eq!(row["pending_command"], "tend msg wait dispatch-x");
+        store
+            .apply_transition("mini", 3, transition(&agent), None)
+            .await;
+        let row = public(&store).await;
+        assert!(row.get("pending_command").is_none() && row.get("last_response").is_none());
+        assert_eq!(row["state"], "working");
+    }
     use super::*;
 
     #[test]

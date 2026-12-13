@@ -4843,6 +4843,7 @@ mod tests {
                 pipeline_runs: Vec::new(),
                 owned_tasks: Vec::new(),
                 projects: tend::home_board::ProjectObservation::default(),
+                public_omit: std::collections::BTreeMap::new(),
             }),
         }
     }

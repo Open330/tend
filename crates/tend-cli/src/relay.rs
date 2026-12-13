@@ -127,6 +127,14 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 .any(|d| d == tend::decision_queue::DEVICE_DECISIONS_CAPABILITY)
                     })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
+                    // Its daemon must classify its agents' public fields.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY
+                            || daemon
+                                .capabilities
+                                .iter()
+                                .any(|d| d == tend::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY)
+                    })
                     .map(|capability| (*capability).to_string())
                     .collect(),
                 daemon_generation: daemon.generation,
@@ -140,15 +148,33 @@ pub(crate) async fn run(client: Client) -> Result<()> {
 
     let transition_tx = output_tx.clone();
     let transition_revision = Arc::clone(&revision);
+    // Its daemon classifies each agent's public fields: every transition
+    // carries the list for its agent (none when the read fails, which the
+    // controller treats as no free text).
+    let public_view = daemon
+        .capabilities
+        .iter()
+        .any(|c| c == tend::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY);
+    let omissions_client = client.clone();
     let transition_task = tokio::spawn(async move {
         loop {
             match transitions.recv().await {
                 Ok(Some(transition)) => {
                     let next = transition_revision.fetch_add(1, Ordering::SeqCst) + 1;
+                    let public_omit = if public_view {
+                        omissions_client
+                            .snapshot_with_public_omissions()
+                            .await
+                            .ok()
+                            .and_then(|(_, mut omit)| omit.remove(&transition.agent.session_id))
+                    } else {
+                        None
+                    };
                     if transition_tx
                         .send(RelayFrame::Transition {
                             revision: next,
                             transition,
+                            public_omit,
                         })
                         .await
                         .is_err()
@@ -1034,10 +1060,19 @@ async fn collect_snapshot(
             tokio::task::spawn_blocking(move || sessions_for_backend(kind))
         })
         .collect();
-    let agents = client
-        .snapshot()
-        .await
-        .context("reading local agent snapshot")?;
+    // With each agent's public fields when the daemon classifies them; an
+    // older daemon answers the plain snapshot (its relay does not advertise
+    // the public view, so the controller reads no list from it).
+    let (agents, public_omit) = match client.snapshot_with_public_omissions().await {
+        Ok(read) => read,
+        Err(_) => (
+            client
+                .snapshot()
+                .await
+                .context("reading local agent snapshot")?,
+            std::collections::BTreeMap::new(),
+        ),
+    };
     // The Runs this host owns; an older daemon without the read leaves
     // them out rather than failing the snapshot.
     let (pipeline_runs, owned_tasks, backlog, scheduled) = tokio::join!(
@@ -1086,6 +1121,7 @@ async fn collect_snapshot(
         pipeline_runs: pipeline_runs.unwrap_or_default(),
         owned_tasks,
         projects,
+        public_omit,
     })
 }
 
@@ -1713,6 +1749,80 @@ mod tests {
     /// under its lock on an external row, in the daemon's own words (as for
     /// an unknown id), whichever reply variant carries it; an ordinary
     /// question still takes it.
+    /// The relay's snapshot says, per agent, the fields a reader other than
+    /// the operator never gets, as its own daemon classifies them: here a
+    /// `pending_command` naming one of its external rows.
+    #[tokio::test]
+    async fn the_snapshot_carries_each_agents_public_fields() {
+        use tend::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("public-view.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let store = tend::Store::shared();
+        let agent = |session: &str, command: String| -> tend::Agent {
+            serde_json::from_value(serde_json::json!({
+                "kind": "codex", "agent_session_id": session, "pane": "%1", "state": "working",
+                "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+                "state_entered_at": "2026-12-14T00:00:00Z", "pending_command": command,
+            }))
+            .unwrap()
+        };
+        store
+            .hydrate(vec![
+                agent("reading", format!("tend msg wait {external}")),
+                agent("plain", "cargo test".into()),
+            ])
+            .await;
+        let server =
+            tend::ipc::Server::new(socket.clone(), store).with_collaboration(mailbox.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let frame = handle_request(
+            RelayRequest::Snapshot {
+                request_id: "s".into(),
+            },
+            client,
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap();
+        let RelayFrame::Snapshot { snapshot, .. } = frame else {
+            panic!("{frame:?}");
+        };
+        assert_eq!(
+            snapshot.public_omit.get("reading"),
+            Some(&vec!["pending_command".to_owned()])
+        );
+        assert_eq!(snapshot.public_omit.get("plain"), Some(&Vec::new()));
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // both reply variants, both rows
     async fn a_relayed_device_answer_on_an_external_row_reads_as_an_unknown_id() {

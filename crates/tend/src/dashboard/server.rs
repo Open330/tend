@@ -909,6 +909,9 @@ async fn agent_records_json<T: Serialize>(
     }
     match serde_json::to_value(value) {
         Ok(mut value) => {
+            // Another Fleet host's agents as that host classifies them, or
+            // without free text ([`crate::fleet::public_remote_agents`]).
+            crate::fleet::public_remote_agents(&mut value);
             crate::collaboration::omit_external_wake(&mut value);
             let ids = state.collaboration.external_request_ids().await;
             crate::collaboration::omit_external_mentions(&mut value, &ids);
@@ -7003,6 +7006,213 @@ mod tests {
             !text.contains("secret-1") && !text.contains("muse"),
             "{board}"
         );
+    }
+
+    /// Another Fleet host's agents, for a reader other than the operator: a
+    /// host that classifies its own (`fleet_agent_public_view_v1`) has the
+    /// fields it lists left out (and an agent it listed nothing for loses all
+    /// free text); a host that does not loses all free text. Public
+    /// `/api/fleet`, the device Fleet and the device Home board alike; the
+    /// operator reads every field. Two synthetic hosts, no relay or tendd.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two hosts, three readers
+    async fn other_hosts_agents_reach_non_operators_only_as_those_hosts_classify_them() {
+        let secret = "tend msg wait dispatch-remote-secret";
+        let row = |session: &str| {
+            let mut agent = crate::agent_locator::tests::agent(session, None);
+            agent.pending_command = Some(secret.into());
+            agent.ai_title = Some(format!("title naming dispatch-remote-secret for {session}"));
+            agent.last_response = Some(format!("plain response of {session}"));
+            agent.state = crate::AgentState::Working;
+            serde_json::to_value(&agent).unwrap()
+        };
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        let remote = |agents: Vec<Value>, omit: Value| {
+            serde_json::from_value(json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": agents, "panes": [], "sessions": [], "backends": [],
+                "public_omit": omit,
+            }))
+            .unwrap()
+        };
+        let mut capable = fleet_host("current", "test");
+        capable.capabilities = vec![crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY.into()];
+        capable.remote = Some(remote(
+            vec![row("listed"), row("unlisted")],
+            json!({"listed": ["pending_command", "ai_title"]}),
+        ));
+        let mut older = fleet_host("older", "test");
+        // An older relay sends no list, and a list it did send is ignored.
+        older.remote = Some(remote(
+            vec![row("old")],
+            json!({"old": ["pending_command"]}),
+        ));
+        fleet.upsert_host(capable).await;
+        fleet.upsert_host(older).await;
+        let (runtime, _commands) = FleetRuntime::new(fleet);
+        let state = public_read_state("secret").with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let read = |uri: &'static str, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                body_json(response).await
+            }
+        };
+        let agent_of = |snapshot: &Value, host: &str, session: &str| {
+            snapshot["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["alias"] == host)
+                .and_then(|h| h["remote"]["agents"].as_array())
+                .and_then(|agents| {
+                    agents
+                        .iter()
+                        .find(|a| a["agent_session_id"] == session)
+                        .cloned()
+                })
+                .unwrap_or_else(|| panic!("{host}/{session}: {snapshot}"))
+        };
+        let public = read("/api/fleet", None).await;
+        assert!(
+            !public.to_string().contains("dispatch-remote-secret"),
+            "{public}"
+        );
+        assert!(!public.to_string().contains("public_omit"), "{public}");
+        let listed = agent_of(&public, "current", "listed");
+        assert_eq!(
+            listed["last_response"], "plain response of listed",
+            "{listed}"
+        );
+        assert_eq!(listed["state"], "working");
+        for (host, session) in [("current", "unlisted"), ("older", "old")] {
+            let agent = agent_of(&public, host, session);
+            assert!(agent.get("last_response").is_none(), "{agent}");
+            assert_eq!(agent["state"], "working", "{agent}");
+        }
+        let owner = read("/api/fleet", Some("Bearer secret")).await;
+        let listed = agent_of(&owner, "current", "listed");
+        assert_eq!(listed["pending_command"], secret, "{listed}");
+        assert_eq!(agent_of(&owner, "older", "old")["pending_command"], secret);
+
+        // A device's Fleet and Home board.
+        let mut snapshot = serde_json::to_value(
+            state
+                .fleet
+                .as_ref()
+                .unwrap()
+                .store
+                .snapshot_selected(None)
+                .await,
+        )
+        .unwrap();
+        crate::fleet::public_remote_agents(&mut snapshot);
+        let rows = crate::dashboard::devices::operate_cut_for_test(&snapshot);
+        assert!(
+            !rows.to_string().contains("dispatch-remote-secret"),
+            "{rows}"
+        );
+        assert!(
+            rows.to_string().contains("plain response of listed"),
+            "{rows}"
+        );
+        assert!(
+            !rows.to_string().contains("plain response of old"),
+            "{rows}"
+        );
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert!(
+            !board.to_string().contains("dispatch-remote-secret"),
+            "{board}"
+        );
+    }
+
+    /// A paired device's review decision answers with the review as the
+    /// device may read it: this host's with a summary stored from an external
+    /// wake prompt (before the upgrade) read as a generic one, a Fleet host's
+    /// not at all (the receipt says how it ended). The operator's answer
+    /// carries the stored summary.
+    #[tokio::test]
+    async fn a_devices_review_decision_never_returns_a_stored_wake_summary() {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.";
+        let reviews = ReviewStore::in_memory();
+        let file = |session: &str| {
+            let reviews = reviews.clone();
+            let session = session.to_owned();
+            async move {
+                reviews
+                    .create(NewReview {
+                        target: ReviewTarget::Session {
+                            provider: None,
+                            session_id: session,
+                        },
+                        summary: wake.into(),
+                        anchor: None,
+                        idempotency_key: None,
+                        requested_by: ReviewActor {
+                            kind: ActorKind::Agent,
+                            label: None,
+                        },
+                        decision: None,
+                    })
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let (for_device, for_owner) = (file("s1").await, file("s2").await);
+        let state = state_with_token(MATRIX_TOKEN).with_reviews(reviews);
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("decide")).await;
+        let decide = |id: String, auth: String| {
+            let app = app.clone();
+            async move {
+                let headers = [(header::AUTHORIZATION, auth)];
+                let body = json!({"disposition": "accepted", "generation": 1,
+                    "submission": uuid::Uuid::new_v4().to_string()});
+                let response = matrix_call(
+                    &app,
+                    "POST",
+                    &format!("/api/decisions/reviews/{id}"),
+                    &headers,
+                    Some(body),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let answer = decide(for_device, format!("Bearer {device}")).await;
+        assert_eq!(
+            answer["review"]["summary"],
+            crate::review::GENERIC_SUMMARY,
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains("secret-1"), "{answer}");
+        let answer = decide(for_owner, format!("Bearer {MATRIX_TOKEN}")).await;
+        assert_eq!(answer["review"]["summary"], wake, "{answer}");
+
+        // A Fleet host's review never goes back to a device.
+        let mut remote = json!({"review": {"id": "rv_1", "summary": "plain"},
+            "host": "mini", "receipt": {"state": "recorded"}});
+        crate::dashboard::decisions::device_review_body(&state, &mut remote, true).await;
+        assert!(remote.get("review").is_none(), "{remote}");
+        assert_eq!(remote["receipt"]["state"], "recorded");
     }
 
     /// Any field of an agent record that names an external row's id (here
