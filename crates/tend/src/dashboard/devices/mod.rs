@@ -48,6 +48,7 @@
 //! an exclusive lock and its own application id. Nothing is created until
 //! the first device is paired; an existing store is opened at start.
 
+mod events;
 mod followup;
 #[cfg(test)]
 pub(in crate::dashboard) mod followup_tests;
@@ -369,6 +370,8 @@ pub(in crate::dashboard) struct Devices {
     /// Follow-ups one task is advancing now (hand-off, delivery check):
     /// another waits for its next turn instead of doing it twice.
     followups_busy: Mutex<std::collections::HashSet<String>>,
+    /// Open `GET /api/device/events` streams, per device.
+    streams: events::Slots,
     /// Test-only: holds hand-offs between their audit and authorization.
     #[cfg(test)]
     followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
@@ -463,6 +466,7 @@ impl Devices {
             pushes: Mutex::default(),
             followups: Mutex::default(),
             followups_busy: Mutex::default(),
+            streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
         })
@@ -483,6 +487,7 @@ impl Devices {
             pushes: Mutex::default(),
             followups: Mutex::default(),
             followups_busy: Mutex::default(),
+            streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
         });
