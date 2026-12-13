@@ -1696,7 +1696,7 @@ mod tests {
         // Undo restores the batch, once; the row that changed is already
         // back and says so.
         let undone = reopened
-            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch, false)
             .await
             .unwrap();
         assert_eq!(undone.restored, outcome.dismissed - 1);
@@ -1706,7 +1706,7 @@ mod tests {
             .iter()
             .any(|item| item.reason.as_deref() == Some("changed since; already showing")));
         assert!(reopened
-            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch)
+            .undo_seen("owner", seen_current(&back, Some(&agents)), &batch, false)
             .await
             .is_err());
         let restored = reopened.apply(board, "owner", false, None).await;
@@ -1772,6 +1772,7 @@ mod tests {
                 "owner",
                 seen_current(&both, Some(&agents)),
                 first.batch.as_deref().unwrap(),
+                false,
             )
             .await
             .unwrap();

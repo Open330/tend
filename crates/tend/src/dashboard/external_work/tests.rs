@@ -2262,11 +2262,14 @@ async fn external_cards_take_no_slot_of_a_device_page() {
     assert!(!history.to_string().contains(&earlier));
 }
 
-/// F3: a paired device cannot answer an external participant's card through the
-/// generic decision route — only the local owner may.
+/// F3: a paired device cannot answer, mark seen, keep or close an external
+/// participant's card through the generic decision routes, and the refusal is
+/// exactly what an id that does not exist gets: nothing says the card is
+/// there. The owner's own answer still lands.
 #[tokio::test]
-async fn a_device_cannot_decide_an_external_card() {
+async fn a_device_cannot_decide_an_external_card_nor_learn_it_exists() {
     let env = env().await;
+    env.state.collaboration.set_close_unanswerable(true);
     let (pid, token) = env.participant("dots");
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
     // An external message to the owner creates a human request (a card).
@@ -2279,16 +2282,48 @@ async fn a_device_cannot_decide_an_external_card() {
         .await;
     assert!(!is_error, "{sent}");
     let id = sent["id"].as_str().unwrap().to_owned();
-    // A device tries to answer it: refused (403), and nothing is projected.
+    let unknown = "req_0123456789abcdef_9".to_owned();
     let device = device_token(&env).await;
-    let (status, body) = env
-        .post(
-            &format!("/api/decisions/requests/{id}"),
-            &device,
-            &json!({"answer": "use main", "approval": "approved"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let calls = |id: &str| {
+        vec![
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "use main"}),
+            ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "use main", "approval": "approved"}),
+            ),
+            ("/api/decisions/seen".to_owned(), json!({"request_id": id})),
+            (
+                "/api/decisions/keep".to_owned(),
+                json!({"request_id": id, "episode": "e1"}),
+            ),
+            (
+                "/api/decisions/close-unanswerable".to_owned(),
+                json!({"items": [{"request_id": id, "episode": "e1"}], "by_label": "web"}),
+            ),
+        ]
+    };
+    for ((path, body), (unknown_path, unknown_body)) in calls(&id).into_iter().zip(calls(&unknown))
+    {
+        let (status, response) = env.post(&path, &device, &body).await;
+        let (unknown_status, unknown_response) =
+            env.post(&unknown_path, &device, &unknown_body).await;
+        assert_eq!(
+            status, unknown_status,
+            "{path}: {response} vs {unknown_response}"
+        );
+        assert_eq!(
+            response.to_string().replace(&id, "ID"),
+            unknown_response.to_string().replace(&unknown, "ID"),
+            "{path}"
+        );
+        assert!(
+            !status.is_success() || path.ends_with("close-unanswerable"),
+            "{path}"
+        );
+    }
     let request = env
         .state
         .collaboration
@@ -2296,6 +2331,8 @@ async fn a_device_cannot_decide_an_external_card() {
         .await
         .unwrap();
     assert!(request.reply.is_none(), "a device answer must not land");
+    assert!(request.seen.is_none(), "a device Seen must not land");
+    assert!(request.needs_human_response());
 }
 
 /// F5: a retry carrying the same `dispatch_id` reuses the one proposal rather

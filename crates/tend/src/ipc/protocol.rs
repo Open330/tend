@@ -263,7 +263,9 @@ pub(super) enum RequestBody {
         #[serde(default)]
         origin: Option<collaboration::CollaborationOrigin>,
         /// Sent by a Fleet relay for another host's controller: recorded
-        /// in the collaboration audit, never trusted for authority.
+        /// in the collaboration audit, never trusted for authority, only to
+        /// take some away: a paired device's (`surface: "ios"`) reads an
+        /// external participant's card as an unknown id.
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },

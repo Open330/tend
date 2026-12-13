@@ -244,6 +244,8 @@ enum Closer<'a> {
     Person {
         surface: &'a str,
         actor: Option<String>,
+        /// A paired device's: an external participant's card is no request.
+        device: bool,
     },
     /// tend, for agents' questions whose asker has been gone `after`.
     Tend { after: time::Duration },
@@ -1264,6 +1266,17 @@ impl CollaborationStore {
         request_id: &str,
         episode: &str,
     ) -> Result<KeepOutcome, CollaborationError> {
+        self.keep_unanswerable_as(request_id, episode, false).await
+    }
+
+    /// [`Self::keep_unanswerable`], for a paired device when `device`: an
+    /// external participant's card reads exactly as an unknown id.
+    pub async fn keep_unanswerable_as(
+        &self,
+        request_id: &str,
+        episode: &str,
+        device: bool,
+    ) -> Result<KeepOutcome, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let mut row = self
@@ -1271,6 +1284,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(request_id)
+            .filter(|row| !(device && super::hidden_from_devices(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.to_owned()))?;
         if !row.needs_human_response() {
@@ -1315,6 +1329,20 @@ impl CollaborationStore {
         surface: &str,
         actor: Option<String>,
     ) -> Result<CloseOutcome, CollaborationError> {
+        self.close_unanswerable_as(items, registry, surface, actor, false)
+            .await
+    }
+
+    /// [`Self::close_unanswerable`], for a paired device when `device`: an
+    /// external participant's card is skipped exactly as an unknown id is.
+    pub async fn close_unanswerable_as(
+        &self,
+        items: &[CloseItem],
+        registry: &crate::state::Store,
+        surface: &str,
+        actor: Option<String>,
+        device: bool,
+    ) -> Result<CloseOutcome, CollaborationError> {
         self.ensure_enabled()?;
         if !self.close_unanswerable_enabled() {
             return Err(CollaborationError::SubjectCheck(
@@ -1327,8 +1355,16 @@ impl CollaborationStore {
                 SURFACES.join(", ")
             )));
         }
-        self.close_pairs(Some(items), registry, &Closer::Person { surface, actor })
-            .await
+        self.close_pairs(
+            Some(items),
+            registry,
+            &Closer::Person {
+                surface,
+                actor,
+                device,
+            },
+        )
+        .await
     }
 
     /// `[collaboration] close_unanswerable_after`: close, as Close all
@@ -1411,7 +1447,11 @@ impl CollaborationStore {
                 outcome.skipped.push(skip("listed twice"));
                 continue;
             }
-            let Some(request) = snapshot.get(&item.request_id) else {
+            let device = matches!(closer, Closer::Person { device: true, .. });
+            let Some(request) = snapshot
+                .get(&item.request_id)
+                .filter(|request| !(device && super::hidden_from_devices(request)))
+            else {
                 outcome.skipped.push(skip("no such request"));
                 continue;
             };
@@ -1477,7 +1517,7 @@ impl CollaborationStore {
                 at: now,
             });
             row.closure = Some(match closer {
-                Closer::Person { surface, actor } => QuestionClosure {
+                Closer::Person { surface, actor, .. } => QuestionClosure {
                     reason: ClosureReason::SubjectGone,
                     cause: unanswerable.cause,
                     episode: item.episode.clone(),

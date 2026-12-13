@@ -150,13 +150,18 @@ pub(super) async fn decision_response(
             origin,
             by_label,
             actor,
+            via_fleet,
             ..
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return ("decision_seen", Response::err(refused.to_string()));
             }
             let surface = by_label.as_deref().unwrap_or("cli");
-            let response = match collaboration.mark_seen(&request_id, surface, actor).await {
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
+            let response = match collaboration
+                .mark_seen_as(&request_id, surface, actor, device)
+                .await
+            {
                 Ok(seen) => Response {
                     decision_seen: Some(Box::new(seen)),
                     ..Response::ok()
@@ -185,12 +190,16 @@ async fn subject_response(
             request_id,
             episode,
             origin,
-            ..
+            via_fleet,
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return ("decision_keep", Response::err(refused.to_string()));
             }
-            let response = match collaboration.keep_unanswerable(&request_id, &episode).await {
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
+            let response = match collaboration
+                .keep_unanswerable_as(&request_id, &episode, device)
+                .await
+            {
                 Ok(kept) => Response {
                     decision_keep: Some(Box::new(kept)),
                     ..Response::ok()
@@ -204,7 +213,7 @@ async fn subject_response(
             origin,
             by_label,
             actor,
-            ..
+            via_fleet,
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return (
@@ -213,8 +222,9 @@ async fn subject_response(
                 );
             }
             let surface = by_label.as_deref().unwrap_or("cli");
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
             let response = match collaboration
-                .close_unanswerable(&items, store, surface, actor)
+                .close_unanswerable_as(&items, store, surface, actor, device)
                 .await
             {
                 Ok(outcome) => Response {

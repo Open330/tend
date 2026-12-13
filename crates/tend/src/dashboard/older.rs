@@ -24,6 +24,8 @@ use crate::fleet::{
     FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode,
     FLEET_DECISION_OLDER_CAPABILITY,
 };
+// The surface a paired device's Older is recorded under.
+use crate::collaboration_audit::DEVICE_SURFACE;
 use crate::fleet_decisions::{local_alias, FLEET_WRITE_TIMEOUT};
 
 use super::{decisions, home, server::AppState};
@@ -45,9 +47,6 @@ impl Operator<'_> {
         self.surface == DEVICE_SURFACE
     }
 }
-
-/// The surface a paired device's Older is recorded under.
-const DEVICE_SURFACE: &str = "ios";
 
 static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
     let mut key = [0; 32];

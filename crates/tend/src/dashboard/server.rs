@@ -1166,6 +1166,10 @@ async fn collaboration_handler(
         }
     };
     query.search_bodies = dashboard_details_authorized(&state, &headers);
+    // Only the operator reads rows an external participant is part of: a
+    // `public_read` visitor, a viewer or a paired device never gets their
+    // participant or engagement ids, nor a page slot or total for them.
+    query.hide_external = !query.search_bodies;
     // All-scope reads are explicitly operator-only in CollaborationStore.
     // The dashboard is the operator surface; the room value is immaterial at
     // this scope but keeps the authority marker a normal console participant.
@@ -1275,6 +1279,7 @@ fn collaboration_query_from_http(
         .map_err(|error| format!("invalid room; expected a JSON RoomId: {error}"))?;
     Ok((
         CollaborationQuery {
+            hide_external: false,
             human_only: false,
             max_bytes: None,
             until_exclusive: false,
@@ -4163,6 +4168,254 @@ mod tests {
         assert_eq!(ids, ["ext", "plain"]);
     }
 
+    /// A paired device's Dismiss seen reads the device board: its preview
+    /// and dismissal never name an external card, and undoing a batch that
+    /// also hid an external card restores and names only the ordinary one;
+    /// the external card's mark (and stored title) stays with the operator.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, end to end
+    async fn a_device_dismiss_seen_never_names_or_restores_an_external_card() {
+        use crate::fleet::{HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.node_id = Some(crate::NodeId::generate());
+        host.mode = HostAccessMode::Control;
+        host.capabilities = vec![FLEET_DECISION_QUEUE_CAPABILITY.into()];
+        store.upsert_host(host).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => {
+                        let question = |id: &str, from: &str, body: &str| {
+                            json!({
+                                "kind": "human_request", "request_id": id, "generation": 1,
+                                "body": body, "from_session_id": from,
+                                "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                            })
+                        };
+                        let items = vec![
+                            question("plain", "agent", "Ordinary old question"),
+                            question("ext", "external:p1:e1", "Secret outside title"),
+                        ];
+                        crate::fleet::FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": items})).unwrap(),
+                        )
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let as_owner = [
+            (header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}")),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let call = |headers: &'static str, body: Value| {
+            let app = app.clone();
+            let headers: Vec<(header::HeaderName, String)> = if headers == "device" {
+                as_device.to_vec()
+            } else {
+                as_owner.to_vec()
+            };
+            async move {
+                let response =
+                    matrix_call(&app, "POST", "/api/home/dismiss-seen", &headers, Some(body)).await;
+                let status = response.status();
+                (status, body_json(response).await)
+            }
+        };
+
+        // The operator's preview offers both; the external card's id is what
+        // a device must never see.
+        let (status, owner_preview) = call("owner", json!({"action": "preview"})).await;
+        assert_eq!(status, StatusCode::OK, "{owner_preview}");
+        let cards: Vec<&Value> = owner_preview["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "card")
+            .collect();
+        assert_eq!(cards.len(), 2, "{owner_preview}");
+        let external_id = cards
+            .iter()
+            .find(|item| item["title"] == "Secret outside title")
+            .and_then(|item| item["id"].as_str())
+            .unwrap()
+            .to_owned();
+        let leaks = |body: &Value| {
+            let text = body.to_string();
+            text.contains("Secret outside") || text.contains(&external_id)
+        };
+        let targets: Vec<Value> = cards
+            .iter()
+            .map(|item| json!({"kind": "card", "id": item["id"], "revision": item["revision"]}))
+            .collect();
+
+        // The device's preview offers only the ordinary card.
+        let (status, preview) = call("device", json!({"action": "preview"})).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert!(!leaks(&preview), "{preview}");
+        assert!(
+            preview.to_string().contains("Ordinary old question"),
+            "{preview}"
+        );
+
+        // The operator dismisses both in one batch.
+        let (status, dismissed) =
+            call("owner", json!({"action": "dismiss", "targets": targets})).await;
+        assert_eq!(status, StatusCode::OK, "{dismissed}");
+        assert_eq!(dismissed["dismissed"], 2, "{dismissed}");
+        let batch = dismissed["batch"].as_str().unwrap().to_owned();
+
+        // The device's undo of that batch restores and names only the
+        // ordinary card.
+        let (status, undone) = call("device", json!({"action": "undo", "batch": batch})).await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        assert!(!leaks(&undone), "{undone}");
+        assert_eq!(undone["restored"], 1, "{undone}");
+
+        // The external card is still hidden for the operator, whose own undo
+        // brings it back.
+        let (status, undone) = call("owner", json!({"action": "undo", "batch": batch})).await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        assert_eq!(undone["restored"], 1, "{undone}");
+        assert!(
+            undone.to_string().contains("Secret outside title"),
+            "{undone}"
+        );
+    }
+
+    /// A paired device's answer to an external participant's card on a
+    /// Fleet host reads exactly as one to an id that host does not have.
+    #[tokio::test]
+    async fn a_device_answer_to_a_remote_external_card_reads_as_an_unknown_id() {
+        use crate::collaboration::Participant;
+        use crate::fleet::{FleetCommandResult, HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        let scratch = CollaborationStore::in_memory(CollaborationOptions::default());
+        let endpoint = Participant::external("dots", "eng-1");
+        let console = Participant::console(RoomId {
+            host: "tmux".into(),
+            socket: None,
+            window_id: "@1".into(),
+        });
+        let external = scratch
+            .external_message(
+                &endpoint,
+                console,
+                "a question",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let external_id = external.id.clone();
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.node_id = Some(crate::NodeId::generate());
+        host.mode = HostAccessMode::Control;
+        host.capabilities = vec![FLEET_DECISION_QUEUE_CAPABILITY.into()];
+        store.upsert_host(host).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::CollaborationGet { request_id, .. } => {
+                        if request_id == external.id {
+                            FleetCommandResult::collaboration_request(external.clone())
+                        } else {
+                            FleetCommandResult::accepted("none")
+                        }
+                    }
+                    other => panic!("a device answer went further: {other:?}"),
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let answer = |id: String| {
+            let app = app.clone();
+            let as_device = as_device.clone();
+            async move {
+                let response = matrix_call(
+                    &app,
+                    "POST",
+                    &format!("/api/decisions/requests/{id}"),
+                    &as_device,
+                    Some(json!({"answer": "use main", "host": "mini"})),
+                )
+                .await;
+                let status = response.status();
+                (
+                    status,
+                    body_json(response).await.to_string().replace(&id, "ID"),
+                )
+            }
+        };
+        let unknown = answer("req_0123456789abcdef_9".into()).await;
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
+        assert_eq!(answer(external_id).await, unknown);
+    }
+
+    /// The operator's Home board takes its snooze sample from the device
+    /// board without the devices' external counts: building it never reads
+    /// a Fleet host's external-only queue, and the cached device board (with
+    /// counts) is reused when fresh.
+    #[tokio::test]
+    async fn the_operator_board_never_reads_external_only_queues() {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<ExternalCards>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { external, .. } => {
+                        log.lock().unwrap().push(external);
+                        FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        )
+                    }
+                    other => {
+                        let _ = command.reply.send(Err(format!("unexpected {other:?}")));
+                        continue;
+                    }
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime));
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(board.get("snooze_sample").is_some());
+        let reads = asked.lock().unwrap().clone();
+        assert!(!reads.is_empty());
+        assert!(
+            !reads.contains(&ExternalCards::Only),
+            "the operator's board read an external-only queue: {reads:?}"
+        );
+    }
+
     async fn older_fixture_relay(
         mut commands: crate::fleet::FleetCommandReceiver,
         expected: BTreeMap<&str, crate::NodeId>,
@@ -6010,6 +6263,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reversed.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `GET /api/collaboration` gives only the operator rows an external
+    /// participant is part of: a `public_read` visitor, a wrong token and a
+    /// paired device never see their participant or engagement ids, nor a
+    /// total that counts them.
+    #[tokio::test]
+    async fn collaboration_history_hides_external_rows_from_everyone_but_the_operator() {
+        use crate::collaboration::{NewRequest, Participant};
+        async fn seeded() -> Arc<CollaborationStore> {
+            let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+            seed_collaboration_requests(&collaboration).await;
+            let owner = collaboration_participant("%1", "implementer-session", "@7");
+            let endpoint = Participant::external("dots-participant", "eng-secret");
+            collaboration
+                .external_dispatch(
+                    owner.clone(),
+                    endpoint.clone(),
+                    NewRequest {
+                        kind: RequestKind::Task,
+                        body: "outside work".into(),
+                        expects_reply: true,
+                        task_contract: Some(crate::collaboration::TaskContract {
+                            version: 1,
+                            task_id: "T-1".into(),
+                            objective: "do it".into(),
+                            acceptance_criteria: vec!["done".into()],
+                            basis_revision: None,
+                            inputs: Vec::new(),
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            collaboration
+                .external_message(
+                    &endpoint,
+                    Participant::console(owner.room.clone()),
+                    "a question",
+                    ("webapp".into(), "ENG-7345".into()),
+                    uuid::Uuid::new_v4().to_string(),
+                    None,
+                )
+                .await
+                .unwrap();
+            collaboration
+        }
+        let get = |app: Router, auth: Option<String>| async move {
+            let mut builder = Request::builder().uri("/api/collaboration?limit=50");
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body_json(response).await
+        };
+        let hidden = |body: &Value| {
+            let text = body.to_string();
+            assert!(
+                !text.contains("dots-participant") && !text.contains("eng-secret"),
+                "{text}"
+            );
+            // The seed's five ordinary rows, and nothing for the two
+            // external ones.
+            assert_eq!(body["pagination"]["total"], 5, "{body}");
+        };
+
+        let public = router(public_read_state("secret").with_collaboration(seeded().await));
+        hidden(&get(public.clone(), None).await);
+        hidden(&get(public.clone(), Some("Bearer invalid".into())).await);
+        let owner = get(public, Some("Bearer secret".into())).await;
+        assert_eq!(owner["pagination"]["total"], 7, "{owner}");
+        assert!(owner.to_string().contains("eng-secret"), "{owner}");
+
+        let app = router(state_with_token(MATRIX_TOKEN).with_collaboration(seeded().await));
+        let device = matrix_device(&app, Some("operate")).await;
+        let response = matrix_call(
+            &app,
+            "GET",
+            "/api/collaboration?limit=50",
+            &[(header::AUTHORIZATION, format!("Bearer {device}"))],
+            None,
+        )
+        .await;
+        // A device credential is refused here today (401); if a device read
+        // is ever allowed, it gets the hidden view.
+        if response.status() == StatusCode::OK {
+            hidden(&body_json(response).await);
+        } else {
+            let status = response.status();
+            assert!(status.is_client_error(), "{status}");
+        }
     }
 
     #[tokio::test]

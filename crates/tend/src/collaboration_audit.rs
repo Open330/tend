@@ -217,6 +217,21 @@ pub struct FleetVia {
     pub surface: String,
 }
 
+/// The surface a paired device's decisions carry (`ios`), on this host and
+/// through a Fleet controller.
+pub const DEVICE_SURFACE: &str = "ios";
+
+impl FleetVia {
+    /// Whether the controller relayed a paired device's decision. Never
+    /// trusted for authority, only to take some away: such a decision reads
+    /// an external participant's card as an unknown id, as the device's
+    /// own host does.
+    #[must_use]
+    pub fn from_device(via: Option<&Self>) -> bool {
+        via.is_some_and(|via| via.surface == DEVICE_SURFACE)
+    }
+}
+
 impl CollaborationAuditContext {
     pub fn new(
         operation: CollaborationAuditOperation,

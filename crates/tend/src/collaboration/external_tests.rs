@@ -2853,3 +2853,96 @@ async fn an_external_dispatch_refuses_side_effects_on_other_requests() {
         Err(CollaborationError::InvalidDispatch(_))
     ));
 }
+
+/// A reader who is not the operator asks with `hide_external`: no row an
+/// external participant is part of (a dispatch to one, their message, an
+/// outbound approval card) is counted or paged, in memory or in SQLite.
+#[tokio::test]
+async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = if durable {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join("hide.sqlite3")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
+        let owner = pane("%1", "owner");
+        let endpoint = Participant::external("dots", "eng-1");
+        let console = Participant::console(owner.room.clone());
+        store
+            .create(
+                owner.clone(),
+                pane("%2", "worker"),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .external_dispatch(owner.clone(), endpoint.clone(), dispatch_input(), None)
+            .await
+            .unwrap();
+        store
+            .external_message(
+                &endpoint,
+                console.clone(),
+                "a question",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut outbound = pane("%9", EXTERNAL_OUTBOUND_SESSION);
+        outbound.launch_purpose = LaunchPurpose::Primary;
+        store
+            .create(
+                outbound,
+                console.clone(),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "approve outbound".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let read = |hide_external| {
+            let store = Arc::clone(&store);
+            let console = console.clone();
+            async move {
+                store
+                    .query_for(
+                        &console,
+                        RequestMailbox::All,
+                        MailboxScope::All,
+                        &CollaborationQuery {
+                            hide_external,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let all = read(false).await;
+        assert_eq!(all.total, 4, "durable={durable}");
+        let hidden = read(true).await;
+        assert_eq!(hidden.total, 1, "durable={durable}");
+        assert_eq!(hidden.requests.len(), 1);
+        assert_eq!(hidden.requests[0].body, "ordinary");
+        let text = serde_json::to_string(&hidden).unwrap();
+        assert!(!text.contains("dots") && !text.contains("eng-1"), "{text}");
+    }
+}

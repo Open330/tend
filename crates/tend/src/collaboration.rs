@@ -614,6 +614,32 @@ pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
     from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
 }
 
+/// Whether an external participant is part of `request`: sent by or to an
+/// external endpoint or the outbound relay. Readers other than the operator
+/// never get these rows ([`CollaborationQuery::hide_external`]).
+#[must_use]
+pub fn involves_external(request: &CollaborationRequest) -> bool {
+    [&request.from, &request.to].into_iter().any(|end| {
+        end.is_external()
+            || end.room.host == EXTERNAL_ROOM_HOST
+            || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
+            || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
+    })
+}
+
+/// The SQL form of `NOT` [`involves_external`], over the indexed endpoint
+/// columns (constants only, no values bound).
+fn not_external_clause() -> String {
+    format!(
+        "NOT (from_room_host = '{EXTERNAL_ROOM_HOST}' OR to_room_host = '{EXTERNAL_ROOM_HOST}' \
+         OR substr(from_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
+         OR substr(to_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
+         OR from_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
+         OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}')",
+        n = EXTERNAL_SESSION_PREFIX.len(),
+    )
+}
+
 /// One open external participant's question, as a paired device's count of
 /// them reads it ([`CollaborationStore::open_external_questions`]): only
 /// what decides whom it is for.
@@ -2128,7 +2154,14 @@ impl CollaborationRequest {
 /// Indexed collaboration-history filters. `since` is inclusive; `cursor` is
 /// exclusive. Room matching is exact across host, socket and tmux window id.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent wire filters, each defaulting off
 pub struct CollaborationQuery {
+    /// Leave out every row an external participant is part of
+    /// ([`involves_external`]) before paging/counting: what a reader who is
+    /// not the operator (a `public_read` visitor, a viewer, a paired device)
+    /// gets, so no participant or engagement id, page slot or total shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_external: bool,
     /// Apply the canonical pending-human-response predicate before paging/counting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub human_only: bool,
@@ -3078,6 +3111,9 @@ fn query_connection(
         clauses.push("kind = ?".to_string());
         values.push(Value::Text(request_kind_name(kind).to_string()));
     }
+    if query.hide_external {
+        clauses.push(not_external_clause());
+    }
     if query.human_only {
         clauses.push("status IN ('queued', 'claimed') AND kind != 'notice' AND json_extract(payload, '$.to.console') = 1 AND json_extract(payload, '$.expects_reply') = 1".to_string());
     }
@@ -3301,6 +3337,7 @@ fn request_matches_query(request: &CollaborationRequest, query: &CollaborationQu
         && query.kind.is_none_or(|kind| request.kind == kind)
         && query.status.is_none_or(|status| request.status == status)
         && (!query.human_only || request.needs_human_response())
+        && (!query.hide_external || !involves_external(request))
         && query
             .room
             .as_ref()

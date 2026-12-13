@@ -20,27 +20,40 @@ pub(super) async fn handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match run(&state, &actor, decide_only, request).await {
+    match run(&state, &actor, decide_only, device.is_some(), request).await {
         Ok(outcome) => Json(outcome).into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response(),
     }
 }
 
+/// `device`: a paired device's request, which reads the board that device is
+/// shown (without external cards): it can preview and dismiss only what it
+/// sees, and its Undo brings back (and names) only rows on that board, never
+/// an external card the operator dismissed.
 pub(crate) async fn run(
     state: &AppState,
     actor: &str,
     decide_only: bool,
+    device: bool,
     request: Request,
 ) -> Result<Outcome, String> {
     // One at a time, each from a fresh read: an older read can never
     // prune or overwrite the marks a newer dismissal wrote.
     let _serial = state.home_sources.dismiss_lock.lock().await;
     state.home_sources.forget_boards().await;
-    let raw = home::board(state, home::DEFAULT_LIMIT).await;
-    let board = state
-        .home_sources
-        .operator_board(raw, actor, decide_only, None)
-        .await;
+    let board = if device {
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
+        state
+            .home_sources
+            .device_view(raw, actor, decide_only, None)
+            .await
+    } else {
+        let raw = home::board(state, home::DEFAULT_LIMIT).await;
+        state
+            .home_sources
+            .operator_board(raw, actor, decide_only, None)
+            .await
+    };
     // Unknown rows are this host's agents; a decide-only device reads none
     // (and so never prunes an agent's mark).
     let agents = if decide_only {
@@ -50,7 +63,7 @@ pub(crate) async fn run(
     };
     let outcome = state
         .home_sources
-        .dismiss_seen(&board, agents.as_deref(), actor, request)
+        .dismiss_seen(&board, agents.as_deref(), actor, device, request)
         .await?;
     if outcome.dismissed + outcome.restored > 0 {
         state.home_sources.forget_boards().await;
@@ -99,7 +112,9 @@ mod tests {
         let dash = dashboard();
         let now = OffsetDateTime::now_utc();
         dash.store.hydrate(vec![unknown(now)]).await;
-        let first = run(&dash, "owner", false, Request::Preview).await.unwrap();
+        let first = run(&dash, "owner", false, false, Request::Preview)
+            .await
+            .unwrap();
         let stale = agent_targets(&first);
         assert_eq!(stale.len(), 1, "{first:?}");
 
@@ -107,6 +122,7 @@ mod tests {
             run(
                 &dash,
                 "owner",
+                false,
                 false,
                 Request::Dismiss {
                     targets: stale.clone(),
@@ -123,10 +139,13 @@ mod tests {
         let mut moved = unknown(now);
         moved.last_activity_at = now - Duration::hours(2);
         dash.store.hydrate(vec![moved]).await;
-        let newer = run(&dash, "owner", false, Request::Preview).await.unwrap();
+        let newer = run(&dash, "owner", false, false, Request::Preview)
+            .await
+            .unwrap();
         let newer = run(
             &dash,
             "owner",
+            false,
             false,
             Request::Dismiss {
                 targets: agent_targets(&newer),
@@ -145,6 +164,7 @@ mod tests {
         let undone = run(
             &dash,
             "owner",
+            false,
             false,
             Request::Undo {
                 batch: newer.batch.unwrap(),

@@ -1643,15 +1643,10 @@ async fn answer_decide(
     }
     // A paired device never decides an external participant's card (an outbound
     // approval, or a reply to an external question): only the local owner, over
-    // loopback/console, may — the device queue never even shows these, so a
-    // device that guesses the id still cannot approve a send or answer an
-    // external question through the generic decision route.
-    if device.is_some() && super::external_work::is_external_decision(&state, &id).await {
-        return failure(
-            StatusCode::FORBIDDEN,
-            "this decision is for the local owner only (an external participant's card)",
-        );
-    }
+    // loopback/console, may. The device queue never shows these, and a device
+    // that guesses the id gets exactly what an unknown id gets (below), so the
+    // answer does not even say the card exists.
+    let hidden = device.is_some() && super::external_work::is_external_decision(&state, &id).await;
     // Checked as sent: a decline's standard words replace only an empty
     // reason, never an oversized one.
     if answer.declined && answer.approval == Some(ApprovalDecision::Approved) {
@@ -1705,8 +1700,11 @@ async fn answer_decide(
             answer.generation,
             mine,
             can_operate_start(device.as_ref()),
+            device.is_some(),
         )
         .await
+    } else if hidden {
+        failure(StatusCode::NOT_FOUND, E::NotFound(id.clone()).to_string())
     } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
         // A "did not start" item's answers start an agent or change the
         // task: only an operator, or a device allowed to operate.
@@ -1899,6 +1897,7 @@ async fn answer_remote(
     generation: Option<u64>,
     mine: Option<&Submission>,
     can_operate: bool,
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
     let Some(fleet) = &state.fleet else {
@@ -1926,14 +1925,20 @@ async fn answer_remote(
             .await
             .map(|result| result.collaboration_request)
     };
+    let unknown = || {
+        failure(
+            StatusCode::NOT_FOUND,
+            format!("{alias} has no request {id}"),
+        )
+    };
     let stored = match read_back().await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => {
-            return failure(
-                StatusCode::NOT_FOUND,
-                format!("{alias} has no request {id}"),
-            );
+        // A paired device reads an external participant's card on that host
+        // exactly as an id it does not have.
+        Ok(Some(stored)) if device && super::external_work::is_external_request(&stored) => {
+            return unknown();
         }
+        Ok(Some(stored)) => stored,
+        Ok(None) => return unknown(),
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
     if stored.id != id || !stored.to.console {
@@ -2168,7 +2173,7 @@ pub(super) async fn keep_handler(
             }
             None => state
                 .collaboration
-                .keep_unanswerable(&keep.request_id, &keep.episode)
+                .keep_unanswerable_as(&keep.request_id, &keep.episode, device.is_some())
                 .await
                 .map_err(|e| subject_error(&e)),
         };
@@ -2239,7 +2244,12 @@ pub(super) async fn seen_handler(
         },
         None => state
             .collaboration
-            .mark_seen(&seen.request_id, surface, Some(by.clone()))
+            .mark_seen_as(
+                &seen.request_id,
+                surface,
+                Some(by.clone()),
+                device.is_some(),
+            )
             .await
             .map_err(|e| subject_error(&e)),
     };
@@ -2287,17 +2297,27 @@ pub(super) async fn close_unanswerable_handler(
     Json(close): Json<CloseUnanswerableRequest>,
 ) -> Response {
     let (by, account) = operator_identity(&state, &headers, device.as_deref());
-    let surface = close
-        .by_label
-        .clone()
-        .unwrap_or_else(|| if device.is_some() { "ios" } else { "web" }.to_owned());
+    // A paired device's Close all is always `ios`: its host, and a Fleet
+    // host it closes on, read that as a device's and leave external cards
+    // out exactly as unknown ids.
+    let surface = if device.is_some() {
+        crate::collaboration_audit::DEVICE_SURFACE.to_owned()
+    } else {
+        close.by_label.clone().unwrap_or_else(|| "web".to_owned())
+    };
     let hosts = fleet_hosts(&state).await;
     let remote = remote_alias(close.host.as_deref(), &hosts);
     let result = match remote {
         Some(alias) => close_remote(&state, &hosts, alias, &close, &by, &surface).await,
         None => state
             .collaboration
-            .close_unanswerable(&close.items, &state.store, &surface, Some(by.clone()))
+            .close_unanswerable_as(
+                &close.items,
+                &state.store,
+                &surface,
+                Some(by.clone()),
+                device.is_some(),
+            )
             .await
             .map_err(|e| subject_error(&e)),
     };

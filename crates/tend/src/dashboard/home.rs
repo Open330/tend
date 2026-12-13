@@ -84,18 +84,13 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
 /// It carries the snooze sample of the board a paired device is shown
 /// (`snooze_sample`, taken out by the projection): snoozes are shared with
 /// the operator's devices, so both views compare the same ordinary cards,
-/// even where external cards crowd the operator's page.
+/// even where external cards crowd the operator's page. The sample never
+/// waits for the devices' external counts ([`sample_board`]).
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
     let (hosts, decisions, device) = tokio::join!(
         board_hosts(state),
         super::decisions::queue_sections(state, limit),
-        async {
-            if limit == DEFAULT_LIMIT {
-                shared_device_board(state, limit).await.0
-            } else {
-                device_raw_board(state, limit, false).await.0
-            }
-        }
+        sample_board(state, limit),
     );
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
@@ -277,6 +272,23 @@ pub(in crate::dashboard) async fn device_raw_board(
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     (draft.finish(reviewed.as_ref()), full)
+}
+
+/// The device board the operator's snooze sample is taken from: the one
+/// devices were shown in the last [`home_board::BOARD_REUSE`] when there is
+/// one, or one built now without external counts, so the operator's board
+/// never reads a Fleet host's external-only queue or counts this host's
+/// external questions.
+async fn sample_board(state: &AppState, limit: usize) -> Value {
+    if limit == DEFAULT_LIMIT {
+        let last = state.home_sources.last_device_board.lock().await;
+        if let Some((at, (board, _))) = last.as_ref() {
+            if at.elapsed() < home_board::BOARD_REUSE {
+                return board.clone();
+            }
+        }
+    }
+    device_raw_board(state, limit, false).await.0
 }
 
 /// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when

@@ -4023,6 +4023,86 @@ async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
     handle.await.unwrap();
 }
 
+/// A Fleet controller relays a paired device's Seen, Keep or Close all
+/// (`via_fleet.surface: "ios"`): this host reads an external participant's
+/// card as an id it does not have, with the same refusal; the operator's own
+/// surface still reaches it (and gets the card's own refusal).
+#[tokio::test]
+async fn a_relayed_device_decision_reads_an_external_card_as_unknown() {
+    use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant};
+    let (_, _, registry) = unanswerable_fixture().await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    mailbox.set_close_unanswerable(true);
+    let room = crate::collaboration::RoomId {
+        host: "tmux".into(),
+        socket: Some("default".into()),
+        window_id: "@1".into(),
+    };
+    let external = mailbox
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(room),
+            "a question",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let unknown = "req_0123456789abcdef_9".to_owned();
+    let reviews = crate::review::ReviewStore::in_memory();
+    let outcome = |id: &str, surface: &str| {
+        let via =
+            serde_json::json!({"controller": "mini", "actor": "device:phone", "surface": surface});
+        let origin = crate::decision_queue::operator_origin();
+        let bodies = [
+            serde_json::json!({"kind": "fleet_decision_seen", "request_id": id, "origin": origin,
+                "by_label": surface, "actor": "device:phone", "via_fleet": via}),
+            serde_json::json!({"kind": "fleet_decision_keep", "request_id": id, "episode": "e1",
+                "origin": origin, "via_fleet": via}),
+            serde_json::json!({"kind": "fleet_decision_close_unanswerable", "origin": origin,
+                "items": [{"request_id": id, "episode": "e1"}], "by_label": surface,
+                "actor": "device:phone", "via_fleet": via}),
+        ];
+        let (reviews, mailbox, registry) = (&reviews, &mailbox, &registry);
+        let id = id.to_owned();
+        async move {
+            let mut out = Vec::new();
+            for body in bodies {
+                let body: RequestBody = serde_json::from_value(body).unwrap();
+                let (_, response) = Box::pin(crate::ipc::review::decision_response(
+                    reviews, mailbox, registry, body,
+                ))
+                .await;
+                out.push(serde_json::to_string(&response).unwrap().replace(&id, "ID"));
+            }
+            out
+        }
+    };
+    let device_unknown = outcome(&unknown, "ios").await;
+    assert!(
+        device_unknown[0].contains("not found"),
+        "{device_unknown:?}"
+    );
+    assert!(
+        device_unknown[1].contains("not found"),
+        "{device_unknown:?}"
+    );
+    assert!(
+        device_unknown[2].contains("no such request"),
+        "{device_unknown:?}"
+    );
+    assert_eq!(outcome(&external, "ios").await, device_unknown);
+    let operator = outcome(&external, "web").await;
+    let operator_unknown = outcome(&unknown, "web").await;
+    for (seen, unseen) in operator.iter().zip(&operator_unknown) {
+        assert_ne!(seen, unseen, "the operator still reaches the card");
+    }
+    let row = mailbox.row_for_test(&external).await.unwrap();
+    assert!(row.needs_human_response() && row.seen.is_none());
+}
+
 #[tokio::test]
 async fn seen_is_the_persons_alone_and_clears_only_an_fyi() {
     use crate::collaboration::fyi::FYI_CAPABILITY;

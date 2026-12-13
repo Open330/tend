@@ -159,6 +159,7 @@ impl HomeSources {
         board: &Value,
         agents: Option<&[crate::state::Agent]>,
         actor: &str,
+        listed_only: bool,
         request: super::dismiss::Request,
     ) -> Result<super::dismiss::Outcome, String> {
         use super::dismiss::Request;
@@ -171,7 +172,11 @@ impl HomeSources {
                     .dismiss_seen(actor, &rows, current, targets)
                     .await
             }
-            Request::Undo { batch } => self.later.undo_seen(actor, current, &batch).await,
+            Request::Undo { batch } => {
+                self.later
+                    .undo_seen(actor, current, &batch, listed_only)
+                    .await
+            }
         }
     }
 

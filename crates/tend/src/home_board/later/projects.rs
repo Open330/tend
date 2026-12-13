@@ -240,10 +240,14 @@ impl Activity {
         })
     }
 
-    /// A snooze saved before baselines left external cards out: take out of
-    /// its baseline the external cards this (operator's) read still shows,
-    /// the hashes its full sample has and the external-free one lacks. Only
-    /// the operator's read does this; it is saved like any other change.
+    /// A snooze saved before baselines left external cards out: keep in its
+    /// baseline only the events this read classifies as ordinary (in the
+    /// external-free sample). A hash this read cannot classify (an external
+    /// card, or a card no longer shown) is dropped, never kept, so it can
+    /// never count as a removal. Only once every host its baseline names is
+    /// read in full here; until then it stays as it is (waking only on
+    /// additions). Only the operator's read does this; it is saved like any
+    /// other change.
     pub(super) fn settle_quiet(&self, mark: &mut Snooze) -> bool {
         if mark.quiet || !mark.host_scoped {
             return false;
@@ -251,16 +255,18 @@ impl Activity {
         let empty = Sample::default();
         let full = self.projects.get(&mark.project).unwrap_or(&empty);
         let quiet = self.quiet.get(&mark.project).unwrap_or(&empty);
+        let unreadable = mark.baseline.hosts.iter().any(|(host, baseline)| {
+            (!baseline.turn.is_empty() || !baseline.fyi.is_empty())
+                && (self.partial.contains(host) || !full.hosts.contains_key(host))
+        });
+        if unreadable {
+            return false;
+        }
         let blank = HostSample::default();
         for (host, baseline) in &mut mark.baseline.hosts {
-            let all = full.hosts.get(host).unwrap_or(&blank);
             let kept = quiet.hosts.get(host).unwrap_or(&blank);
-            baseline
-                .turn
-                .retain(|event| !all.turn.contains(event) || kept.turn.contains(event));
-            baseline
-                .fyi
-                .retain(|event| !all.fyi.contains(event) || kept.fyi.contains(event));
+            baseline.turn.retain(|event| kept.turn.contains(event));
+            baseline.fyi.retain(|event| kept.fyi.contains(event));
         }
         mark.quiet = true;
         true
@@ -390,5 +396,64 @@ mod tests {
         );
         assert_eq!(activity.wake_reason(&older), None);
         assert!(!activity.settle_quiet(&mut older), "settled once");
+    }
+
+    /// An upgraded baseline may hold hashes this read cannot classify (an
+    /// external card's that left the board, a card already gone): they are
+    /// dropped, not kept, so the settled snooze does not wake on their
+    /// "removal". A baseline naming a host this read lacks waits.
+    #[test]
+    fn unclassifiable_old_hashes_are_dropped_and_never_wake_as_removals() {
+        let card = |id: &str, host: &str| {
+            json!({"type": "decision", "id": id, "project_id": "p", "host": host,
+                   "entry": {"kind": "human_request", "request_id": id, "from_session_id": "sess"}})
+        };
+        let board = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let activity = Activity::read(&board(vec![card("a", "h")]));
+        let mut older = activity.snooze("p").unwrap();
+        older.baseline = activity.projects["p"].clone();
+        // An external card's hash (it has since left the board), unknown to
+        // this read's samples.
+        older
+            .baseline
+            .hosts
+            .get_mut("h")
+            .unwrap()
+            .turn
+            .insert("gone-external-hash".into());
+        older.quiet = false;
+        older.observed = activity.observed;
+        let mut kept = older.clone();
+        kept.quiet = true;
+        assert_eq!(
+            activity.wake_reason(&kept),
+            Some("your_turn"),
+            "kept, the hash reads as a removal"
+        );
+        assert!(activity.settle_quiet(&mut older));
+        assert!(!older.baseline.hosts["h"]
+            .turn
+            .contains("gone-external-hash"));
+        assert_eq!(activity.wake_reason(&older), None);
+
+        // A baseline naming a host this read does not have stays unsettled.
+        let mut elsewhere = activity.snooze("p").unwrap();
+        elsewhere.baseline = activity.projects["p"].clone();
+        let mut other = HostSample::default();
+        other.turn.insert("on-another-host".into());
+        elsewhere.baseline.hosts.insert("other".into(), other);
+        elsewhere.quiet = false;
+        elsewhere.observed = activity.observed;
+        assert!(!activity.settle_quiet(&mut elsewhere));
+        assert!(!elsewhere.quiet);
+        assert!(elsewhere.baseline.hosts["other"]
+            .turn
+            .contains("on-another-host"));
     }
 }

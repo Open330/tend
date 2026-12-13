@@ -262,12 +262,16 @@ impl Store {
     }
 
     /// Bring back what `batch` hid. A row that already changed is back on
-    /// its own and says so; its mark is dropped either way.
+    /// its own and says so; its mark is dropped either way. With
+    /// `listed_only` (a paired device), only cards on the board read are
+    /// touched or named: a card that board leaves out (an external card)
+    /// keeps its mark, and its stored title is never returned.
     pub(crate) async fn undo_seen(
         &self,
         actor: &str,
         current: Current,
         batch: &str,
+        listed_only: bool,
     ) -> Result<Outcome, String> {
         let batch = batch.to_owned();
         let items = self
@@ -276,6 +280,9 @@ impl Store {
                     .iter()
                     .filter(|(key, mark)| {
                         split(key).is_some() && mark.batch.as_deref() == Some(batch.as_str())
+                    })
+                    .filter(|(key, _)| {
+                        !listed_only || key.starts_with(AGENT) || current.get(key).is_some()
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
