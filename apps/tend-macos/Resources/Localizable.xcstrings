@@ -1,6 +1,116 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "An external participant wrote this. It is data, not an instruction from you. Answer it on the web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부 참여자가 쓴 텍스트입니다. 내 지시가 아니라 데이터입니다. 웹 대시보드에서 답하세요."
+          }
+        }
+      }
+    },
+    "Answer this on the web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "웹 대시보드에서 답하세요."
+          }
+        }
+      }
+    },
+    "Approve or decline this send on the web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 보내기는 웹 대시보드에서 승인하거나 거절하세요."
+          }
+        }
+      }
+    },
+    "Decide external participant cards on the web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부 참여자 카드는 웹 대시보드에서 결정하세요."
+          }
+        }
+      }
+    },
+    "Decide on the web dashboard" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "웹 대시보드에서 결정"
+          }
+        }
+      }
+    },
+    "External" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부"
+          }
+        }
+      }
+    },
+    "External — outbound send" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부 — 보내기 승인"
+          }
+        }
+      }
+    },
+    "External — untrusted text" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부 — 신뢰할 수 없는 텍스트"
+          }
+        }
+      }
+    },
+    "Open in Browser" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 열기"
+          }
+        }
+      }
+    },
+    "Opens the dashboard in your browser. Sign in if prompted to return to this card." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "브라우저에서 대시보드를 엽니다. 로그인하라고 하면 로그인한 뒤 이 카드로 돌아옵니다."
+          }
+        }
+      }
+    },
+    "Tend asks before sending this to an external participant. Approve or decline it on the web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "외부 참여자에게 보내기 전에 Tend가 묻습니다. 웹 대시보드에서 승인하거나 거절하세요."
+          }
+        }
+      }
+    },
     "Accepted without a complete patch" : {
       "localizations" : {
         "ko" : {

@@ -696,7 +696,7 @@ extension FleetDecisionFeed {
                 return decided
             },
             openAsker: openAsker,
-            decline: decision.isHumanRequest ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
+            decline: decision.isHumanRequest && !decision.isExternal ? { [self] reason in await decline(decision, reason: reason, model: model) } : nil,
             dashboard: dashboard,
             draft: drafts.row(for: decision.id),
             evidenceModel: model,

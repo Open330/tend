@@ -602,6 +602,24 @@ pub const EXTERNAL_ROOM_HOST: &str = "external";
 /// pane adoption, successor scans and launch resolution never match it.
 pub const EXTERNAL_SESSION_PREFIX: &str = "external:";
 
+/// The dashboard outbound relay's synthetic sender: its approval cards
+/// ("Send to external participant @x") come from this session.
+pub const EXTERNAL_OUTBOUND_SESSION: &str = "tend:external-outbound";
+
+/// Whether only the owner, through the dashboard's authenticated decision
+/// route, may answer this request: an outbound approval card from the relay,
+/// or an external participant's own message or thread. The daemon socket is
+/// shared with every local agent and a console origin is self-declared there,
+/// so an answer over IPC is not the owner's: an approval would close the card
+/// with no recorded owner approval (the relay drops the send), and a reply to
+/// an external message would send free text out of the Fleet unauthenticated.
+pub fn is_owner_only_external(request: &CollaborationRequest) -> bool {
+    let from = request.from.agent_session_id.as_str();
+    from == EXTERNAL_OUTBOUND_SESSION
+        || from.starts_with(EXTERNAL_SESSION_PREFIX)
+        || request.from.is_external()
+}
+
 /// A mailbox endpoint that is an external participant's engagement rather than
 /// a pane-hosted agent or the operator console. It is keyed by participant and
 /// engagement; it has no pane, socket or tmux session, so it is excluded from

@@ -56,6 +56,10 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
     /// turn's number or any badge. A question nobody can answer is folded
     /// as that instead, as tendd's board does.
     var isFYI = false
+    /// An external participant's card (docs/EXTERNAL.md): the outbound
+    /// relay's approval of a send, or a participant's own message. Listed
+    /// in Your turn's External group and decided only on the dashboard.
+    var external: FleetExternalKind?
 
     /// Whether `host` only lets this Mac look: an observe-mode Fleet host.
     static func observes(_ host: TendFleetHostIdentity) -> Bool {
@@ -64,7 +68,9 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
 
     /// Decided anywhere but in this card: on the dashboard, or only on its
     /// own host.
-    var decidedElsewhere: Bool { decidedOnDashboard || observeOnly }
+    var decidedElsewhere: Bool { decidedOnDashboard || observeOnly || isExternal }
+
+    var isExternal: Bool { external != nil }
 
     var isUnanswerable: Bool { unanswerable != nil }
 
@@ -157,6 +163,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         unanswerable = entry.unanswerable
         observeOnly = Self.observes(host) || Self.operatesOnlyOnItsHost(entry.fromSessionID, host)
         isFYI = entry.isFYI && entry.unanswerable == nil
+        external = FleetExternalKind(session: entry.fromSessionID)
     }
 
     /// tendd's "did not start" items (`start_failed_card_v1`): Retry, Edit
@@ -192,6 +199,7 @@ struct FleetDecision: Identifiable, Hashable, Sendable {
         observeOnly = Self.observes(message.host)
             || Self.operatesOnlyOnItsHost(request.from.agentSessionID, message.host)
         isFYI = request.isFYI
+        external = FleetExternalKind(session: request.from.agentSessionID)
     }
 
     init(review item: TendReviewItem, host: TendFleetHostIdentity) {

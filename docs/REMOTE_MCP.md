@@ -428,7 +428,10 @@ answer to a participant's question is outbound too: it goes through the same
 approval rule, never straight onto the request. On the dashboard, Home's
 **External** fold and the decision queue's `group: "external"` items show
 what waits for approval, the participants' questions, and their results.
-The Mac app does not show the External group yet.
+The Mac app shows them in its own External group in Your turn, marked
+"External — outbound send" or "External — untrusted text", read-only: Open in
+Browser decides them on the dashboard. tendd refuses an answer or a decline
+on these cards over its socket, which every local agent shares.
 
 **A device that is also an external participant.** When you use an agent
 product yourself (it is already paired as one of your devices, with its own

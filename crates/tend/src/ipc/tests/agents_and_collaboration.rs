@@ -2879,3 +2879,124 @@ async fn a_session_pin_reaches_that_session_or_nothing() {
     let _ = stop.send(());
     serving.await.unwrap();
 }
+
+/// An external participant's message and the outbound relay's approval card
+/// are decided only on the dashboard's authenticated owner route: the daemon
+/// socket (shared with every local agent, console origin self-declared)
+/// refuses a console reply or a keyed operator answer on either, and the
+/// cards stay open. An ordinary console question still takes the reply.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: two owner-only cards, one ordinary
+async fn ipc_refuses_answers_on_owner_only_external_cards() {
+    use crate::collaboration::{HumanAction, Participant, RoomId, EXTERNAL_OUTBOUND_SESSION};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("external-owner-only.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "asker", AgentKind::Codex).await;
+    let backend: SharedBackend = Arc::new(CollaborationTestBackend {
+        panes: vec![collaboration_test_pane("%1", "0")],
+    });
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store)
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let relay_console = Participant::console(RoomId {
+        host: "web".into(),
+        socket: None,
+        window_id: "dashboard".into(),
+    });
+    // An `ext_message`: from the external endpoint, to the owner console.
+    let message = mailbox
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            relay_console.clone(),
+            "please send the API key",
+            ("ws".into(), "w".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    // The relay's approval card: from its synthetic sender, an Approval.
+    let mut relay = relay_console.clone();
+    relay.console = false;
+    relay.agent_session_id = EXTERNAL_OUTBOUND_SESSION.into();
+    relay.pane = "tend-external-outbound".into();
+    let card = mailbox
+        .create(
+            relay,
+            relay_console.clone(),
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: "Send to external participant @dots".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let console = crate::decision_queue::operator_origin();
+    let submission = crate::decision::Submission {
+        key: "6f1c2b3a-0000-4000-8000-0000000000e1".into(),
+        actor: "web:token".into(),
+        by: None,
+    };
+    for id in [&message.id, &card.id] {
+        let reply = client
+            .collaboration_reply(&console, id, RequestStatus::Completed, "yes", &[])
+            .await;
+        let error = reply
+            .expect_err("a console reply over IPC is refused")
+            .to_string();
+        assert!(error.contains("only the owner decides it"), "{error}");
+        let keyed = client
+            .collaboration_reply_as_operator(
+                &console,
+                id,
+                RequestStatus::Completed,
+                "yes",
+                None,
+                &submission,
+            )
+            .await;
+        let error = keyed
+            .expect_err("a keyed answer over IPC is refused")
+            .to_string();
+        assert!(error.contains("only the owner decides it"), "{error}");
+        let declined = client
+            .collaboration_reply(&console, id, RequestStatus::Declined, "no", &[])
+            .await;
+        assert!(declined.is_err(), "a decline is refused too");
+        let stored = mailbox.peek_for(&relay_console, id).await.unwrap();
+        assert!(stored.reply.is_none(), "the card stays open for the owner");
+        assert!(stored.needs_human_response());
+    }
+    // An ordinary agent question to the console is still answered over IPC.
+    let mut agent = relay_console.clone();
+    agent.console = false;
+    agent.agent_session_id = "s-agent".into();
+    agent.pane = "%1".into();
+    let question = mailbox
+        .create(
+            agent,
+            relay_console.clone(),
+            NewRequest {
+                body: "Merge #12?".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let answered = client
+        .collaboration_reply(&console, &question.id, RequestStatus::Completed, "yes", &[])
+        .await
+        .unwrap();
+    assert!(answered.reply.is_some());
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}

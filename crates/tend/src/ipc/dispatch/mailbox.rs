@@ -1049,13 +1049,21 @@ async fn collaboration_reply(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration
-                .reply_with_report(&current, &request_id, status, body, artifacts, report)
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            },
+            Ok(current) => {
+                if let Some(refused) =
+                    refuse_owner_only_external(collaboration, &current, &request_id).await
+                {
+                    refused
+                } else {
+                    match collaboration
+                        .reply_with_report(&current, &request_id, status, body, artifacts, report)
+                        .await
+                    {
+                        Ok(request) => Response::with_collaboration_request(request),
+                        Err(error) => Response::err(error.to_string()),
+                    }
+                }
+            }
             Err(error) => Response::err(error.to_string()),
         };
         *pending_audit = Some(collaboration_audit_entry(
@@ -1107,21 +1115,29 @@ async fn collaboration_reply_submitted(
     )
     .await;
     let response = match topology.resolve_origin(&origin) {
-        Ok(current) => match collaboration
-            .reply_as_operator(
-                &current,
-                &request_id,
-                status,
-                body,
-                None,
-                generation,
-                Some(submission),
-            )
-            .await
-        {
-            Ok(request) => Response::with_collaboration_request(request),
-            Err(error) => Response::err(error.to_string()),
-        },
+        Ok(current) => {
+            if let Some(refused) =
+                refuse_owner_only_external(collaboration, &current, &request_id).await
+            {
+                refused
+            } else {
+                match collaboration
+                    .reply_as_operator(
+                        &current,
+                        &request_id,
+                        status,
+                        body,
+                        None,
+                        generation,
+                        Some(submission),
+                    )
+                    .await
+                {
+                    Ok(request) => Response::with_collaboration_request(request),
+                    Err(error) => Response::err(error.to_string()),
+                }
+            }
+        }
         Err(error) => Response::err(error.to_string()),
     };
     turn.pending_audit = Some(collaboration_audit_entry(
@@ -1130,6 +1146,23 @@ async fn collaboration_reply_submitted(
         &response,
     ));
     Ok(Flow::Respond(response))
+}
+
+/// What an IPC answer on an owner-only external card is told.
+pub(crate) const OWNER_ONLY_EXTERNAL: &str = "this is an external participant's card (an outbound send approval or an external message); only the owner decides it, on the dashboard's Needs you page";
+
+/// Refuse an IPC answer on a card only the dashboard's authenticated owner
+/// route decides ([`crate::collaboration::is_owner_only_external`]). `None`
+/// lets the reply go on (including when the request cannot be read: the
+/// reply itself then reports why).
+async fn refuse_owner_only_external(
+    collaboration: &crate::collaboration::CollaborationStore,
+    caller: &crate::collaboration::Participant,
+    request_id: &str,
+) -> Option<Response> {
+    let request = collaboration.peek_for(caller, request_id).await.ok()?;
+    crate::collaboration::is_owner_only_external(&request)
+        .then(|| Response::err(OWNER_ONLY_EXTERNAL))
 }
 
 async fn observe_recipient(

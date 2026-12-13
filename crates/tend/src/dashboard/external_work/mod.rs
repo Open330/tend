@@ -49,7 +49,7 @@ static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The outbound relay's synthetic sender: approval cards come from it, and
 /// a card from anyone else is never carried out.
-pub(in crate::dashboard) const OUTBOUND_SESSION: &str = "tend:external-outbound";
+pub(in crate::dashboard) const OUTBOUND_SESSION: &str = collaboration::EXTERNAL_OUTBOUND_SESSION;
 /// Storage beside the participant store (`external.sqlite3`).
 const DEFAULT_STORAGE_PATH: &str = "tend/dashboard-external/outbound.sqlite3";
 /// The largest payload P1 sends (no uploads; it must fit one approval card).
