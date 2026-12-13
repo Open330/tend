@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.81] - 2026-12-13
+
 ### Added
 - `GET /api/device/events`: a live "the Fleet changed" signal for paired devices with `operate`, as Server-Sent Events (`ready`, then `changed` coalesced over 200 ms, a heartbeat every 15 s, at most 30 minutes per stream). It is advertised as `fleet_events` in `GET /api/device`, so Tend Chat can fetch the Fleet when something changes instead of every few seconds. Authorization is re-checked before every frame; at most 4 streams per device and 64 in total. See "Live fleet signal" in `docs/DASHBOARD.md`.
 
