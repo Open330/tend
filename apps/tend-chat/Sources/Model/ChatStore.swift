@@ -256,6 +256,8 @@ final class ChatStore {
     /// How many times the live signal has stopped, so a wait sees a drop
     /// even when the link is back before it looks.
     @ObservationIgnored private var linkDrops = 0
+    /// `linkDrops` as the pacer last saw it.
+    @ObservationIgnored private var pacedDrops = 0
     /// The dashboard lists `fleet_events`; nil until features are read.
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
@@ -834,12 +836,15 @@ final class ChatStore {
         lastFetch = started
         let changed = await poll(first: !loaded)
         guard owns(mine) else { return }
-        // Decided now, from what this fetch found.
-        let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live)
+        // Decided now, from what this fetch found. A stream that dropped
+        // since the last decision (even if back) starts the pacing over.
+        let steady = linkDrops == pacedDrops
+        pacedDrops = linkDrops
+        let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live && steady)
         // A longer wait ends at the usual 1.5 s once the signal has stopped
         // being live (dropped, or the app went to the background), even if
         // it is back before the wait looks; and the pacing starts over.
-        let drops = linkDrops
+        let drops = pacedDrops
         var dropped = false
         while owns(mine) {
             if link != .live || linkDrops != drops {

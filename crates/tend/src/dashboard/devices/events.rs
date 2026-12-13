@@ -266,7 +266,8 @@ impl Watch {
     /// first fetch already. One older than the newest seen (published out
     /// of order) counts only when it differs from both the newest and the
     /// one before it: a fetch may have caught a state that came and went,
-    /// but a late clock tick is not a reversal.
+    /// but a late clock tick is not a reversal. Past that it errs toward a
+    /// signal (one more coalesced fetch), never toward a missed state.
     async fn host_changed(&mut self, update: &FleetUpdate) -> bool {
         let stamp = update.content_revision;
         if let (Some(stamp), Some(baseline)) = (stamp, self.baseline.get(&update.host)) {
