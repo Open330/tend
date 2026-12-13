@@ -805,24 +805,30 @@ host's external rows), computed as the record is written. `snapshot` takes
 the same flag and writes each agent the same way. A Fleet relay uses both;
 the field is never stored on a row.
 
-`device_redaction_v1` (hello capability): a `decision_queue` with
+`device_redaction_v2` (hello capability): a `decision_queue` with
 `external: "hide"`, a `decision_history` with `hide_external`, and Bulk Older
 for the `ios` surface are answered with every string redacted: each
 whole-token occurrence of one of this host's external row ids (tombstones of
 pruned ones included), or a string's cut-off last word that starts one,
-reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v1`
+reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v2`
 only over such a daemon. Such a daemon also takes `device: true` on
 `review_submission_check` (the receipt comes back redacted the same way) and
-on `collaboration_peek` (an external row, or a pruned one's id, reads exactly
-as an unknown id, `request not found: <id>`, before any other check; any other
-row comes back redacted), and answers `{ "kind": "device_capture", "text": … }`
-with `capture`, that text redacted (refused to a known agent caller). A Fleet
+on `collaboration_peek` (the row and the ids are read under one transaction
+lock; an external row, or a pruned one's id, reads exactly as an unknown id,
+`request not found: <id>`; any other row comes back redacted), and answers
+`{ "kind": "device_capture", "pane": <PaneKey> }` by capturing that exact pane
+itself (it must be listed by the backend now) and returning `capture`, its
+sanitized text redacted (refused to a known agent caller; no request takes
+text from the caller and answers it redacted). A Fleet
 relay sends each device read (`device: true` on the relay's `capture`,
 `review_submission_check`, `collaboration_get`; hidden queue and history;
 Bulk Older for `ios`) only over a connection whose `hello` lists the
 capability, as one of those flagged requests: the daemon answers it already
 redacted from its own store, and its external row ids never leave it. A
-device's capture carries the text only, never `capture_raw_base64`.
+device's capture carries the text only, never `capture_raw_base64`. The
+`_v2` names are the first released ones: an unreleased intermediate build
+advertised `device_redaction_v1` / `fleet_device_redaction_v1` without
+redacting receipts at the source, and is treated as without the capability.
 
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:

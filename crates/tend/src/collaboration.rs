@@ -5353,6 +5353,29 @@ impl CollaborationStore {
         self.read_for(caller, request_id, false).await
     }
 
+    /// A paired device's exact read (relayed over Fleet): the row and the
+    /// external row ids to redact it with, both read under the transaction
+    /// lock, so no external row or reply written in between is missed. An
+    /// external row (or a pruned one's id) reads exactly as an unknown id,
+    /// before anything else is looked at.
+    pub async fn peek_for_device(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+    ) -> Result<(CollaborationRequest, HashSet<String>), CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let ids = self.external_request_ids().await;
+        if ids.contains(request_id) {
+            return Err(CollaborationError::NotFound(request_id.to_string()));
+        }
+        let request = self.read_for_locked(caller, request_id, false).await?;
+        if involves_external(&request) {
+            return Err(CollaborationError::NotFound(request_id.to_string()));
+        }
+        Ok((request, ids))
+    }
+
     async fn read_for(
         &self,
         caller: &Participant,
@@ -5361,6 +5384,17 @@ impl CollaborationStore {
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
+        self.read_for_locked(caller, request_id, mark_reply_read)
+            .await
+    }
+
+    /// [`Self::read_for`] with the transaction lock already held.
+    async fn read_for_locked(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        mark_reply_read: bool,
+    ) -> Result<CollaborationRequest, CollaborationError> {
         let mut previous = None;
         let mut request = {
             let mut requests = self.requests.write().await;

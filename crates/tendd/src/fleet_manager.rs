@@ -439,22 +439,17 @@ impl LocalTask {
                     return Err("fleet capture policy is 'never'".into());
                 }
                 audit_operation(LOCAL_HOST_ALIAS, "capture", 0);
-                let result = local_capture(&self.backends, pane).await?;
-                if !device {
-                    return Ok(result);
+                if device {
+                    // The daemon captures the pane itself and redacts it; a
+                    // device gets the text only, never the raw bytes.
+                    return self
+                        .client
+                        .device_capture(&pane)
+                        .await
+                        .map(FleetCommandResult::capture)
+                        .map_err(|error| error.to_string());
                 }
-                // A device gets the text only, never the raw bytes, with
-                // this host's external row ids redacted by its daemon.
-                let text = match result.capture {
-                    Some(text) => Some(
-                        self.client
-                            .device_capture(&text)
-                            .await
-                            .map_err(|error| error.to_string())?,
-                    ),
-                    None => None,
-                };
-                Ok(FleetCommandResult::capture(text))
+                local_capture(&self.backends, pane).await
             }
             FleetOperation::CaptureWindow { window } => {
                 if self.fleet.capture_policy == FleetCapturePolicy::Never {
@@ -3797,13 +3792,24 @@ mod tests {
                 },
             ]
         };
+        // An unreleased intermediate build named its redaction `_v1`, with
+        // receipts not yet redacted at the source: treated as without it.
+        let intermediate = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            tend::fleet::FLEET_DECISION_OLDER_CAPABILITY,
+            "fleet_device_redaction_v1",
+        ]);
         for operation in reads(true) {
-            let refusal = device_filter_refusal("remote", &filters_only, &operation)
-                .unwrap_or_else(|| panic!("{operation:?}"));
-            assert!(
-                refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
-                "{refusal}"
-            );
+            for relay in [&filters_only, &intermediate] {
+                let refusal = device_filter_refusal("remote", relay, &operation)
+                    .unwrap_or_else(|| panic!("{operation:?}"));
+                assert!(
+                    refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+                    "{refusal}"
+                );
+            }
             assert!(device_filter_refusal("remote", &current, &operation).is_none());
         }
         for operation in reads(false) {

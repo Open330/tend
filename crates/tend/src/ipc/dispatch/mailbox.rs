@@ -1273,47 +1273,35 @@ async fn collaboration_peek(
             collaboration_actor.take_request_panes(),
         )
         .await;
-        // A device's read: this daemon's external rows (and pruned ones'
-        // ids) read exactly as an unknown id, before anything else is
-        // looked at; what it does return is redacted here.
-        let external = if device {
-            Some(collaboration.external_request_ids().await)
-        } else {
-            None
-        };
+        // A device's read: the store reads the row and this daemon's
+        // external row ids under one lock; an external row reads exactly
+        // as an unknown id, and what is returned is redacted here.
         let not_found = || {
             Response::err(
                 crate::collaboration::CollaborationError::NotFound(request_id.clone()).to_string(),
             )
         };
         let response = match topology.resolve_origin(&origin) {
-            _ if external
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&request_id)) =>
-            {
-                not_found()
-            }
-            Ok(current) => match collaboration.peek_for(&current, &request_id).await {
-                Ok(request)
-                    if external.is_some() && crate::collaboration::involves_external(&request) =>
-                {
-                    not_found()
-                }
-                Ok(request) => {
-                    let request = observe_recipient(store, request).await;
-                    match &external {
-                        None => Response::with_collaboration_request(request),
-                        // A row that does not read back after redaction
-                        // (only strings change, so it never should) is
-                        // not returned at all.
-                        Some(ids) => serde_json::to_value(&request)
+            Ok(current) if device => {
+                match collaboration.peek_for_device(&current, &request_id).await {
+                    Ok((request, ids)) => {
+                        let request = observe_recipient(store, request).await;
+                        // A row that does not read back after redaction (only
+                        // strings change, so it never should) is not returned.
+                        serde_json::to_value(&request)
                             .ok()
                             .and_then(|mut value| {
-                                crate::collaboration::redact::redact_value(&mut value, ids);
+                                crate::collaboration::redact::redact_value(&mut value, &ids);
                                 serde_json::from_value(value).ok()
                             })
-                            .map_or_else(not_found, Response::with_collaboration_request),
+                            .map_or_else(not_found, Response::with_collaboration_request)
                     }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            }
+            Ok(current) => match collaboration.peek_for(&current, &request_id).await {
+                Ok(request) => {
+                    Response::with_collaboration_request(observe_recipient(store, request).await)
                 }
                 Err(error) => Response::err(error.to_string()),
             },

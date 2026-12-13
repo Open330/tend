@@ -156,12 +156,14 @@ pub(super) enum RequestBody {
         session_id: String,
         choice: crate::provider_approval::Choice,
     },
-    /// A pane capture a Fleet relay took for a paired device's read, sent
-    /// back with this daemon's own external row ids redacted
-    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]): the
-    /// ids never leave the daemon. Refused to an agent caller.
+    /// A paired device's capture of the exact pane `pane`, relayed over
+    /// Fleet: this daemon captures the pane itself (it must be listed by
+    /// the backend now) and returns its sanitized text with this daemon's
+    /// external row ids redacted
+    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]); no
+    /// raw bytes, and no text from the caller. Refused to an agent caller.
     DeviceCapture {
-        text: String,
+        pane: crate::topology::PaneKey,
     },
     #[cfg(feature = "dashboard")]
     HomeWhy {

@@ -139,7 +139,7 @@ pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_exte
 /// decisions, history and Older titles only from a relay with this and
 /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`] in its live hello; the
 /// Fleet manager refuses a device-flagged read to any other at dispatch.
-pub const FLEET_DEVICE_REDACTION_CAPABILITY: &str = "fleet_device_redaction_v1";
+pub const FLEET_DEVICE_REDACTION_CAPABILITY: &str = "fleet_device_redaction_v2";
 /// Relay capability: a paired device's decisions are safe to send to this
 /// host. Its relay answers [`RelayRequest::CollaborationGet`] with `peek`
 /// without marking a reply read, and its daemon reads a relayed device

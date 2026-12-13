@@ -1465,6 +1465,17 @@ const REDACTION_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 static REDACTION_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
 
+/// How many requests that may write (any method but `GET`, `HEAD`,
+/// `OPTIONS`) a non-operator may have in flight at once, each admitted
+/// before its handler runs and holding its slot through the redaction of
+/// its answer. Apart from [`REDACTION_SLOTS`], so a few slow reads never
+/// turn a write away, and larger, because a write's handler holds its slot
+/// for its whole run (a Fleet round trip, a device's capture). A write's
+/// answer is a JSON body its handler already built in memory; holding it
+/// for redaction adds at most a parsed copy.
+static WRITE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(64));
+
 /// A slot to hold a response for redaction, or, with none free, an empty
 /// 503 at once: no reader waits in a queue behind the others.
 fn redaction_slot(
@@ -1559,15 +1570,44 @@ fn percent_decode(segment: &str) -> Result<String, std::str::Utf8Error> {
 /// request body is read up to the routes' own limit ([`ECHO_BODY_LIMIT`]),
 /// a response only when it is JSON, at most [`REDACTION_RESPONSE_LIMIT`],
 /// with at most a few held at once ([`REDACTION_SLOTS`]; with none free
-/// the answer is an empty 503 at once, never a queue). Event streams (not
+/// the answer is an empty 503 at once, never a queue); a request that may
+/// write is admitted before its handler runs, at most [`WRITE_SLOTS`] at
+/// once, and otherwise turned away before it changes anything. Event streams (not
 /// JSON) are never touched; they scrub each frame themselves.
 async fn external_redaction_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if dashboard_details_authorized(&state, req.headers()) {
+    redact_through(&state, &REDACTION_SLOTS, &WRITE_SLOTS, req, next).await
+}
+
+/// [`external_redaction_middleware`] over `reads` and `writes`. A request
+/// that may change something (any method but `GET`, `HEAD` and `OPTIONS`)
+/// takes a `writes` slot before the handler runs, and with none free is
+/// answered with an empty 503 without running it: an overload never follows
+/// a write that took effect. A read takes a `reads` slot only once it has a
+/// response to redact (an empty 503 then has changed nothing).
+async fn redact_through(
+    state: &AppState,
+    reads: &tokio::sync::Semaphore,
+    writes: &tokio::sync::Semaphore,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if dashboard_details_authorized(state, req.headers()) {
         return next.run(req).await;
+    }
+    let safe = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let mut slot = None;
+    if !safe {
+        match redaction_slot(writes) {
+            Ok(held) => slot = Some(held),
+            Err(busy) => return busy.into_response(),
+        }
     }
     let (request_parts, request_body) = req.into_parts();
     // Sized or chunked alike: a body within the routes' limit is read
@@ -1600,9 +1640,12 @@ async fn external_redaction_middleware(
     if ids.is_empty() {
         return response;
     }
-    let _slot = match redaction_slot(&REDACTION_SLOTS) {
-        Ok(slot) => slot,
-        Err(busy) => return busy.into_response(),
+    let _slot = match slot {
+        Some(held) => held,
+        None => match redaction_slot(reads) {
+            Ok(held) => held,
+            Err(busy) => return busy.into_response(),
+        },
     };
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, REDACTION_RESPONSE_LIMIT).await else {
@@ -3718,6 +3761,48 @@ mod tests {
         assert!(value["updates"][0].get("body").is_none());
         assert_eq!(value["updates"][0]["sequence"], 1);
         assert_eq!(value["interruption"]["reason"], "error");
+    }
+
+    /// With no redaction slot free, a non-operator's write is turned away
+    /// with an empty 503 before its handler runs; a read still runs (it
+    /// changes nothing) and is answered as usual when nothing needs
+    /// redacting. The operator is never held.
+    #[tokio::test]
+    async fn a_write_without_a_redaction_slot_never_reaches_its_handler() {
+        static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ran);
+        let handler = move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({"ok": true}))
+            }
+        };
+        let state = fresh_state();
+        let app = axum::Router::new()
+            .route("/w", axum::routing::post(handler.clone()).get(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                |State(state): State<AppState>, req: Request<Body>, next: Next| async move {
+                    super::redact_through(&state, &NONE_FREE, &NONE_FREE, req, next).await
+                },
+            ));
+        let response = app
+            .clone()
+            .oneshot(Request::post("/w").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty(), "{body:?}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let response = app
+            .oneshot(Request::get("/w").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// With every redaction slot held, the next reader is not queued: it

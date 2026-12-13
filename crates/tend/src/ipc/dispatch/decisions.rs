@@ -582,17 +582,51 @@ async fn review_dispose(
     }
 }
 
-/// A capture its Fleet relay took for a paired device, with this host's
-/// external row ids redacted here, from this daemon's own store. Not to a
-/// caller that is a known agent row (an agent never reads for a device, and
-/// the answer would tell which words are external ids).
-pub(super) async fn device_capture(ctx: &ServerCtx, conn: &mut Conn, text: String) -> Response {
+/// A paired device's capture of one exact pane, taken here and returned as
+/// sanitized text with this host's external row ids redacted from this
+/// daemon's own store. The caller supplies only which pane, never text, so
+/// the answer tells it nothing about which words are external ids beyond
+/// what that pane shows. Not to a caller that is a known agent row (an
+/// agent never reads for a device).
+pub(super) async fn device_capture(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    pane: crate::topology::PaneKey,
+) -> Response {
     if caller_is_agent(ctx, conn).await {
         return Response::err("an agent does not read for a device");
     }
+    let host = pane.window.session.endpoint.host;
+    let Some(backend) = ctx
+        .backends
+        .iter()
+        .find(|backend| backend.kind() == host)
+        .cloned()
+    else {
+        return Response::err(format!("{host} backend is unavailable"));
+    };
+    let key = pane.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        let listed = backend
+            .list_panes()
+            .iter()
+            .any(|info| crate::topology::PaneKey::from_pane(backend.kind(), info) == key);
+        listed.then(|| {
+            backend.capture_pane_on(Some(&key.window.session.endpoint.socket), &key.pane_id)
+        })
+    })
+    .await;
+    let text = match captured {
+        Ok(Some(text)) => text,
+        Ok(None) => return Response::err("exact pane target is stale or no longer exists"),
+        Err(_) => return Response::err("capture task panicked"),
+    };
+    let Some(text) = text.map(crate::fleet::sanitize_capture_text) else {
+        return Response::with_capture(None);
+    };
     let ids = ctx.collaboration.external_request_ids().await;
-    let text = crate::collaboration::redact::redact_text(&text, &ids).unwrap_or(text);
-    Response::with_capture(Some(text))
+    let redacted = crate::collaboration::redact::redact_text(&text, &ids).unwrap_or(text);
+    Response::with_capture(Some(redacted))
 }
 
 pub(super) async fn resolve_permission(

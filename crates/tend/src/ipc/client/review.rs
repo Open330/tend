@@ -12,18 +12,19 @@ fn field<T: serde::de::DeserializeOwned>(
 }
 
 impl Client {
-    /// `text`, a capture taken for a paired device, with this daemon's
-    /// external row ids redacted by the daemon
-    /// ([`crate::ipc::RequestBody::DeviceCapture`]).
-    pub async fn device_capture(&self, text: &str) -> Result<String, RuntimeError> {
+    /// A paired device's capture of the exact pane `pane`, taken by the
+    /// daemon and redacted there
+    /// ([`crate::ipc::RequestBody::DeviceCapture`]); `None` when the pane
+    /// shows nothing the backend can capture.
+    pub async fn device_capture(
+        &self,
+        pane: &crate::topology::PaneKey,
+    ) -> Result<Option<String>, RuntimeError> {
         let req = serde_json::json!({
-            "protocol": PROTOCOL_VERSION, "kind": "device_capture", "text": text,
+            "protocol": PROTOCOL_VERSION, "kind": "device_capture", "pane": pane,
         });
         let resp = self.call_checked(&req).await?;
-        resp["capture"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| RuntimeError::Daemon("the daemon sent no capture".into()))
+        Ok(resp["capture"].as_str().map(str::to_owned))
     }
 
     /// Fleet-wide Your turn for the local operator.

@@ -3142,3 +3142,81 @@ async fn a_pruned_external_rows_id_stays_external() {
         Some("Looks good: [external]")
     );
 }
+
+/// A device's exact read takes the row and the external ids under the
+/// transaction lock: it waits while a write holds it, and then sees every
+/// external row that write added; the external row itself reads exactly as
+/// an unknown id.
+#[tokio::test]
+async fn a_device_peek_reads_the_row_and_the_external_ids_under_one_lock() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let owner = pane("%1", "owner");
+    let ordinary = store
+        .create(
+            owner.clone(),
+            Participant::console(owner.room.clone()),
+            NewRequest {
+                body: "which branch?".into(),
+                human_action: Some(HumanAction::Choice),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let external = store
+        .external_dispatch(
+            owner.clone(),
+            Participant::external("dots", "eng-1"),
+            dispatch_input(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    store
+        .reply_as_operator(
+            &Participant::console(owner.room.clone()),
+            &ordinary,
+            RequestStatus::Completed,
+            format!("after {external}"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let reader = Participant::console(owner.room.clone());
+    // The external row lands while a write holds the lock and the device's
+    // read is already waiting: the read must still see its id.
+    let row = store.requests.write().await.remove(&external).unwrap();
+    let held = store.transaction_lock.lock().await;
+    let read = tokio::spawn({
+        let store = Arc::clone(&store);
+        let reader = reader.clone();
+        let ordinary = ordinary.clone();
+        async move { store.peek_for_device(&reader, &ordinary).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!read.is_finished(), "the read waits for the lock");
+    store.requests.write().await.insert(external.clone(), row);
+    drop(held);
+    let (row, ids) = read.await.unwrap().unwrap();
+    assert!(ids.contains(&external));
+    let mut value = serde_json::to_value(&row).unwrap();
+    super::redact::redact_value(&mut value, &ids);
+    assert!(value.to_string().contains("after [external]"), "{value}");
+    let unknown = store
+        .peek_for_device(&reader, "req_0123456789abcdef_9")
+        .await
+        .unwrap_err()
+        .to_string()
+        .replace("req_0123456789abcdef_9", "ID");
+    let refused = store
+        .peek_for_device(&reader, &external)
+        .await
+        .unwrap_err()
+        .to_string()
+        .replace(&external, "ID");
+    assert_eq!(refused, unknown);
+}

@@ -383,6 +383,18 @@ async fn answer_request(
             pane,
             device,
         } => {
+            if device {
+                // This host's daemon captures the pane itself and redacts
+                // it; a device gets the text only, never the raw bytes.
+                let text = client
+                    .device_capture(&pane)
+                    .await
+                    .context("capturing the pane for a device")?;
+                return Ok(RelayFrame::Result {
+                    request_id,
+                    result: Box::new(FleetCommandResult::capture(text)),
+                });
+            }
             let backend = exact_backend(&backends, &pane).await?;
             let socket = pane.window.session.endpoint.socket.clone();
             let pane_id = pane.pane_id.clone();
@@ -391,25 +403,9 @@ async fn answer_request(
             })
             .await
             .context("capture task panicked")?;
-            let result = if device {
-                // A device gets the text only, never the raw bytes, and the
-                // text redacted by this host's daemon.
-                let text = match capture.map(tend::fleet::sanitize_capture_text) {
-                    Some(text) => Some(
-                        client
-                            .device_capture(&text)
-                            .await
-                            .context("redacting a device's capture")?,
-                    ),
-                    None => None,
-                };
-                FleetCommandResult::capture(text)
-            } else {
-                FleetCommandResult::capture_with_raw(capture)
-            };
             Ok(RelayFrame::Result {
                 request_id,
-                result: Box::new(result),
+                result: Box::new(FleetCommandResult::capture_with_raw(capture)),
             })
         }
         RelayRequest::CaptureWindow { request_id, window } => {
@@ -2037,9 +2033,24 @@ mod tests {
             )
             .await
             .unwrap();
+        // A pane showing the external row's id, whole and cut at a line's
+        // end, on both the daemon's and the relay's backend.
+        let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
+            "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
+            "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
+            "title": "", "pane_pid": 0,
+        }))
+        .unwrap();
+        let key = PaneKey::from_pane(HostKind::Tmux, &info);
+        let screen = format!("waiting on {external}\nnext line ends {}", &external[..12]);
+        let backend: SharedBackend = Arc::new(ScreenBackend {
+            pane: info,
+            screen: screen.clone(),
+        });
         let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
             .with_collaboration(mailbox.clone())
-            .with_reviews(reviews);
+            .with_reviews(reviews)
+            .with_backends(vec![Arc::clone(&backend)]);
         let (shutdown, rx) = tokio::sync::broadcast::channel(1);
         let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
         for _ in 0..100 {
@@ -2137,18 +2148,8 @@ mod tests {
 
         // A device's capture: the text only (no raw bytes), redacted by
         // this daemon on the same request; the owner's keeps both.
-        let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
-            "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
-            "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
-            "title": "", "pane_pid": 0,
-        }))
-        .unwrap();
-        let key = PaneKey::from_pane(HostKind::Tmux, &info);
-        let screen = format!("waiting on {external}\nnext line ends {}", &external[..12]);
-        let backend: SharedBackend = Arc::new(ScreenBackend {
-            pane: info,
-            screen: screen.clone(),
-        });
+        // The device's capture is taken by the daemon (the relay is given
+        // no backend for it); the owner's by the relay, as before.
         let capture = |device: bool| {
             handle_request(
                 RelayRequest::Capture {
@@ -2157,7 +2158,11 @@ mod tests {
                     device,
                 },
                 Client::new(socket.clone()),
-                vec![Arc::clone(&backend)],
+                if device {
+                    Vec::new()
+                } else {
+                    vec![Arc::clone(&backend)]
+                },
                 Arc::new(AtomicU64::new(0)),
             )
         };
@@ -2174,7 +2179,19 @@ mod tests {
         assert!(result.capture_raw_base64.is_some());
         assert!(result.capture.unwrap().contains(&external));
 
-        // No IPC request hands this daemon's external row ids out.
+        // No IPC request takes text from the caller and answers it
+        // redacted, nor hands this daemon's external row ids out.
+        let probe = Client::new(socket.clone())
+            .call(&serde_json::json!({
+                "protocol": tend::event::PROTOCOL_VERSION, "kind": "device_capture",
+                "text": format!("is {external} one?"),
+            }))
+            .await;
+        assert!(
+            probe.as_ref().map_or(true, |answer| answer["ok"] != true
+                && answer.get("capture").is_none()),
+            "{probe:?}"
+        );
         let listed = Client::new(socket.clone())
             .call(&serde_json::json!({
                 "protocol": tend::event::PROTOCOL_VERSION, "kind": "external_request_ids",
@@ -2189,8 +2206,9 @@ mod tests {
         handle.await.unwrap();
 
         // A daemon that does not list the capability on its connection (one
-        // swapped in under a relay that advertised it earlier): the device
-        // read fails before its request is sent; the owner's still goes.
+        // swapped in under a relay that advertised it earlier, here one that
+        // lists only the unreleased `device_redaction_v1`): the device read
+        // fails before its request is sent; the owner's still goes.
         let old = dir.path().join("old.sock");
         let listener = tokio::net::UnixListener::bind(&old).unwrap();
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2205,8 +2223,9 @@ mod tests {
                         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                         let kind = request["kind"].as_str().unwrap_or_default().to_owned();
                         let answer = if kind == "hello" {
+                            // An unreleased intermediate build's name.
                             serde_json::json!({
-                                "ok": true, "capabilities": [],
+                                "ok": true, "capabilities": ["device_redaction_v1"],
                                 "protocol": tend::event::PROTOCOL_VERSION,
                             })
                         } else {
