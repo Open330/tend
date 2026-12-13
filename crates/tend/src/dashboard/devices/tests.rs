@@ -2648,6 +2648,18 @@ impl Frames {
         }
     }
 
+    /// Reads frames until none comes within `quiet`; the stream ending
+    /// meanwhile is a failure.
+    async fn drain(&mut self, quiet: Duration) {
+        loop {
+            match self.next(quiet).await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the stream ended"),
+                Err(()) => return,
+            }
+        }
+    }
+
     /// The next frame; `Err(())` on timeout, `Ok(None)` when the body ended.
     async fn next(&mut self, within: Duration) -> Result<Option<String>, ()> {
         use futures::StreamExt as _;
@@ -2901,7 +2913,7 @@ async fn device_events_after_a_lag_signal_and_look_again() {
     }
     let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
     assert!(signal.starts_with("event: changed"), "{signal}");
-    while frames.next(Duration::from_millis(300)).await.is_ok() {}
+    frames.drain(Duration::from_millis(300)).await;
     // Looked again, answer included: the same answer sent again and the
     // clocks alone stay quiet afterwards.
     store
@@ -3034,7 +3046,7 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
         timed.elapsed() / 20
     );
     for other in &mut others {
-        while other.next(Duration::from_millis(100)).await.is_ok() {}
+        other.drain(Duration::from_millis(100)).await;
     }
     // Each read alongside, as an app would.
     let others: Vec<_> = others
@@ -3088,6 +3100,7 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
         let store = store.clone();
         tokio::spawn(async move {
             let hosts = ["mini", "mbp", "rtzr", "local"];
+            let mut answered = Vec::new();
             for tick in 0..120i64 {
                 let alias = hosts[usize::try_from(tick % 4).unwrap()];
                 store
@@ -3107,9 +3120,11 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
                                 Some(format!("answer {tick}"));
                         })
                         .await;
+                    answered.push(std::time::Instant::now());
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            answered
         })
     };
     let mut latencies = Vec::new();
@@ -3120,23 +3135,33 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
         };
         if frame.starts_with("event: changed") {
             new_signals += 1;
-            latencies.push(started.elapsed());
+            latencies.push(std::time::Instant::now());
         }
     }
-    churn.await.unwrap();
+    let answered = churn.await.unwrap();
+    // From each answer's publication to its signal.
+    let latencies: Vec<Duration> = latencies
+        .iter()
+        .zip(&answered)
+        .map(|(signal, answer)| signal.saturating_duration_since(*answer))
+        .collect();
     old.abort();
     for other in others {
         assert_eq!(other.await.unwrap(), 3, "every stream sees the same three");
     }
     let old_signals = old_signals.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "busy fleet 200 agents, 6 s: new rule {new_signals} signals at {latencies:?}; old rule {old_signals} signals"
+        "busy fleet 200 agents, 6 s: new rule {new_signals} signals, each {latencies:?} after its answer; old rule {old_signals} signals"
     );
     assert_eq!(new_signals, 3, "{latencies:?}");
-    for (latency, expected) in latencies.iter().zip([1.0, 3.0, 5.0]) {
-        let late = latency.as_secs_f64() - expected;
-        assert!((-0.2..0.6).contains(&late), "{latencies:?}");
-    }
+    assert_eq!(answered.len(), 3);
+    // Each well inside a coalescing window or two.
+    assert!(
+        latencies
+            .iter()
+            .all(|latency| *latency < Duration::from_millis(600)),
+        "{latencies:?}"
+    );
 }
 
 #[tokio::test]

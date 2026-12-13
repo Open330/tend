@@ -831,8 +831,14 @@ final class ChatStore {
         guard owns(mine) else { return }
         // Decided now, from what this fetch found.
         let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live)
-        let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now, gap: minimum)
-        if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
+        // A longer wait ends at the usual 1.5 s once the signal is no
+        // longer live (dropped, or the app went to the background).
+        while owns(mine) {
+            let now = ContinuousClock.now
+            let left = FleetLink.gapLeft(after: started, now: now, gap: link == .live ? minimum : FleetLink.minGap)
+            if left <= 0 { return }
+            try? await Task.sleep(for: .seconds(min(left, 0.25)))
+        }
     }
 
     /// Wakes the poller when no fetch has started for its poll interval:
