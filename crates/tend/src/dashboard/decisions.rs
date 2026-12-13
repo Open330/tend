@@ -284,6 +284,10 @@ pub(super) async fn queue_handler(
     let decide_only = !can_allow_permission(device.as_deref());
     let now = time::OffsetDateTime::now_utc();
     for host in &mut hosts {
+        // A device without a person may count only external cards its host
+        // assigned to nobody: read before `scope_queue` drops `turn_people`.
+        let unassigned = (device.is_some() && person.is_none())
+            .then(|| super::external_work::count_external_for_device(host, false));
         crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
         // Approvals of outbound sends and external participants' messages
         // form the queue's External group.
@@ -295,8 +299,9 @@ pub(super) async fn queue_handler(
         // It gets only how many were removed (`external_waiting`), so the app
         // can say some wait on the web or Mac: no names, text or recipients.
         if device.is_some() {
-            let waiting = super::external_work::count_external_for_device(host);
-            super::external_work::strip_external_for_device(host);
+            let waiting = unassigned
+                .unwrap_or_else(|| super::external_work::count_external_for_device(host, true));
+            super::external_work::strip_external_from_section(host);
             host["external_waiting"] = json!(waiting);
         }
     }
@@ -361,9 +366,18 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 pub(super) async fn history_handler(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    Json(history_json(&state, limit, query.closures).await).into_response()
+    let mut history = history_json(&state, limit, query.closures).await;
+    // A paired device never receives an external participant's card, decided
+    // ones included: an answered external question or a decided outbound
+    // approval still carries its body, the reply and the recipient. Same
+    // predicate as the queue's strip (and the device Home's history).
+    if device.is_some() {
+        super::external_work::strip_external_for_device(&mut history);
+    }
+    Json(history).into_response()
 }
 
 /// Past decisions per host, as `GET /api/decisions/history` returns them.

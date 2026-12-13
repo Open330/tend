@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `GET /api/decisions/history` no longer sends a paired device decided external cards (an answered external question, a decided outbound approval) with their body, reply and recipient. They are stripped like the queue's; the owner's history is unchanged.
+
 ### Added
 - The web dashboard's Settings ▸ Manage access lists external participants (Muse, Dots): name, kind, state (live, device removed, revoked), linked device, when added, and each one's open engagements (task, allowed actions, expiry). The owner can revoke one (after a confirm) or link a paired device as a participant from there. It reads only the owner routes `GET /api/external/participants` and `GET /api/external/engagements`; a device token cannot read them, and everything is rendered as text.
-- Paired devices get how many external items wait, per host, and nothing else: `external_waiting` on each host of `/api/decisions` and on each `decision_hosts` entry of `/api/device/home` and `/api/decisions/turn`. On a host with several operators the count follows the same per-person scoping as the cards (an item for another operator is not counted). The cards themselves are still stripped from every device response and a device still cannot decide them. The iOS app says "N external items waiting. Decide them on the web or Mac." in Your turn when N > 0; an older tendd without the field reads as 0.
+- Paired devices get how many external items wait, per host, and nothing else: `external_waiting` on each host of `/api/decisions` and on each `decision_hosts` entry of `/api/device/home` and `/api/decisions/turn`. The count includes only items meant for that device's person (marked `mine`). A device approved with the token, which has no person, counts only items assigned to nobody. The cards themselves are still stripped from every device response and a device still cannot decide them. Device boards also take the stripped cards out of lane counts and `counts`, and drop groups the strip emptied, so a project label no longer hints at them. The iOS app says "N external items waiting. Decide them on the web or Mac." in Your turn when N > 0; an older tendd without the field reads as 0.
 
 ## [0.10.80] - 2026-12-13
 

@@ -241,6 +241,33 @@ pub(crate) async fn scoped_board(
         .await
 }
 
+/// [`scoped_board`] for a projection that may reach a paired device
+/// (`devices::turn_board` / the device Home). Without a person, it also
+/// records which external cards their host assigned to nobody, read before
+/// the per-person projection drops `turn_people` (`external_unassigned`, read
+/// only by the device projection, which never copies it out): a device with
+/// no person may count only those.
+pub(in crate::dashboard) async fn device_board_source(
+    state: &AppState,
+    limit: usize,
+    actor: &str,
+    decide_only: bool,
+    person: Option<&str>,
+) -> Value {
+    let board = shared_board(state, limit).await;
+    let unassigned = person
+        .is_none()
+        .then(|| super::external_work::unassigned_external_cards(&board));
+    let mut scoped = state
+        .home_sources
+        .operator_board(board, actor, decide_only, person)
+        .await;
+    if let Some(ids) = unassigned {
+        scoped["external_unassigned"] = json!(ids);
+    }
+    scoped
+}
+
 pub(crate) async fn set_later(
     state: &AppState,
     actor: &str,
@@ -280,7 +307,7 @@ pub(super) async fn turn_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
-    let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await;
+    let board = device_board_source(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await;
     let mut response = super::devices::turn_board(&board);
     for key in [
         "hosts",

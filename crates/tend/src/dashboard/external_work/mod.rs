@@ -2163,36 +2163,79 @@ fn is_external_item(item: &Value) -> bool {
     top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
 }
 
-/// Whether the requesting person would see this card: a card the per-person
-/// scoping marked `mine: false` (meant for another operator on a host with
-/// several) is not theirs. No `mine` at all means no per-person scoping, so
-/// every card is theirs.
-fn seen_by_requester(item: &Value) -> bool {
-    item.get("mine") != Some(&Value::Bool(false))
+/// The key a host's `turn_people` lists a queue entry under
+/// (`human_request:<id>` / `review:<id>`), as `turn_people::enrich` writes it.
+fn audience_key(entry: &Value) -> Option<String> {
+    let kind = entry.get("kind").and_then(Value::as_str)?;
+    let id = match kind {
+        "human_request" => entry.get("request_id"),
+        "review" => entry.get("id"),
+        _ => None,
+    }?
+    .as_str()?;
+    Some(format!("{kind}:{id}"))
 }
 
-/// How many external/outbound cards [`strip_external_for_device`] removes from
-/// `value` that the requesting person would see: the outermost matches only (a
-/// removed card's nested items go with it), walked exactly as the strip walks,
-/// and only cards the per-person scoping did not mark `mine: false`. A paired
-/// device gets this number and nothing else about those cards — no names, no
-/// text, no recipients — so it can say "N external items wait on the web or
-/// Mac". Call it after `scope_queue`, before the strip.
-pub(in crate::dashboard) fn count_external_for_device(value: &Value) -> usize {
-    match value {
-        Value::Object(object) => object.values().map(count_external_for_device).sum(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| {
-                if is_external_item(item) {
-                    usize::from(seen_by_requester(item))
-                } else {
-                    count_external_for_device(item)
+/// Whether a host's `turn_people` names anyone for this entry: such a card is
+/// meant for those people, not for every reader.
+fn assigned(entry: &Value, people: Option<&Value>) -> bool {
+    audience_key(entry)
+        .and_then(|key| people?.get(key)?.as_array().map(|list| !list.is_empty()))
+        .unwrap_or(false)
+}
+
+/// The count a paired device gets for one `/api/decisions` host section: how
+/// many external/outbound cards [`strip_external_for_device`] will remove that
+/// this device's person would see, and nothing else about them — no names, no
+/// text, no recipients.
+///
+/// - With a person (`person_targeting`), call it after `scope_queue`: only
+///   cards marked `mine: true` count, so a card meant for another operator on
+///   a shared host never does.
+/// - Without one (a device approved with the token), call it BEFORE
+///   `scope_queue` (which drops `turn_people`): only cards the host assigns to
+///   nobody count. A card assigned to anyone is someone's, never this
+///   device's.
+pub(in crate::dashboard) fn count_external_for_device(section: &Value, person: bool) -> usize {
+    let people = section.pointer("/queue/turn_people");
+    section
+        .pointer("/queue/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| is_external_item(item))
+        .filter(|item| {
+            if person {
+                item.get("mine") == Some(&Value::Bool(true))
+            } else {
+                !assigned(item, people)
+            }
+        })
+        .count()
+}
+
+/// Ids of the external cards on a board, before Home's per-person projection,
+/// that their host assigns to nobody: what a device without a person may
+/// count (the projection drops `turn_people`, so this is read first).
+pub(in crate::dashboard) fn unassigned_external_cards(board: &Value) -> Vec<String> {
+    let audiences: std::collections::HashMap<&str, &Value> = board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|host| Some((host.get("alias")?.as_str()?, host.get("turn_people")?)))
+        .collect();
+    let mut ids = Vec::new();
+    for lane in ["needs_you", "fyi"] {
+        for card in lane_cards(board, lane) {
+            let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
+            if is_external_item(card) && !assigned(&card["entry"], audiences.get(host).copied()) {
+                if let Some(id) = card.get("id").and_then(Value::as_str) {
+                    ids.push(id.to_owned());
                 }
-            })
-            .sum(),
-        _ => 0,
+            }
+        }
     }
+    ids
 }
 
 /// The board lanes that hold cards still waiting on the person (a card is in
@@ -2205,30 +2248,139 @@ const WAITING_LANES: [&str; 5] = [
     "waiting_on_you",
 ];
 
+fn lane_cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
+    board
+        .pointer(&format!("/lanes/{lane}/groups"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get("items").and_then(Value::as_array))
+        .flatten()
+}
+
 /// Per host alias, how many external cards wait on a board already projected
-/// for the requesting person (Home's per-person scoping has set `mine`), the
-/// same rule as [`count_external_for_device`]. Call it before the strip.
+/// for the requesting device. With a person, the cards the projection marked
+/// `mine: true`; without one, only the cards in `unassigned` (from
+/// [`unassigned_external_cards`] on the board before projection). Call it
+/// before the strip.
 pub(in crate::dashboard) fn board_external_waiting(
     board: &Value,
+    unassigned: Option<&[String]>,
 ) -> std::collections::HashMap<String, usize> {
     let mut waiting = std::collections::HashMap::new();
     for lane in WAITING_LANES {
-        let groups = board
-            .pointer(&format!("/lanes/{lane}/groups"))
-            .and_then(Value::as_array);
-        let cards = groups
-            .into_iter()
-            .flatten()
-            .filter_map(|group| group.get("items").and_then(Value::as_array))
-            .flatten();
-        for card in cards {
-            if is_external_item(card) && seen_by_requester(card) {
+        for card in lane_cards(board, lane) {
+            let counts = match unassigned {
+                Some(ids) => card
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| ids.iter().any(|known| known == id)),
+                None => card.get("mine") == Some(&Value::Bool(true)),
+            };
+            if is_external_item(card) && counts {
                 let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
                 *waiting.entry(host.to_owned()).or_insert(0) += 1;
             }
         }
     }
     waiting
+}
+
+/// Strip external/outbound cards from a projected board's lanes and take them
+/// out of everything that would still reveal them: each lane's `count`, the
+/// board's `counts`, and any group the strip left empty (its workspace label
+/// would name the external item's project). Then the generic
+/// [`strip_external_for_device`] for whatever else might carry one.
+pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
+    let flag = |card: &Value, name: &str| card.get(name) == Some(&Value::Bool(true));
+    let mut less: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let lanes: Vec<String> = board["lanes"]
+        .as_object()
+        .map(|lanes| lanes.keys().cloned().collect())
+        .unwrap_or_default();
+    for lane in lanes {
+        let Some(groups) = board["lanes"][&lane]["groups"].as_array_mut() else {
+            continue;
+        };
+        let mut removed: Vec<Value> = Vec::new();
+        groups.retain_mut(|group| {
+            let Some(items) = group.get_mut("items").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = items.len();
+            let (gone, kept): (Vec<Value>, Vec<Value>) =
+                items.drain(..).partition(is_external_item);
+            *items = kept;
+            removed.extend(gone);
+            // Drop only a group the strip emptied, not one that was empty.
+            !(before > 0 && items.is_empty())
+        });
+        if removed.is_empty() {
+            continue;
+        }
+        let unanswerable = |card: &Value| {
+            card.pointer("/entry/unanswerable")
+                .is_some_and(|u| !u.is_null())
+        };
+        // Your turn's lane count leaves the unanswerable out, like `your_turn`.
+        let shown = removed
+            .iter()
+            .filter(|card| lane != "needs_you" || !unanswerable(card))
+            .count() as u64;
+        let count = &mut board["lanes"][&lane]["count"];
+        if let Some(n) = count.as_u64() {
+            *count = json!(n.saturating_sub(shown));
+        }
+        for card in &removed {
+            let unanswerable = unanswerable(card);
+            match lane.as_str() {
+                "needs_you" if unanswerable => *less.entry("cant_answer".into()).or_default() += 1,
+                "needs_you" => {
+                    *less.entry("your_turn".into()).or_default() += 1;
+                    for name in ["actionable", "older", "stale", "overdue"] {
+                        if flag(card, name) {
+                            *less.entry(name.into()).or_default() += 1;
+                        }
+                    }
+                }
+                // Each of these lanes has a count of the same name.
+                "fyi" | "deferred" | "waiting_on_you" | "needs_account" | "dismissed" => {
+                    *less.entry(lane.clone()).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(counts) = board.get_mut("counts").and_then(Value::as_object_mut) {
+        for (name, by) in less {
+            if let Some(n) = counts.get(&name).and_then(Value::as_u64) {
+                counts.insert(name, json!(n.saturating_sub(by)));
+            }
+        }
+    }
+    strip_external_for_device(board);
+}
+
+/// Strip external cards from one `/api/decisions` host section for a device,
+/// and take the stripped unanswerable ones out of `unanswerable_count` (which
+/// would otherwise still count them).
+pub(in crate::dashboard) fn strip_external_from_section(section: &mut Value) {
+    let unanswerable = section
+        .pointer("/queue/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| is_external_item(item))
+        .filter(|item| item.get("unanswerable").is_some_and(|u| !u.is_null()))
+        .count() as u64;
+    strip_external_for_device(section);
+    if unanswerable > 0 {
+        if let Some(count) = section.pointer_mut("/queue/unanswerable_count") {
+            if let Some(n) = count.as_u64() {
+                *count = json!(n.saturating_sub(unanswerable));
+            }
+        }
+    }
 }
 
 /// Remove external/outbound cards from a decision queue before it is serialized

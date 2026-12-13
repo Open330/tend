@@ -86,8 +86,10 @@ export function devicePairing(request) {
 /// owner-only `GET /api/external/participants` and `/api/external/engagements`
 /// and the paired devices: live ones first, then those whose linked device was
 /// removed, then revoked ones (the audit trail); newest first within each.
-/// Each carries only its open engagements (not revoked, not expired). Every
-/// field here is shown as text, never as HTML.
+/// Each carries only its open engagements (not revoked, not expired), or
+/// `null` when the engagements could not be read (`engagements` is null): "no
+/// open engagements" is said only when that is known. Every field here is
+/// shown as text, never as HTML.
 export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000) {
   const deviceNames = new Map(devices.map((device) => [device.id, device.name]));
   const rank = { live: 0, device_removed: 1, revoked: 2 };
@@ -96,7 +98,7 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       const state = participant.revoked_at
         ? "revoked"
         : participant.device && participant.device_paired === false ? "device_removed" : "live";
-      const open = state === "revoked" ? [] : engagements
+      const open = state === "revoked" ? [] : engagements === null ? null : engagements
         .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
         .sort((a, b) => a.expires_at - b.expires_at)
         .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], expiresAt: e.expires_at }));
@@ -112,6 +114,18 @@ export function externalParticipantRows(participants = [], engagements = [], dev
       };
     })
     .sort((a, b) => rank[a.state] - rank[b.state] || b.createdAt - a.createdAt);
+}
+
+/// The lines under one participant: each open engagement, or why there is
+/// none — "no open engagements" only when the engagements were read, else
+/// "couldn't load engagements". Plain strings, set as text.
+export function engagementLines(participant, words, when) {
+  if (participant.engagements === null) return [words.externalEngagementsUnavailable];
+  if (!participant.engagements.length) return [words.externalNoEngagements];
+  return participant.engagements.map((engagement) => {
+    const actions = engagement.actions.map((a) => words.externalActions[a] || a).join(", ") || words.externalNoActions;
+    return words.externalEngagement(engagement.work, actions, when(engagement.expiresAt));
+  });
 }
 
 /// Paired devices the owner can still link: none already linked to a
@@ -517,7 +531,7 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       linkForm.hidden = true;
       return;
     }
-    const rows = externalParticipantRows(participants, engagements || [], devices);
+    const rows = externalParticipantRows(participants, engagements, devices);
     if (!rows.length) externalList.append(note(words.externalNone));
     for (const participant of rows) {
       const details = [
@@ -550,18 +564,13 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
       if (participant.state === "revoked") continue;
       const list = document.createElement("ul");
       list.className = "access-external-engagements";
-      if (!participant.engagements.length) {
-        const empty = document.createElement("li");
-        empty.textContent = words.externalNoEngagements;
-        list.append(empty);
-      }
-      for (const engagement of participant.engagements) {
-        const actions = engagement.actions.map((a) => words.externalActions[a] || a).join(", ") || words.externalNoActions;
+      engagementLines(participant, words, when).forEach((text, index) => {
         const line = document.createElement("li");
-        line.textContent = words.externalEngagement(engagement.work, actions, when(engagement.expiresAt));
-        line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
+        line.textContent = text;
+        const engagement = participant.engagements?.[index];
+        if (engagement) line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
         list.append(line);
-      }
+      });
       externalList.append(list);
     }
     const free = linkableDevices(devices, participants);

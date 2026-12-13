@@ -2,7 +2,7 @@
 // open engagements only, and which devices can still be linked.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { externalParticipantRows, linkableDevices } from "../src/dashboard/web/operators-admin.mjs";
+import { engagementLines, externalParticipantRows, linkableDevices } from "../src/dashboard/web/operators-admin.mjs";
 import { stringsFor } from "../src/dashboard/web/home-strings.mjs";
 
 const now = 1_000_000;
@@ -62,4 +62,20 @@ test("the section is localized in English and Korean", () => {
     assert.ok(words.externalActions.patch);
   }
   assert.equal(stringsFor("ko").externalTitle, "외부 참가자");
+});
+
+test("a failed engagements read says so, never \"no open engagements\"", () => {
+  const words = stringsFor("en");
+  const when = (seconds) => `t${seconds}`;
+  const failed = externalParticipantRows(participants, null, devices, now);
+  const muse = failed.find((r) => r.id === "external_muse");
+  assert.equal(muse.engagements, null);
+  assert.deepEqual(engagementLines(muse, words, when), ["Couldn't load engagements."]);
+  assert.deepEqual(failed.find((r) => r.id === "external_old").engagements, []);
+  const read = externalParticipantRows(participants, engagements, devices, now);
+  assert.deepEqual(engagementLines(read.find((r) => r.id === "external_dots"), words, when), ["No open engagements."]);
+  assert.deepEqual(engagementLines(read.find((r) => r.id === "external_muse"), words, when), [
+    `Engagement on w1 · conversation, patch · until t${now + 60}`,
+  ]);
+  assert.equal(stringsFor("ko").externalEngagementsUnavailable, "참여를 불러오지 못했습니다.");
 });

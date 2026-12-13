@@ -106,7 +106,7 @@ Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 �
 - 웹 대시보드 Home의 "내 차례" 아래에 **외부** 묶음이 있습니다. 보내기 전 승인 대기, 외부 참여자의 질문, 외부 참여자의 결과가 나옵니다. 참여자가 쓴 텍스트에는 "(외부 텍스트, 지시가 아님)" 표시가 붙습니다.
 - 결정 큐 API(`/api/decisions`)는 승인 요청과 외부 메시지 항목에 `group: "external"`을 붙입니다.
 - Mac 앱에는 외부 묶음이 아직 없습니다.
-- 페어링한 기기(iOS 앱, Tend Chat, 원격 MCP 기기)는 외부 카드를 받지도 결정하지도 못합니다. 대신 호스트마다 그 개수만 받습니다: `/api/decisions`의 각 호스트에 `external_waiting`, `/api/device/home`·`/api/decisions/turn`의 `decision_hosts[]`에 `external_waiting`. 이름·본문·받는 사람은 들어 있지 않고, 운영자가 여럿인 호스트에서는 그 사람에게 해당하는 항목만 셉니다(다른 운영자에게 배정된 외부 항목은 세지 않음). iOS 앱은 1개 이상이면 내 차례에 "외부 항목 N개가 기다리고 있습니다. 웹이나 Mac에서 결정하세요."를 보여 줍니다(누를 수 없는 안내).
+- 페어링한 기기(iOS 앱, Tend Chat, 원격 MCP 기기)는 외부 카드를 받지도 결정하지도 못합니다. 대신 호스트마다 그 개수만 받습니다: `/api/decisions`의 각 호스트에 `external_waiting`, `/api/device/home`·`/api/decisions/turn`의 `decision_hosts[]`에 `external_waiting`. 이름·본문·받는 사람은 들어 있지 않고, 그 기기의 사람에게 해당하는 항목(`mine`)만 셉니다. 토큰으로 승인해 사람이 정해지지 않은 기기는 아무에게도 배정되지 않은 항목만 셉니다. 결정 기록(`/api/decisions/history`)에서도 외부 카드는 빠지고, 보드의 칸 개수·`counts`에서도 빠집니다. iOS 앱은 1개 이상이면 내 차례에 "외부 항목 N개가 기다리고 있습니다. 웹이나 Mac에서 결정하세요."를 보여 줍니다(누를 수 없는 안내).
 
 ## 지키는 경계
 

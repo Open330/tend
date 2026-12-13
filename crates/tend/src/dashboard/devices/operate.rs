@@ -1141,6 +1141,27 @@ fn device_group(group: &Value) -> Value {
     projected
 }
 
+/// The board's queue coverage per host, each with how many external cards
+/// wait there for this device (a number only).
+fn decision_hosts(
+    hosts: &Value,
+    external_waiting: &std::collections::HashMap<String, usize>,
+) -> Value {
+    let mut hosts = bounded_tree(hosts);
+    for host in hosts.as_array_mut().into_iter().flatten() {
+        let Some(host) = host.as_object_mut() else {
+            continue;
+        };
+        let alias = host
+            .get("alias")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let count = external_waiting.get(alias).copied().unwrap_or(0);
+        host.insert("external_waiting".into(), json!(count));
+    }
+    hosts
+}
+
 /// The board as an `operate` device sees it: units with only the fields
 /// the app shows and no pane ids or sockets in their agent references, decisions as the queue lists
 /// them (`kind` `human_request` / `review`), units as `kind: unit`, and the
@@ -1154,10 +1175,20 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
     // The HISTORY (decided items) is stripped the same way, so a declined or
     // answered external card never reaches a device's "decided" list either.
     let mut owned = board.clone();
-    // Before stripping, how many of those cards this person would see, per
-    // host: only that number goes out (`decision_hosts[].external_waiting`).
-    let external_waiting = crate::dashboard::external_work::board_external_waiting(&owned);
-    crate::dashboard::external_work::strip_external_for_device(&mut owned);
+    // Before stripping, how many of those cards this device's person would
+    // see, per host: only that number goes out
+    // (`decision_hosts[].external_waiting`). Without a person, only cards the
+    // host assigned to nobody, as listed before the per-person projection
+    // (`external_unassigned`, set by `home::device_board_source`); with
+    // neither, the cards marked `mine: true` (none on an unscoped board).
+    let unassigned: Option<Vec<String>> = owned
+        .get("external_unassigned")
+        .and_then(|ids| serde_json::from_value(ids.clone()).ok());
+    let external_waiting =
+        crate::dashboard::external_work::board_external_waiting(&owned, unassigned.as_deref());
+    // The strip also takes the cards out of lane counts and `counts`, and
+    // drops groups it emptied, so nothing else hints at them.
+    crate::dashboard::external_work::strip_external_from_board(&mut owned);
     let board = &owned;
     let owned_history = history.map(|h| {
         let mut h = h.clone();
@@ -1233,16 +1264,9 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
             "fyi": lane("fyi"),
         },
         "decided": decided,
-        "decision_hosts": board.get("decision_hosts").map(|hosts| {
-            let mut hosts = bounded_tree(hosts);
-            for host in hosts.as_array_mut().into_iter().flatten() {
-                let Some(host) = host.as_object_mut() else { continue };
-                let alias = host.get("alias").and_then(Value::as_str).unwrap_or_default();
-                let count = external_waiting.get(alias).copied().unwrap_or(0);
-                host.insert("external_waiting".into(), json!(count));
-            }
-            hosts
-        }),
+        "decision_hosts": board
+            .get("decision_hosts")
+            .map(|hosts| decision_hosts(hosts, &external_waiting)),
         "agent_count": board.get("agent_count"),
         // Numbers only (apps/shared/Design/COUNTS.md): the lanes above may
         // be cut to fit, these never are.
@@ -1272,7 +1296,7 @@ pub(super) async fn home(
     let person = crate::dashboard::turn_people::paired(&device.approved_by);
     let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
-        crate::dashboard::home::scoped_board(&state, 100, &actor, false, person.as_deref()),
+        crate::dashboard::home::device_board_source(&state, 100, &actor, false, person.as_deref()),
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()
