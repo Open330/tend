@@ -1897,8 +1897,9 @@ async fn a_device_cannot_read_the_external_participant_lists() {
 /// Two operators share a host: an external question assigned to alice (the
 /// host's turn audience) and one assigned to nobody. Each paired device's
 /// count (`decisions::external_counts`, used by `/api/decisions` and the
-/// device boards) says only what that device would see: alice's phone 1,
-/// bob's 0, a phone with no person only the unassigned one.
+/// device boards) is the cards its person is listed for plus those listed
+/// for nobody: alice's phone 2, bob's 1, a phone with no person 1. Whether
+/// the phone could decide them does not enter.
 #[test]
 fn the_external_count_follows_per_person_scoping() {
     let external = format!("{}dots", crate::collaboration::EXTERNAL_SESSION_PREFIX);
@@ -1907,28 +1908,21 @@ fn the_external_count_follows_per_person_scoping() {
                "body": "secret external text", "created_at": "2026-12-01T00:00:00Z"})
     };
     let people = json!({"human_request:req_alice": ["alice"]});
-    let full = vec![
-        json!({"alias": "here", "local": true, "control": true, "queue": {
-            "turn_people": people, "items": [entry("req_alice"), entry("req_nobody")],
-        }}),
-    ];
-    let now = time::OffsetDateTime::now_utc();
-    for (person, expected) in [(Some("alice"), 1), (Some("bob"), 0), (None, 1)] {
-        for decide_only in [true, false] {
-            let counts =
-                crate::dashboard::decisions::external_counts(&full, person, decide_only, now);
-            assert_eq!(
-                counts.get("here"),
-                Some(&expected),
-                "{person:?} {decide_only}"
-            );
-        }
+    let section = json!({"alias": "here", "local": true, "control": true, "queue": {
+        "turn_people": people, "items": [entry("req_alice"), entry("req_nobody")],
+    }});
+    let audiences = vec![("here".to_owned(), super::external_audiences(&section))];
+    assert!(!format!("{audiences:?}").contains("secret"));
+    for (person, expected) in [(Some("alice"), 2), (Some("bob"), 1), (None, 1)] {
+        let counts = crate::dashboard::decisions::external_counts(&audiences, person);
+        assert_eq!(counts.get("here"), Some(&expected), "{person:?}");
     }
 }
 
 /// The count looks at the same items the strip removes (top-level or under
-/// `entry`), and a section strip also takes the stripped unanswerable ones out
-/// of `unanswerable_count`.
+/// `entry`), except those not waiting on a decision (unanswerable, FYI), and
+/// a section strip also takes the stripped unanswerable ones out of
+/// `unanswerable_count`.
 #[test]
 fn the_external_count_matches_what_the_strip_removes() {
     let external = format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX);
@@ -1937,13 +1931,14 @@ fn the_external_count_matches_what_the_strip_removes() {
         {"kind": "human_request", "request_id": "a", "from_session_id": super::OUTBOUND_SESSION},
         {"kind": "human_request", "request_id": "b", "from_session_id": "sess-pane"},
         {"kind": "human_request", "request_id": "c", "from_session_id": external, "unanswerable": gone},
+        {"kind": "human_request", "request_id": "d", "from_session_id": external, "attention": "fyi"},
         {"kind": "agent_waiting", "session_id": "s1"},
     ]}});
-    assert_eq!(super::count_external_for_device(&section, false), 2);
+    assert_eq!(super::external_audiences(&section).len(), 1);
     super::strip_external_from_section(&mut section);
     assert_eq!(section["queue"]["items"].as_array().unwrap().len(), 2);
     assert_eq!(section["queue"]["unanswerable_count"], 2);
-    assert_eq!(super::count_external_for_device(&section, false), 0);
+    assert!(super::external_audiences(&section).is_empty());
 }
 
 /// The device board's strip leaves nothing that hints at an external card:
@@ -3999,4 +3994,127 @@ async fn bench_device_reads_with_many_external_cards() {
             );
         }
     }
+}
+
+/// Snoozes are shared by the operator and the devices it approved. With
+/// external cards crowding an ordinary card of the snoozed project off the
+/// operator's page (but not off the device's), the device still sees the
+/// snooze unwoken: both views sample the same ordinary cards.
+#[tokio::test]
+async fn a_shared_snooze_does_not_wake_on_the_device_past_the_operator_page() {
+    let env = env().await;
+    let ask = |session: String, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session;
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Choice),
+                expects_reply: true,
+                body: body.into(),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-a".into(), "First?");
+    let first = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    for i in 0..100 {
+        let (from, request) = ask(format!("external:p1:e{i}"), "outside");
+        env.state
+            .collaboration
+            .create(from, relay_console(), request)
+            .await
+            .unwrap();
+    }
+    let (from, request) = ask("sess-b".into(), "Second?");
+    let second = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert!(
+        !owner.to_string().contains(&second),
+        "the setup: off the owner page"
+    );
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let (status, receipts) = env
+        .post(
+            "/api/decisions/triage",
+            TOKEN,
+            &json!({"cards": [card["triage"]], "action": "snooze_project"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert!(receipts[0].get("error").is_none(), "{receipts}");
+    env.state.home_sources.forget_boards().await;
+    let device = device_token(&env).await;
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert!(turn.to_string().contains(&second), "the device sees it");
+    let snoozed = crate::home_board::cards(&turn, "deferred")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("woken on the device: {turn}"));
+    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert!(crate::home_board::cards(&owner, "deferred").any(|c| c["request_id"] == first));
+}
+
+/// A decision forgets the board kept for paired devices: an owner's answer
+/// to an external question shows in a device's next `external_waiting` at
+/// once, not after the reuse window.
+#[tokio::test]
+async fn an_answer_forgets_the_device_board() {
+    let env = env().await;
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("external:p1:e{i}");
+        pane.pane = "%9".into();
+        ids.push(
+            env.state
+                .collaboration
+                .create(
+                    pane,
+                    relay_console(),
+                    NewRequest {
+                        human_action: Some(crate::collaboration::HumanAction::Information),
+                        body: "outside".into(),
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let device = device_token(&env).await;
+    let waiting = |turn: &Value| turn["decision_hosts"][0]["external_waiting"].clone();
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(waiting(&turn), 2, "{turn}");
+    let (status, body) = env
+        .post(
+            &format!("/api/decisions/requests/{}", ids[0]),
+            TOKEN,
+            &json!({"answer": "done"}),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(waiting(&turn), 1, "{turn}");
 }

@@ -509,7 +509,7 @@ async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
             actor: actor.into(),
             by: None,
         };
-        let (status, body) = super::check_submission(&state, &check, &mine).await;
+        let (status, body) = super::check_submission(&state, &check, &mine, false).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["receipt"].clone()
     };
@@ -551,4 +551,86 @@ async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
     }
     drop(state);
     relay.await.unwrap();
+}
+
+/// A paired device's receipt check never learns about an external
+/// participant's card: one reads as gone, here and on a Fleet host, and its
+/// answer is never returned. The operator's check, and a device's check of an
+/// ordinary question, are unchanged.
+#[tokio::test]
+async fn a_device_receipt_check_reads_an_external_card_as_gone() {
+    let f = fixture().await;
+    let mut outside = agent();
+    outside.agent_session_id = "external:p1:e1".into();
+    let external = f
+        .mailbox
+        .create(
+            outside.clone(),
+            Participant::console(outside.room.clone()),
+            NewRequest {
+                body: "Which repo?".into(),
+                human_action: Some(HumanAction::Choice),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    for id in [&external, &f.question] {
+        f.mailbox
+            .reply_as_operator(
+                &console(),
+                id,
+                RequestStatus::Completed,
+                "SECRET ANSWER".into(),
+                None,
+                None,
+                Some(Submission {
+                    key: K2.into(),
+                    actor: "web:token".into(),
+                    by: None,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let request = f.mailbox.peek_for(&console(), &external).await.unwrap();
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    store.upsert_host(fleet_host("mini")).await;
+    let (runtime, mut commands) = FleetRuntime::new(store);
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let _ = command
+                .reply
+                .send(Ok(FleetCommandResult::collaboration_request(
+                    request.clone(),
+                )));
+        }
+    });
+    let state = f.state.with_fleet(Some(runtime));
+    let mine = Submission {
+        key: K1.into(),
+        actor: "device:dev_phone".into(),
+        by: None,
+    };
+    let check = |id: &str, host: Option<&str>| super::SubmissionCheck {
+        kind: super::CheckKind::Request,
+        id: id.into(),
+        host: host.map(str::to_owned),
+        host_node: None,
+        submission: K1.into(),
+        generation: None,
+    };
+    for host in [None, Some("mini")] {
+        let (status, body) =
+            super::check_submission(&state, &check(&external, host), &mine, true).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["receipt"], json!({"state": "gone"}), "{host:?}");
+        let (_, owner) =
+            super::check_submission(&state, &check(&external, host), &mine, false).await;
+        assert!(owner.to_string().contains("SECRET"), "{host:?} {owner}");
+    }
+    let (_, ordinary) =
+        super::check_submission(&state, &check(&f.question, None), &mine, true).await;
+    assert!(ordinary.to_string().contains("SECRET"), "{ordinary}");
 }

@@ -1536,6 +1536,43 @@ impl CollaborationStore {
             .await
     }
 
+    /// The open external participants' questions in the operator's queue
+    /// ([`super::hidden_from_devices`]), each as the little a paired
+    /// device's count of them needs: no page or byte limit, no sort, no
+    /// body. Unanswerable ones and FYIs are left out (neither waits on a
+    /// decision).
+    pub async fn open_external_questions(
+        &self,
+    ) -> Result<Vec<super::ExternalQuestion>, CollaborationError> {
+        self.ensure_enabled()?;
+        let now = OffsetDateTime::now_utc();
+        let requests = self.requests.read().await;
+        let confirmed = self.subject.snapshot();
+        Ok(requests
+            .values()
+            .filter(|request| {
+                request.needs_human_response()
+                    && super::hidden_from_devices(request)
+                    && !request.fyi
+                    && !crate::decision_queue::is_seen_fyi(request)
+                    && super::protected_review::handoff_pending(&requests, request)
+                    && unanswerable(
+                        request,
+                        confirmed
+                            .get(&request.id)
+                            .map(|(ep, at)| (ep.as_str(), *at)),
+                        now,
+                    )
+                    .is_none()
+            })
+            .map(|request| super::ExternalQuestion {
+                workspace_id: request.workspace_id.clone(),
+                work_id: request.work_id.clone(),
+                from_session_id: request.from.agent_session_id.clone(),
+            })
+            .collect())
+    }
+
     /// [`Self::open_human_requests_folded`]; with `hide_external`, without
     /// what a paired device never receives
     /// ([`super::hidden_from_devices`]), left out before the page is cut and

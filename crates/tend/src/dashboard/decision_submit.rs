@@ -95,10 +95,21 @@ pub(super) fn submission(
 
 /// Run the decision in its own task: a client that disconnects drops this
 /// handler, never a store write half-way through.
-pub(super) async fn detached<F>(decide: F) -> Response
+///
+/// A decision that went through forgets the board kept for paired devices,
+/// so their next read (and its `external_waiting`) shows it at once.
+pub(super) async fn detached<F>(state: &super::server::AppState, decide: F) -> Response
 where
     F: Future<Output = (StatusCode, Value)> + Send + 'static,
 {
+    let sources = state.home_sources.clone();
+    let decide = async move {
+        let (status, body) = decide.await;
+        if status.is_success() {
+            sources.forget_device_board().await;
+        }
+        (status, body)
+    };
     match tokio::spawn(decide).await {
         Ok((status, body)) => (status, Json(body)).into_response(),
         Err(error) => refuse(

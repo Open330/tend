@@ -16,6 +16,7 @@ mod projects;
 mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
+pub(crate) use projects::quiet_sample;
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
@@ -93,12 +94,13 @@ impl Store {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
+            fields.remove(projects::QUIET_SAMPLE);
         }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators
             .get_mut(actor)
-            .is_some_and(|marks| record_wakes(marks, &activity, now));
+            .is_some_and(|marks| record_wakes(marks, &activity, now, true));
         apply_projection(
             &mut board,
             operators.get(actor),
@@ -134,6 +136,7 @@ impl Store {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
+            fields.remove(projects::QUIET_SAMPLE);
         }
         let now = OffsetDateTime::now_utc();
         let mut marks = self
@@ -143,7 +146,7 @@ impl Store {
             .get(actor)
             .cloned()
             .unwrap_or_default();
-        record_wakes(&mut marks, &activity, now);
+        record_wakes(&mut marks, &activity, now, false);
         apply_projection(
             &mut board,
             Some(&marks),
@@ -159,6 +162,9 @@ impl Store {
     /// Counts-only diagnostics sample clock and activity without writing operator state.
     pub(super) async fn preview(&self, mut board: Value, actor: &str) -> Value {
         let activity = Activity::read(&board);
+        if let Some(fields) = board.as_object_mut() {
+            fields.remove(projects::QUIET_SAMPLE);
+        }
         let now = OffsetDateTime::now_utc();
         let mut marks = self
             .operators
@@ -167,7 +173,7 @@ impl Store {
             .get(actor)
             .cloned()
             .unwrap_or_default();
-        record_wakes(&mut marks, &activity, now);
+        record_wakes(&mut marks, &activity, now, false);
         apply_projection(
             &mut board,
             Some(&marks),
@@ -381,13 +387,23 @@ impl Store {
     }
 }
 
-fn record_wakes(marks: &mut Marks, activity: &Activity, now: OffsetDateTime) -> bool {
+/// `operator`: the operator's own read, the one that saves: only it settles
+/// an older snooze's baseline ([`Activity::settle_quiet`]).
+fn record_wakes(
+    marks: &mut Marks,
+    activity: &Activity,
+    now: OffsetDateTime,
+    operator: bool,
+) -> bool {
     let mut changed = false;
     for (key, mark) in marks {
         let Some(snooze) = mark.snooze.as_mut().filter(|s| s.wake.is_none()) else {
             continue;
         };
         changed |= activity.migrate(key, snooze);
+        if operator {
+            changed |= activity.settle_quiet(snooze);
+        }
         changed |= activity.observe_queues(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))

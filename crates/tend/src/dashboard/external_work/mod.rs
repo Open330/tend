@@ -2176,27 +2176,11 @@ fn audience_key(entry: &Value) -> Option<String> {
     Some(format!("{kind}:{id}"))
 }
 
-/// Whether a host's `turn_people` names anyone for this entry: such a card is
-/// meant for those people, not for every reader.
-fn assigned(entry: &Value, people: Option<&Value>) -> bool {
-    audience_key(entry)
-        .and_then(|key| people?.get(key)?.as_array().map(|list| !list.is_empty()))
-        .unwrap_or(false)
-}
-
-/// The count a paired device gets for one `/api/decisions` host section: how
-/// many external/outbound cards [`strip_external_for_device`] will remove that
-/// this device's person would see, and nothing else about them — no names, no
-/// text, no recipients.
-///
-/// - With a person (`person_targeting`), call it after `scope_queue`: only
-///   cards marked `mine: true` count, so a card meant for another operator on
-///   a shared host never does.
-/// - Without one (a device approved with the token), call it BEFORE
-///   `scope_queue` (which drops `turn_people`): only cards the host assigns to
-///   nobody count. A card assigned to anyone is someone's, never this
-///   device's.
-pub(in crate::dashboard) fn count_external_for_device(section: &Value, person: bool) -> usize {
+/// Per external/outbound card a host section holds that waits on a
+/// decision (not unanswerable, not FYI), the people that host lists it for
+/// in `turn_people` (empty: nobody in particular). Read before `scope_queue`,
+/// which drops `turn_people`. Nothing else about the cards is kept.
+pub(in crate::dashboard) fn external_audiences(section: &Value) -> Vec<Vec<String>> {
     let people = section.pointer("/queue/turn_people");
     section
         .pointer("/queue/items")
@@ -2204,13 +2188,30 @@ pub(in crate::dashboard) fn count_external_for_device(section: &Value, person: b
         .into_iter()
         .flatten()
         .filter(|item| is_external_item(item))
-        .filter(|item| {
-            if person {
-                item.get("mine") == Some(&Value::Bool(true))
-            } else {
-                !assigned(item, people)
-            }
+        .filter(|item| item["unanswerable"].is_null() && item["attention"] != "fyi")
+        .map(|item| {
+            audience_key(item)
+                .and_then(|key| people?.get(key)?.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|person| person.as_str().map(str::to_owned))
+                .collect()
         })
+        .collect()
+}
+
+/// How many of these cards (their audiences, from [`external_audiences`])
+/// are a paired device's to know about: those its person is listed for, and
+/// those listed for nobody. A device with no person (approved with the
+/// token) gets only the latter. Whether the device could decide one is not
+/// asked: the count points to the web or Mac.
+pub(in crate::dashboard) fn count_for_device(
+    audiences: &[Vec<String>],
+    person: Option<&str>,
+) -> usize {
+    audiences
+        .iter()
+        .filter(|people| people.is_empty() || person.is_some_and(|p| people.iter().any(|q| q == p)))
         .count()
 }
 

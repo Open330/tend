@@ -39,6 +39,16 @@ pub(crate) struct Operator<'a> {
     pub surface: &'a str,
 }
 
+impl Operator<'_> {
+    /// A paired device (the route marks it with the `ios` surface).
+    fn device(&self) -> bool {
+        self.surface == DEVICE_SURFACE
+    }
+}
+
+/// The surface a paired device's Older is recorded under.
+const DEVICE_SURFACE: &str = "ios";
+
 static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
     let mut key = [0; 32];
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -132,7 +142,11 @@ pub(super) async fn handler(
         decide_only,
         actor: &actor,
         credential: &credential.to_string(),
-        surface: if device.is_some() { "ios" } else { "web" },
+        surface: if device.is_some() {
+            DEVICE_SURFACE
+        } else {
+            "web"
+        },
     };
     match run(&state, &operator, request).await {
         Ok(outcome) => Json(outcome).into_response(),
@@ -170,8 +184,7 @@ pub(crate) async fn run(
         return Ok(Outcome::new(Vec::new()));
     }
     if let Request::PreviewStale { cards } = request {
-        let board =
-            home::scoped_board(state, 100, operator.profile, operator.decide_only, None).await;
+        let board = turn_board(state, operator).await;
         let selection = stale_selection(&board, cards)?;
         return run_with_board(
             state,
@@ -185,6 +198,21 @@ pub(crate) async fn run(
         .await;
     }
     run_with_board(state, operator, request, None, None).await
+}
+
+/// The Your turn board an Older preview picks from: a paired device's own
+/// (without external cards, which it can never preview, see or close; the
+/// signed preview then covers only what it showed), else the operator's.
+async fn turn_board(state: &AppState, operator: &Operator<'_>) -> Value {
+    if operator.device() {
+        let (raw, _) = home::device_raw_board(state, 100, false).await;
+        state
+            .home_sources
+            .device_view(raw, operator.profile, operator.decide_only, None)
+            .await
+    } else {
+        home::scoped_board(state, 100, operator.profile, operator.decide_only, None).await
+    }
 }
 
 fn stale_selection(
@@ -273,9 +301,7 @@ async fn run_with_board(
             let board = if let Some(board) = board {
                 board
             } else {
-                fetched =
-                    home::scoped_board(state, 100, operator.profile, operator.decide_only, None)
-                        .await;
+                fetched = turn_board(state, operator).await;
                 &fetched
             };
             let groups = preview_groups(board, selection, &local)?

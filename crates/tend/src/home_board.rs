@@ -2622,13 +2622,13 @@ pub mod dismiss;
 mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::{cards, queue_counts, scope_queue};
+pub(crate) use later::{cards, queue_counts, quiet_sample, scope_queue};
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod observation;
 pub use observation::{backlog_events, checkout_roots, scheduled_events, ProjectObservation};
 mod sources;
-pub use sources::{accepted, HomeSources, BOARD_REUSE};
+pub use sources::{accepted, ExternalAudiences, HomeSources, BOARD_REUSE};
 
 #[cfg(test)]
 mod parity;

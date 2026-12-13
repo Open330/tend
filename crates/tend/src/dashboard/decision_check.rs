@@ -131,14 +131,18 @@ pub(in crate::dashboard) async fn check_handler(
         }
         Err(response) => return *response,
     };
-    let (code, body) = check_submission(&state, &check, &mine).await;
+    let (code, body) = check_submission(&state, &check, &mine, device.is_some()).await;
     (code, Json(body)).into_response()
 }
 
+/// `device`: a paired device asking, which never learns anything about an
+/// external participant's card ([`crate::collaboration::hidden_from_devices`]):
+/// one reads as gone, here or on a Fleet host, its answer never returned.
 pub(in crate::dashboard) async fn check_submission(
     state: &AppState,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
     let hosts = fleet_hosts(state).await;
     let remote = check
@@ -149,7 +153,7 @@ pub(in crate::dashboard) async fn check_submission(
         return ok(json!({ "state": "unknown" }));
     }
     match (check.kind, remote) {
-        (CheckKind::Request, None) => request_local(state, check, mine).await,
+        (CheckKind::Request, None) => request_local(state, check, mine, device).await,
         (CheckKind::Review, None) => review_local(state, check, mine).await,
         (kind, Some(alias)) => {
             let host = hosts.iter().find(|host| host.alias == alias && !host.local);
@@ -165,16 +169,22 @@ pub(in crate::dashboard) async fn check_submission(
                 return refused(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
             };
             match kind {
-                CheckKind::Request => request_remote(fleet, host, check, mine).await,
+                CheckKind::Request => request_remote(fleet, host, check, mine, device).await,
                 CheckKind::Review => review_remote(fleet, host, check, mine).await,
             }
         }
     }
 }
 
-async fn request_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
+async fn request_local(
+    state: &AppState,
+    check: &SubmissionCheck,
+    mine: &Submission,
+    device: bool,
+) -> Checked {
     use crate::collaboration::CollaborationError as E;
     match state.collaboration.peek_for(&console(), &check.id).await {
+        Ok(request) if device && crate::collaboration::hidden_from_devices(&request) => gone(),
         Ok(request) => request_state(&request, mine, check.generation),
         Err(E::NotFound(_)) => gone(),
         Err(e @ E::NotParticipant(_)) => refused(StatusCode::FORBIDDEN, e.to_string()),
@@ -202,6 +212,7 @@ async fn request_remote(
     host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
     let alias = &host.alias;
     let read = read_on_host(
@@ -215,6 +226,13 @@ async fn request_remote(
     .await;
     match read {
         Ok(result) => match result.collaboration_request {
+            Some(request)
+                if request.id == check.id
+                    && device
+                    && crate::collaboration::hidden_from_devices(&request) =>
+            {
+                gone()
+            }
             Some(request) if request.id == check.id => {
                 if request.to.console {
                     let (code, mut body) = request_state(&request, mine, check.generation);

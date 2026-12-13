@@ -4058,6 +4058,111 @@ mod tests {
         assert!(commands.recv().await.is_none());
     }
 
+    /// A paired device's Older never previews, shows or closes an external
+    /// participant's card: its preview picks from the device board, and the
+    /// host is asked only about ordinary cards. The operator's preview still
+    /// lists both.
+    #[tokio::test]
+    async fn a_device_older_preview_never_names_an_external_card() {
+        use crate::collaboration::older::{Outcome, Receipt, Status};
+        use crate::fleet::{
+            FleetCommandResult, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
+        };
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.node_id = Some(crate::NodeId::generate());
+        host.mode = HostAccessMode::Control;
+        host.capabilities = vec![
+            FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            FLEET_DECISION_OLDER_CAPABILITY.into(),
+        ];
+        store.upsert_host(host).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => {
+                        let question = |id: &str, from: &str| {
+                            json!({
+                                "kind": "human_request", "request_id": id, "generation": 1,
+                                "body": format!("Old question {id}"), "from_session_id": from,
+                                "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                            })
+                        };
+                        let items = vec![
+                            question("plain", "agent"),
+                            question("ext", "external:p1:e1"),
+                        ];
+                        FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": items})).unwrap(),
+                        )
+                    }
+                    FleetOperation::DecisionOlder { action } => {
+                        log.lock()
+                            .unwrap()
+                            .push(action.items.iter().map(|i| i.id.clone()).collect());
+                        FleetCommandResult::decision_older(
+                            action
+                                .items
+                                .into_iter()
+                                .map(|item| Receipt {
+                                    item,
+                                    title: None,
+                                    reason: None,
+                                    status: Status::Eligible,
+                                })
+                                .collect(),
+                        )
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let preview = json!({"action": "preview"});
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/older",
+            &as_device,
+            Some(preview.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert!(!body.to_string().contains("ext"), "{body}");
+        let _: Outcome = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            asked.lock().unwrap().clone(),
+            vec![vec!["plain".to_owned()]]
+        );
+        let as_owner = [
+            (header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}")),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/older",
+            &as_owner,
+            Some(preview),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut ids = asked.lock().unwrap().last().cloned().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["ext", "plain"]);
+    }
+
     async fn older_fixture_relay(
         mut commands: crate::fleet::FleetCommandReceiver,
         expected: BTreeMap<&str, crate::NodeId>,
@@ -7054,8 +7159,11 @@ mod tests {
                     );
                 }
                 assert_eq!(*waited, 0, "{phone} {route}");
+                // The open external question waits on a decision; the one
+                // nobody can answer any more does not, and the decided
+                // approval is history.
                 let expected = match (phone, *route) {
-                    ("owner phone", r) if !r.starts_with("/api/decisions/history") => 2,
+                    ("owner phone", r) if !r.starts_with("/api/decisions/history") => 1,
                     _ => 0,
                 };
                 assert_eq!(*waits, expected, "{phone} {route}: external_waiting");
@@ -7295,14 +7403,10 @@ mod tests {
                     assert!(waits.is_empty(), "{phone} {route}: {waits:?}");
                     continue;
                 }
-                // Unassigned approvals: each phone's, on each Fleet host;
-                // but Your turn (decide-only) never counts another host's
-                // approval as the owner's phone's to decide.
-                let expected = if phone == "owner phone" && *route == "/api/decisions/turn" {
-                    0
-                } else {
-                    2
-                };
+                // Unassigned approvals: each phone's, on each Fleet host,
+                // on every route; whether the phone could decide them does
+                // not enter (the count points to the web or Mac).
+                let expected = 2;
                 assert_eq!(waited.get("new"), Some(&0), "{phone} {route}");
                 assert_eq!(waits.get("new"), Some(&expected), "{phone} {route}");
                 // The older relay's count comes from its (whole) page: on a

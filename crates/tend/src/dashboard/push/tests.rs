@@ -1638,3 +1638,61 @@ async fn a_failed_start_leaves_no_push_sender_and_a_stopped_one_ends() {
         .expect("the sender stops with the server");
     drop(stop);
 }
+
+/// Pushes go only to paired devices, which never get an external
+/// participant's card: one arriving makes no alert, badge, body or sender
+/// label, even with content allowed on both sides; an ordinary question
+/// after it is pushed and badged alone.
+#[tokio::test]
+async fn external_cards_make_no_push() {
+    use crate::collaboration::{HumanAction, NewRequest};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], true)).await;
+    let (phone, _) = pair(&h.app, "phone").await;
+    register(&h.app, &phone, PHONE_A, "production", true).await;
+    tick(&h, 0).await;
+    let _ = fake.take();
+    let console = crate::dashboard::external_work::relay_console;
+    let ask = |session: &str, body: &str| {
+        let mut from = console();
+        from.console = false;
+        from.agent_session_id = session.into();
+        from.alias = Some(format!("label-{session}"));
+        from.pane = "%7".into();
+        (
+            from,
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: body.into(),
+                ..NewRequest::default()
+            },
+        )
+    };
+    for session in [
+        "external:p1:e1",
+        crate::collaboration::EXTERNAL_OUTBOUND_SESSION,
+    ] {
+        let (from, request) = ask(session, "SECRET EXTERNAL BODY");
+        h.state
+            .collaboration
+            .create(from, console(), request)
+            .await
+            .unwrap();
+    }
+    tick(&h, 15).await;
+    assert!(fake.take().is_empty(), "an external card was pushed");
+    let (from, request) = ask("sess-ordinary", "Ordinary question?");
+    h.state
+        .collaboration
+        .create(from, console(), request)
+        .await
+        .unwrap();
+    tick(&h, 30).await;
+    let sent = fake.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let body = sent[0].body.to_string();
+    assert!(body.contains("Ordinary question?"), "{body}");
+    assert!(!body.contains("SECRET"), "{body}");
+    assert!(!body.contains("external"), "{body}");
+    assert_eq!(sent[0].body["aps"]["badge"], 1, "{body}");
+}

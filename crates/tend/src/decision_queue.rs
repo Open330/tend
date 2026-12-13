@@ -535,35 +535,6 @@ pub async fn read_pending_for(
     queue
 }
 
-/// Every open external participant's card in the operator's queue, for a
-/// paired device's count of them: no page limit and no byte budget (nothing
-/// here leaves the process), no review items or agents. `None` when the
-/// questions cannot be read, so a count is never a silent zero.
-pub async fn read_external_pending(
-    collaboration: &crate::collaboration::CollaborationStore,
-) -> Option<PendingQueue> {
-    let page = collaboration
-        .open_human_requests_folded_for(usize::MAX, ExternalCards::Only)
-        .await
-        .ok()?;
-    let items = page
-        .requests
-        .iter()
-        .map(|request| {
-            let mut entry = HumanRequestEntry::from_request(request);
-            entry.unanswerable = page.folded.get(&request.id).cloned().map(Box::new);
-            PendingItem::HumanRequest(entry)
-        })
-        .collect();
-    Some(PendingQueue {
-        turn_people: std::collections::BTreeMap::new(),
-        truncated: false,
-        items,
-        unavailable: Vec::new(),
-        unanswerable_count: page.unanswerable_count,
-    })
-}
-
 /// Read the decision history; the same operator rule as [`read_pending`].
 pub async fn read_history(
     reviews: &crate::review::ReviewStore,

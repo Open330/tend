@@ -32,6 +32,35 @@ pub(super) struct Snooze {
     observed: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) wake: Option<Wake>,
+    /// The baseline leaves external participants' cards out. A snooze saved
+    /// before that may still hold some: it wakes only on additions until the
+    /// operator's next read takes them out ([`Activity::settle_quiet`]).
+    #[serde(default)]
+    quiet: bool,
+}
+
+/// The board field carrying a paired device's snooze sample into the
+/// operator's board ([`quiet_sample`]); read and removed by the projection.
+pub(super) const QUIET_SAMPLE: &str = "snooze_sample";
+
+/// The sample a board gives snoozes, without external cards, and the hosts
+/// whose decisions it saw only in part.
+#[derive(Default, Deserialize, Serialize)]
+struct QuietSample {
+    projects: HashMap<String, Sample>,
+    partial: HashSet<String>,
+}
+
+/// `board`'s snooze sample ([`QUIET_SAMPLE`]): put on the operator's board
+/// from the board a paired device is shown, so both views sample the same
+/// ordinary cards, even where external ones crowd the operator's page.
+pub(crate) fn quiet_sample(board: &Value) -> Value {
+    let activity = Activity::read(board);
+    serde_json::to_value(QuietSample {
+        projects: activity.quiet,
+        partial: activity.partial,
+    })
+    .unwrap_or_default()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,6 +191,14 @@ impl Activity {
             .filter(|h| incomplete_decision_host(h))
             .filter_map(|h| str_of(h, "alias").map(str::to_owned))
             .collect();
+        // The device board's sample, when the operator's board carries it.
+        let (quiet, partial) = match board
+            .get(QUIET_SAMPLE)
+            .and_then(|sample| QuietSample::deserialize(sample).ok())
+        {
+            Some(sample) => (sample.projects, sample.partial),
+            None => (quiet, partial),
+        };
         Self {
             projects,
             quiet,
@@ -195,11 +232,38 @@ impl Activity {
                 .get(self.projects.get_key_value(project)?.0)
                 .cloned()
                 .unwrap_or_default(),
+            quiet: true,
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
             wake: None,
         })
+    }
+
+    /// A snooze saved before baselines left external cards out: take out of
+    /// its baseline the external cards this (operator's) read still shows,
+    /// the hashes its full sample has and the external-free one lacks. Only
+    /// the operator's read does this; it is saved like any other change.
+    pub(super) fn settle_quiet(&self, mark: &mut Snooze) -> bool {
+        if mark.quiet || !mark.host_scoped {
+            return false;
+        }
+        let empty = Sample::default();
+        let full = self.projects.get(&mark.project).unwrap_or(&empty);
+        let quiet = self.quiet.get(&mark.project).unwrap_or(&empty);
+        let blank = HostSample::default();
+        for (host, baseline) in &mut mark.baseline.hosts {
+            let all = full.hosts.get(host).unwrap_or(&blank);
+            let kept = quiet.hosts.get(host).unwrap_or(&blank);
+            baseline
+                .turn
+                .retain(|event| !all.turn.contains(event) || kept.turn.contains(event));
+            baseline
+                .fyi
+                .retain(|event| !all.fyi.contains(event) || kept.fyi.contains(event));
+        }
+        mark.quiet = true;
+        true
     }
 
     /// Older snoozes used a display name and an unscoped local queue sample.
@@ -265,8 +329,9 @@ impl Activity {
         for host in current.hosts.keys().chain(mark.baseline.hosts.keys()) {
             let before = mark.baseline.hosts.get(host).unwrap_or(&blank);
             let after = current.hosts.get(host).unwrap_or(&blank);
-            // Missing rows aren't evidence of activity when coverage is partial.
-            let whole = !self.partial.contains(host);
+            // Missing rows aren't evidence of activity when coverage is
+            // partial, nor against a baseline that may hold external cards.
+            let whole = mark.quiet && !self.partial.contains(host);
             let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
                 !new.is_subset(old) || (whole && new != old)
             };
@@ -284,5 +349,46 @@ impl Activity {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snooze saved before baselines left external cards out holds their
+    /// events. It does not wake because the external-free sample lacks them,
+    /// and the operator's read takes them out of its baseline.
+    #[test]
+    fn an_older_snooze_holding_external_cards_neither_wakes_nor_keeps_them() {
+        let card = |id: &str, from: &str| {
+            json!({"type": "decision", "id": id, "project_id": "p", "host": "h",
+                   "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
+        };
+        let board = json!({
+            "generated_at": "2026-12-14T00:00:00Z",
+            "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+            "lanes": {"needs_you": {"groups": [{"items": [
+                card("a", "sess"), card("x", "external:p1:e1"),
+            ]}]}},
+        });
+        let activity = Activity::read(&board);
+        // As saved before: the baseline is the full sample.
+        let mut older = activity.snooze("p").unwrap();
+        older.baseline = activity.projects["p"].clone();
+        older.quiet = false;
+        older.observed = activity.observed;
+        let mut eager = older.clone();
+        eager.quiet = true;
+        assert_eq!(activity.wake_reason(&eager), Some("your_turn"), "the case");
+        assert_eq!(activity.wake_reason(&older), None);
+        assert!(activity.settle_quiet(&mut older));
+        assert!(older.quiet);
+        assert_eq!(
+            serde_json::to_value(&older.baseline).unwrap(),
+            serde_json::to_value(&activity.quiet["p"]).unwrap()
+        );
+        assert_eq!(activity.wake_reason(&older), None);
+        assert!(!activity.settle_quiet(&mut older), "settled once");
     }
 }

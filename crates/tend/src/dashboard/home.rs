@@ -80,15 +80,29 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
 
 /// The board, built now: everything gathered, then the finished units'
 /// reviewed marks looked up by their exact keys.
+///
+/// It carries the snooze sample of the board a paired device is shown
+/// (`snooze_sample`, taken out by the projection): snoozes are shared with
+/// the operator's devices, so both views compare the same ordinary cards,
+/// even where external cards crowd the operator's page.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
-    let (hosts, decisions) = tokio::join!(
+    let (hosts, decisions, device) = tokio::join!(
         board_hosts(state),
-        super::decisions::queue_sections(state, limit)
+        super::decisions::queue_sections(state, limit),
+        async {
+            if limit == DEFAULT_LIMIT {
+                shared_device_board(state, limit).await.0
+            } else {
+                device_raw_board(state, limit, false).await.0
+            }
+        }
     );
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    draft.finish(reviewed.as_ref())
+    let mut board = draft.finish(reviewed.as_ref());
+    board["snooze_sample"] = home_board::quiet_sample(&device);
+    board
 }
 
 /// The push sender's broader queue read projected with the same page size
@@ -244,16 +258,17 @@ pub(crate) async fn scoped_board(
 /// The board a paired device sees, unprojected: built like [`board`] but
 /// from queue sections without external cards (this host's left out at the
 /// source, a Fleet host's stripped), so its counts, coverage, `truncated`,
-/// project activity and groups are what they would be without them. Also
-/// the sections to count external cards from
-/// ([`super::decisions::device_queue_sections`]).
+/// project activity and groups are what they would be without them. With
+/// `count`, also the external cards' audiences to count from
+/// ([`super::decisions::device_queue_sections`]); writes pass `false`.
 pub(in crate::dashboard) async fn device_raw_board(
     state: &AppState,
     limit: usize,
-) -> (Value, Vec<Value>) {
+    count: bool,
+) -> (Value, super::decisions::ExternalAudiences) {
     let (hosts, (mut visible, full)) = tokio::join!(
         board_hosts(state),
-        super::decisions::device_queue_sections(state, limit)
+        super::decisions::device_queue_sections(state, limit, count)
     );
     visible
         .iter_mut()
@@ -268,14 +283,17 @@ pub(in crate::dashboard) async fn device_raw_board(
 /// there is one, like [`shared_board`]. It holds nothing about a device's
 /// audience: each read projects it and counts its external cards for that
 /// device. Writes read [`device_raw_board`] afresh.
-async fn shared_device_board(state: &AppState, limit: usize) -> (Value, Vec<Value>) {
+async fn shared_device_board(
+    state: &AppState,
+    limit: usize,
+) -> (Value, super::decisions::ExternalAudiences) {
     let mut last = state.home_sources.last_device_board.lock().await;
     if let Some((at, kept)) = last.as_ref() {
         if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
             return kept.clone();
         }
     }
-    let built = device_raw_board(state, limit).await;
+    let built = device_raw_board(state, limit, true).await;
     if limit == DEFAULT_LIMIT {
         *last = Some((std::time::Instant::now(), built.clone()));
     }
@@ -295,8 +313,7 @@ pub(in crate::dashboard) async fn device_board_source(
     person: Option<&str>,
 ) -> Value {
     let (board, counted) = shared_device_board(state, limit).await;
-    let now = time::OffsetDateTime::now_utc();
-    let counts = super::decisions::external_counts(&counted, person, decide_only, now);
+    let counts = super::decisions::external_counts(&counted, person);
     let mut scoped = state
         .home_sources
         .device_view(board, actor, decide_only, person)
@@ -316,7 +333,7 @@ pub(crate) async fn set_later(
     device: bool,
 ) -> Result<(), String> {
     let board = if device {
-        device_raw_board(state, DEFAULT_LIMIT).await.0
+        device_raw_board(state, DEFAULT_LIMIT, false).await.0
     } else {
         board(state, DEFAULT_LIMIT).await
     };

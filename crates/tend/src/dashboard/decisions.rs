@@ -312,8 +312,8 @@ pub(super) async fn queue_handler(
     // Their number per host comes from a read of those cards alone.
     let (mut hosts, counts) = if device.is_some() {
         let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
-        let (first, full) = device_queue_sections(&state, page + 1).await;
-        let counts = external_counts(&full, person.as_deref(), decide_only, now);
+        let (first, audiences) = device_queue_sections(&state, page + 1, true).await;
+        let counts = external_counts(&audiences, person.as_deref());
         let hosts = device_page(page, "queue", first, |section, n| {
             reread_queue_section(&state, section, n)
         })
@@ -376,45 +376,58 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
     hosts
 }
 
+/// Per host alias whose number is known, the audience of each external card
+/// waiting there ([`super::external_work::external_audiences`]): all a paired
+/// device's count needs, and nothing else about them.
+pub(in crate::dashboard) use crate::home_board::ExternalAudiences;
+
 /// The queue sections for a paired device, read without external cards: this
 /// host's at the source, a Fleet host's at the source when its relay can
-/// ([`filters_external`]; the caller strips any other's). Also, per host
-/// whose number is known, a section holding only its external cards, to
-/// count them from ([`external_counts`]):
+/// ([`filters_external`]; the caller strips any other's). With `count`, also
+/// the audiences of the external cards per host whose number is known
+/// ([`external_counts`]):
 ///
-/// - this host: every open one, read straight from the store (no page or
-///   byte limit, no review items, agents or second queue read);
+/// - this host: every open one, straight from the store (no page or byte
+///   limit, no sort, no bodies, no second queue read);
 /// - a Fleet host that filters: an `only` read, known when complete;
 /// - any other Fleet host: its (whole) device read, known when complete.
 ///
 /// A host whose count cannot be read in full is left out, so its count is
-/// absent rather than a silent zero.
+/// absent rather than a silent zero. Writes pass `count: false` and read
+/// nothing for it.
 pub(in crate::dashboard) async fn device_queue_sections(
     state: &AppState,
     limit: usize,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    count: bool,
+) -> (Vec<serde_json::Value>, ExternalAudiences) {
     let fleet_hosts = fleet_hosts(state).await;
     let alias = local_alias(&fleet_hosts);
     let (visible, counted) = tokio::join!(
         local_queue_section(state, alias.clone(), limit, ExternalCards::Hide),
-        local_external_section(state, alias),
+        async {
+            if count {
+                local_external_audiences(state).await.map(|a| (alias, a))
+            } else {
+                None
+            }
+        },
     );
     let mut hosts = vec![visible];
-    let mut counts: Vec<serde_json::Value> = counted.into_iter().collect();
+    let mut audiences: ExternalAudiences = counted.into_iter().collect();
     if let Some(fleet) = &state.fleet {
         let remote = futures::future::join_all(
             fleet_hosts
                 .into_iter()
                 .filter(|host| !host.local)
-                .map(|host| remote_device_sections(state, fleet, host, limit)),
+                .map(|host| remote_device_sections(state, fleet, host, limit, count)),
         )
         .await;
         for (visible, counted) in remote {
             hosts.push(visible);
-            counts.extend(counted);
+            audiences.extend(counted);
         }
     }
-    (hosts, counts)
+    (hosts, audiences)
 }
 
 /// Whether a section read every item its host holds, so a count from it is
@@ -424,62 +437,86 @@ fn complete(section: &serde_json::Value) -> bool {
         && section["unavailable"].as_array().is_none_or(Vec::is_empty)
 }
 
-/// One Fleet host's device section and, when known, its external-only one
-/// (see [`device_queue_sections`]).
+/// A section's alias and its external cards' audiences, when it is
+/// [`complete`].
+fn audiences_of(section: &serde_json::Value) -> Option<(String, Vec<Vec<String>>)> {
+    complete(section).then(|| {
+        (
+            section["alias"].as_str().unwrap_or_default().to_owned(),
+            super::external_work::external_audiences(section),
+        )
+    })
+}
+
+/// One Fleet host's device section and, with `count` and when known, its
+/// external cards' audiences (see [`device_queue_sections`]).
 async fn remote_device_sections(
     state: &AppState,
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
     limit: usize,
-) -> (serde_json::Value, Option<serde_json::Value>) {
+    count: bool,
+) -> (serde_json::Value, Option<(String, Vec<Vec<String>>)>) {
     if filters_external(&host) {
+        let only = crate::decision_queue::MAX_QUEUE_LIMIT;
         let (visible, counted) = tokio::join!(
             remote_queue_section(state, fleet, host.clone(), limit, ExternalCards::Hide),
-            remote_queue_section(
-                state,
-                fleet,
-                host,
-                crate::decision_queue::MAX_QUEUE_LIMIT,
-                ExternalCards::Only
-            ),
+            async {
+                if count {
+                    let section =
+                        remote_queue_section(state, fleet, host, only, ExternalCards::Only).await;
+                    audiences_of(&section)
+                } else {
+                    None
+                }
+            },
         );
-        (visible, Some(counted).filter(complete))
+        (visible, counted)
     } else {
         let visible = remote_queue_section(state, fleet, host, limit, ExternalCards::Include).await;
-        let counted = Some(visible.clone()).filter(complete);
+        let counted = if count { audiences_of(&visible) } else { None };
         (visible, counted)
     }
 }
 
-/// This host's open external cards alone, enriched like its queue section
-/// (`turn_people`), for [`external_counts`]; `None` when they cannot be read.
-async fn local_external_section(state: &AppState, alias: String) -> Option<serde_json::Value> {
-    let mut queue = crate::decision_queue::read_external_pending(&state.collaboration).await?;
-    super::turn_people::enrich(state, &mut queue, None).await;
-    Some(json!({ "alias": alias, "local": true, "control": true, "queue": queue }))
+/// The audience of each open external question on this host, read from the
+/// store without bodies ([`crate::collaboration::CollaborationStore::open_external_questions`]);
+/// `None` when they cannot be read.
+async fn local_external_audiences(state: &AppState) -> Option<Vec<Vec<String>>> {
+    let questions = state.collaboration.open_external_questions().await.ok()?;
+    let audience = super::turn_people::audience(state, None).await;
+    Some(
+        questions
+            .iter()
+            .map(|question| {
+                audience.as_ref().map_or_else(Vec::new, |audience| {
+                    let explicit = question
+                        .workspace_id
+                        .as_ref()
+                        .zip(question.work_id.as_ref())
+                        .map(|(ws, w)| crate::work::WorkIdentity::new(ws, w));
+                    let session = (question.workspace_id.is_none() && question.work_id.is_none())
+                        .then_some(&question.from_session_id);
+                    audience.people("human_request", explicit, session)
+                })
+            })
+            .collect(),
+    )
 }
 
-/// Per host alias, how many external cards wait for this device, from the
-/// full sections: with a person, those `scope_queue` marks `mine: true`;
-/// without one, those the host assigned to nobody (read before `scope_queue`
-/// drops `turn_people`).
+/// Per host alias, how many external cards wait for this device
+/// ([`super::external_work::count_for_device`]).
 pub(in crate::dashboard) fn external_counts(
-    full: &[serde_json::Value],
+    audiences: &ExternalAudiences,
     person: Option<&str>,
-    decide_only: bool,
-    now: time::OffsetDateTime,
 ) -> HashMap<String, usize> {
-    full.iter()
-        .map(|section| {
-            let count = if person.is_some() {
-                let mut scoped = section.clone();
-                crate::home_board::scope_queue(&mut scoped, person, decide_only, now);
-                super::external_work::count_external_for_device(&scoped, true)
-            } else {
-                super::external_work::count_external_for_device(section, false)
-            };
-            let alias = section["alias"].as_str().unwrap_or_default().to_owned();
-            (alias, count)
+    audiences
+        .iter()
+        .map(|(alias, cards)| {
+            (
+                alias.clone(),
+                super::external_work::count_for_device(cards, person),
+            )
         })
         .collect()
 }
@@ -1042,9 +1079,11 @@ pub(super) async fn review_handler(
         Ok(submission) => submission,
         Err(response) => return *response,
     };
-    decision_submit::detached(review_decide(
-        state, headers, id, decision, submission, by, account,
-    ))
+    let sources = state.clone();
+    decision_submit::detached(
+        &sources,
+        review_decide(state, headers, id, decision, submission, by, account),
+    )
     .await
 }
 
@@ -1574,9 +1613,13 @@ pub(super) async fn answer_handler(
         Err(response) => return *response,
     };
     let device = device.map(|device| device.0);
-    decision_submit::detached(Box::pin(answer_decide(
-        state, headers, device, id, answer, submission, by, account,
-    )))
+    let sources = state.clone();
+    decision_submit::detached(
+        &sources,
+        Box::pin(answer_decide(
+            state, headers, device, id, answer, submission, by, account,
+        )),
+    )
     .await
 }
 

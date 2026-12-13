@@ -22,6 +22,10 @@ pub const BOARD_REUSE: Duration = Duration::from_secs(2);
 
 type Cached<T> = Arc<Mutex<Option<(Instant, T)>>>;
 
+/// Per host alias, the people each external card waiting there is for (see
+/// `dashboard::decisions::ExternalAudiences`).
+pub type ExternalAudiences = Vec<(String, Vec<Vec<String>>)>;
+
 /// The daemon's stores the board reads besides agents and decisions.
 #[derive(Clone, Default)]
 pub struct HomeSources {
@@ -35,8 +39,9 @@ pub struct HomeSources {
     pub last_board: Cached<Value>,
     /// The last board built for paired devices (without external cards) and
     /// the sections their external counts are taken from, and when: devices
-    /// polling at once build it once, as the operator's readers do.
-    pub(crate) last_device_board: Cached<(Value, Vec<Value>)>,
+    /// polling at once build it once, as the operator's readers do. The
+    /// audiences are per host, one list of people per external card.
+    pub(crate) last_device_board: Cached<(Value, ExternalAudiences)>,
     #[cfg(feature = "dashboard")]
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
@@ -70,6 +75,12 @@ impl HomeSources {
     /// them again.
     pub async fn forget_boards(&self) {
         *self.last_board.lock().await = None;
+        *self.last_device_board.lock().await = None;
+    }
+
+    /// Forget only the board kept for paired devices (after a decision; the
+    /// operator's board keeps its reuse window as before).
+    pub async fn forget_device_board(&self) {
         *self.last_device_board.lock().await = None;
     }
 }

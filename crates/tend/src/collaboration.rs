@@ -614,6 +614,16 @@ pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
     from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
 }
 
+/// One open external participant's question, as a paired device's count of
+/// them reads it ([`CollaborationStore::open_external_questions`]): only
+/// what decides whom it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalQuestion {
+    pub workspace_id: Option<String>,
+    pub work_id: Option<String>,
+    pub from_session_id: String,
+}
+
 /// Which external participants' cards a decision read keeps
 /// ([`hidden_from_devices`]). Paired devices read with `Hide`; their count of
 /// waiting external cards reads `Only`. The default, `Include`, is the

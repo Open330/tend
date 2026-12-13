@@ -37,7 +37,7 @@ pub(crate) async fn set(
     request: Change,
 ) -> Result<(), String> {
     let board = if device {
-        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT).await;
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
         state
             .home_sources
             .device_view(raw, profile, decide_only, None)
@@ -148,7 +148,7 @@ pub(crate) async fn batch(
         return Err("select from 1 to 200 distinct cards".into());
     }
     let (raw, board) = if device {
-        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT).await;
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
         let board = state
             .home_sources
             .device_view(raw.clone(), actor, decide_only, None)
