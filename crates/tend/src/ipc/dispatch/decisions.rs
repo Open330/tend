@@ -142,7 +142,7 @@ pub(super) async fn older(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::set(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -311,7 +311,9 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => {
-                    match crate::dashboard::home::set_later(state, "owner", request, false).await {
+                    match crate::dashboard::home::set_later(state, "owner", request, false, false)
+                        .await
+                    {
                         Ok(()) => Response::ok(),
                         Err(error) => Response::err(error),
                     }

@@ -43,11 +43,28 @@ pub(super) struct Wake {
 
 pub(super) struct Activity {
     projects: HashMap<String, Sample>,
+    /// `projects` without external participants' cards. Snooze baselines and
+    /// wakes use this one, so the operator's board (which carries those
+    /// cards) and a paired device's board (which never does) agree on a
+    /// shared snooze: an external card neither wakes one nor ends up in a
+    /// baseline that the other view compares against.
+    quiet: HashMap<String, Sample>,
     partial: HashSet<String>,
     backlog_observed: HashSet<String>,
     scheduled_observed: HashSet<String>,
     card_projects: HashMap<String, String>,
     observed: OffsetDateTime,
+}
+
+/// A card raised by an external participant (an engagement's request or an
+/// outbound approval). Paired devices never receive these.
+fn external_card(card: &Value) -> bool {
+    let from = card["entry"]["from_session_id"]
+        .as_str()
+        .or_else(|| card["from_session_id"].as_str())
+        .unwrap_or("");
+    from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
+        || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
 }
 
 impl Snooze {
@@ -62,6 +79,7 @@ impl Snooze {
 impl Activity {
     pub(super) fn read(board: &Value) -> Self {
         let mut projects: HashMap<String, Sample> = HashMap::new();
+        let mut quiet: HashMap<String, Sample> = HashMap::new();
         let mut card_projects = HashMap::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
         for lane in ["needs_you", "fyi"] {
@@ -76,19 +94,25 @@ impl Activity {
                     .or_else(|| str_of(&card["focus"], "host"))
                     .or_else(|| card["host_aliases"].get(0)?.as_str())
                     .unwrap_or("");
-                let sample = projects
-                    .entry(project.to_owned())
-                    .or_default()
-                    .hosts
-                    .entry(host.to_owned())
-                    .or_default();
                 let event = public_id(
                     &json!([identity(card), revision(card), card["entry"]["updates"]]).to_string(),
                 );
-                if lane == "fyi" {
-                    sample.fyi.insert(event);
-                } else {
-                    sample.turn.insert(event);
+                let mut targets = vec![&mut projects];
+                if !external_card(card) {
+                    targets.push(&mut quiet);
+                }
+                for samples in targets {
+                    let sample = samples
+                        .entry(project.to_owned())
+                        .or_default()
+                        .hosts
+                        .entry(host.to_owned())
+                        .or_default();
+                    if lane == "fyi" {
+                        sample.fyi.insert(event.clone());
+                    } else {
+                        sample.turn.insert(event.clone());
+                    }
                 }
             }
         }
@@ -107,25 +131,27 @@ impl Activity {
                 };
                 observed.insert(alias.to_owned());
                 for (project, events) in items {
-                    let sample = projects
-                        .entry(project.clone())
-                        .or_default()
-                        .hosts
-                        .entry(alias.to_owned())
-                        .or_default();
-                    let set = if lane == "backlog" {
-                        &mut sample.backlog
-                    } else {
-                        &mut sample.scheduled
-                    };
-                    set.extend(
-                        events
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned),
-                    );
+                    for samples in [&mut projects, &mut quiet] {
+                        let sample = samples
+                            .entry(project.clone())
+                            .or_default()
+                            .hosts
+                            .entry(alias.to_owned())
+                            .or_default();
+                        let set = if lane == "backlog" {
+                            &mut sample.backlog
+                        } else {
+                            &mut sample.scheduled
+                        };
+                        set.extend(
+                            events
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned),
+                        );
+                    }
                 }
             }
         }
@@ -138,6 +164,7 @@ impl Activity {
             .collect();
         Self {
             projects,
+            quiet,
             partial,
             backlog_observed,
             scheduled_observed,
@@ -163,7 +190,11 @@ impl Activity {
         Some(Snooze {
             project: project.to_owned(),
             host_scoped: true,
-            baseline: self.projects.get(project)?.clone(),
+            baseline: self
+                .quiet
+                .get(self.projects.get_key_value(project)?.0)
+                .cloned()
+                .unwrap_or_default(),
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
@@ -195,7 +226,7 @@ impl Activity {
             return false;
         }
         let mut changed = false;
-        let current = self.projects.get(&mark.project);
+        let current = self.quiet.get(&mark.project);
         for (backlog, observed, covered) in [
             (true, &self.backlog_observed, &mut mark.backlog_observed),
             (
@@ -229,7 +260,7 @@ impl Activity {
             return None;
         }
         let empty = Sample::default();
-        let current = self.projects.get(&mark.project).unwrap_or(&empty);
+        let current = self.quiet.get(&mark.project).unwrap_or(&empty);
         let blank = HostSample::default();
         for host in current.hosts.keys().chain(mark.baseline.hosts.keys()) {
             let before = mark.baseline.hosts.get(host).unwrap_or(&blank);

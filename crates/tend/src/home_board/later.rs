@@ -1255,6 +1255,90 @@ mod tests {
         assert!(receipts[0].error.is_none());
     }
 
+    /// The operator's board carries external participants' cards; a paired
+    /// device's board never does. Both read and write the same snoozes.
+    #[tokio::test]
+    async fn external_cards_never_wake_or_seed_a_shared_snooze_in_either_view() {
+        let external = json!({"kind":"human_request","request_id":"ext-1","generation":0,
+            "body":"from outside","from_session_id":"external:p1:e1","action":"information",
+            "workspace_id":"project","work_id":"work"});
+        let base = || {
+            let mut input = fleet_input(OffsetDateTime::now_utc());
+            input.hosts.truncate(1);
+            input.decisions.truncate(1);
+            input
+        };
+        let with_external = |input: &BoardInput| {
+            let mut input = input.clone();
+            input.decisions[0]["queue"]["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(external.clone());
+            input
+        };
+
+        // Operator snoozes; an external card arrives. Neither view wakes it.
+        let quiet = base();
+        let store = Store::default();
+        snooze_card(&store, &quiet, "q0-0").await;
+        let owner = store
+            .apply(build(&with_external(&quiet)), "alice", false, None)
+            .await;
+        assert_eq!(card(&owner, "deferred", "q0-0")["snooze_wake"], Value::Null);
+        assert!(cards(&owner, "needs_you").any(|c| c["entry"]["request_id"] == "ext-1"));
+        let device = store.view(build(&quiet), "alice", false, None).await;
+        assert_eq!(
+            card(&device, "deferred", "q0-0")["snooze_wake"],
+            Value::Null
+        );
+        // An ordinary change still wakes it, in both views.
+        let mut changed = quiet.clone();
+        changed.decisions[0]["queue"]["items"][3]["body"] = json!("ordinary change");
+        let device = store.view(build(&changed), "alice", false, None).await;
+        assert_eq!(
+            card(&device, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+        let owner = store
+            .apply(build(&with_external(&changed)), "alice", false, None)
+            .await;
+        assert_eq!(
+            card(&owner, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+
+        // A device snoozes while an external card is already on the
+        // operator's board: the operator's next read does not wake it.
+        let store = Store::default();
+        let raw = build(&quiet);
+        let shown = store.view(raw.clone(), "alice", false, None).await;
+        let target =
+            serde_json::from_value(card(&shown, "needs_you", "q0-0")["triage"].clone()).unwrap();
+        let receipts = store
+            .snooze(&shown, "alice", vec![target], &raw)
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+        let owner = store
+            .apply(build(&with_external(&quiet)), "alice", false, None)
+            .await;
+        assert_eq!(card(&owner, "deferred", "q0-0")["snooze_wake"], Value::Null);
+        let mut updated = with_external(&quiet);
+        updated.decisions[0]["queue"]["items"][19]["body"] = json!("external edit");
+        let owner = store.apply(build(&updated), "alice", false, None).await;
+        assert_eq!(card(&owner, "deferred", "q0-0")["snooze_wake"], Value::Null);
+
+        // The operator's own project_revision still covers every card it shows.
+        let plain = store.view(build(&quiet), "bob", false, None).await;
+        let full = store
+            .view(build(&with_external(&quiet)), "bob", false, None)
+            .await;
+        assert_ne!(
+            card(&plain, "needs_you", "q0-0")["triage"]["project_revision"],
+            card(&full, "needs_you", "q0-0")["triage"]["project_revision"]
+        );
+    }
+
     #[tokio::test]
     async fn a_remote_backlog_or_schedule_change_independently_wakes_a_local_snooze() {
         for lane in ["backlog", "scheduled"] {

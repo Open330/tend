@@ -21,19 +21,30 @@ pub(super) async fn handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match set(&state, &actor, decide_only, request).await {
+    match set(&state, &actor, decide_only, device.is_some(), request).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
     }
 }
 
+/// `device`: a paired device's change, resolved on the board that device is
+/// shown (without external cards), like [`batch`].
 pub(crate) async fn set(
     state: &AppState,
     profile: &str,
     decide_only: bool,
+    device: bool,
     request: Change,
 ) -> Result<(), String> {
-    let board = home::scoped_board(state, 100, profile, decide_only, None).await;
+    let board = if device {
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT).await;
+        state
+            .home_sources
+            .device_view(raw, profile, decide_only, None)
+            .await
+    } else {
+        home::scoped_board(state, 100, profile, decide_only, None).await
+    };
     let card = ["needs_you", "waiting_on_you"]
         .into_iter()
         .flat_map(|lane| crate::home_board::cards(&board, lane))

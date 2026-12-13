@@ -6836,7 +6836,7 @@ mod tests {
         }))
         .unwrap();
         // The local Mac and CLI dispatch the write as this actor.
-        super::super::home::set_later(&state, "owner", request, false)
+        super::super::home::set_later(&state, "owner", request, false, false)
             .await
             .unwrap();
         for (path, headers) in [

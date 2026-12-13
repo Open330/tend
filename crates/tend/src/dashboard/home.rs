@@ -287,13 +287,21 @@ pub(in crate::dashboard) async fn device_board_source(
     scoped
 }
 
+/// `device`: a paired device's request, resolved on the board that device
+/// is shown ([`device_raw_board`], without external cards), so a card it
+/// saw is found even when hidden cards push it past the operator's page.
 pub(crate) async fn set_later(
     state: &AppState,
     actor: &str,
     request: home_board::LaterRequest,
     decide_only: bool,
+    device: bool,
 ) -> Result<(), String> {
-    let board = board(state, DEFAULT_LIMIT).await;
+    let board = if device {
+        device_raw_board(state, DEFAULT_LIMIT).await.0
+    } else {
+        board(state, DEFAULT_LIMIT).await
+    };
     state
         .home_sources
         .record_later(&board, actor, request, decide_only)
@@ -309,7 +317,7 @@ pub(super) async fn later_handler(
     let Some((actor, decide_only)) = later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match set_later(&state, &actor, request, decide_only).await {
+    match set_later(&state, &actor, request, decide_only, device.is_some()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => refusal(StatusCode::CONFLICT, &error),
     }

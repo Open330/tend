@@ -3792,3 +3792,87 @@ async fn recovery_with_a_disabled_mailbox_does_not_refuse_the_row() {
     let after = env.state.outbound.get(&row.id).unwrap().unwrap();
     assert_eq!(after.state, State::AwaitingApproval, "{after:?}");
 }
+
+/// A device's single-card writes (`/api/decisions/later`,
+/// `/api/decisions/outside`) find the card on the board that device was
+/// shown, even when hidden external cards push it past the operator's page
+/// of 100.
+#[tokio::test]
+async fn device_card_writes_resolve_on_the_device_board() {
+    let env = env().await;
+    let ask = |session: String, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session;
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Information),
+                body: body.into(),
+                ..NewRequest::default()
+            },
+        )
+    };
+    for i in 0..100 {
+        let (from, request) = ask(format!("external:p1:e{i}"), "outside words");
+        env.state
+            .collaboration
+            .create(from, relay_console(), request)
+            .await
+            .unwrap();
+    }
+    let mut ordinary = Vec::new();
+    for name in ["later", "outside"] {
+        let (from, request) = ask(format!("sess-{name}"), name);
+        ordinary.push(
+            env.state
+                .collaboration
+                .create(from, relay_console(), request)
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    // The setup: the operator's page of 100 holds only external cards.
+    let owner = crate::dashboard::home::board(&env.state, 100).await;
+    assert!(!owner.to_string().contains(&ordinary[0]));
+    let device = device_token(&env).await;
+    let (status, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(!turn.to_string().contains("outside words"));
+    let shown = |id: &str| {
+        crate::home_board::cards(&turn, "needs_you")
+            .find(|card| card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{id} not shown: {turn}"))
+            .clone()
+    };
+    let later = shown(&ordinary[0]);
+    let (status, body) = env
+        .post(
+            "/api/decisions/later",
+            &device,
+            &json!({"id": later["authority"], "revision": later["later_revision"], "choice": "hour"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let outside = shown(&ordinary[1]);
+    let recheck = (time::OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, body) = env
+        .post(
+            "/api/decisions/outside",
+            &device,
+            &json!({"authority": outside["authority"], "generation": outside["generation"],
+                "waiting": {"note": "on paper", "recheck_at": recheck}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert!(crate::home_board::cards(&turn, "deferred").any(|c| c["request_id"] == ordinary[0]));
+    assert!(
+        crate::home_board::cards(&turn, "waiting_on_you").any(|c| c["request_id"] == ordinary[1]),
+        "{turn}"
+    );
+}
