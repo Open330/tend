@@ -1832,6 +1832,85 @@ async fn a_device_never_sees_an_external_card_in_the_queue() {
     );
 }
 
+/// A paired device gets only how many external cards were taken out of its
+/// queue (`external_waiting`), per host: a number, never the card. The owner's
+/// queue is unaffected: the card is still there and no count is added.
+#[tokio::test]
+async fn a_device_gets_only_the_count_of_external_cards() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // An external participant's question to the owner: a card with its text.
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "secret-question-text"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let local = &queue["hosts"][0];
+    assert_eq!(local["local"], true, "{queue}");
+    assert_eq!(local["external_waiting"], 1, "{queue}");
+    let text = queue.to_string();
+    for leaked in [id.as_str(), "secret-question-text", "dots"] {
+        assert!(
+            !text.contains(leaked),
+            "{leaked} leaked to a device: {text}"
+        );
+    }
+    // The owner still sees the card itself, and gets no device count.
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    assert!(owner.to_string().contains(&id), "{owner}");
+    assert!(
+        owner["hosts"][0].get("external_waiting").is_none(),
+        "{owner}"
+    );
+}
+
+/// The Access page's External participants list reads only owner routes: a
+/// paired device's token is refused on both, so a device never gets names,
+/// linked devices or engagements.
+#[tokio::test]
+async fn a_device_cannot_read_the_external_participant_lists() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let device = device_token(&env).await;
+    for route in ["/api/external/participants", "/api/external/engagements"] {
+        let (status, body) = env.get(route, &device).await;
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+            "{route} answered a device: {status} {body}"
+        );
+        assert!(!body.to_string().contains("dots"), "{route}: {body}");
+        let (status, body) = env.get(route, TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+}
+
+/// The count walks the queue exactly as the strip does: outermost external
+/// items only, top-level or under `entry`, nothing else.
+#[test]
+fn the_external_count_matches_what_the_strip_removes() {
+    let mut queue = json!({"queue": {"items": [
+        {"kind": "human_request", "from_session_id": super::OUTBOUND_SESSION},
+        {"kind": "human_request", "from_session_id": "sess-pane"},
+        {"type": "decision", "entry": {"from_session_id": format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX),
+            "items": [{"from_session_id": super::OUTBOUND_SESSION}]}},
+        {"kind": "agent_waiting", "session_id": "s1"},
+    ]}});
+    assert_eq!(super::count_external_for_device(&queue), 2);
+    super::strip_external_for_device(&mut queue);
+    assert_eq!(queue["queue"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(super::count_external_for_device(&queue), 0);
+}
+
 /// F3: a paired device cannot answer an external participant's card through the
 /// generic decision route — only the local owner may.
 #[tokio::test]
@@ -2036,6 +2115,16 @@ async fn device_boards_never_carry_an_external_card() {
             !board.to_string().contains(super::OUTBOUND_SESSION),
             "{route} leaked an external card: {board}"
         );
+    }
+    // Each board carries the number of waiting external cards per host, and
+    // only the number.
+    for route in ["/api/decisions/turn", "/api/device/home"] {
+        let (_, board) = env.get(route, &device).await;
+        let local = board["decision_hosts"]
+            .as_array()
+            .and_then(|hosts| hosts.iter().find(|h| h["local"] == true))
+            .unwrap_or_else(|| panic!("{route}: no local decision host: {board}"));
+        assert_eq!(local["external_waiting"], 1, "{route}: {board}");
     }
     // The owner's own Home board still shows it (not device-filtered).
     let (status, owner) = env.get("/api/decisions/turn", TOKEN).await;

@@ -2,8 +2,10 @@
 // accounts enrolled as operators with the token (see /auth/enroll), viewer
 // rules for read-only sign-in, and paired devices (a phone that decides,
 // and, if granted, sees hosts and starts work; see docs/DASHBOARD.md
-// "Paired devices"). Removing an operator, a
-// rule or a device ends what it allowed immediately.
+// "Paired devices"), and external participants (Muse, Dots: agents outside
+// the Fleet over remote MCP; see docs/EXTERNAL.md). Removing an operator, a
+// rule or a device, or revoking a participant, ends what it allowed
+// immediately.
 import { languageOf, stringsFor } from "./home-strings.mjs";
 
 const VIA = {
@@ -78,6 +80,45 @@ export function devicePairing(request) {
       attempt += 1;
     },
   };
+}
+
+/// The External participants list as the access dialog shows it, from the
+/// owner-only `GET /api/external/participants` and `/api/external/engagements`
+/// and the paired devices: live ones first, then those whose linked device was
+/// removed, then revoked ones (the audit trail); newest first within each.
+/// Each carries only its open engagements (not revoked, not expired). Every
+/// field here is shown as text, never as HTML.
+export function externalParticipantRows(participants = [], engagements = [], devices = [], now = Date.now() / 1000) {
+  const deviceNames = new Map(devices.map((device) => [device.id, device.name]));
+  const rank = { live: 0, device_removed: 1, revoked: 2 };
+  return participants
+    .map((participant) => {
+      const state = participant.revoked_at
+        ? "revoked"
+        : participant.device && participant.device_paired === false ? "device_removed" : "live";
+      const open = state === "revoked" ? [] : engagements
+        .filter((e) => e.participant_id === participant.id && !e.revoked_at && e.expires_at > now)
+        .sort((a, b) => a.expires_at - b.expires_at)
+        .map((e) => ({ id: e.id, workspace: e.workspace_id, work: e.work_id, actions: e.actions || [], expiresAt: e.expires_at }));
+      return {
+        id: participant.id,
+        name: participant.name,
+        kind: participant.kind,
+        state,
+        revokedAt: participant.revoked_at ?? null,
+        createdAt: participant.created_at,
+        device: participant.device ? deviceNames.get(participant.device) ?? participant.device : null,
+        engagements: open,
+      };
+    })
+    .sort((a, b) => rank[a.state] - rank[b.state] || b.createdAt - a.createdAt);
+}
+
+/// Paired devices the owner can still link: none already linked to a
+/// participant that is not revoked (the server refuses those too).
+export function linkableDevices(devices = [], participants = []) {
+  const taken = new Set(participants.filter((p) => !p.revoked_at && p.device).map((p) => p.device));
+  return devices.filter((device) => !taken.has(device.id));
 }
 
 /// Remembers "Not now" on the suggestion to turn remote MCP on.
@@ -171,6 +212,18 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     <p>${words.pairDeviceLifetime}</p>
     <div class="access-devices"></div>
     </section>
+    <section class="access-external-section" hidden>
+    <h3>${words.externalTitle}</h3>
+    <p>${words.externalHelp}</p>
+    <div class="access-external"></div>
+    <form class="access-link-external" hidden>
+      <p>${words.externalLinkTitle}</p>
+      <label>${words.externalLinkDevice}<select name="device" required></select></label>
+      <label>${words.externalLinkName}<input name="name" autocomplete="off" maxlength="64" placeholder="muse" required></label>
+      <label>${words.externalLinkKind}<select name="kind"><option value="agent">${words.externalKindAgent}</option><option value="human">${words.externalKindHuman}</option></select></label>
+      <button type="submit">${words.externalLinkSubmit}</button>
+    </form>
+    </section>
     <section class="access-login-section">
     <h3>Operators</h3>
     <p>Operators have full control. Members of the identity provider's operator group are allowed automatically and aren't listed. Other accounts become operators by entering the access token once.</p>
@@ -233,6 +286,13 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     }
   });
   deviceSection.hidden = !pairing;
+  // External participants: owner-only routes, listed in the full access
+  // dialog (not the phone pairing one).
+  const externals = pairing && !showConnection;
+  const externalSection = dialog.querySelector(".access-external-section");
+  const externalList = dialog.querySelector(".access-external");
+  const linkForm = dialog.querySelector(".access-link-external");
+  externalSection.hidden = !externals;
   dialog.querySelector(".access-login-section").hidden = !login;
   const when = (seconds) => new Date(seconds * 1000).toLocaleString();
   const note = (text) => {
@@ -445,17 +505,128 @@ export function openAccessManager(request, { login = true, devices: pairing = fa
     deviceList.append(all);
   }
 
+  const kindLabel = (kind) => (kind === "human" ? words.externalKindHuman : words.externalKindAgent);
+  const stateLabel = (row) => (row.state === "revoked"
+    ? words.externalRevoked(when(row.revokedAt))
+    : row.state === "device_removed" ? words.externalDeviceRemoved : words.externalLive);
+
+  function renderExternal(participants, engagements, devices) {
+    externalList.replaceChildren();
+    if (!participants) {
+      externalList.append(note(words.externalUnavailable));
+      linkForm.hidden = true;
+      return;
+    }
+    const rows = externalParticipantRows(participants, engagements || [], devices);
+    if (!rows.length) externalList.append(note(words.externalNone));
+    for (const participant of rows) {
+      const details = [
+        participant.name,
+        kindLabel(participant.kind),
+        stateLabel(participant),
+        participant.device ? words.externalLinkedTo(participant.device) : null,
+        words.externalAdded(when(participant.createdAt)),
+      ].filter(Boolean).join(" · ");
+      const item = row(details, participant.id, null);
+      if (participant.state !== "revoked") {
+        const revoke = document.createElement("button");
+        revoke.type = "button";
+        revoke.textContent = words.externalRevoke;
+        revoke.addEventListener("click", async () => {
+          if (!window.confirm(words.externalRevokeConfirm(participant.name))) return;
+          revoke.disabled = true;
+          try {
+            await request(`/api/external/participants/${encodeURIComponent(participant.id)}/revoke`, { method: "POST" });
+            await refresh();
+            message.textContent = words.externalRevokedDone;
+          } catch (error) {
+            message.textContent = error.message;
+            revoke.disabled = false;
+          }
+        });
+        item.append(revoke);
+      }
+      externalList.append(item);
+      if (participant.state === "revoked") continue;
+      const list = document.createElement("ul");
+      list.className = "access-external-engagements";
+      if (!participant.engagements.length) {
+        const empty = document.createElement("li");
+        empty.textContent = words.externalNoEngagements;
+        list.append(empty);
+      }
+      for (const engagement of participant.engagements) {
+        const actions = engagement.actions.map((a) => words.externalActions[a] || a).join(", ") || words.externalNoActions;
+        const line = document.createElement("li");
+        line.textContent = words.externalEngagement(engagement.work, actions, when(engagement.expiresAt));
+        line.title = `${engagement.workspace} / ${engagement.work} · ${engagement.id}`;
+        list.append(line);
+      }
+      externalList.append(list);
+    }
+    const free = linkableDevices(devices, participants);
+    const select = linkForm.elements.device;
+    select.replaceChildren();
+    for (const device of free) {
+      const option = document.createElement("option");
+      option.value = device.id;
+      option.textContent = `${device.name} (${device.platform})`;
+      select.append(option);
+    }
+    linkForm.hidden = false;
+    linkForm.querySelector("button").disabled = !free.length;
+    if (!free.length) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = words.externalLinkNoDevices;
+      select.append(option);
+    }
+  }
+
   async function refresh() {
-    const [operatorData, viewerData, deviceData] = await Promise.all([
+    // An external read that fails says so in its own section; it never
+    // hides the devices or operators.
+    const external = (path, key) => (externals
+      ? request(path, { method: "GET" }).then((data) => data?.[key] ?? null, () => null)
+      : null);
+    const [operatorData, viewerData, deviceData, participants, engagements] = await Promise.all([
       login ? request("/api/operators", { method: "GET" }) : null,
       login ? request("/api/viewers", { method: "GET" }) : null,
       pairing ? request("/api/devices", { method: "GET" }) : null,
+      external("/api/external/participants", "participants"),
+      external("/api/external/engagements", "engagements"),
     ]);
     if (operatorData) renderOperators(operatorData);
     else current.textContent = words.pairTokenOperator;
     if (viewerData) renderViewers(viewerData);
     if (deviceData) renderDevices(deviceData);
+    if (externals) renderExternal(participants, engagements, deviceData?.devices || []);
   }
+
+  linkForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = linkForm.querySelector("button");
+    const device = linkForm.elements.device.value;
+    const name = linkForm.elements.name.value.trim();
+    if (!device) return;
+    if (!name) {
+      message.textContent = words.pairExternalNameMissing;
+      return;
+    }
+    button.disabled = true;
+    try {
+      await request("/api/external/participants/link", {
+        method: "POST",
+        body: JSON.stringify({ device, name, kind: linkForm.elements.kind.value }),
+      });
+      linkForm.elements.name.value = "";
+      await refresh();
+      message.textContent = words.externalLinked;
+    } catch (error) {
+      message.textContent = error.message;
+      button.disabled = false;
+    }
+  });
 
   // Look the code up first (grants nothing), show what asked and for
   // what, then approve that exact request.

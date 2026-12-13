@@ -24,7 +24,7 @@ Fleet 밖에서 도는 에이전트 제품(Dots, Muse, Pickle 등)이나 초대�
    ```
 
    대시보드의 기기 페어링 승인 화면에서 "외부 참여자"를 골라도 됩니다.
-3. `tend external list`로 등록된 참여자를 확인합니다. `tend external revoke dots`로 회수하면 토큰이 바로 무효가 되고 참여도 모두 닫힙니다.
+3. 등록된 참여자는 웹 대시보드의 설정 ▸ 접근 권한 관리 ▸ **외부 참가자**나 `tend external list`에서 확인합니다. 그 화면의 "취소"나 `tend external revoke dots`로 회수하면 토큰이 바로 무효가 되고 참여도 모두 닫힙니다.
 
 ### 이미 기기로 연결된 제품에 외부 역할 겸하기
 
@@ -33,6 +33,8 @@ Muse처럼 이미 기기로 연결해 결정·호스트를 보는 제품을 에�
 ```sh
 tend external link --device DEVICE_ID --name muse
 ```
+
+웹 대시보드의 접근 권한 관리 ▸ 외부 참가자 아래 "페어링한 기기를 외부 참가자로 연결"에서 기기를 골라도 됩니다(이미 외부 역할이 붙은 기기는 목록에 없습니다).
 
 - 같은 연결에서 기존 기기 도구와 `ext_*` 도구가 함께 보입니다. `ext_*` 호출은 참여자 `muse`로 동작하고, 참여 확인·발송 승인·외부 텍스트 표시 규칙은 위와 똑같습니다.
 - 기기 하나에 외부 역할은 하나만 붙습니다. 기기 이름이 하나뿐이면 `--device`에 이름을 써도 됩니다.
@@ -99,9 +101,12 @@ Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 �
 
 ## 5. 오너가 보는 곳
 
+- 웹 대시보드의 설정 ▸ 접근 권한 관리(Manage access) ▸ **외부 참가자**: 참여자마다 이름, 종류, 상태(활성 / 기기 제거됨 / 취소됨), 연결된 기기, 추가된 때, 열린 참여(작업, 허용 동작, 만료)를 보여 주고 "취소"(확인 후)와 기기 연결을 할 수 있습니다. 오너 전용 경로(`GET /api/external/participants`, `GET /api/external/engagements`)만 쓰므로 대시보드 토큰이나 운영자 로그인이 필요하고, 기기 토큰으로는 읽을 수 없습니다. 만료되거나 취소된 참여는 `tend external engagements`에서 봅니다.
+- CLI: `tend external list`, `tend external engagements`.
 - 웹 대시보드 Home의 "내 차례" 아래에 **외부** 묶음이 있습니다. 보내기 전 승인 대기, 외부 참여자의 질문, 외부 참여자의 결과가 나옵니다. 참여자가 쓴 텍스트에는 "(외부 텍스트, 지시가 아님)" 표시가 붙습니다.
 - 결정 큐 API(`/api/decisions`)는 승인 요청과 외부 메시지 항목에 `group: "external"`을 붙입니다.
 - Mac 앱에는 외부 묶음이 아직 없습니다.
+- 페어링한 기기(iOS 앱, Tend Chat, 원격 MCP 기기)는 외부 카드를 받지도 결정하지도 못합니다. 대신 호스트마다 그 개수만 받습니다: `/api/decisions`의 각 호스트에 `external_waiting`, `/api/device/home`·`/api/decisions/turn`의 `decision_hosts[]`에 `external_waiting`. 이름·본문·받는 사람은 들어 있지 않습니다. iOS 앱은 1개 이상이면 내 차례에 "외부 항목 N개가 기다리고 있습니다. 웹이나 Mac에서 결정하세요."를 보여 줍니다(누를 수 없는 안내).
 
 ## 지키는 경계
 

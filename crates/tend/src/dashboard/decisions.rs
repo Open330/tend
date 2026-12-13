@@ -292,8 +292,12 @@ pub(super) async fn queue_handler(
         // its payload (objectives, excerpts, private-repo grants, an external
         // question's text) is for the local owner only. The owner over
         // loopback/console still sees the full External group.
+        // It gets only how many were removed (`external_waiting`), so the app
+        // can say some wait on the web or Mac: no names, text or recipients.
         if device.is_some() {
+            let waiting = super::external_work::count_external_for_device(host);
             super::external_work::strip_external_for_device(host);
+            host["external_waiting"] = json!(waiting);
         }
     }
     Json(json!({

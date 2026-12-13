@@ -2163,6 +2163,28 @@ fn is_external_item(item: &Value) -> bool {
     top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
 }
 
+/// How many external/outbound cards [`strip_external_for_device`] would remove
+/// from `value`: the outermost matches only (a removed card's nested items are
+/// gone with it), walked exactly as the strip walks. A paired device gets this
+/// number and nothing else about those cards — no names, no text, no
+/// recipients — so it can say "N external items wait on the web or Mac".
+pub(in crate::dashboard) fn count_external_for_device(value: &Value) -> usize {
+    match value {
+        Value::Object(object) => object.values().map(count_external_for_device).sum(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                if is_external_item(item) {
+                    1
+                } else {
+                    count_external_for_device(item)
+                }
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
 /// Remove external/outbound cards from a decision queue before it is serialized
 /// to a paired device: their payload (objectives, excerpts, private-repo
 /// grants, an external question's text) is for the local owner only, so a

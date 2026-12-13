@@ -421,6 +421,9 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
     var subjectCheck = false
     var closeUnanswerable = false
     var unanswerableCount = 0
+    /// How many external participants' items wait on this host: a count
+    /// only (tendd never sends a device those cards). 0 from an older tendd.
+    var externalWaiting = 0
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, truncated, unavailable
@@ -428,6 +431,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
         case unanswerableCount = "unanswerable_count"
+        case externalWaiting = "external_waiting"
     }
 
     init(from decoder: Decoder) throws {
@@ -441,6 +445,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
         subjectCheck = (try? values.decodeIfPresent(Bool.self, forKey: .subjectCheck)) ?? nil ?? false
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
         unanswerableCount = (try? values.decodeIfPresent(Int.self, forKey: .unanswerableCount)) ?? nil ?? 0
+        externalWaiting = max(0, (try? values.decodeIfPresent(Int.self, forKey: .externalWaiting)) ?? nil ?? 0)
     }
 }
 
