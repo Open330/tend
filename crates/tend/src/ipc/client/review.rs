@@ -322,12 +322,28 @@ impl Client {
         origin: &crate::collaboration::CollaborationOrigin,
         limit: usize,
     ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
-        let req = serde_json::json!({
+        self.decision_queue_filtered(origin, limit, crate::collaboration::ExternalCards::Include)
+            .await
+    }
+
+    /// [`Self::decision_queue`] with external participants' cards left out
+    /// or alone. The default is not sent; an older tendd ignores the field
+    /// and answers the whole queue.
+    pub async fn decision_queue_filtered(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        external: crate::collaboration::ExternalCards,
+    ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "decision_queue",
             "limit": limit,
             "origin": origin,
         });
+        if !external.is_include() {
+            req["external"] = serde_json::json!(external);
+        }
         field(&self.call_checked(&req).await?, "decision_queue")
     }
 
@@ -350,13 +366,29 @@ impl Client {
         limit: usize,
         include_closures: bool,
     ) -> Result<crate::decision_queue::DecisionHistory, RuntimeError> {
-        let req = serde_json::json!({
+        self.decision_history_filtered(origin, limit, include_closures, false)
+            .await
+    }
+
+    /// [`Self::decision_history_with`], leaving external participants'
+    /// cards out when `hide_external` (sent only then).
+    pub async fn decision_history_filtered(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        include_closures: bool,
+        hide_external: bool,
+    ) -> Result<crate::decision_queue::DecisionHistory, RuntimeError> {
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "decision_history",
             "limit": limit,
             "origin": origin,
             "include_closures": include_closures,
         });
+        if hide_external {
+            req["hide_external"] = serde_json::json!(true);
+        }
         field(&self.call_checked(&req).await?, "decision_history")
     }
 }

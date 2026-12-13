@@ -33,6 +33,10 @@ pub struct HomeSources {
     swap_ready: Cached<Option<bool>>,
     /// The last board built and when.
     pub last_board: Cached<Value>,
+    /// The last board built for paired devices (without external cards) and
+    /// the sections their external counts are taken from, and when: devices
+    /// polling at once build it once, as the operator's readers do.
+    pub(crate) last_device_board: Cached<(Value, Vec<Value>)>,
     #[cfg(feature = "dashboard")]
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
@@ -58,6 +62,15 @@ impl HomeSources {
             work_store,
             ..Self::default()
         }
+    }
+}
+
+impl HomeSources {
+    /// Forget the boards kept for reuse: after a write the next read builds
+    /// them again.
+    pub async fn forget_boards(&self) {
+        *self.last_board.lock().await = None;
+        *self.last_device_board.lock().await = None;
     }
 }
 

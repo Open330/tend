@@ -308,6 +308,7 @@ async fn review_from_lists(
         host,
         FleetOperation::DecisionQueue {
             limit: MAX_QUEUE_LIMIT,
+            external: crate::collaboration::ExternalCards::Include,
         },
     )
     .await;
@@ -335,6 +336,7 @@ async fn review_from_lists(
         FleetOperation::DecisionHistory {
             limit: MAX_QUEUE_LIMIT,
             include_closures: false,
+            hide_external: false,
         },
     )
     .await;

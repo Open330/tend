@@ -108,6 +108,14 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 | tend::review_evidence::CAPABILITY
                         ) || daemon.capabilities.iter().any(|d| d == *c)
                     })
+                    // Its daemon must apply the filter, or a device's read
+                    // of this host would come back whole.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY
+                            || daemon.capabilities.iter().any(|d| {
+                                d == tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY
+                            })
+                    })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
                     .map(|capability| (*capability).to_string())
                     .collect(),
@@ -501,11 +509,13 @@ async fn handle_request(
             request_id,
             limit,
             if_unchanged,
+            external,
         } => {
             // As this host's operator console: the controller asking holds
-            // the operator's Fleet control.
+            // the operator's Fleet control. `external` (a paired device's
+            // read) is applied by this host's daemon.
             let queue = client
-                .decision_queue(&tend::decision_queue::operator_origin(), limit)
+                .decision_queue_filtered(&tend::decision_queue::operator_origin(), limit, external)
                 .await
                 .context("reading the decision queue")?;
             // A controller polling an unchanged queue gets its token back,
@@ -522,13 +532,15 @@ async fn handle_request(
             request_id,
             limit,
             include_closures,
+            hide_external,
         } => {
             // As this host's operator console, like the queue.
             let history = client
-                .decision_history_with(
+                .decision_history_filtered(
                     &tend::decision_queue::operator_origin(),
                     limit,
                     include_closures,
+                    hide_external,
                 )
                 .await
                 .context("reading the decision history")?;

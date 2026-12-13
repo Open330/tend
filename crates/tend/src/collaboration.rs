@@ -614,6 +614,37 @@ pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
     from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
 }
 
+/// Which external participants' cards a decision read keeps
+/// ([`hidden_from_devices`]). Paired devices read with `Hide`; their count of
+/// waiting external cards reads `Only`. The default, `Include`, is the
+/// operator's read and is never written on the wire, so an older peer sees
+/// the request it knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCards {
+    #[default]
+    Include,
+    Hide,
+    Only,
+}
+
+impl ExternalCards {
+    #[must_use]
+    pub fn is_include(&self) -> bool {
+        *self == Self::Include
+    }
+
+    /// Whether a read with this filter keeps `request`.
+    #[must_use]
+    pub fn keeps(self, request: &CollaborationRequest) -> bool {
+        match self {
+            Self::Include => true,
+            Self::Hide => !hidden_from_devices(request),
+            Self::Only => hidden_from_devices(request),
+        }
+    }
+}
+
 /// A mailbox endpoint that is an external participant's engagement rather than
 /// a pane-hosted agent or the operator console. It is keyed by participant and
 /// engagement; it has no pane, socket or tmux session, so it is excluded from

@@ -2106,7 +2106,13 @@ fn the_owner_turn_board_is_unchanged() {
     assert!(!owner.to_string().contains(&external));
     // The device projection of the same board does all of that.
     let device = crate::dashboard::devices::turn_board(&board(true), true);
-    assert_eq!(device["decision_hosts"][0]["external_waiting"], 0);
+    // No count was read for this board: none is claimed.
+    assert!(
+        device["decision_hosts"][0]
+            .get("external_waiting")
+            .is_none(),
+        "{device}"
+    );
     assert_eq!(device["decision_hosts"][0]["unanswerable_count"], 0);
     assert_eq!(device["lanes"]["needs_you"]["count"], 1);
     assert_eq!(
@@ -3875,4 +3881,122 @@ async fn device_card_writes_resolve_on_the_device_board() {
         crate::home_board::cards(&turn, "waiting_on_you").any(|c| c["request_id"] == ordinary[1]),
         "{turn}"
     );
+}
+
+/// Open external questions from `n` engagements, as the store holds them.
+async fn external_questions(env: &Env, n: usize) {
+    for i in 0..n {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("external:p1:e{i}");
+        pane.pane = "%9".into();
+        env.state
+            .collaboration
+            .create(
+                pane,
+                relay_console(),
+                NewRequest {
+                    human_action: Some(crate::collaboration::HumanAction::Approval),
+                    body: format!("outside {i}"),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A device's `external_waiting` counts every open external card, past the
+/// largest queue page (500), and is absent, never a guessed zero, when the
+/// questions cannot be read.
+#[tokio::test]
+async fn the_external_count_has_no_page_cap_and_is_absent_when_unreadable() {
+    let env = env().await;
+    external_questions(&env, crate::decision_queue::MAX_QUEUE_LIMIT + 20).await;
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    // Nobody is assigned these (no login here): a token device counts them
+    // all, the 20 past the largest page included.
+    assert_eq!(
+        queue["hosts"][0]["external_waiting"],
+        crate::decision_queue::MAX_QUEUE_LIMIT + 20,
+        "{}",
+        queue["hosts"][0]
+    );
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(
+        turn["decision_hosts"][0]["external_waiting"],
+        crate::decision_queue::MAX_QUEUE_LIMIT + 20
+    );
+
+    let off = env_with(false).await;
+    let device = device_token(&off).await;
+    let (status, queue) = off.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert!(
+        queue["hosts"][0].get("external_waiting").is_none(),
+        "{queue}"
+    );
+    let (_, turn) = off.get("/api/decisions/turn", &device).await;
+    assert!(!turn.to_string().contains("external_waiting"), "{turn}");
+}
+
+/// Timing of a paired device's `/api/decisions` and `/api/device/home` with
+/// 500 ordinary and 200 external questions waiting (synthetic, in-process).
+/// Run with `--ignored --nocapture`; it prints the medians.
+#[tokio::test]
+#[ignore = "benchmark; run by hand"]
+async fn bench_device_reads_with_many_external_cards() {
+    let env = env().await;
+    for i in 0..500 {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("sess-{i}");
+        pane.pane = "%9".into();
+        env.state
+            .collaboration
+            .create(
+                pane,
+                relay_console(),
+                NewRequest {
+                    human_action: Some(crate::collaboration::HumanAction::Information),
+                    body: format!("ordinary {i}"),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    external_questions(&env, 200).await;
+    let device = device_token(&env).await;
+    let (_, queue) = env.get("/api/decisions?limit=500", &device).await;
+    println!(
+        "BENCH setup: device sees {} items, external_waiting {}",
+        queue["hosts"][0]["queue"]["items"]
+            .as_array()
+            .map_or(0, Vec::len),
+        queue["hosts"][0]["external_waiting"]
+    );
+    for route in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+        for cold in [true, false] {
+            let mut times = Vec::new();
+            for _ in 0..15 {
+                if cold {
+                    // Nothing kept from the last read.
+                    env.state.home_sources.forget_boards().await;
+                }
+                let started = std::time::Instant::now();
+                let (status, _) = env.get(route, &device).await;
+                times.push(started.elapsed());
+                assert_eq!(status, StatusCode::OK);
+            }
+            times.sort();
+            let label = if cold { "cold" } else { "polling" };
+            println!(
+                "BENCH {route} {label}: median {:?} min {:?}",
+                times[7], times[0]
+            );
+        }
+    }
 }

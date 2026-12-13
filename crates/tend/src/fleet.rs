@@ -125,6 +125,13 @@ pub const FLEET_DECISION_SUBMISSION_CAPABILITY: &str = "fleet_decision_submissio
 /// Relay capability: the relay answers [`RelayRequest::DecisionHistory`]
 /// with its host's past decisions, read as the operator console.
 pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
+/// Relay capability: [`RelayRequest::DecisionQueue`] takes `external` and
+/// [`RelayRequest::DecisionHistory`] takes `hide_external`, and passes them
+/// to its host's daemon, so a paired device's read of that host leaves
+/// external participants' cards out at the source. The controller sends
+/// them only to a relay that advertises this; for any other it strips those
+/// cards after the read (they can then still take page slots there).
+pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_external_filter_v1";
 /// Relay capability: [`RelayRequest::DecisionHistory`] takes
 /// `include_closures` and passes it to its host's daemon.
 pub const FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "fleet_decision_history_closures_v1";
@@ -184,6 +191,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
+    FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
@@ -703,6 +711,13 @@ pub enum RelayRequest {
         /// without it. An older relay ignores this and sends the queue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_unchanged: Option<String>,
+        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]; never sent as
+        /// `include`, so an older relay sees the request it knows.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::collaboration::ExternalCards::is_include"
+        )]
+        external: crate::collaboration::ExternalCards,
     },
     /// Read the diff bound to one of the relay host's review items.
     ReviewEvidenceDiff {
@@ -760,6 +775,10 @@ pub enum RelayRequest {
         /// an older relay sees the request it knows.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_closures: bool,
+        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]; never sent as
+        /// `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_external: bool,
     },
     CollaborationSend {
         request_id: String,
@@ -1019,6 +1038,13 @@ pub enum FleetOperation {
     /// its operator, waiting agents, open review items). Read-only.
     DecisionQueue {
         limit: usize,
+        /// External participants' cards left out or alone, for a paired
+        /// device ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]).
+        #[serde(
+            default,
+            skip_serializing_if = "crate::collaboration::ExternalCards::is_include"
+        )]
+        external: crate::collaboration::ExternalCards,
     },
     /// Read one review’s stored result from its source host. Requires control scope.
     ReviewEvidenceDiff {
@@ -1071,6 +1097,10 @@ pub enum FleetOperation {
         /// Also tend's own closures (`fleet_decision_history_closures_v1`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_closures: bool,
+        /// Leave external participants' cards out, for a paired device
+        /// ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_external: bool,
     },
     CollaborationSend {
         pane: PaneKey,
@@ -2496,6 +2526,7 @@ mod tests {
             request_id: "r".into(),
             limit: 5,
             include_closures: false,
+            hide_external: false,
         })
         .unwrap();
         assert!(plain.get("include_closures").is_none(), "{plain}");
@@ -2503,6 +2534,7 @@ mod tests {
             request_id: "r".into(),
             limit: 5,
             include_closures: true,
+            hide_external: false,
         })
         .unwrap();
         assert_eq!(with["include_closures"], true);
@@ -3086,6 +3118,7 @@ mod decision_queue_validator_tests {
             request_id: "r2".into(),
             limit: 100,
             if_unchanged: Some("dq1:abc".into()),
+            external: crate::collaboration::ExternalCards::Include,
         };
         let value = serde_json::to_value(&new).unwrap();
         assert_eq!(value["if_unchanged"], "dq1:abc");
@@ -3093,8 +3126,32 @@ mod decision_queue_validator_tests {
             request_id: "r3".into(),
             limit: 100,
             if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Include,
         })
         .unwrap();
         assert!(plain.get("if_unchanged").is_none());
+        assert!(plain.get("external").is_none(), "{plain}");
+        let hidden = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r4".into(),
+            limit: 100,
+            if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Hide,
+        })
+        .unwrap();
+        assert_eq!(hidden["external"], "hide");
+        // An older relay's own type has no `external`; ours reads a request
+        // without it as the whole queue.
+        let old: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "request_id": "r5", "limit": 100
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            RelayRequest::DecisionQueue {
+                external: crate::collaboration::ExternalCards::Include,
+                ..
+            }
+        ));
+        assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY));
     }
 }

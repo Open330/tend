@@ -4326,7 +4326,7 @@ mod tests {
                         }
                         Ok(result)
                     }
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         assert_eq!(command.host, "full");
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(
@@ -4568,7 +4568,7 @@ mod tests {
             while let Some(command) = commands.recv().await {
                 let liar = command.host == "liar";
                 let result = match command.operation {
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(&[], &[], Vec::new(), limit),
                         ))
@@ -4979,7 +4979,7 @@ mod tests {
         tokio::spawn(async move {
             while let Some(command) = commands.recv().await {
                 let result = match command.operation {
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(&[], &[], Vec::new(), limit),
                         ))
@@ -7037,6 +7037,9 @@ mod tests {
         let owner =
             body_json(matrix_call(&app, "GET", "/api/decisions", &bearer, None).await).await;
         assert!(owner.to_string().contains(&question.id), "{owner}");
+        // Devices polling together share one board for a moment; a write
+        // forgets it. These cards arrived without one.
+        state.home_sources.forget_boards().await;
         let after = (read(owner_phone).await, read(token_phone).await);
         for (phone, (before, after)) in [
             ("owner phone", (&before.0, &after.0)),
@@ -7058,6 +7061,282 @@ mod tests {
                 assert_eq!(*waits, expected, "{phone} {route}: external_waiting");
             }
         }
+    }
+
+    /// Per host alias, the `external_waiting` an answer carries.
+    fn waiting_by_host(value: &Value, out: &mut BTreeMap<String, u64>) {
+        match value {
+            Value::Object(object) => {
+                if let (Some(alias), Some(count)) = (
+                    object.get("alias").and_then(Value::as_str),
+                    object.get("external_waiting").and_then(Value::as_u64),
+                ) {
+                    *out.entry(alias.to_owned()).or_default() += count;
+                }
+                object.values().for_each(|v| waiting_by_host(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| waiting_by_host(v, out)),
+            _ => {}
+        }
+    }
+
+    /// [`device_responses_are_the_same_with_or_without_external_cards`] over
+    /// Fleet: a host whose relay filters (`fleet_decision_external_filter_v1`)
+    /// is asked for its queue and history without external cards and for
+    /// those cards alone (the count); an older relay is asked the plain read
+    /// and its copy stripped here. Either way a paired device's answers are
+    /// the same with or without them, except the per-host count.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, read before and after
+    async fn device_responses_from_fleet_hosts_are_the_same_with_or_without_external_cards() {
+        use crate::collaboration::{ExternalCards, HumanAction, NewRequest};
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login);
+        let stores: BTreeMap<&str, Arc<CollaborationStore>> = ["new", "old"]
+            .into_iter()
+            .map(|alias| {
+                (
+                    alias,
+                    CollaborationStore::in_memory(CollaborationOptions::default()),
+                )
+            })
+            .collect();
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        for alias in ["new", "old"] {
+            let mut host = fleet_host(alias, "dev");
+            host.mode = HostAccessMode::Control;
+            host.state = FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            ];
+            if alias == "new" {
+                host.capabilities
+                    .push(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+            }
+            fleet.upsert_host(host).await;
+        }
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let hosts = stores.clone();
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let Some(store) = hosts.get(command.host.as_str()) else {
+                    let _ = command.reply.send(Err("no such host".into()));
+                    continue;
+                };
+                // An older relay knows no filter: it reads everything.
+                let old = command.host == "old";
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        log.lock().unwrap().push((
+                            command.host.clone(),
+                            "queue",
+                            format!("{external:?}"),
+                        ));
+                        let external = if old {
+                            ExternalCards::Include
+                        } else {
+                            external
+                        };
+                        Ok(FleetCommandResult::decision_queue(
+                            crate::decision_queue::read_pending_for(
+                                &reviews,
+                                store,
+                                &[],
+                                limit,
+                                true,
+                                external,
+                            )
+                            .await,
+                        ))
+                    }
+                    FleetOperation::DecisionHistory {
+                        limit,
+                        include_closures,
+                        hide_external,
+                    } => {
+                        log.lock().unwrap().push((
+                            command.host.clone(),
+                            "history",
+                            format!("{hide_external:?}"),
+                        ));
+                        Ok(FleetCommandResult::decision_history(
+                            crate::decision_queue::read_history_for(
+                                &reviews,
+                                store,
+                                limit,
+                                true,
+                                include_closures,
+                                hide_external && !old,
+                            )
+                            .await,
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_from(cfg).with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_phone = matrix_device_approved_by(&app, Some("operate"), &session).await;
+        let token_phone = matrix_device_approved_by(&app, Some("operate"), &bearer).await;
+        let console = super::super::external_work::relay_console;
+        let sender = |session: &str| {
+            let mut from = console();
+            from.console = false;
+            from.agent_session_id = session.into();
+            from.pane = "%7".into();
+            from
+        };
+        let ask = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Approval),
+            body: body.into(),
+            workspace_id: Some("shared-ws".into()),
+            work_id: Some("w1".into()),
+            ..NewRequest::default()
+        };
+        // Ordinary work on both Fleet hosts.
+        let mut ordinary = Vec::new();
+        for store in stores.values() {
+            ordinary.push(
+                store
+                    .create(sender("sess-a"), console(), ask("Merge it?"))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let read = |token: String| {
+            let app = app.clone();
+            async move {
+                let mut answers = Vec::new();
+                for route in DEVICE_ROUTES {
+                    let headers = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+                    let response = matrix_call(&app, "GET", route, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{route}");
+                    let mut body = body_json(response).await;
+                    let mut waits = BTreeMap::new();
+                    waiting_by_host(&body, &mut waits);
+                    normalize_device_answer(&mut body, &mut 0);
+                    answers.push((route, body, waits));
+                }
+                answers
+            }
+        };
+        let before = (
+            read(owner_phone.clone()).await,
+            read(token_phone.clone()).await,
+        );
+        for id in &ordinary {
+            assert!(
+                before.0[1].1.to_string().contains(id.as_str()),
+                "the phone sees both hosts' ordinary work: {}",
+                before.0[1].1
+            );
+        }
+        // External cards arrive on both Fleet hosts: an external
+        // participant's question and an outbound approval.
+        let mut external = Vec::new();
+        for store in stores.values() {
+            for session in [
+                "external:p1:e1",
+                crate::collaboration::EXTERNAL_OUTBOUND_SESSION,
+            ] {
+                external.push(
+                    store
+                        .create(sender(session), console(), ask("secret send"))
+                        .await
+                        .unwrap()
+                        .id,
+                );
+            }
+        }
+        state.home_sources.forget_boards().await;
+        let after = (read(owner_phone).await, read(token_phone).await);
+        for (phone, (before, after)) in [
+            ("owner phone", (&before.0, &after.0)),
+            ("token phone", (&before.1, &after.1)),
+        ] {
+            for ((route, was, waited), (_, now, waits)) in before.iter().zip(after.iter()) {
+                assert_eq!(was, now, "{phone} {route}: the answer changed");
+                for id in &external {
+                    assert!(
+                        !now.to_string().contains(id.as_str()),
+                        "{phone} {route}: {now}"
+                    );
+                }
+                if route.starts_with("/api/decisions/history") {
+                    assert!(waits.is_empty(), "{phone} {route}: {waits:?}");
+                    continue;
+                }
+                // Unassigned approvals: each phone's, on each Fleet host;
+                // but Your turn (decide-only) never counts another host's
+                // approval as the owner's phone's to decide.
+                let expected = if phone == "owner phone" && *route == "/api/decisions/turn" {
+                    0
+                } else {
+                    2
+                };
+                assert_eq!(waited.get("new"), Some(&0), "{phone} {route}");
+                assert_eq!(waits.get("new"), Some(&expected), "{phone} {route}");
+                // The older relay's count comes from its (whole) page: on a
+                // page of one, cut short by the external cards, it is not
+                // known, and none is claimed.
+                assert_eq!(waited.get("old"), Some(&0), "{phone} {route}");
+                let short = route.ends_with("limit=1");
+                assert_eq!(
+                    waits.get("old"),
+                    (!short).then_some(&expected),
+                    "{phone} {route}"
+                );
+            }
+        }
+        // The filtering relay was asked to leave them out (and for them
+        // alone, to count); the older one only ever the plain read.
+        let asked = asked.lock().unwrap().clone();
+        let kinds = |host: &str| {
+            asked
+                .iter()
+                .filter(|(h, _, _)| h == host)
+                .map(|(_, list, filter)| format!("{list}:{filter}"))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            kinds("new"),
+            ["history:true", "queue:Hide", "queue:Only"]
+                .map(str::to_owned)
+                .into()
+        );
+        assert_eq!(
+            kinds("old"),
+            ["history:false", "queue:Include"].map(str::to_owned).into()
+        );
     }
 
     fn cache_control(response: &Response) -> Option<&str> {

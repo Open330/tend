@@ -1142,7 +1142,7 @@ fn device_group(group: &Value) -> Value {
 }
 
 /// The board's queue coverage per host, each with how many external cards
-/// wait there for this device (a number only).
+/// wait there for this device (a number only; absent where it is unknown).
 fn decision_hosts(
     hosts: &Value,
     external_waiting: Option<&std::collections::HashMap<String, usize>>,
@@ -1159,8 +1159,10 @@ fn decision_hosts(
             .get("alias")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let count = external_waiting.get(alias).copied().unwrap_or(0);
-        host.insert("external_waiting".into(), json!(count));
+        // A host whose count could not be read in full gets none.
+        if let Some(count) = external_waiting.get(alias).copied() {
+            host.insert("external_waiting".into(), json!(count));
+        }
     }
     hosts
 }
@@ -1188,7 +1190,7 @@ pub(super) fn project_board(board: &Value, history: Option<&Value>, device: bool
     let mut owned = board.clone();
     // How many external cards wait for this device, per host: only that
     // number goes out (`decision_hosts[].external_waiting`), as counted by
-    // `home::device_board_source` (none known: 0).
+    // `home::device_board_source` (unknown: absent).
     let external_waiting: Option<std::collections::HashMap<String, usize>> = device.then(|| {
         owned
             .get("external_counts")

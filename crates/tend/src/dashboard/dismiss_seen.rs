@@ -35,7 +35,7 @@ pub(crate) async fn run(
     // One at a time, each from a fresh read: an older read can never
     // prune or overwrite the marks a newer dismissal wrote.
     let _serial = state.home_sources.dismiss_lock.lock().await;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     let raw = home::board(state, home::DEFAULT_LIMIT).await;
     let board = state
         .home_sources
@@ -53,7 +53,7 @@ pub(crate) async fn run(
         .dismiss_seen(&board, agents.as_deref(), actor, request)
         .await?;
     if outcome.dismissed + outcome.restored > 0 {
-        *state.home_sources.last_board.lock().await = None;
+        state.home_sources.forget_boards().await;
     }
     Ok(outcome)
 }

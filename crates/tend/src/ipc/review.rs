@@ -78,15 +78,20 @@ pub(super) async fn decision_response(
     body: RequestBody,
 ) -> (&'static str, Response) {
     match body {
-        RequestBody::DecisionQueue { limit, origin } => {
+        RequestBody::DecisionQueue {
+            limit,
+            origin,
+            external,
+        } => {
             let operator = operator_only(origin.as_ref()).is_none();
             let agents = store.decision_agents().await;
-            let queue = crate::decision_queue::read_pending(
+            let queue = crate::decision_queue::read_pending_for(
                 reviews,
                 collaboration,
                 &agents,
                 limit,
                 operator,
+                external,
             )
             .await;
             (
@@ -101,14 +106,16 @@ pub(super) async fn decision_response(
             limit,
             origin,
             include_closures,
+            hide_external,
         } => {
             let operator = operator_only(origin.as_ref()).is_none();
-            let history = crate::decision_queue::read_history(
+            let history = crate::decision_queue::read_history_for(
                 reviews,
                 collaboration,
                 limit,
                 operator,
                 include_closures,
+                hide_external,
             )
             .await;
             (

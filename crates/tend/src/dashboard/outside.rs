@@ -55,7 +55,7 @@ pub(crate) async fn set(
         })
         .ok_or("question changed or cannot be updated here; refresh Your turn")?;
     set_card(state, &board, card, request).await?;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(())
 }
 
@@ -201,6 +201,6 @@ pub(crate) async fn batch(
         .buffered(8)
         .collect()
         .await;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(receipts)
 }

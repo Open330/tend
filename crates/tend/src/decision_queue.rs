@@ -10,6 +10,7 @@
 //! sender), oldest first within each. Nothing here is inferred: each entry is a claim or a
 //! state some other part of tend already records.
 
+pub use crate::collaboration::ExternalCards;
 use crate::collaboration::{CollaborationRequest, HumanAction, RequestStatus};
 use crate::decision::Decision;
 use crate::review::ReviewItem;
@@ -25,6 +26,11 @@ pub const DECISION_QUEUE_CAPABILITY: &str = "decision_queue_v1";
 /// also lists the items tendd closed itself ([`DecidedItem::ClosedByTend`]).
 /// Without the flag the history is exactly what older readers decode.
 pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closures_v1";
+
+/// `hello` capability: `decision_queue` takes `external` and
+/// `decision_history` takes `hide_external` ([`ExternalCards`]). A relay
+/// advertises the Fleet side of it only over a daemon that says this.
+pub const DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "decision_external_filter_v1";
 /// A validator for one read of the queue: the SHA-256 of its JSON, so two
 /// reads that would send the same bytes share it, whichever process read
 /// them. `None` only when the queue cannot be serialized.
@@ -440,7 +446,15 @@ pub async fn read_pending(
     limit: usize,
     operator: bool,
 ) -> PendingQueue {
-    read_pending_for(reviews, collaboration, agents, limit, operator, false).await
+    read_pending_for(
+        reviews,
+        collaboration,
+        agents,
+        limit,
+        operator,
+        ExternalCards::Include,
+    )
+    .await
 }
 
 /// [`read_pending`]; with `hide_external`, the queue a paired device gets:
@@ -453,14 +467,14 @@ pub async fn read_pending_for(
     agents: &[Agent],
     limit: usize,
     operator: bool,
-    hide_external: bool,
+    external: ExternalCards,
 ) -> PendingQueue {
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
     let human = if operator {
         collaboration
-            .open_human_requests_folded_for(limit, hide_external)
+            .open_human_requests_folded_for(limit, external)
             .await
             .map(|page| (vec![page], false))
     } else {
@@ -470,14 +484,22 @@ pub async fn read_pending_for(
         .pop()
         .unwrap_or_default();
     truncated |= human.more;
-    let page = reviews
-        .list(crate::review::ReviewQuery {
-            open_only: true,
-            oldest_first: true,
-            limit,
-            offset: 0,
-        })
-        .await;
+    // External cards are only ever questions: `Only` reads no review items
+    // and no waiting agents.
+    let only = external == ExternalCards::Only;
+    let agents = if only { &[] } else { agents };
+    let page = if only {
+        Ok(crate::review::ReviewPage::default())
+    } else {
+        reviews
+            .list(crate::review::ReviewQuery {
+                open_only: true,
+                oldest_first: true,
+                limit,
+                offset: 0,
+            })
+            .await
+    };
     let reviews = match page {
         Ok(page) => {
             truncated |= page.has_more;
@@ -511,6 +533,35 @@ pub async fn read_pending_for(
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     queue
+}
+
+/// Every open external participant's card in the operator's queue, for a
+/// paired device's count of them: no page limit and no byte budget (nothing
+/// here leaves the process), no review items or agents. `None` when the
+/// questions cannot be read, so a count is never a silent zero.
+pub async fn read_external_pending(
+    collaboration: &crate::collaboration::CollaborationStore,
+) -> Option<PendingQueue> {
+    let page = collaboration
+        .open_human_requests_folded_for(usize::MAX, ExternalCards::Only)
+        .await
+        .ok()?;
+    let items = page
+        .requests
+        .iter()
+        .map(|request| {
+            let mut entry = HumanRequestEntry::from_request(request);
+            entry.unanswerable = page.folded.get(&request.id).cloned().map(Box::new);
+            PendingItem::HumanRequest(entry)
+        })
+        .collect();
+    Some(PendingQueue {
+        turn_people: std::collections::BTreeMap::new(),
+        truncated: false,
+        items,
+        unavailable: Vec::new(),
+        unanswerable_count: page.unanswerable_count,
+    })
 }
 
 /// Read the decision history; the same operator rule as [`read_pending`].

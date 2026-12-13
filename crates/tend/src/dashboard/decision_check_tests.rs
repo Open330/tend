@@ -444,7 +444,7 @@ fn run_review_check_relay(
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let result = match (command.host.as_str(), command.operation) {
-                ("legacy", FleetOperation::DecisionQueue { limit }) => {
+                ("legacy", FleetOperation::DecisionQueue { limit, .. }) => {
                     FleetCommandResult::decision_queue(
                         read_pending(&reviews, &mailbox, &[], limit, true).await,
                     )
@@ -454,6 +454,7 @@ fn run_review_check_relay(
                     FleetOperation::DecisionHistory {
                         limit,
                         include_closures: false,
+                        ..
                     },
                 ) => FleetCommandResult::decision_history(
                     read_history(&reviews, &mailbox, limit, true, false).await,

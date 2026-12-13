@@ -339,7 +339,7 @@ async fn run_with_board(
     .await;
     let mut outcome = Outcome::new(replies);
     if confirmation.is_some() {
-        *state.home_sources.last_board.lock().await = None;
+        state.home_sources.forget_boards().await;
         decisions::audit(state.decision_audit.as_ref(), json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
             "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,

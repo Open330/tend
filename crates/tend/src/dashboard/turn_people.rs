@@ -349,7 +349,7 @@ pub(super) async fn assign_self(
         .record("", &work, &person, false)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(StatusCode::NO_CONTENT)
 }
 

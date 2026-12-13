@@ -245,8 +245,8 @@ pub(crate) async fn scoped_board(
 /// from queue sections without external cards (this host's left out at the
 /// source, a Fleet host's stripped), so its counts, coverage, `truncated`,
 /// project activity and groups are what they would be without them. Also
-/// the full sections, to count external cards from. Not cached: the shared
-/// board is the operator's.
+/// the sections to count external cards from
+/// ([`super::decisions::device_queue_sections`]).
 pub(in crate::dashboard) async fn device_raw_board(
     state: &AppState,
     limit: usize,
@@ -264,6 +264,24 @@ pub(in crate::dashboard) async fn device_raw_board(
     (draft.finish(reviewed.as_ref()), full)
 }
 
+/// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when
+/// there is one, like [`shared_board`]. It holds nothing about a device's
+/// audience: each read projects it and counts its external cards for that
+/// device. Writes read [`device_raw_board`] afresh.
+async fn shared_device_board(state: &AppState, limit: usize) -> (Value, Vec<Value>) {
+    let mut last = state.home_sources.last_device_board.lock().await;
+    if let Some((at, kept)) = last.as_ref() {
+        if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
+            return kept.clone();
+        }
+    }
+    let built = device_raw_board(state, limit).await;
+    if limit == DEFAULT_LIMIT {
+        *last = Some((std::time::Instant::now(), built.clone()));
+    }
+    built
+}
+
 /// The board for a paired device's `/api/device/home` and
 /// `/api/decisions/turn`: [`device_raw_board`] projected for the device's
 /// person without writing operator state, plus how many external cards wait
@@ -276,9 +294,9 @@ pub(in crate::dashboard) async fn device_board_source(
     decide_only: bool,
     person: Option<&str>,
 ) -> Value {
-    let (board, full) = device_raw_board(state, limit).await;
+    let (board, counted) = shared_device_board(state, limit).await;
     let now = time::OffsetDateTime::now_utc();
-    let counts = super::decisions::external_counts(&full, person, decide_only, now);
+    let counts = super::decisions::external_counts(&counted, person, decide_only, now);
     let mut scoped = state
         .home_sources
         .device_view(board, actor, decide_only, person)
@@ -465,7 +483,7 @@ pub(super) async fn reviewed_handler(
         }),
     )
     .await;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     match result {
         Some((item, key)) => Json(json!({"review": item, "review_key": key})).into_response(),
         None => refusal(status, &outcome),

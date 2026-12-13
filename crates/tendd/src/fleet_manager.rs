@@ -483,10 +483,14 @@ impl LocalTask {
                 audit_operation(LOCAL_HOST_ALIAS, "send_keys", keys.len());
                 local_send_keys(&self.backends, pane, keys).await
             }
-            FleetOperation::DecisionQueue { limit } => {
+            FleetOperation::DecisionQueue { limit, external } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_queue", 0);
                 self.client
-                    .decision_queue(&tend::decision_queue::operator_origin(), limit)
+                    .decision_queue_filtered(
+                        &tend::decision_queue::operator_origin(),
+                        limit,
+                        external,
+                    )
                     .await
                     .map(FleetCommandResult::decision_queue)
                     .map_err(|error| error.to_string())
@@ -494,13 +498,15 @@ impl LocalTask {
             FleetOperation::DecisionHistory {
                 limit,
                 include_closures,
+                hide_external,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_history", 0);
                 self.client
-                    .decision_history_with(
+                    .decision_history_filtered(
                         &tend::decision_queue::operator_origin(),
                         limit,
                         include_closures,
+                        hide_external,
                     )
                     .await
                     .map(FleetCommandResult::decision_history)
@@ -846,6 +852,19 @@ fn decision_queue_refusal(
         FleetOperation::StartRecovery { .. } => (
             tend::collaboration::start_failed::START_RECOVERY_CAPABILITY,
             "start recovery",
+        ),
+        // A filtered read needs a relay that applies the filter; an older
+        // one would answer the whole queue, which is not what was asked for.
+        FleetOperation::DecisionQueue { external, .. } if !external.is_include() => (
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            "queue without external cards",
+        ),
+        FleetOperation::DecisionHistory {
+            hide_external: true,
+            ..
+        } => (
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            "history without external cards",
         ),
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
         FleetOperation::ReviewEvidenceDiff { .. } => {
@@ -1513,6 +1532,24 @@ impl PendingRequest {
 /// bounds how late one can show up.
 const DECISION_QUEUE_REUSE: Duration = Duration::from_secs(10);
 
+/// One page of a host's decision queue: its limit and which external
+/// participants' cards it holds. A paired device's read (`hide`, `only`) is
+/// never answered with the operator's (`include`), or the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecisionPage {
+    limit: usize,
+    external: tend::collaboration::ExternalCards,
+}
+
+impl From<usize> for DecisionPage {
+    fn from(limit: usize) -> Self {
+        Self {
+            limit,
+            external: tend::collaboration::ExternalCards::Include,
+        }
+    }
+}
+
 /// A page of a host's decision queue read over this connection, kept to
 /// answer reads within [`DECISION_QUEUE_REUSE`].
 struct FreshDecisionQueue {
@@ -1539,10 +1576,10 @@ enum DecisionQueueServe {
 struct DecisionQueueReuse {
     /// Bumped by every sign the host's queue may have changed.
     epoch: u64,
-    fresh: HashMap<usize, FreshDecisionQueue>,
+    fresh: HashMap<DecisionPage, FreshDecisionQueue>,
     /// The read of each page in flight: its request id and the epoch it
     /// left at.
-    inflight: HashMap<usize, (String, u64)>,
+    inflight: HashMap<DecisionPage, (String, u64)>,
 }
 
 impl DecisionQueueReuse {
@@ -1553,10 +1590,11 @@ impl DecisionQueueReuse {
 
     fn serve(
         &self,
-        limit: usize,
+        page: impl Into<DecisionPage>,
         pending: &HashMap<String, PendingRequest>,
         now: Instant,
     ) -> DecisionQueueServe {
+        let limit = page.into();
         if let Some(fresh) = self.fresh.get(&limit) {
             if fresh.epoch == self.epoch
                 && now.saturating_duration_since(fresh.at) < DECISION_QUEUE_REUSE
@@ -1572,20 +1610,21 @@ impl DecisionQueueReuse {
         DecisionQueueServe::Read
     }
 
-    fn sent(&mut self, limit: usize, request_id: String) {
-        self.inflight.insert(limit, (request_id, self.epoch));
+    fn sent(&mut self, page: impl Into<DecisionPage>, request_id: String) {
+        self.inflight.insert(page.into(), (request_id, self.epoch));
     }
 
     /// The answer to read `request_id` of page `limit`, which left at
     /// `epoch`: kept only when nothing changed since it left.
     fn answered(
         &mut self,
-        limit: usize,
+        page: impl Into<DecisionPage>,
         request_id: &str,
         epoch: u64,
         queue: Option<&tend::decision_queue::PendingQueue>,
         now: Instant,
     ) {
+        let limit = page.into();
         if self
             .inflight
             .get(&limit)
@@ -1636,7 +1675,7 @@ const DECISION_QUEUE_CACHE_PAGES: usize = 8;
 /// A kept queue and the token the relay gave it.
 type KeptDecisionQueue = (String, Arc<tend::decision_queue::PendingQueue>);
 
-type DecisionQueueCache = HashMap<usize, KeptDecisionQueue>;
+type DecisionQueueCache = HashMap<DecisionPage, KeptDecisionQueue>;
 
 /// One `decision_queue` read in flight: its page and the queue it sent the
 /// token of as `if_unchanged`. The read holds that queue itself, so a reply
@@ -1644,14 +1683,15 @@ type DecisionQueueCache = HashMap<usize, KeptDecisionQueue>;
 /// when a concurrent read of the same page replaced the cache meanwhile
 /// (the relay serves requests concurrently and replies arrive in any order).
 struct DecisionQueueRead {
-    limit: usize,
+    limit: DecisionPage,
     sent: Option<KeptDecisionQueue>,
     /// [`DecisionQueueReuse::epoch`] when the read left.
     epoch: u64,
 }
 
 impl DecisionQueueRead {
-    fn of(cache: &DecisionQueueCache, limit: usize) -> Self {
+    fn of(cache: &DecisionQueueCache, limit: impl Into<DecisionPage>) -> Self {
+        let limit = limit.into();
         Self {
             limit,
             sent: cache.get(&limit).cloned(),
@@ -2234,8 +2274,9 @@ impl HostTask {
                         let _ = command.reply.send(Err("fleet capture_policy is 'never'".into()));
                         continue;
                     }
-                    if let FleetOperation::DecisionQueue { limit } = &command.operation {
-                        match connected.decision_reuse.serve(*limit, &pending, Instant::now()) {
+                    if let FleetOperation::DecisionQueue { limit, external } = &command.operation {
+                        let page = DecisionPage { limit: *limit, external: *external };
+                        match connected.decision_reuse.serve(page, &pending, Instant::now()) {
                             DecisionQueueServe::Fresh(queue) => {
                                 let queue = Arc::try_unwrap(queue).unwrap_or_else(|queue| (*queue).clone());
                                 let _ = command.reply.send(Ok(FleetCommandResult::decision_queue(queue)));
@@ -2320,22 +2361,24 @@ impl HostTask {
                             );
                             RelayRequest::WorktreeChange { request_id: id, change }
                         }
-                        FleetOperation::DecisionQueue { limit } => {
+                        FleetOperation::DecisionQueue { limit, external } => {
                             audit_operation(&self.alias, "decision_queue", 0);
                             let mut request = PendingRequest::new(PendingReply::Command(command.reply), command_timeout);
+                            let page = DecisionPage { limit, external };
                             // The queue this connection last read for the
                             // page: an unchanged one comes back as a token.
-                            let mut read = DecisionQueueRead::of(&connected.decision_queues, limit);
+                            let mut read = DecisionQueueRead::of(&connected.decision_queues, page);
                             read.epoch = connected.decision_reuse.epoch;
                             let if_unchanged = read.if_unchanged();
                             request.decision_queue = Some(read);
                             pending.insert(id.clone(), request);
-                            connected.decision_reuse.sent(limit, id.clone());
-                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged }
+                            connected.decision_reuse.sent(page, id.clone());
+                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged, external }
                         }
                         FleetOperation::DecisionHistory {
                             limit,
                             include_closures,
+                            hide_external,
                         } => {
                             audit_operation(&self.alias, "decision_history", 0);
                             pending.insert(
@@ -2346,6 +2389,7 @@ impl HostTask {
                                 request_id: id,
                                 limit,
                                 include_closures,
+                                hide_external,
                             }
                         }
                         FleetOperation::ReviewEvidenceDiff { review_id } => {
@@ -2968,7 +3012,7 @@ mod tests {
         let (reply, response) = oneshot::channel();
         let mut request = PendingRequest::new(PendingReply::Command(reply), Duration::from_secs(5));
         request.decision_queue = Some(DecisionQueueRead {
-            limit: 100,
+            limit: 100.into(),
             sent: None,
             epoch,
         });
@@ -3011,6 +3055,21 @@ mod tests {
             reuse.serve(500, &pending, now),
             DecisionQueueServe::Read
         ));
+        // So is a paired device's read of the same limit without (or with
+        // only) external cards: never answered with the operator's page.
+        for external in [
+            tend::collaboration::ExternalCards::Hide,
+            tend::collaboration::ExternalCards::Only,
+        ] {
+            let page = DecisionPage {
+                limit: 100,
+                external,
+            };
+            assert!(matches!(
+                reuse.serve(page, &pending, now),
+                DecisionQueueServe::Read
+            ));
+        }
         // Past the window the host is asked again.
         assert!(matches!(
             reuse.serve(100, &pending, now + DECISION_QUEUE_REUSE),
@@ -3101,13 +3160,15 @@ mod tests {
     #[test]
     fn only_reads_leave_the_kept_queue_standing() {
         assert!(!may_change_decision_queue(&FleetOperation::DecisionQueue {
-            limit: 100
+            limit: 100,
+            external: tend::collaboration::ExternalCards::Include,
         }));
         assert!(!may_change_decision_queue(&FleetOperation::Refresh));
         assert!(!may_change_decision_queue(
             &FleetOperation::DecisionHistory {
                 limit: 10,
                 include_closures: false,
+                hide_external: false,
             }
         ));
         assert!(may_change_decision_queue(&FleetOperation::WorkCommand {
@@ -3186,7 +3247,7 @@ mod tests {
         assert_eq!(late.decision_queue.as_deref(), Some(&queue));
         // The cache keeps the newer queue for the next read.
         assert_eq!(
-            cache.get(&100).map(|(t, _)| t.clone()),
+            cache.get(&100.into()).map(|(t, _)| t.clone()),
             tend::decision_queue::queue_token(&changed)
         );
     }
@@ -3198,7 +3259,7 @@ mod tests {
         let first = resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
         assert!(first.decision_queue.is_some());
         let token = cache
-            .get(&100)
+            .get(&100.into())
             .map(|(token, _)| token.clone())
             .expect("kept");
 
@@ -3217,11 +3278,11 @@ mod tests {
         changed.truncated = true;
         resolve_page(&mut cache, 100, queue_reply(&changed, Some(&token))).unwrap();
         assert_ne!(
-            cache.get(&100).map(|(t, _)| t.as_str()),
+            cache.get(&100.into()).map(|(t, _)| t.as_str()),
             Some(token.as_str())
         );
         // Other pages are kept apart.
-        assert!(!cache.contains_key(&500));
+        assert!(!cache.contains_key(&500.into()));
     }
 
     #[test]
@@ -3448,7 +3509,10 @@ mod tests {
         assert!(unanswerable_refusal("remote", &current, &keep).is_none());
         assert!(unanswerable_refusal("remote", &current, &close).is_none());
         // Nothing else is judged here.
-        let queue = FleetOperation::DecisionQueue { limit: 1 };
+        let queue = FleetOperation::DecisionQueue {
+            limit: 1,
+            external: tend::collaboration::ExternalCards::Include,
+        };
         assert!(unanswerable_refusal("remote", &older, &queue).is_none());
     }
 
@@ -3473,6 +3537,7 @@ mod tests {
         let history = FleetOperation::DecisionHistory {
             limit: 50,
             include_closures: false,
+            hide_external: false,
         };
         let refusal = decision_queue_refusal("remote", &older, &history).unwrap();
         assert!(refusal.contains("decision history"), "{refusal}");
@@ -3485,9 +3550,27 @@ mod tests {
         let with_closures = FleetOperation::DecisionHistory {
             limit: 50,
             include_closures: true,
+            hide_external: false,
         };
         let refusal = decision_queue_refusal("remote", &plain_only, &with_closures).unwrap();
         assert!(refusal.contains("tend's closures"), "{refusal}");
+        // A device's filtered reads go only to a relay that applies the
+        // filter; the operator's plain reads still reach an older one.
+        let hidden = FleetOperation::DecisionHistory {
+            limit: 50,
+            include_closures: false,
+            hide_external: true,
+        };
+        let refusal = decision_queue_refusal("remote", &plain_only, &hidden).unwrap();
+        assert!(refusal.contains("without external cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &hidden).is_none());
+        let only = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Only,
+        };
+        let refusal = decision_queue_refusal("remote", &older, &only).unwrap();
+        assert!(refusal.contains("without external cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &only).is_none());
         assert!(decision_queue_refusal("remote", &current, &with_closures).is_none());
         assert!(
             !history.is_control(),
@@ -3585,7 +3668,10 @@ mod tests {
         assert!(server_inventory_refusal("remote", &older, &inventory).is_none());
         assert!(relay_timeout(configured, &servers) > tend::worktree_inventory::SCAN_BUDGET);
         // The decision queue goes only to a relay that answers it.
-        let queue = FleetOperation::DecisionQueue { limit: 50 };
+        let queue = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Include,
+        };
         let refusal = decision_queue_refusal("remote", &older, &queue).unwrap();
         assert!(refusal.contains("upgrade tend"), "{refusal}");
         assert!(decision_queue_refusal("remote", &current, &queue).is_none());

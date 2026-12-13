@@ -193,6 +193,11 @@ pub(super) enum RequestBody {
         limit: usize,
         #[serde(default)]
         origin: Option<collaboration::CollaborationOrigin>,
+        /// External participants' cards: left out (`hide`) or alone
+        /// (`only`) for a paired device read relayed over Fleet. An older
+        /// tendd ignores it and answers the whole queue.
+        #[serde(default)]
+        external: collaboration::ExternalCards,
     },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).
@@ -205,6 +210,10 @@ pub(super) enum RequestBody {
         /// (`decision_history_closures_v1`).
         #[serde(default)]
         include_closures: bool,
+        /// Leave external participants' cards out (a paired device's read
+        /// relayed over Fleet). An older tendd ignores it.
+        #[serde(default)]
+        hide_external: bool,
     },
     ReviewSubmissionCheck {
         check: crate::decision::ReviewSubmissionCheck,
@@ -1461,6 +1470,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     collaboration::outside::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
+    crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
     crate::decision::SUBMISSION_CHECK_CAPABILITY,

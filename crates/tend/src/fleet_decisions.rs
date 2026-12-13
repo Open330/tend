@@ -181,6 +181,7 @@ pub async fn remote_episode(
             alias.to_owned(),
             FleetOperation::DecisionQueue {
                 limit: crate::decision_queue::MAX_QUEUE_LIMIT,
+                external: crate::collaboration::ExternalCards::Include,
             },
             FLEET_WRITE_TIMEOUT,
         )
