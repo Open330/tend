@@ -49,6 +49,9 @@ pub(super) const QUIET_SAMPLE: &str = "snooze_sample";
 struct QuietSample {
     projects: HashMap<String, Sample>,
     partial: HashSet<String>,
+    /// The hosts whose decisions it read in full.
+    #[serde(default)]
+    read: HashSet<String>,
 }
 
 /// `board`'s snooze sample ([`QUIET_SAMPLE`]): put on the operator's board
@@ -59,6 +62,7 @@ pub(crate) fn quiet_sample(board: &Value) -> Value {
     serde_json::to_value(QuietSample {
         projects: activity.quiet,
         partial: activity.partial,
+        read: activity.read,
     })
     .unwrap_or_default()
 }
@@ -79,10 +83,30 @@ pub(super) struct Activity {
     /// baseline that the other view compares against.
     quiet: HashMap<String, Sample>,
     partial: HashSet<String>,
+    /// The hosts whose decisions this read saw in full (listed, complete):
+    /// one with no card for a project now still says so.
+    read: HashSet<String>,
     backlog_observed: HashSet<String>,
     scheduled_observed: HashSet<String>,
     card_projects: HashMap<String, String>,
     observed: OffsetDateTime,
+}
+
+/// The board's decision hosts read only in part, and those read in full.
+fn decision_coverage(board: &Value) -> (HashSet<String>, HashSet<String>) {
+    let mut partial = HashSet::new();
+    let mut read = HashSet::new();
+    for host in board["decision_hosts"].as_array().into_iter().flatten() {
+        let Some(alias) = str_of(host, "alias") else {
+            continue;
+        };
+        if incomplete_decision_host(host) {
+            partial.insert(alias.to_owned());
+        } else {
+            read.insert(alias.to_owned());
+        }
+    }
+    (partial, read)
 }
 
 /// A card raised by an external participant (an engagement's request or an
@@ -184,25 +208,20 @@ impl Activity {
                 }
             }
         }
-        let partial = board["decision_hosts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|h| incomplete_decision_host(h))
-            .filter_map(|h| str_of(h, "alias").map(str::to_owned))
-            .collect();
+        let (partial, read) = decision_coverage(board);
         // The device board's sample, when the operator's board carries it.
-        let (quiet, partial) = match board
+        let (quiet, partial, read) = match board
             .get(QUIET_SAMPLE)
             .and_then(|sample| QuietSample::deserialize(sample).ok())
         {
-            Some(sample) => (sample.projects, sample.partial),
-            None => (quiet, partial),
+            Some(sample) => (sample.projects, sample.partial, sample.read),
+            None => (quiet, partial, read),
         };
         Self {
             projects,
             quiet,
             partial,
+            read,
             backlog_observed,
             scheduled_observed,
             card_projects,
@@ -253,11 +272,13 @@ impl Activity {
             return false;
         }
         let empty = Sample::default();
-        let full = self.projects.get(&mark.project).unwrap_or(&empty);
         let quiet = self.quiet.get(&mark.project).unwrap_or(&empty);
+        // Read in full: listed complete, or showing this project's cards,
+        // and not partial. A complete host with none of them now settles.
         let unreadable = mark.baseline.hosts.iter().any(|(host, baseline)| {
             (!baseline.turn.is_empty() || !baseline.fyi.is_empty())
-                && (self.partial.contains(host) || !full.hosts.contains_key(host))
+                && (self.partial.contains(host)
+                    || !(self.read.contains(host) || quiet.hosts.contains_key(host)))
         });
         if unreadable {
             return false;
@@ -455,5 +476,26 @@ mod tests {
         assert!(elsewhere.baseline.hosts["other"]
             .turn
             .contains("on-another-host"));
+
+        // A host read in full that has no card for the project any more
+        // settles: its old hashes are dropped, and it never wakes for them.
+        let read = Activity::read(&json!({
+            "generated_at": "2026-12-14T00:00:00Z",
+            "decision_hosts": [
+                {"alias": "h", "covers": ["a", "b", "c"]},
+                {"alias": "empty", "covers": ["a", "b", "c"]},
+            ],
+            "lanes": {"needs_you": {"groups": [{"items": [card("a", "h")]}]}},
+        }));
+        let mut emptied = read.snooze("p").unwrap();
+        emptied.baseline = read.projects["p"].clone();
+        let mut gone = HostSample::default();
+        gone.turn.insert("left-this-host".into());
+        emptied.baseline.hosts.insert("empty".into(), gone);
+        emptied.quiet = false;
+        emptied.observed = read.observed;
+        assert!(read.settle_quiet(&mut emptied));
+        assert!(emptied.baseline.hosts["empty"].turn.is_empty());
+        assert_eq!(read.wake_reason(&emptied), None);
     }
 }

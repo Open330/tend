@@ -31,6 +31,12 @@ pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closure
 /// `decision_history` takes `hide_external` ([`ExternalCards`]). A relay
 /// advertises the Fleet side of it only over a daemon that says this.
 pub const DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "decision_external_filter_v1";
+/// `hello` capability: a Seen, Keep or Close all relayed for a paired device
+/// (`via_fleet.surface: "ios"`) reads an external participant's card as an
+/// unknown id. A relay advertises
+/// [`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`] only over a daemon
+/// that says this.
+pub const DEVICE_DECISIONS_CAPABILITY: &str = "device_decisions_v1";
 /// A validator for one read of the queue: the SHA-256 of its JSON, so two
 /// reads that would send the same bytes share it, whichever process read
 /// them. `None` only when the queue cannot be serialized.

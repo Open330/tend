@@ -132,6 +132,15 @@ pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
 /// them only to a relay that advertises this; for any other it strips those
 /// cards after the read (they can then still take page slots there).
 pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_external_filter_v1";
+/// Relay capability: a paired device's decisions are safe to send to this
+/// host. Its relay answers [`RelayRequest::CollaborationGet`] with `peek`
+/// without marking a reply read, and its daemon reads a relayed device
+/// decision (`via_fleet.surface: "ios"`) on an external participant's card
+/// as an unknown id ([`crate::decision_queue::DEVICE_DECISIONS_CAPABILITY`]).
+/// The controller sends a device's answer, Seen, Keep, Close all and
+/// receipt check only to a host that advertises it, and answers a device as
+/// for an unknown id otherwise.
+pub const FLEET_DEVICE_DECISIONS_CAPABILITY: &str = "fleet_device_decisions_v1";
 /// Relay capability: [`RelayRequest::DecisionHistory`] takes
 /// `include_closures` and passes it to its host's daemon.
 pub const FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "fleet_decision_history_closures_v1";
@@ -192,6 +201,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+    FLEET_DEVICE_DECISIONS_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
@@ -810,6 +820,9 @@ pub enum RelayRequest {
         request_id: String,
         pane: PaneKey,
         collaboration_request_id: String,
+        /// As for [`FleetOperation::CollaborationGet`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peek: bool,
     },
     CollaborationClaim {
         request_id: String,
@@ -1121,6 +1134,10 @@ pub enum FleetOperation {
     CollaborationGet {
         pane: PaneKey,
         request_id: String,
+        /// Read without marking a reply read
+        /// ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]); never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peek: bool,
     },
     CollaborationClaim {
         pane: PaneKey,
@@ -2879,6 +2896,7 @@ mod tests {
             request_id: "relay-2".into(),
             pane: pane.clone(),
             collaboration_request_id: "collab-42".into(),
+            peek: false,
         };
         let encoded = serde_json::to_string(&get).unwrap();
         assert!(encoded.contains("\"kind\":\"collaboration_get\""));

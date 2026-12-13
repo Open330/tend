@@ -1624,6 +1624,7 @@ mod tests {
                 &rows,
                 seen_current(&shown, Some(&agents)),
                 targets.clone(),
+                false,
             )
             .await
             .unwrap();
@@ -1637,7 +1638,13 @@ mod tests {
             .all(|item| item.title.is_some()));
         // The same rows again (a second click, a second client): kept.
         let again = store
-            .dismiss_seen("owner", &rows, seen_current(&shown, Some(&agents)), targets)
+            .dismiss_seen(
+                "owner",
+                &rows,
+                seen_current(&shown, Some(&agents)),
+                targets,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(again.dismissed, 0);
@@ -1743,6 +1750,7 @@ mod tests {
                 &rows,
                 seen_current(&shown, Some(&agents)),
                 cards_only,
+                false,
             )
             .await
             .unwrap();
@@ -1757,6 +1765,7 @@ mod tests {
                 &rows,
                 seen_current(&folded, Some(&agents)),
                 seen_preview(&rows).eligible(),
+                false,
             )
             .await
             .unwrap();

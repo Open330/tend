@@ -1473,6 +1473,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::outside::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
     crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
+    crate::decision_queue::DEVICE_DECISIONS_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
     crate::decision::SUBMISSION_CHECK_CAPABILITY,

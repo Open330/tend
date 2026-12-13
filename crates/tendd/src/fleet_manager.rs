@@ -629,13 +629,20 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_snapshot)
                     .map_err(|error| error.to_string())
             }
-            FleetOperation::CollaborationGet { pane, request_id } => {
+            FleetOperation::CollaborationGet {
+                pane,
+                request_id,
+                peek,
+            } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_get", 0);
-                self.client
-                    .collaboration_get(&fleet_collaboration_origin(&pane, true), &request_id)
-                    .await
-                    .map(FleetCommandResult::collaboration_request)
-                    .map_err(|error| error.to_string())
+                let origin = fleet_collaboration_origin(&pane, true);
+                if peek {
+                    self.client.collaboration_peek(&origin, &request_id).await
+                } else {
+                    self.client.collaboration_get(&origin, &request_id).await
+                }
+                .map(FleetCommandResult::collaboration_request)
+                .map_err(|error| error.to_string())
             }
             FleetOperation::CollaborationClaim { pane } => {
                 exact_local_backend(&self.backends, &pane).await?;
@@ -855,6 +862,12 @@ fn decision_queue_refusal(
         ),
         // A filtered read needs a relay that applies the filter; an older
         // one would answer the whole queue, which is not what was asked for.
+        // A non-acknowledging read needs a relay that does one; an older
+        // one would mark a reply read.
+        FleetOperation::CollaborationGet { peek: true, .. } => (
+            tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY,
+            "read without acknowledging",
+        ),
         FleetOperation::DecisionQueue { external, .. } if !external.is_include() => (
             tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
             "queue without external cards",
@@ -2502,7 +2515,7 @@ impl HostTask {
                             );
                             RelayRequest::CollaborationMailbox { request_id: id, pane, operator_only, if_unchanged }
                         }
-                        FleetOperation::CollaborationGet { pane, request_id } => {
+                        FleetOperation::CollaborationGet { pane, request_id, peek } => {
                             audit_operation(&self.alias, "collaboration_get", 0);
                             pending.insert(
                                 id.clone(),
@@ -2512,6 +2525,7 @@ impl HostTask {
                                 request_id: id,
                                 pane,
                                 collaboration_request_id: request_id,
+                                peek,
                             }
                         }
                         FleetOperation::CollaborationClaim { pane } => {
@@ -3571,6 +3585,29 @@ mod tests {
         let refusal = decision_queue_refusal("remote", &older, &only).unwrap();
         assert!(refusal.contains("without external cards"), "{refusal}");
         assert!(decision_queue_refusal("remote", &current, &only).is_none());
+        // A non-acknowledging read (a device's) goes only to a relay that
+        // does one; the plain read still reaches an older one.
+        let read = |peek| FleetOperation::CollaborationGet {
+            pane: tend::PaneKey {
+                window: tend::WindowKey {
+                    session: tend::SessionKey {
+                        endpoint: tend::BackendEndpoint {
+                            host: HostKind::Tmux,
+                            socket: "default".into(),
+                        },
+                        session_id: "console".into(),
+                    },
+                    window_id: "console".into(),
+                },
+                pane_id: "console".into(),
+            },
+            request_id: "req_1".into(),
+            peek,
+        };
+        let refusal = decision_queue_refusal("remote", &older, &read(true)).unwrap();
+        assert!(refusal.contains("without acknowledging"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &read(true)).is_none());
+        assert!(decision_queue_refusal("remote", &older, &read(false)).is_none());
         assert!(decision_queue_refusal("remote", &current, &with_closures).is_none());
         assert!(
             !history.is_control(),
@@ -3887,6 +3924,7 @@ mod tests {
                 operation: FleetOperation::CollaborationGet {
                     pane: pane.clone(),
                     request_id: "dispatch-x".into(),
+                    peek: false,
                 },
                 reply,
             };

@@ -627,6 +627,24 @@ pub fn involves_external(request: &CollaborationRequest) -> bool {
     })
 }
 
+/// What an agent's prompt is recorded as when it is tend's own wake or
+/// notice about an external participant's work ([`external_wake_prompt`]).
+pub const EXTERNAL_WAKE_RECORD: &str =
+    "[tend] An external participant's assignment has news (read it in tend's mailbox).";
+
+/// Whether `prompt` is tend's own wake or notice about an external
+/// participant's work: a question they posted, their update, their reply.
+/// Those name the assignment, the participant and what they did, so an
+/// agent's `last_prompt` and prompt history keep [`EXTERNAL_WAKE_RECORD`]
+/// instead, and nothing a public reader or a paired device can read (agent
+/// rows, Home's agent lines, a Fleet host's snapshot) carries them.
+#[must_use]
+pub fn external_wake_prompt(prompt: &str) -> bool {
+    let text = prompt.trim_start();
+    text.starts_with("[tend")
+        && (text.contains("external participant") || text.contains("external assignment"))
+}
+
 /// The SQL form of `NOT` [`involves_external`], over the indexed endpoint
 /// columns (constants only, no values bound).
 fn not_external_clause() -> String {

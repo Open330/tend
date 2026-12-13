@@ -133,6 +133,7 @@ impl FleetRuntime {
                     FleetOperation::CollaborationGet {
                         pane: key.1.clone(),
                         request_id: key.2.clone(),
+                        peek: false,
                     },
                     COMMAND_TIMEOUT,
                 )

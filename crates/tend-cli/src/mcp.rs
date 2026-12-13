@@ -4291,6 +4291,7 @@ async fn await_fleet_collaboration_reply(
         let operation = tend::FleetOperation::CollaborationGet {
             pane: pane.clone(),
             request_id: request_id.to_string(),
+            peek: false,
         };
         let result =
             match tokio::time::timeout_at(deadline, client.fleet_execute(host, &operation)).await {

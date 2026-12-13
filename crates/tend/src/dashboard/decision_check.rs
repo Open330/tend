@@ -184,7 +184,9 @@ async fn request_local(
 ) -> Checked {
     use crate::collaboration::CollaborationError as E;
     match state.collaboration.peek_for(&console(), &check.id).await {
-        Ok(request) if device && crate::collaboration::hidden_from_devices(&request) => gone(),
+        // Sent by or to an external participant: no such request for a
+        // device (the read never acknowledges a reply).
+        Ok(request) if device && crate::collaboration::involves_external(&request) => gone(),
         Ok(request) => request_state(&request, mine, check.generation),
         Err(E::NotFound(_)) => gone(),
         Err(e @ E::NotParticipant(_)) => refused(StatusCode::FORBIDDEN, e.to_string()),
@@ -215,21 +217,31 @@ async fn request_remote(
     device: bool,
 ) -> Checked {
     let alias = &host.alias;
+    // A paired device's check goes only to a host that reads without
+    // acknowledging a reply and treats it as a device's: elsewhere every id
+    // reads alike, as not known.
+    let peek = crate::dashboard::decisions::device_decisions(host);
+    if device && !peek {
+        return ok(json!({ "state": "unknown" }));
+    }
     let read = read_on_host(
         fleet,
         host,
         FleetOperation::CollaborationGet {
             pane: console_route(),
             request_id: check.id.clone(),
+            peek,
         },
     )
     .await;
     match read {
         Ok(result) => match result.collaboration_request {
+            // Sent by or to an external participant: no such request for a
+            // device, whoever it was addressed to.
             Some(request)
                 if request.id == check.id
                     && device
-                    && crate::collaboration::hidden_from_devices(&request) =>
+                    && crate::collaboration::involves_external(&request) =>
             {
                 gone()
             }

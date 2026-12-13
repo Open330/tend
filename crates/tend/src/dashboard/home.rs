@@ -278,13 +278,15 @@ pub(in crate::dashboard) async fn device_raw_board(
 /// devices were shown in the last [`home_board::BOARD_REUSE`] when there is
 /// one, or one built now without external counts, so the operator's board
 /// never reads a Fleet host's external-only queue or counts this host's
-/// external questions.
+/// external questions. A device board being built right now (its lock
+/// held across the counting reads) is not waited for either.
 async fn sample_board(state: &AppState, limit: usize) -> Value {
     if limit == DEFAULT_LIMIT {
-        let last = state.home_sources.last_device_board.lock().await;
-        if let Some((at, (board, _))) = last.as_ref() {
-            if at.elapsed() < home_board::BOARD_REUSE {
-                return board.clone();
+        if let Ok(last) = state.home_sources.last_device_board.try_lock() {
+            if let Some((at, (board, _))) = last.as_ref() {
+                if at.elapsed() < home_board::BOARD_REUSE {
+                    return board.clone();
+                }
             }
         }
     }

@@ -1284,7 +1284,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(request_id)
-            .filter(|row| !(device && super::hidden_from_devices(row)))
+            .filter(|row| !(device && super::involves_external(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.to_owned()))?;
         if !row.needs_human_response() {
@@ -1450,7 +1450,7 @@ impl CollaborationStore {
             let device = matches!(closer, Closer::Person { device: true, .. });
             let Some(request) = snapshot
                 .get(&item.request_id)
-                .filter(|request| !(device && super::hidden_from_devices(request)))
+                .filter(|request| !(device && super::involves_external(request)))
             else {
                 outcome.skipped.push(skip("no such request"));
                 continue;

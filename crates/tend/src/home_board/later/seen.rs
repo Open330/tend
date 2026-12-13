@@ -186,13 +186,16 @@ fn split(key: &str) -> Option<(Kind, &str)> {
 impl Store {
     /// Dismiss exactly `targets`, each only at the revision shown. Checked
     /// against the marks under the store's lock, so two dismissals of the
-    /// same revision cannot both claim it.
+    /// same revision cannot both claim it. With `listed_only` (a paired
+    /// device), a card that is not on the board read is answered as one that
+    /// does not exist, whatever mark the operator keeps for it.
     pub(crate) async fn dismiss_seen(
         &self,
         actor: &str,
         rows: &BTreeMap<(Kind, String), Row>,
         current: Current,
         targets: Vec<Target>,
+        listed_only: bool,
     ) -> Result<Outcome, String> {
         let mut unique = std::collections::HashSet::new();
         if targets.is_empty()
@@ -219,8 +222,12 @@ impl Store {
                 let mut items = Vec::with_capacity(wanted.len());
                 for (target, row) in wanted {
                     let key = key(target.kind, &target.id);
+                    let shown =
+                        !listed_only || target.kind == Kind::Agent || current.get(&key).is_some();
                     let reason = match &row {
-                        None if own.get(&key).is_some_and(|m| m.revision == target.revision) => {
+                        None if shown
+                            && own.get(&key).is_some_and(|m| m.revision == target.revision) =>
+                        {
                             Some("already dismissed".to_owned())
                         }
                         None => Some(format!("no longer {}", target.kind.label())),

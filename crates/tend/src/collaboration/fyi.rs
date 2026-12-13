@@ -142,7 +142,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(request_id)
-            .filter(|row| !(device && super::hidden_from_devices(row)))
+            .filter(|row| !(device && super::involves_external(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.to_owned()))?;
         if !attention_of(&row).is_fyi() {

@@ -1443,6 +1443,7 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
         FleetOperation::CollaborationGet {
             pane,
             request_id: request_id.clone(),
+            peek: false,
         },
         READ_TIMEOUT,
     )

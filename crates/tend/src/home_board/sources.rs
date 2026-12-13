@@ -169,7 +169,7 @@ impl HomeSources {
             Request::Preview => Ok(super::later::seen_preview(&rows)),
             Request::Dismiss { targets } => {
                 self.later
-                    .dismiss_seen(actor, &rows, current, targets)
+                    .dismiss_seen(actor, &rows, current, targets, listed_only)
                     .await
             }
             Request::Undo { batch } => {

@@ -2124,6 +2124,27 @@ async fn external_question_wake_prompt_points_to_the_question_not_later_progress
         )),
         "the wake cursor is the question's seq-1 even with later progress: {prompt}"
     );
+    // Recorded without its details, one request or several.
+    assert!(
+        tend::collaboration::external_wake_prompt(&prompt),
+        "{prompt}"
+    );
+    let many = tend::collaboration::ReplyWakeBatch {
+        token: 2,
+        requests: vec![request.clone()],
+        remaining: 1,
+    };
+    let prompt = external_question_wake_prompt(&many);
+    assert!(
+        tend::collaboration::external_wake_prompt(&prompt),
+        "{prompt}"
+    );
+    // The external participant's reply, too.
+    let prompt = reply_wake_prompt(&batch, time::OffsetDateTime::now_utc());
+    assert!(
+        tend::collaboration::external_wake_prompt(&prompt),
+        "{prompt}"
+    );
 }
 
 /// A re-delivery waiting for the pane guard behind another Tend input

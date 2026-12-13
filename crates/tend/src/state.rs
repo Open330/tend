@@ -1241,6 +1241,13 @@ fn mutate_for_event(
             agent.rate_limit_source = None;
         }
         AgentEvent::PromptSubmitted { prompt, .. } => {
+            // tend's wake about an external participant's work is recorded
+            // without its ids, names or context (see the function).
+            let prompt = &if crate::collaboration::external_wake_prompt(prompt) {
+                crate::collaboration::EXTERNAL_WAKE_RECORD.to_owned()
+            } else {
+                prompt.clone()
+            };
             let history_key = agent
                 .pane
                 .clone()
@@ -4392,6 +4399,57 @@ mod tests {
             awaiting_reply: None,
             working_unverified_since: None,
         }
+    }
+
+    /// tend's wake about an external participant's work (their question,
+    /// update or reply) is recorded without its assignment id, participant
+    /// name or context: `last_prompt`, the prompt record and history keep
+    /// only [`crate::collaboration::EXTERNAL_WAKE_RECORD`]. Other prompts
+    /// are kept as typed.
+    #[tokio::test]
+    async fn an_external_wake_prompt_is_recorded_without_its_details() {
+        let store = Store::shared();
+        let at = datetime!(2026-04-24 12:00:00 UTC);
+        let mut prompts = store.subscribe_prompts();
+        for (n, wake) in [
+            "[tend:dispatch-secret-1] An external participant posted a question on your assignment to unknown@. Read it with `tend msg list --request-id dispatch-secret-1 --after-update 1`.",
+            "[tend] 2 external assignments have a new question from the participant. Read each (dispatch-secret-1 --after-update 1; dispatch-secret-2 --after-update 3).",
+            "[tend:req_notice_1] @muse (external participant) posted 1 new update(s) on your assignment, latest #4.",
+            "[tend:dispatch-secret-1] Completed reply from an external participant is ready. Read it with tend_wait or `tend msg wait dispatch-secret-1`.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: id("woken"),
+                    prompt: wake.into(),
+                    at: at + time::Duration::seconds(i64::try_from(n).unwrap()),
+                })
+                .await;
+            let agent = store.by_session("woken").await.unwrap();
+            assert_eq!(
+                agent.last_prompt.as_deref(),
+                Some(crate::collaboration::EXTERNAL_WAKE_RECORD),
+                "{wake}"
+            );
+            let record = prompts.try_recv().unwrap();
+            assert_eq!(record.prompt, crate::collaboration::EXTERNAL_WAKE_RECORD);
+            let snapshot = serde_json::to_string(&store.snapshot().await).unwrap();
+            assert!(
+                !snapshot.contains("secret") && !snapshot.contains("muse"),
+                "{snapshot}"
+            );
+        }
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id("woken"),
+                prompt: "[tend:req_1] Task from codex@%1. Claim once for instructions".into(),
+                at: at + time::Duration::seconds(10),
+            })
+            .await;
+        let agent = store.by_session("woken").await.unwrap();
+        assert!(agent.last_prompt.unwrap().starts_with("[tend:req_1] Task"));
     }
 
     #[tokio::test]

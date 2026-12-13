@@ -171,6 +171,14 @@ fn filters_external(host: &crate::fleet::FleetHostSnapshot) -> bool {
         .any(|c| c == crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
 }
 
+/// Whether a paired device's decisions may go to `host`
+/// ([`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`]).
+pub(in crate::dashboard) fn device_decisions(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY)
+}
+
 /// The filter to ask of `host`: `external` when its relay applies it, else
 /// the plain read (stripped here for a device).
 fn asked_of(host: &crate::fleet::FleetHostSnapshot, external: ExternalCards) -> ExternalCards {
@@ -1912,6 +1920,19 @@ async fn answer_remote(
             format!("{alias} is observe-only; answer it there, or set mode = \"control\""),
         );
     }
+    let unknown = || {
+        failure(
+            StatusCode::NOT_FOUND,
+            format!("{alias} has no request {id}"),
+        )
+    };
+    // A paired device's answer goes only to a host that reads it without
+    // acknowledging and treats it as a device's; elsewhere it is answered
+    // as for an id that host does not have.
+    let peek = device_decisions(host);
+    if device && !peek {
+        return unknown();
+    }
     let read_back = || async {
         fleet
             .execute(
@@ -1919,26 +1940,25 @@ async fn answer_remote(
                 FleetOperation::CollaborationGet {
                     pane: console_route(),
                     request_id: id.to_owned(),
+                    peek,
                 },
                 FLEET_WRITE_TIMEOUT,
             )
             .await
             .map(|result| result.collaboration_request)
     };
-    let unknown = || {
-        failure(
-            StatusCode::NOT_FOUND,
-            format!("{alias} has no request {id}"),
-        )
-    };
     let stored = match read_back().await {
         // A paired device reads an external participant's card on that host
-        // exactly as an id it does not have.
+        // exactly as an id it does not have, which the host says in its
+        // own words (passed on by the relay as an error).
         Ok(Some(stored)) if device && super::external_work::is_external_request(&stored) => {
             return unknown();
         }
         Ok(Some(stored)) => stored,
         Ok(None) => return unknown(),
+        Err(error) if device && error.contains(&format!("request not found: {id}")) => {
+            return unknown();
+        }
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
     if stored.id != id || !stored.to.console {
@@ -2169,7 +2189,7 @@ pub(super) async fn keep_handler(
         match remote {
             Some(alias) => {
                 let surface = if device.is_some() { "ios" } else { "web" };
-                keep_remote(&state, &hosts, alias, &keep, &by, surface).await
+                keep_remote(&state, &hosts, alias, &keep, &by, surface, device.is_some()).await
             }
             None => state
                 .collaboration
@@ -2221,6 +2241,9 @@ pub(super) async fn seen_handler(
     let remote = remote_alias(seen.host.as_deref(), &hosts);
     let result: Result<crate::collaboration::fyi::SeenOutcome, (StatusCode, String)> = match remote
     {
+        Some(alias) if device.is_some() && !device_host(&hosts, alias) => {
+            Err(device_unknown(alias, &seen.request_id))
+        }
         Some(alias) => match &state.fleet {
             Some(fleet) => {
                 let decider = crate::fleet_decisions::Decider {
@@ -2235,7 +2258,9 @@ pub(super) async fn seen_handler(
                     &decider,
                 )
                 .await
-                .map_err(refusal)
+                .map_err(|refused| {
+                    device_refusal(refused, device.is_some(), alias, &seen.request_id)
+                })
             }
             None => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2308,7 +2333,18 @@ pub(super) async fn close_unanswerable_handler(
     let hosts = fleet_hosts(&state).await;
     let remote = remote_alias(close.host.as_deref(), &hosts);
     let result = match remote {
-        Some(alias) => close_remote(&state, &hosts, alias, &close, &by, &surface).await,
+        Some(alias) => {
+            close_remote(
+                &state,
+                &hosts,
+                alias,
+                &close,
+                &by,
+                &surface,
+                device.is_some(),
+            )
+            .await
+        }
         None => state
             .collaboration
             .close_unanswerable_as(
@@ -2391,7 +2427,11 @@ async fn keep_remote(
     keep: &KeepRequest,
     by: &str,
     surface: &str,
+    device: bool,
 ) -> Result<crate::collaboration::subject_check::KeepOutcome, (StatusCode, String)> {
+    if device && !device_host(hosts, alias) {
+        return Err(device_unknown(alias, &keep.request_id));
+    }
     crate::fleet_decisions::keep_remote(
         fleet_of(state)?,
         hosts,
@@ -2401,7 +2441,43 @@ async fn keep_remote(
         &crate::fleet_decisions::Decider { actor: by, surface },
     )
     .await
-    .map_err(refusal)
+    .map_err(|refused| device_refusal(refused, device, alias, &keep.request_id))
+}
+
+/// Whether `alias` is a Fleet host a paired device's decisions may not go
+/// to ([`device_decisions`]). An unknown host is left to the usual refusal.
+fn device_host(hosts: &[crate::fleet::FleetHostSnapshot], alias: &str) -> bool {
+    hosts
+        .iter()
+        .find(|host| host.alias == alias && !host.local)
+        .is_none_or(device_decisions)
+}
+
+/// What a paired device is told about an id a Fleet host does not have (or
+/// will not show it): the same whatever the reason.
+fn device_unknown(alias: &str, id: &str) -> (StatusCode, String) {
+    (
+        StatusCode::NOT_FOUND,
+        format!("{alias} has no request {id}"),
+    )
+}
+
+/// A Fleet refusal as this API says it, with the host's own "no such
+/// request" read as [`device_unknown`] for a paired device.
+fn device_refusal(
+    refused: crate::fleet_decisions::Refusal,
+    device: bool,
+    alias: &str,
+    id: &str,
+) -> (StatusCode, String) {
+    if device
+        && refused
+            .message()
+            .contains(&format!("request not found: {id}"))
+    {
+        return device_unknown(alias, id);
+    }
+    refusal(refused)
 }
 
 async fn close_remote(
@@ -2411,7 +2487,24 @@ async fn close_remote(
     close: &CloseUnanswerableRequest,
     by: &str,
     surface: &str,
+    device: bool,
 ) -> Result<crate::collaboration::subject_check::CloseOutcome, (StatusCode, String)> {
+    use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
+    // A host a device's Close all may not go to reads every listed id as
+    // one it does not have, as a host that does would skip it.
+    if device && !device_host(hosts, alias) {
+        return Ok(CloseOutcome {
+            closed: Vec::new(),
+            skipped: close
+                .items
+                .iter()
+                .map(|item| SkippedClose {
+                    request_id: item.request_id.clone(),
+                    reason: "no such request".into(),
+                })
+                .collect(),
+        });
+    }
     crate::fleet_decisions::close_remote(
         fleet_of(state)?,
         hosts,

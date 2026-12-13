@@ -558,6 +558,7 @@ async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
 /// answer is never returned. The operator's check, and a device's check of an
 /// ordinary question, are unchanged.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one matrix: here, a filtering host, an older host
 async fn a_device_receipt_check_reads_an_external_card_as_gone() {
     let f = fixture().await;
     let mut outside = agent();
@@ -594,17 +595,68 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
             .await
             .unwrap();
     }
-    let request = f.mailbox.peek_for(&console(), &external).await.unwrap();
+    // An assignment the operator sent TO an external participant, with its
+    // reply unread: a device's check must neither show it nor mark it read.
+    let assignment = f
+        .mailbox
+        .external_dispatch(
+            console(),
+            Participant::external("dots", "eng-1"),
+            NewRequest {
+                kind: crate::collaboration::RequestKind::Task,
+                body: "outside work".into(),
+                expects_reply: true,
+                task_contract: Some(crate::collaboration::TaskContract {
+                    version: 1,
+                    task_id: "T-1".into(),
+                    objective: "do it".into(),
+                    acceptance_criteria: vec!["done".into()],
+                    basis_revision: None,
+                    inputs: Vec::new(),
+                }),
+                ..NewRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut rows = std::collections::HashMap::new();
+    for id in [&external, &assignment] {
+        rows.insert(
+            id.clone(),
+            f.mailbox.peek_for(&console(), id).await.unwrap(),
+        );
+    }
     let store = Arc::new(crate::fleet::FleetStore::new());
-    store.upsert_host(fleet_host("mini")).await;
+    let mut capable = fleet_host("mini");
+    capable
+        .capabilities
+        .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
+    store.upsert_host(capable).await;
+    store.upsert_host(fleet_host("old")).await;
     let (runtime, mut commands) = FleetRuntime::new(store);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let log = Arc::clone(&asked);
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
-            let _ = command
-                .reply
-                .send(Ok(FleetCommandResult::collaboration_request(
-                    request.clone(),
-                )));
+            let FleetOperation::CollaborationGet {
+                request_id, peek, ..
+            } = command.operation
+            else {
+                let _ = command.reply.send(Err("unexpected".into()));
+                continue;
+            };
+            log.lock().unwrap().push((command.host.clone(), peek));
+            // The relay passes the host's own words on as an error.
+            let result = rows
+                .get(&request_id)
+                .cloned()
+                .map(FleetCommandResult::collaboration_request)
+                .ok_or_else(|| {
+                    format!("reading collaboration request: request not found: {request_id}")
+                });
+            let _ = command.reply.send(result);
         }
     });
     let state = f.state.with_fleet(Some(runtime));
@@ -621,15 +673,44 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
         submission: K1.into(),
         generation: None,
     };
+    let unknown = "req_0123456789abcdef_9";
+    for host in [None, Some("mini"), Some("old")] {
+        let (unknown_status, unknown_body) =
+            super::check_submission(&state, &check(unknown, host), &mine, true).await;
+        for id in [&external, &assignment] {
+            let (status, body) =
+                super::check_submission(&state, &check(id, host), &mine, true).await;
+            assert_eq!(status, unknown_status, "{host:?} {body}");
+            assert_eq!(body, unknown_body, "{host:?}");
+        }
+        let expected = if host == Some("old") {
+            "unknown"
+        } else {
+            "gone"
+        };
+        assert_eq!(
+            unknown_body["receipt"]["state"], expected,
+            "{host:?} {unknown_body}"
+        );
+    }
     for host in [None, Some("mini")] {
-        let (status, body) =
-            super::check_submission(&state, &check(&external, host), &mine, true).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["receipt"], json!({"state": "gone"}), "{host:?}");
         let (_, owner) =
             super::check_submission(&state, &check(&external, host), &mine, false).await;
         assert!(owner.to_string().contains("SECRET"), "{host:?} {owner}");
     }
+    // A device's checks went only to the host that reads without
+    // acknowledging, and always as such a read.
+    let device_reads: Vec<(String, bool)> = asked.lock().unwrap().clone();
+    assert!(
+        device_reads.iter().all(|(host, _)| host == "mini"),
+        "{device_reads:?}"
+    );
+    assert!(
+        device_reads.iter().all(|(_, peek)| *peek),
+        "{device_reads:?}"
+    );
+    let row = f.mailbox.peek_for(&console(), &assignment).await.unwrap();
+    assert!(row.reply_read_at.is_none());
     let (_, ordinary) =
         super::check_submission(&state, &check(&f.question, None), &mine, true).await;
     assert!(ordinary.to_string().contains("SECRET"), "{ordinary}");

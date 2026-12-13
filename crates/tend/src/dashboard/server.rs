@@ -4274,6 +4274,30 @@ mod tests {
         assert_eq!(dismissed["dismissed"], 2, "{dismissed}");
         let batch = dismissed["batch"].as_str().unwrap().to_owned();
 
+        // A device naming the external card (now dismissed by the operator)
+        // is answered exactly as for a card that does not exist.
+        let external = targets
+            .iter()
+            .find(|target| target["id"] == external_id.as_str())
+            .unwrap()
+            .clone();
+        let unknown_id = "0".repeat(external_id.len());
+        let mut unknown = external.clone();
+        unknown["id"] = json!(unknown_id);
+        let (status, named) = call(
+            "device",
+            json!({"action": "dismiss", "targets": [external]}),
+        )
+        .await;
+        let (unknown_status, unknown_named) =
+            call("device", json!({"action": "dismiss", "targets": [unknown]})).await;
+        assert_eq!(status, unknown_status, "{named} vs {unknown_named}");
+        assert_eq!(
+            named.to_string().replace(&external_id, "ID"),
+            unknown_named.to_string().replace(&unknown_id, "ID")
+        );
+        assert!(!named.to_string().contains("already dismissed"), "{named}");
+
         // The device's undo of that batch restores and names only the
         // ordinary card.
         let (status, undone) = call("device", json!({"action": "undo", "batch": batch})).await;
@@ -4292,12 +4316,18 @@ mod tests {
         );
     }
 
-    /// A paired device's answer to an external participant's card on a
-    /// Fleet host reads exactly as one to an id that host does not have.
+    /// A paired device's answer, Seen, Keep and Close all on an external
+    /// participant's card on a Fleet host read exactly as on an id that host
+    /// does not have, which the host says in its own words (an error the
+    /// relay passes on). A host whose relay does not advertise
+    /// `fleet_device_decisions_v1` is sent nothing for a device and answers
+    /// every id alike. Reads go out without acknowledging.
     #[tokio::test]
-    async fn a_device_answer_to_a_remote_external_card_reads_as_an_unknown_id() {
+    #[allow(clippy::too_many_lines)] // one matrix, both hosts
+    async fn a_device_decision_on_a_remote_external_card_reads_as_an_unknown_id() {
+        use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
         use crate::collaboration::Participant;
-        use crate::fleet::{FleetCommandResult, HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
         let scratch = CollaborationStore::in_memory(CollaborationOptions::default());
         let endpoint = Participant::external("dots", "eng-1");
         let console = Participant::console(RoomId {
@@ -4318,42 +4348,76 @@ mod tests {
             .unwrap();
         let external_id = external.id.clone();
         let store = Arc::new(crate::fleet::FleetStore::new());
-        let mut host = fleet_host("mini", "test");
-        host.node_id = Some(crate::NodeId::generate());
-        host.mode = HostAccessMode::Control;
-        host.capabilities = vec![FLEET_DECISION_QUEUE_CAPABILITY.into()];
-        store.upsert_host(host).await;
+        for alias in ["mini", "old"] {
+            let mut host = fleet_host(alias, "test");
+            host.node_id = Some(crate::NodeId::generate());
+            host.mode = HostAccessMode::Control;
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_SEEN_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY.into(),
+                crate::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY.into(),
+            ];
+            if alias == "mini" {
+                host.capabilities
+                    .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
+            }
+            store.upsert_host(host).await;
+        }
         let (fleet, mut commands) = FleetRuntime::new(store);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&sent);
         tokio::spawn(async move {
+            // The holding daemon: an id it does not have, or an external
+            // card asked about for a device, is "request not found".
+            let missing = |what: &str, id: &str| Err(format!("{what}: request not found: {id}"));
             while let Some(command) = commands.recv().await {
+                log.lock()
+                    .unwrap()
+                    .push(format!("{} {:?}", command.host, command.operation));
                 let result = match command.operation {
-                    FleetOperation::CollaborationGet { request_id, .. } => {
+                    FleetOperation::CollaborationGet {
+                        request_id, peek, ..
+                    } => {
+                        assert!(peek, "a device's read acknowledges nothing");
                         if request_id == external.id {
-                            FleetCommandResult::collaboration_request(external.clone())
+                            Ok(FleetCommandResult::collaboration_request(external.clone()))
                         } else {
-                            FleetCommandResult::accepted("none")
+                            missing("reading collaboration request", &request_id)
                         }
                     }
-                    other => panic!("a device answer went further: {other:?}"),
+                    FleetOperation::DecisionSeen { seen } => {
+                        missing("marking the FYI seen", &seen.id)
+                    }
+                    FleetOperation::DecisionKeep { keep } => {
+                        missing("keeping the question", &keep.id)
+                    }
+                    FleetOperation::DecisionCloseUnanswerable { close } => Ok(
+                        FleetCommandResult::decision_close_unanswerable(CloseOutcome {
+                            closed: Vec::new(),
+                            skipped: close
+                                .items
+                                .iter()
+                                .map(|item| SkippedClose {
+                                    request_id: item.request_id.clone(),
+                                    reason: "no such request".into(),
+                                })
+                                .collect(),
+                        }),
+                    ),
+                    other => panic!("a device decision went further: {other:?}"),
                 };
-                let _ = command.reply.send(Ok(result));
+                let _ = command.reply.send(result);
             }
         });
         let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
         let device = matrix_device(&app, Some("operate")).await;
         let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
-        let answer = |id: String| {
+        let call = |path: String, body: Value, id: String| {
             let app = app.clone();
             let as_device = as_device.clone();
             async move {
-                let response = matrix_call(
-                    &app,
-                    "POST",
-                    &format!("/api/decisions/requests/{id}"),
-                    &as_device,
-                    Some(json!({"answer": "use main", "host": "mini"})),
-                )
-                .await;
+                let response = matrix_call(&app, "POST", &path, &as_device, Some(body)).await;
                 let status = response.status();
                 (
                     status,
@@ -4361,9 +4425,43 @@ mod tests {
                 )
             }
         };
-        let unknown = answer("req_0123456789abcdef_9".into()).await;
-        assert_eq!(unknown.0, StatusCode::NOT_FOUND, "{}", unknown.1);
-        assert_eq!(answer(external_id).await, unknown);
+        let calls = |id: &str, host: &str| {
+            vec![
+                (
+                    format!("/api/decisions/requests/{id}"),
+                    json!({"answer": "use main", "host": host}),
+                ),
+                (
+                    "/api/decisions/seen".to_owned(),
+                    json!({"request_id": id, "host": host}),
+                ),
+                (
+                    "/api/decisions/keep".to_owned(),
+                    json!({"request_id": id, "episode": "e1", "host": host}),
+                ),
+                (
+                    "/api/decisions/close-unanswerable".to_owned(),
+                    json!({"items": [{"request_id": id, "episode": "e1"}], "host": host}),
+                ),
+            ]
+        };
+        let unknown = "req_0123456789abcdef_9".to_owned();
+        for host in ["mini", "old"] {
+            for ((path, body), (unknown_path, unknown_body)) in calls(&external_id, host)
+                .into_iter()
+                .zip(calls(&unknown, host))
+            {
+                let named = call(path.clone(), body, external_id.clone()).await;
+                let not_there = call(unknown_path, unknown_body, unknown.clone()).await;
+                assert_eq!(named, not_there, "{host} {path}");
+            }
+        }
+        let sent = sent.lock().unwrap().clone();
+        assert!(!sent.is_empty());
+        assert!(
+            sent.iter().all(|line| line.starts_with("mini ")),
+            "nothing goes to a host without the capability: {sent:?}"
+        );
     }
 
     /// The operator's Home board takes its snooze sample from the device
@@ -4414,6 +4512,19 @@ mod tests {
             !reads.contains(&ExternalCards::Only),
             "the operator's board read an external-only queue: {reads:?}"
         );
+
+        // A device board build in flight (its cache lock held) is not
+        // waited for: the owner builds the count-free sample.
+        state.home_sources.forget_boards().await;
+        let building = state.home_sources.last_device_board.lock().await;
+        let board = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT),
+        )
+        .await
+        .expect("the owner's board waited for a device board build");
+        assert!(board.get("snooze_sample").is_some());
+        drop(building);
     }
 
     async fn older_fixture_relay(

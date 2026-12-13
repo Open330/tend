@@ -116,6 +116,16 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 d == tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY
                             })
                     })
+                    // Its daemon must treat a relayed device decision as a
+                    // device's, or a device could decide or probe an
+                    // external card there.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY
+                            || daemon
+                                .capabilities
+                                .iter()
+                                .any(|d| d == tend::decision_queue::DEVICE_DECISIONS_CAPABILITY)
+                    })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
                     .map(|capability| (*capability).to_string())
                     .collect(),
@@ -846,14 +856,21 @@ async fn handle_request(
             request_id,
             pane,
             collaboration_request_id,
+            peek,
         } => {
             let origin = collaboration_origin(&pane, true);
             // The cause stays in the message: a dashboard tells "the host
             // has no such request" from "no answer" by it.
-            let request = client
-                .collaboration_get(&origin, &collaboration_request_id)
-                .await
-                .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
+            let request = if peek {
+                client
+                    .collaboration_peek(&origin, &collaboration_request_id)
+                    .await
+            } else {
+                client
+                    .collaboration_get(&origin, &collaboration_request_id)
+                    .await
+            }
+            .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
