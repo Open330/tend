@@ -2538,7 +2538,7 @@ impl BoardDraft<'_> {
             "counts": counts,
             // What each host's queue covers and could not read, so a client can
             // tell an empty Your turn from one it could not see.
-            "decision_hosts": input.decisions.iter().map(|section| json!({
+            "decision_hosts": input.decisions.iter().map(|section| decision_host(section, json!({
                 "alias": section.get("alias"),
                 "node_id": section.get("node_id"),
                 "local": section.get("local"),
@@ -2557,7 +2557,7 @@ impl BoardDraft<'_> {
                 // Another host's: why Keep or Close all cannot be sent there.
                 "unanswerable_note": section.get("unanswerable_note"),
                 "unanswerable_count": section.pointer("/queue/unanswerable_count"),
-            })).collect::<Vec<_>>(),
+            }))).collect::<Vec<_>>(),
             "agent_count": agents.len(),
         })
     }
@@ -2642,5 +2642,15 @@ pub use sources::{accepted, ExternalAudiences, HomeSources, BOARD_REUSE};
 
 #[cfg(test)]
 mod parity;
+/// A board's `decision_hosts` entry, with `needs_update` carried over only
+/// where a paired device's section has it (a Fleet host whose tend cannot
+/// leave external cards out; nothing of its queue is shown).
+fn decision_host(section: &Value, mut host: Value) -> Value {
+    if section.get("needs_update") == Some(&Value::Bool(true)) {
+        host["needs_update"] = Value::Bool(true);
+    }
+    host
+}
+
 #[cfg(test)]
 mod tests;

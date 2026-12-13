@@ -676,7 +676,7 @@ impl LocalTask {
                 status,
                 body,
                 report,
-                ..
+                device,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_reply", body.len());
                 let request = self
@@ -688,7 +688,7 @@ impl LocalTask {
                     exact_local_backend(&self.backends, &pane).await?;
                 }
                 self.client
-                    .collaboration_reply_report_view(
+                    .collaboration_reply_report_view_as(
                         &fleet_collaboration_origin(&pane, request.to.console),
                         &request_id,
                         status,
@@ -696,6 +696,7 @@ impl LocalTask {
                         &[],
                         report.as_ref(),
                         tend::collaboration::CollaborationReadView::Full,
+                        device,
                     )
                     .await
                     .map(FleetCommandResult::collaboration_request)
@@ -707,7 +708,7 @@ impl LocalTask {
                 body,
                 generation,
                 submission,
-                ..
+                device,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_answer", body.len());
                 self.client
@@ -718,6 +719,7 @@ impl LocalTask {
                         &body,
                         generation,
                         &submission,
+                        device,
                     )
                     .await
                     .map(FleetCommandResult::collaboration_request)
@@ -2581,25 +2583,25 @@ impl HostTask {
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
                             RelayRequest::CollaborationUpdate { request_id: id, pane, collaboration_request_id: request_id, body }
                         }
-                        FleetOperation::CollaborationReply { pane, request_id, status, body, report, .. } => {
+                        FleetOperation::CollaborationReply { pane, request_id, status, body, report, device } => {
                             audit_operation(&self.alias, "collaboration_reply", body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             if report.is_some() {
-                                RelayRequest::CollaborationReplyContract {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
+                                RelayRequest::CollaborationReplyContract {request_id:id,pane,collaboration_request_id:request_id,status,body,report,device}
                             } else {
-                                RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
+                                RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report,device}
                             }
                         }
-                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission, .. } => {
+                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission, device } => {
                             audit_operation(&self.alias, "decision_answer", body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission }
+                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission, device }
                         }
                         FleetOperation::WorkCommand { args, stdin } => {
                             audit_operation(&self.alias, "work_command", stdin.as_ref().map_or(0, String::len));

@@ -2143,7 +2143,11 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
                 .map(str::to_owned);
             if let Some(from) = from {
                 let external = from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX);
-                if external || from == OUTBOUND_SESSION {
+                // tendd's own item about an external participant's row
+                // (`external`, [`collaboration::hidden_from_devices`]) is
+                // External too; its text is tendd's, not the participant's.
+                let flagged = object.get("external") == Some(&Value::Bool(true));
+                if external || from == OUTBOUND_SESSION || flagged {
                     object.insert("group".into(), json!("external"));
                     object.insert("untrusted".into(), json!(external));
                 }
@@ -2157,20 +2161,28 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
     }
 }
 
-/// True when a queue item's sender is the outbound relay or an external
-/// participant — the items [`strip_external_for_device`] removes from a
-/// device-readable queue. The sender id sits at the item's top level in the
-/// `/api/decisions` queue shape and under `entry` in a Home lane-group item, so
-/// both are checked.
+/// True when a queue item is one a paired device never receives — the items
+/// [`strip_external_for_device`] removes from a device-readable queue, the
+/// External group's ([`mark_queue`]) and what a device's count counts
+/// ([`external_audiences`]). The classification is the store's
+/// ([`collaboration::hidden_from_devices`]), carried on the entry as
+/// `external` (so tendd's own item about an external participant's row is
+/// one too); the sender check stays for an entry written without the flag.
+/// The fields sit at the item's top level in the `/api/decisions` queue shape
+/// and under `entry` in a Home lane-group item, so both are checked.
 pub(in crate::dashboard) fn is_external_item(item: &Value) -> bool {
     let is_external_session = |from: &str| {
         from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
     };
+    let flagged = |at: &str| item.pointer(at) == Some(&Value::Bool(true));
     let top = item.get("from_session_id").and_then(Value::as_str);
     let nested = item
         .pointer("/entry/from_session_id")
         .and_then(Value::as_str);
-    top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
+    flagged("/external")
+        || flagged("/entry/external")
+        || top.is_some_and(is_external_session)
+        || nested.is_some_and(is_external_session)
 }
 
 /// The key a host's `turn_people` lists a queue entry under

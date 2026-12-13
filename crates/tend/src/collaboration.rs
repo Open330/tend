@@ -1213,6 +1213,9 @@ struct OperatorGuard {
     submission: Option<crate::decision::Submission>,
     /// Seen's mark (`fyi.rs`), written with its reply.
     seen: Option<fyi::SeenMark>,
+    /// A paired device's answer: an external row ([`involves_external`])
+    /// reads as no such request, checked under the transaction lock.
+    device: bool,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -4868,6 +4871,45 @@ impl CollaborationStore {
         .await
     }
 
+    /// A paired device's answer through the operator console: as
+    /// [`Self::reply_as_operator`] (or a plain reply without a key), and an
+    /// external row reads as [`CollaborationError::NotFound`], decided on
+    /// the row under the transaction lock.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_for_device(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        status: RequestStatus,
+        body: String,
+        report: Option<TaskReport>,
+        generation: Option<u64>,
+        submission: Option<crate::decision::Submission>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        if !caller.console || submission.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CollaborationError::InvalidOperatorApproval(
+                request_id.to_string(),
+            ));
+        }
+        Box::pin(self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            report,
+            None,
+            OperatorGuard {
+                generation,
+                submission,
+                device: true,
+                ..OperatorGuard::default()
+            },
+            None,
+        ))
+        .await
+    }
+
     pub(crate) async fn recover_start(
         &self,
         recovery: start_failed::StartRecovery,
@@ -4918,6 +4960,7 @@ impl CollaborationStore {
             start_attempt,
             submission,
             seen,
+            device,
         } = guard;
         self.ensure_enabled()?;
         if !matches!(
@@ -4971,6 +5014,12 @@ impl CollaborationStore {
             let request = requests
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            // Decided on the row as it stands now, under the lock: a card
+            // that became external since the device's read (a gone sender's
+            // item taking an external reply) is no such request for it.
+            if device && involves_external(request) {
+                return Err(CollaborationError::NotFound(request_id.to_string()));
+            }
             if !addresses(&request.to, caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }

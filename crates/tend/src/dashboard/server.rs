@@ -4152,9 +4152,13 @@ mod tests {
         let mut host = fleet_host("mini", "test");
         host.node_id = Some(crate::NodeId::generate());
         host.mode = HostAccessMode::Control;
+        // A relay that says it filters but sends the external card anyway:
+        // the dashboard still strips it. (One that does not say so is not
+        // read for a device at all.)
         host.capabilities = vec![
             FLEET_DECISION_QUEUE_CAPABILITY.into(),
             FLEET_DECISION_OLDER_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
         ];
         store.upsert_host(host).await;
         let (fleet, mut commands) = FleetRuntime::new(store);
@@ -4254,7 +4258,11 @@ mod tests {
         let mut host = fleet_host("mini", "test");
         host.node_id = Some(crate::NodeId::generate());
         host.mode = HostAccessMode::Control;
-        host.capabilities = vec![FLEET_DECISION_QUEUE_CAPABILITY.into()];
+        // Says it filters but sends the external card anyway: stripped here.
+        host.capabilities = vec![
+            FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+        ];
         store.upsert_host(host).await;
         let (fleet, mut commands) = FleetRuntime::new(store);
         tokio::spawn(async move {
@@ -8149,9 +8157,12 @@ mod tests {
     /// [`device_responses_are_the_same_with_or_without_external_cards`] over
     /// Fleet: a host whose relay filters (`fleet_decision_external_filter_v1`)
     /// is asked for its queue and history without external cards and for
-    /// those cards alone (the count); an older relay is asked the plain read
-    /// and its copy stripped here. Either way a paired device's answers are
-    /// the same with or without them, except the per-host count.
+    /// those cards alone (the count, tendd's own item about an external
+    /// participant's row included); an older relay is never read for a
+    /// device: its section is only `needs_update`, with no cards, history or
+    /// count. Either way a paired device's answers are the same with or
+    /// without them, except the filtering host's count. The owner still
+    /// reads the older host whole.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one scenario, read before and after
     async fn device_responses_from_fleet_hosts_are_the_same_with_or_without_external_cards() {
@@ -8319,13 +8330,33 @@ mod tests {
             read(owner_phone.clone()).await,
             read(token_phone.clone()).await,
         );
-        for id in &ordinary {
+        // The filtering host's ordinary work reaches the phone; nothing of
+        // the older host's does, only that it needs an update.
+        let queue = before.0[1].1.to_string();
+        assert!(queue.contains(ordinary[0].as_str()), "{queue}");
+        for (route, answer, _) in before.0.iter().chain(before.1.iter()) {
             assert!(
-                before.0[1].1.to_string().contains(id.as_str()),
-                "the phone sees both hosts' ordinary work: {}",
-                before.0[1].1
+                !answer.to_string().contains(ordinary[1].as_str()),
+                "{route}: {answer}"
             );
+            let hosts = answer
+                .get("decision_hosts")
+                .or_else(|| answer.get("hosts"))
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{route}: {answer}"));
+            let old = hosts.iter().find(|h| h["alias"] == "old").unwrap();
+            assert_eq!(old["needs_update"], true, "{route}: {old}");
+            let new = hosts.iter().find(|h| h["alias"] == "new").unwrap();
+            assert!(new.get("needs_update").is_none(), "{route}: {new}");
         }
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(host, _, _)| host != "old"),
+            "a device read never asks the older relay"
+        );
         // External cards arrive on both Fleet hosts: an external
         // participant's question and an outbound approval.
         let mut external = Vec::new();
@@ -8342,6 +8373,13 @@ mod tests {
                         .id,
                 );
             }
+            // And tendd's own item for a gone sender's reply to an
+            // assignment sent to an external participant.
+            external.push(
+                store
+                    .external_gone_sender_item_for_test(&sender("sess-gone"))
+                    .await,
+            );
         }
         state.home_sources.forget_boards().await;
         let after = (read(owner_phone).await, read(token_phone).await);
@@ -8361,26 +8399,47 @@ mod tests {
                     assert!(waits.is_empty(), "{phone} {route}: {waits:?}");
                     continue;
                 }
-                // Unassigned approvals: each phone's, on each Fleet host,
-                // on every route; whether the phone could decide them does
-                // not enter (the count points to the web or Mac).
-                let expected = 2;
+                // Unassigned approvals and the gone sender's item: each
+                // phone's, on the filtering host, on every route; whether the
+                // phone could decide them does not enter (the count points
+                // to the web or Mac).
+                let expected = 3;
                 assert_eq!(waited.get("new"), Some(&0), "{phone} {route}");
                 assert_eq!(waits.get("new"), Some(&expected), "{phone} {route}");
-                // The older relay's count comes from its (whole) page: on a
-                // page of one, cut short by the external cards, it is not
-                // known, and none is claimed.
-                assert_eq!(waited.get("old"), Some(&0), "{phone} {route}");
-                let short = route.ends_with("limit=1");
-                assert_eq!(
-                    waits.get("old"),
-                    (!short).then_some(&expected),
-                    "{phone} {route}"
-                );
+                // The older relay has no count at all.
+                assert_eq!(waited.get("old"), None, "{phone} {route}");
+                assert_eq!(waits.get("old"), None, "{phone} {route}");
             }
         }
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(host, _, _)| host != "old"),
+            "a device read never asks the older relay"
+        );
+        // The owner reads the older host whole, as before; the gone
+        // sender's item is in the External group.
+        let owner =
+            body_json(matrix_call(&app, "GET", "/api/decisions", &bearer, None).await).await;
+        let text = owner.to_string();
+        for id in ordinary.iter().chain(external.iter()) {
+            assert!(text.contains(id.as_str()), "{id}: {owner}");
+        }
+        assert!(!text.contains("needs_update"), "{owner}");
+        let gone = owner["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["queue"]["items"].as_array().unwrap().iter())
+            .find(|item| item["request_id"] == external[2].as_str())
+            .unwrap();
+        assert_eq!(gone["external"], true, "{gone}");
+        assert_eq!(gone["group"], "external", "{gone}");
         // The filtering relay was asked to leave them out (and for them
-        // alone, to count); the older one only ever the plain read.
+        // alone, to count) for devices, and the plain read for the owner;
+        // the older one only the owner's plain read.
         let asked = asked.lock().unwrap().clone();
         let kinds = |host: &str| {
             asked
@@ -8391,14 +8450,11 @@ mod tests {
         };
         assert_eq!(
             kinds("new"),
-            ["history:true", "queue:Hide", "queue:Only"]
+            ["history:true", "queue:Hide", "queue:Include", "queue:Only"]
                 .map(str::to_owned)
                 .into()
         );
-        assert_eq!(
-            kinds("old"),
-            ["history:false", "queue:Include"].map(str::to_owned).into()
-        );
+        assert_eq!(kinds("old"), ["queue:Include"].map(str::to_owned).into());
     }
 
     fn cache_control(response: &Response) -> Option<&str> {

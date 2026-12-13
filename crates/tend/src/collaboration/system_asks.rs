@@ -457,6 +457,10 @@ struct OpenAsk {
     waiting: Vec<String>,
     /// Every original request it was linked to.
     linked: Vec<String>,
+    /// It answers for an external participant's row
+    /// ([`SystemAskState::external`]): merged only with others that do, so
+    /// an ordinary item never takes one in or turns external.
+    external: bool,
 }
 
 /// Apply the rules to `view`: close what can no longer matter, merge
@@ -589,6 +593,8 @@ fn open_asks(view: &View<'_>, scope: Scope) -> Vec<OpenAsk> {
                     .map(|parent| legacy_subject(kind, parent))
                     .unwrap_or_default(),
             };
+            let external = ask.system_ask.as_ref().is_some_and(|state| state.external)
+                || wraps_external(ask, |id| view.get(id));
             Some(OpenAsk {
                 id: ask.id.clone(),
                 kind,
@@ -597,6 +603,7 @@ fn open_asks(view: &View<'_>, scope: Scope) -> Vec<OpenAsk> {
                 created_at: ask.created_at,
                 waiting,
                 linked,
+                external,
             })
         })
         .collect();
@@ -604,8 +611,9 @@ fn open_asks(view: &View<'_>, scope: Scope) -> Vec<OpenAsk> {
     open
 }
 
-/// One item per (kind, room, subject): the newest stays, the rest merge
-/// into it and their original requests point at it.
+/// One item per (kind, room, subject, visibility): the newest stays, the
+/// rest merge into it and their original requests point at it. An item
+/// about an external participant's row merges only with others like it.
 fn collapse(
     view: &mut View<'_>,
     survivors: Vec<OpenAsk>,
@@ -615,7 +623,7 @@ fn collapse(
 ) {
     // One item per (kind, room, subject): the newest stays, the rest merge
     // into it and their original requests point at it.
-    let mut groups: BTreeMap<(SystemAskKind, String, String), Vec<OpenAsk>> = BTreeMap::new();
+    let mut groups: BTreeMap<(SystemAskKind, String, String, bool), Vec<OpenAsk>> = BTreeMap::new();
     for ask in survivors {
         // Each review has its own by-id acceptance command.
         if ask.kind == SystemAskKind::ReviewHandoff {
@@ -623,7 +631,7 @@ fn collapse(
         }
         let room = serde_json::to_string(&ask.room).unwrap_or_default();
         groups
-            .entry((ask.kind, room, ask.subject.clone()))
+            .entry((ask.kind, room, ask.subject.clone(), ask.external))
             .or_default()
             .push(ask);
     }

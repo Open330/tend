@@ -154,6 +154,14 @@ pub struct HumanRequestEntry {
     /// sender), not an agent. Listed after agents' questions and results.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system: bool,
+    /// What a paired device never receives
+    /// ([`crate::collaboration::hidden_from_devices`]): an external
+    /// participant's message, an outbound approval card, or tendd's own item
+    /// about an external participant's row. The one classification every
+    /// reader of the serialized queue uses (the dashboard's strip, External
+    /// group and device count). Absent (false) from an older host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
     /// Nobody can answer it: its subject has been established gone for a
     /// day (`subject_check_v1`). Listed after every live item, in its own
     /// group; only a person closes it.
@@ -231,6 +239,7 @@ impl HumanRequestEntry {
                 .map(QuestionUpdate::listed)
                 .collect(),
             system: crate::collaboration::system_asks::system_ask_kind(request).is_some(),
+            external: crate::collaboration::hidden_from_devices(request),
             unanswerable: None,
             attention: Some(crate::collaboration::fyi::attention_of(request)),
             seen: request.seen.clone().map(Box::new),

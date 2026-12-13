@@ -163,12 +163,16 @@ fn approval_dashboard_url(value: &str) -> Option<url::Url> {
 
 /// Whether `host`'s relay leaves external participants' cards out (or reads
 /// them alone) at the source when asked
-/// ([`crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]). Any other
-/// host is read whole, and a paired device's copy is stripped afterwards.
+/// ([`crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]). A paired
+/// device gets nothing of any other host's queue or history: only that it
+/// needs an update ([`needs_update_section`]). The filter applies to the
+/// relay's own queue read, so a host that does not send that
+/// (`fleet_decision_queue_v1`, read from its mailbox instead) does not
+/// filter either.
 fn filters_external(host: &crate::fleet::FleetHostSnapshot) -> bool {
-    host.capabilities
-        .iter()
-        .any(|c| c == crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
+    let has = |capability: &str| host.capabilities.iter().any(|c| c == capability);
+    has(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
+        && has(crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
 }
 
 /// Whether a paired device's decisions may go to `host`
@@ -179,8 +183,48 @@ pub(in crate::dashboard) fn device_decisions(host: &crate::fleet::FleetHostSnaps
         .any(|c| c == crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY)
 }
 
+/// A paired device's whole section for a Fleet host whose relay does not
+/// filter external cards at the source ([`filters_external`]): no cards,
+/// waiting agents, history or count from it, nothing read from it at all,
+/// only `needs_update`. Its tend reads and sends external participants'
+/// cards with everything else, and none of them may reach a device, nor
+/// anything that would vary with them.
+fn needs_update_section(host: &crate::fleet::FleetHostSnapshot, list: &str) -> serde_json::Value {
+    let mut section = json!({
+        "alias": host.alias, "local": false,
+        "control": host.mode == crate::fleet::HostAccessMode::Control,
+        "needs_update": true, "covers": [],
+        "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
+    });
+    section[list] = match list {
+        "history" => json!(crate::decision_queue::assemble_history(Vec::new(), &[], 0)),
+        _ => json!(crate::decision_queue::assemble_queue(
+            &[],
+            &[],
+            Vec::new(),
+            0
+        )),
+    };
+    section
+}
+
+/// A paired device's queue section for a Fleet host: read without external
+/// cards at the source, or [`needs_update_section`] when its relay cannot.
+async fn device_remote_section(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    host: crate::fleet::FleetHostSnapshot,
+    limit: usize,
+) -> serde_json::Value {
+    if filters_external(&host) {
+        remote_queue_section(state, fleet, host, limit, ExternalCards::Hide).await
+    } else {
+        needs_update_section(&host, "queue")
+    }
+}
+
 /// The filter to ask of `host`: `external` when its relay applies it, else
-/// the plain read (stripped here for a device).
+/// the plain read (an operator's; a device never reads such a host).
 fn asked_of(host: &crate::fleet::FleetHostSnapshot, external: ExternalCards) -> ExternalCards {
     if filters_external(host) {
         external
@@ -390,15 +434,15 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 pub(in crate::dashboard) use crate::home_board::ExternalAudiences;
 
 /// The queue sections for a paired device, read without external cards: this
-/// host's at the source, a Fleet host's at the source when its relay can
-/// ([`filters_external`]; the caller strips any other's). With `count`, also
-/// the audiences of the external cards per host whose number is known
+/// host's and a Fleet host's at the source; a Fleet host whose relay cannot
+/// is not read at all ([`needs_update_section`]). With `count`, also the
+/// audiences of the external cards per host whose number is known
 /// ([`external_counts`]):
 ///
 /// - this host: every open one, straight from the store (no page or byte
 ///   limit, no sort, no bodies, no second queue read);
 /// - a Fleet host that filters: an `only` read, known when complete;
-/// - any other Fleet host: its (whole) device read, known when complete.
+/// - any other Fleet host: none (no `external_waiting`).
 ///
 /// A host whose count cannot be read in full is left out, so its count is
 /// absent rather than a silent zero. Writes pass `count: false` and read
@@ -468,7 +512,7 @@ async fn remote_device_sections(
     if filters_external(&host) {
         let only = crate::decision_queue::MAX_QUEUE_LIMIT;
         let (visible, counted) = tokio::join!(
-            remote_queue_section(state, fleet, host.clone(), limit, ExternalCards::Hide),
+            device_remote_section(state, fleet, host.clone(), limit),
             async {
                 if count {
                     let section =
@@ -481,9 +525,7 @@ async fn remote_device_sections(
         );
         (visible, counted)
     } else {
-        let visible = remote_queue_section(state, fleet, host, limit, ExternalCards::Include).await;
-        let counted = if count { audiences_of(&visible) } else { None };
-        (visible, counted)
+        (needs_update_section(&host, "queue"), None)
     }
 }
 
@@ -605,7 +647,7 @@ async fn reread_queue_section(
     }
     let fleet = state.fleet.as_ref()?;
     let host = section_host(state, &section).await?;
-    Some(remote_queue_section(state, fleet, host, limit, ExternalCards::Hide).await)
+    Some(device_remote_section(state, fleet, host, limit).await)
 }
 
 /// `GET /api/decisions/history`: past decisions, newest first, per host
@@ -627,8 +669,10 @@ pub(super) async fn history_handler(
 /// [`history_json`] for a paired device, which never receives an external
 /// participant's card, decided ones included: an answered external question
 /// or a decided outbound approval still carries its body, the reply and the
-/// recipient. They are stripped (same predicate as the queue's), and they take
-/// no page slot: the page is filled with what the device may see.
+/// recipient. They are left out at the source (a Fleet host that cannot is
+/// not read: [`needs_update_section`]), stripped again here (same predicate
+/// as the queue's), and they take no page slot: the page is filled with what
+/// the device may see.
 pub(in crate::dashboard) async fn device_history_json(
     state: &AppState,
     limit: usize,
@@ -760,8 +804,8 @@ pub(in crate::dashboard) async fn history_json(
 }
 
 /// [`history_json`]; with `hide_external`, read without external cards (a
-/// paired device's): this host's at the source, a Fleet host's at the source
-/// when its relay can ([`filters_external`]; the caller strips any other's).
+/// paired device's): this host's and a Fleet host's at the source; a Fleet
+/// host whose relay cannot is not read ([`needs_update_section`]).
 async fn history_json_for(
     state: &AppState,
     limit: usize,
@@ -810,8 +854,9 @@ async fn local_history_section(
     })
 }
 
-/// One Fleet host's past decisions; `hide_external` is asked of a relay only
-/// when it can apply it ([`filters_external`]).
+/// One Fleet host's past decisions; with `hide_external` (a paired device's),
+/// a host whose relay cannot apply it is not read
+/// ([`needs_update_section`]).
 async fn remote_history(
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
@@ -827,6 +872,9 @@ async fn remote_history(
             .iter()
             .any(|capability| capability == crate::task_control::FINISH_CAPABILITY);
     let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "can_finish_tasks": can_finish_tasks, "unavailable": unavailable, "history": history });
+    if hide_external && !filters_external(&host) {
+        return needs_update_section(&host, "history");
+    }
     if !matches!(
         host.state,
         FleetHostState::Online | FleetHostState::Degraded
@@ -860,7 +908,7 @@ async fn remote_history(
             FleetOperation::DecisionHistory {
                 limit,
                 include_closures,
-                hide_external: hide_external && filters_external(&host),
+                hide_external,
             },
             FLEET_READ_TIMEOUT,
         )
@@ -1729,6 +1777,7 @@ async fn answer_decide(
             approval,
             answer.generation,
             mine,
+            device.is_some(),
         )
         .await
     };
@@ -1763,7 +1812,10 @@ pub(super) fn console_for_test() -> crate::collaboration::Participant {
 }
 
 /// A question asked on this host, answered in its store. A key or a
-/// generation is checked in the reply's own transaction.
+/// generation is checked in the reply's own transaction, and so is a paired
+/// device's: a card that became external since it was read is no such
+/// request for the device.
+#[allow(clippy::too_many_arguments)]
 async fn answer_local(
     state: &AppState,
     id: &str,
@@ -1772,9 +1824,23 @@ async fn answer_local(
     approval: Option<crate::collaboration::OperatorApproval>,
     generation: Option<u64>,
     mine: Option<&Submission>,
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     let console = console();
-    let result = if generation.is_some() || mine.is_some() {
+    let result = if device && approval.is_none() {
+        state
+            .collaboration
+            .reply_for_device(
+                &console,
+                id,
+                status,
+                answer,
+                None,
+                generation,
+                mine.cloned(),
+            )
+            .await
+    } else if generation.is_some() || mine.is_some() {
         state
             .collaboration
             .reply_as_operator(
@@ -2108,10 +2174,9 @@ async fn answer_remote(
                 },
                 _ => decision_submit::elsewhere_said(error),
             },
-            // Refused at dispatch: the relay no longer takes a device's.
-            Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => {
-                unknown()
-            }
+            // Refused at dispatch, or by the holding daemon under its lock
+            // (a card that became external): as for an unknown id.
+            Err(error) if device && device_unknown_message(&error, id) => unknown(),
             Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
         };
     }
@@ -2164,7 +2229,7 @@ async fn answer_remote(
         .await
     {
         Ok(_) => recorded(receipt),
-        Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => unknown(),
+        Err(error) if device && device_unknown_message(&error, id) => unknown(),
         Err(error) if error.contains("already") => decision_submit::elsewhere_said(error),
         Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }

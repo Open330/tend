@@ -297,6 +297,7 @@ impl CollaborationStore {
         // An open item about the same gone sender, in the same room, takes
         // this reply too instead of a second item.
         let subject = parent.from.agent_session_id.clone();
+        let external = super::involves_external(parent);
         let existing = {
             let requests = self.requests.read().await;
             requests
@@ -307,6 +308,9 @@ impl CollaborationStore {
                         == Some(super::system_asks::SystemAskKind::ReplyWake)
                 })
                 .filter(|r| r.to.room == parent.from.room)
+                // Grouped by who may see it: an external reply never joins
+                // (or turns external) an ordinary item, nor the reverse.
+                .filter(|r| r.system_ask.as_ref().is_some_and(|state| state.external) == external)
                 .find(|r| {
                     r.system_ask
                         .as_ref()
@@ -319,7 +323,7 @@ impl CollaborationStore {
             if !state.covers.iter().any(|id| id == request_id) {
                 state.covers.push(request_id.to_owned());
             }
-            state.external |= super::involves_external(parent);
+
             let covers = state.covers.clone();
             let own = {
                 let requests = self.requests.read().await;
@@ -424,6 +428,48 @@ impl CollaborationStore {
             self.publish_change();
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "dashboard"))]
+impl CollaborationStore {
+    /// tendd's own item for a gone sender's reply to an assignment sent to an
+    /// external participant, as [`Self::report_gone_sender`] opens it (route
+    /// tests outside this module). `sender` asked; returns the item's id.
+    pub(crate) async fn external_gone_sender_item_for_test(&self, sender: &Participant) -> String {
+        let mut reviewer = sender.clone();
+        reviewer.agent_session_id = "test-reviewer".into();
+        reviewer.pane = "%99".into();
+        reviewer.alias = None;
+        reviewer.launch_purpose = super::LaunchPurpose::Worker;
+        let id = self
+            .create(
+                sender.clone(),
+                reviewer.clone(),
+                super::NewRequest {
+                    body: "review".into(),
+                    ..super::NewRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        self.claim_by_id(&reviewer, &id).await.unwrap();
+        self.reply(
+            &reviewer,
+            &id,
+            RequestStatus::Completed,
+            "lgtm".into(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let mut row = self.requests.read().await[&id].clone();
+        row.reply.as_mut().unwrap().at -= SENDER_GONE_GRACE;
+        // As an assignment sent to an external participant.
+        row.to = Participant::external("dots", "eng-1");
+        self.commit_request_rows(&[row]).await.unwrap();
+        self.report_gone_sender(&id).await.unwrap().unwrap().id
     }
 }
 
@@ -937,9 +983,10 @@ mod tests {
     }
 
     /// A gone sender's item about an assignment sent to an external
-    /// participant is an external row: hidden from devices and from anyone
-    /// but the operator, alone or once it takes such a reply, and so on
-    /// load for an item written before it carried that.
+    /// participant is an external row of its own: hidden from devices and
+    /// from anyone but the operator, never merged with (or turning) the
+    /// ordinary item about the same sender, and marked on load for an item
+    /// written before it carried that.
     #[tokio::test]
     async fn a_gone_senders_item_about_an_external_assignment_is_external() {
         let dir = tempfile::tempdir().unwrap();
@@ -974,13 +1021,35 @@ mod tests {
         let item = store.report_gone_sender(&ordinary).await.unwrap().unwrap();
         assert!(!super::super::involves_external(&item));
         assert!(!super::super::hidden_from_devices(&item));
-        // The external reply joins the same item, which becomes external.
-        let joined = store.report_gone_sender(&outside).await.unwrap().unwrap();
-        assert_eq!(joined.id, item.id);
-        let item = row(&store, &item.id).await;
+        // The external reply gets its own item; the ordinary one stays
+        // ordinary and visible.
+        let separate = store.report_gone_sender(&outside).await.unwrap().unwrap();
+        assert_ne!(separate.id, item.id);
+        let ordinary_item = row(&store, &item.id).await;
+        assert!(!ordinary_item.system_ask.as_ref().unwrap().external);
+        assert!(!super::super::hidden_from_devices(&ordinary_item));
+        assert!(ordinary_item.system_ask.as_ref().unwrap().covers.is_empty());
+        let item = row(&store, &separate.id).await;
         assert!(item.system_ask.as_ref().unwrap().external);
         assert!(super::super::involves_external(&item));
         assert!(super::super::hidden_from_devices(&item));
+        // A settle pass never merges one into the other.
+        let lead_agent: crate::Agent = serde_json::from_value(serde_json::json!({
+            "kind": "claude_code", "session_id": "lead-1", "pane": "%1", "tmux_socket": "default",
+            "state": "idle", "state_entered_at": "2026-01-01T00:00:00Z",
+            "started_at": "2026-01-01T00:00:00Z", "last_activity_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        store.sweep_system_asks(&[lead_agent]).await.unwrap();
+        for id in [&ordinary_item.id, &item.id] {
+            let closed = row(&store, id).await.system_ask.unwrap().closed;
+            assert!(
+                closed.is_none_or(
+                    |c| c.reason != super::super::system_asks::SystemAskCloseReason::Collapsed
+                ),
+                "{id}"
+            );
+        }
         let console = Participant::console(lead.room.clone());
         let hidden = store
             .query_for(
@@ -998,7 +1067,7 @@ mod tests {
             .requests
             .iter()
             .all(|r| r.id != item.id && r.id != outside));
-        assert_eq!(hidden.total, 1, "only the ordinary request");
+        assert_eq!(hidden.total, 2, "the ordinary request and its item");
 
         // Written before the flag: set on load from what it covers.
         let mut old = item.clone();

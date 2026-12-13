@@ -629,6 +629,7 @@ async fn handle_request(
             body,
             generation,
             submission,
+            device,
         } => {
             let origin = tend::decision_queue::operator_origin();
             let stored = client
@@ -646,6 +647,7 @@ async fn handle_request(
                     &body,
                     generation,
                     &submission,
+                    device,
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -916,6 +918,7 @@ async fn handle_request(
             status,
             body,
             report,
+            device,
         }
         | RelayRequest::CollaborationReplyContract {
             request_id,
@@ -924,6 +927,7 @@ async fn handle_request(
             status,
             body,
             report,
+            device,
         } => {
             let agent = collaboration_origin(&pane, false);
             let stored = client
@@ -944,8 +948,8 @@ async fn handle_request(
             } else {
                 agent
             };
-            let request = client
-                .collaboration_reply_report_view(
+            let reply = client
+                .collaboration_reply_report_view_as(
                     &agent,
                     &collaboration_request_id,
                     status,
@@ -953,9 +957,16 @@ async fn handle_request(
                     &[],
                     report.as_ref(),
                     tend::collaboration::CollaborationReadView::Full,
+                    device,
                 )
-                .await
-                .context("replying to collaboration request")?;
+                .await;
+            // A device's refusal reaches the controller in the daemon's own
+            // words ("request not found: ..."), as for an unknown id.
+            let request = if device {
+                reply.map_err(|error| anyhow::anyhow!("{error}"))?
+            } else {
+                reply.context("replying to collaboration request")?
+            };
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
@@ -1505,6 +1516,7 @@ mod tests {
                 status: RequestStatus::Completed,
                 body: "Use staging only".into(),
                 report: None,
+                device: false,
             },
             client.clone(),
             vec![],
@@ -1695,5 +1707,154 @@ mod tests {
         shutdown.send(()).unwrap();
         handle.await.unwrap();
         assert!(message.contains("turned off"), "{message}");
+    }
+
+    /// A paired device's answer, relayed, is refused by the holding daemon
+    /// under its lock on an external row, in the daemon's own words (as for
+    /// an unknown id), whichever reply variant carries it; an ordinary
+    /// question still takes it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // both reply variants, both rows
+    async fn a_relayed_device_answer_on_an_external_row_reads_as_an_unknown_id() {
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, HumanAction, Participant, RequestStatus,
+            RoomId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("device-relay.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room.clone()),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = tend::AgentKind::Codex;
+        sender.agent_session_id = "agent".into();
+        sender.pane = "%1".into();
+        let ordinary = mailbox
+            .create(
+                sender,
+                Participant::console(room),
+                tend::collaboration::NewRequest {
+                    body: "Which deployment target?".into(),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(mailbox.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let revision = Arc::new(AtomicU64::new(0));
+        let reply = |id: &str, device: bool| RelayRequest::CollaborationReply {
+            request_id: "reply".into(),
+            pane: pane.clone(),
+            collaboration_request_id: id.into(),
+            status: RequestStatus::Completed,
+            body: "main".into(),
+            report: None,
+            device,
+        };
+        let error = handle_request(
+            reply(&external, true),
+            client.clone(),
+            vec![],
+            revision.clone(),
+        )
+        .await
+        .unwrap_err();
+        let message = super::relay_error_message(&error);
+        assert!(
+            message.contains(&format!("request not found: {external}")),
+            "{message}"
+        );
+        let unwritten = || async {
+            mailbox
+                .peek_for(
+                    &Participant::console(RoomId {
+                        host: "tmux".into(),
+                        socket: Some("default".into()),
+                        window_id: "@1".into(),
+                    }),
+                    &external,
+                )
+                .await
+                .unwrap()
+                .reply
+                .is_none()
+        };
+        assert!(unwritten().await, "the device's answer was not written");
+        handle_request(
+            reply(&ordinary, true),
+            client.clone(),
+            vec![],
+            revision.clone(),
+        )
+        .await
+        .unwrap();
+        let answer = RelayRequest::DecisionAnswer {
+            request_id: "answer".into(),
+            collaboration_request_id: external.clone(),
+            status: RequestStatus::Completed,
+            body: "main".into(),
+            generation: None,
+            submission: tend::decision::Submission {
+                key: uuid::Uuid::new_v4().to_string(),
+                actor: "device:phone".into(),
+                by: None,
+            },
+            device: true,
+        };
+        let error = handle_request(answer, client.clone(), vec![], revision)
+            .await
+            .unwrap_err();
+        let message = super::relay_error_message(&error);
+        // Refused as no such request, or (under an agent's environment) as
+        // not the person's: never written.
+        assert!(
+            message.contains(&format!("request not found: {external}"))
+                || message.contains("only the person"),
+            "{message}"
+        );
+        assert!(unwritten().await);
+        shutdown.send(()).unwrap();
+        handle.await.unwrap();
     }
 }

@@ -1027,6 +1027,7 @@ async fn collaboration_reply(
         artifacts,
         view,
         report,
+        device,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply")
@@ -1049,10 +1050,17 @@ async fn collaboration_reply(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration
-                .reply_with_report(&current, &request_id, status, body, artifacts, report)
-                .await
-            {
+            Ok(current) => match if device {
+                // A paired device's answer, relayed: an external row is no
+                // such request, decided under the lock.
+                collaboration
+                    .reply_for_device(&current, &request_id, status, body, report, None, None)
+                    .await
+            } else {
+                collaboration
+                    .reply_with_report(&current, &request_id, status, body, artifacts, report)
+                    .await
+            } {
                 Ok(request) => Response::with_collaboration_request(request),
                 Err(error) => Response::err(error.to_string()),
             },
@@ -1087,6 +1095,7 @@ async fn collaboration_reply_submitted(
         body,
         generation,
         submission,
+        device,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply_submitted")
@@ -1107,18 +1116,31 @@ async fn collaboration_reply_submitted(
     )
     .await;
     let response = match topology.resolve_origin(&origin) {
-        Ok(current) => match collaboration
-            .reply_as_operator(
-                &current,
-                &request_id,
-                status,
-                body,
-                None,
-                generation,
-                Some(submission),
-            )
-            .await
-        {
+        Ok(current) => match if device {
+            collaboration
+                .reply_for_device(
+                    &current,
+                    &request_id,
+                    status,
+                    body,
+                    None,
+                    generation,
+                    Some(submission),
+                )
+                .await
+        } else {
+            collaboration
+                .reply_as_operator(
+                    &current,
+                    &request_id,
+                    status,
+                    body,
+                    None,
+                    generation,
+                    Some(submission),
+                )
+                .await
+        } {
             Ok(request) => Response::with_collaboration_request(request),
             Err(error) => Response::err(error.to_string()),
         },

@@ -846,6 +846,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationReplyContract {
         request_id: String,
@@ -856,6 +861,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// A person's answer to a question addressed to this host's operator
     /// console, checked against `generation` and recorded under
@@ -869,6 +879,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         submission: crate::decision::Submission,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// Run an allowlisted `tend work …` argv on the remote node with its own
     /// binary. Advertised by [`FLEET_WORK_COMMAND_CAPABILITY`].
@@ -1164,7 +1179,8 @@ pub enum FleetOperation {
         report: Option<crate::collaboration::TaskReport>,
         /// A paired device's answer (an older host's unkeyed one):
         /// dispatched only to a relay that advertises
-        /// [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        /// [`FLEET_DEVICE_DECISIONS_CAPABILITY`], and carried on to the
+        /// daemon, which decides it under its transaction lock.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,
     },
@@ -1179,7 +1195,8 @@ pub enum FleetOperation {
         generation: Option<u64>,
         submission: crate::decision::Submission,
         /// A paired device's answer: dispatched only to a relay that
-        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`], and carried on
+        /// to the daemon, which decides it under its transaction lock.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,
     },

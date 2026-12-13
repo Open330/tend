@@ -3930,6 +3930,7 @@ async fn keyed_decisions_use_kinds_an_older_daemon_refuses() {
             "yes",
             Some(0),
             &submission,
+            false,
         )
         .await;
     assert!(answer.is_err(), "{answer:?}");

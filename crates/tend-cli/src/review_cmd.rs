@@ -2047,6 +2047,7 @@ mod tests {
             generation: None,
             updates: Vec::new(),
             system: false,
+            external: false,
             unanswerable: None,
         };
         let queue = PendingQueue {
