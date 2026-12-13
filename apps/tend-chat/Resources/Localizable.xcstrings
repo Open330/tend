@@ -234,6 +234,26 @@
         }
       }
     },
+    "%lld helpers are waiting for your input.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 %lld명이 입력을 기다리고 있어요."
+          }
+        }
+      }
+    },
+    "Opens its room": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 도우미의 방을 열어요"
+          }
+        }
+      }
+    },
     "%lld helpers · %lld of %lld computers online": {
       "localizations": {
         "en": {

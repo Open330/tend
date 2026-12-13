@@ -58,9 +58,12 @@ struct TendRoom: View {
                                 .id(message.id)
                                 .transition(.messageArrival(mine: message.author == .me))
                             case .notes(let run):
-                                NoteRunRow(run: run).equatable()
-                                    .id(run.id)
-                                    .transition(.messageArrival(mine: false))
+                                VStack(alignment: .leading, spacing: 14) {
+                                    if let unreadFrom, run.contains(unreadFrom) { UnreadLine() }
+                                    NoteRunRow(run: run, go: go).equatable()
+                                }
+                                .id(run.id)
+                                .transition(.messageArrival(mine: false))
                             }
                         }
                         typing.id("typing")
@@ -92,7 +95,12 @@ struct TendRoom: View {
                 if nearEnd || main.last?.author == .me { scrollToEnd(proxy) }
             }
             .onChange(of: store.tendTyping) { _, _ in if nearEnd { scrollToEnd(proxy) } }
-            .task(id: unreadFrom) { if let unreadFrom { proxy.scrollTo(unreadFrom, anchor: .top) } }
+            .task(id: unreadFrom) {
+                // The first unread may sit inside a folded run: go to the run.
+                guard let unreadFrom else { return }
+                let row = rows.first { if case .notes(let run) = $0 { run.contains(unreadFrom) } else { false } }
+                proxy.scrollTo(row?.id ?? unreadFrom, anchor: .top)
+            }
             .onChange(of: top.reveal) { _, _ in
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { proxy.scrollTo("top", anchor: .top) }
             }
@@ -353,7 +361,10 @@ private struct NewsLine: View {
 /// Like notes from Tend in a row, as one quiet line ("Lost touch with
 /// rtzr · 15 helpers…"); it unfolds to say which helpers.
 struct NoteRunRow: View, Equatable {
+    @Environment(ChatStore.self) private var store
     let run: NoteRun
+    /// Opens a helper's room (the waiting ones are buttons when open).
+    var go: (String) -> Void = { _ in }
     @State private var open = false
 
     nonisolated static func == (lhs: NoteRunRow, rhs: NoteRunRow) -> Bool { lhs.run == rhs.run }
@@ -365,18 +376,50 @@ struct NoteRunRow: View, Equatable {
                 folder(now: context.date)
             }
             if open {
-                Text(run.handles.map { "@\($0)" }.joined(separator: "  "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .padding(.leading, 24)
-                    .transition(.opacity)
+                if run.kind == .waiting {
+                    waiting
+                        .padding(.leading, 24)
+                        .transition(.opacity)
+                } else {
+                    Text(run.handles.map { "@\($0)" }.joined(separator: "  "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(.leading, 24)
+                        .transition(.opacity)
+                }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.note, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .padding(.trailing, 24)
+    }
+
+    /// One button per waiting helper, to its room.
+    private var waiting: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(run.helperIDs, id: \.self) { id in
+                let helper = store.helper(id)
+                let look = helper?.look ?? .seeded(id)
+                Button { go(id) } label: {
+                    HStack(spacing: 8) {
+                        TendBlob(look: look, mood: helper?.state.mood ?? .sleeping, size: 18, live: false)
+                        Text(helper.map { "@\($0.handle)" } ?? String(localized: "a helper"))
+                            .font(.rounded(.caption, weight: .bold))
+                            .foregroundStyle(Theme.tint(look))
+                        if let helper {
+                            Text(helper.host).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(Text("Opens its room"))
+            }
+        }
     }
 
     private func folder(now: Date) -> some View {
@@ -412,6 +455,7 @@ struct NoteRunRow: View, Equatable {
         switch run.kind {
         case .lostTouch: "wifi.exclamationmark"
         case .wrappedUp: "checkmark.circle"
+        case .waiting: "hourglass"
         }
     }
 }

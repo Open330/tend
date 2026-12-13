@@ -25,6 +25,9 @@ struct NoteRun: Identifiable, Equatable, Sendable {
         case lostTouch(host: String)
         /// "@x wrapped up and left."
         case wrappedUp
+        /// A helper waits with nothing more to say than that it waits
+        /// ("Claude is waiting for your input"): no question, no options.
+        case waiting
     }
 
     let kind: Kind
@@ -44,12 +47,15 @@ struct NoteRun: Identifiable, Equatable, Sendable {
         }
     }
     var helperIDs: [String] { messages.compactMap(\.thread) }
+    /// Whether it holds this message (the first unread one, say).
+    func contains(_ id: String) -> Bool { messages.contains { $0.id == id } }
 
     /// The run in one line, in the app's current language.
     var text: String {
         switch kind {
         case .lostTouch(let host): String(localized: "Lost touch with \(host) · \(messages.count) helpers will catch up when it's back.")
         case .wrappedUp: String(localized: "\(messages.count) helpers wrapped up and left.")
+        case .waiting: String(localized: "\(messages.count) helpers are waiting for your input.")
         }
     }
 }
@@ -60,12 +66,25 @@ enum NoteRuns {
 
     /// What makes a note alike with others; nil for anything else.
     static func kind(of message: ChatMessage) -> NoteRun.Kind? {
+        if case .helper = message.author, case .question(let options) = message.kind {
+            // A real question, or one with options to pick, keeps its card.
+            guard options.isEmpty, message.answered == nil, message.attachments.isEmpty else { return nil }
+            return message.line == .needYou || isBareWait(message.text) ? .waiting : nil
+        }
         guard message.author == .tend, message.kind == .note else { return nil }
         switch message.line {
         case .lostTouch(let host, _): return .lostTouch(host: host)
         case .wrappedUp: return .wrappedUp
         default: return nil
         }
+    }
+
+    /// "Claude is waiting for your input" and the like: the agent's own
+    /// notice that it stopped, which says nothing a row per helper adds to.
+    static func isBareWait(_ text: String) -> Bool {
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.count <= 60, !line.contains("\n") else { return false }
+        return line.range(of: #"^[\w .-]{1,24} is waiting for your input[.!]?$"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// The messages as rows: two or more like notes in a row become one.

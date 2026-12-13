@@ -874,6 +874,42 @@ private final class Marker {}
         #expect(run.kind == .wrappedUp && run.handles == ["x", "y", "z"])
     }
 
+    private func asks(_ helper: String, _ text: String = "Claude is waiting for your input", options: [String] = [], at seconds: TimeInterval = 0) -> ChatMessage {
+        ChatMessage(id: "ask-\(helper)-\(Int(seconds))", author: .helper(helper), text: text, at: start.addingTimeInterval(seconds), kind: .question(options: options), thread: helper)
+    }
+
+    @Test func helpersThatOnlySayTheyWaitAreOneLine() throws {
+        var bare = asks("c", "Tend needs you")
+        bare.line = .needYou
+        let rows = NoteRuns.rows([asks("a"), asks("b", "Codex is waiting for your input.", at: 1), bare])
+        #expect(rows.count == 1)
+        guard case .notes(let run) = rows[0] else { Issue.record("not grouped"); return }
+        #expect(run.kind == .waiting)
+        #expect(run.helperIDs == ["a", "b", "c"])
+        #expect(run.contains("ask-b-1") && !run.contains("nope"))
+    }
+
+    @Test func aRealQuestionKeepsItsCard() {
+        // A question in words, options to pick, or one answered: a card each.
+        var answered = asks("d")
+        answered.answered = "ok"
+        let rows = NoteRuns.rows([
+            asks("a"),
+            asks("b", "Should I merge now or wait for review?"),
+            asks("c", options: ["Merge", "Wait"]),
+            answered,
+            asks("e", "Claude is waiting for your input\nand more"),
+        ])
+        #expect(rows.count == 5)
+        #expect(rows.allSatisfy { if case .message = $0 { true } else { false } })
+    }
+
+    @Test func aWaitingRunCountsEachHelperOnce() {
+        // The same helper asking again starts a new run.
+        let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("a", at: 2), asks("c", at: 3)])
+        #expect(rows.count == 2)
+    }
+
     @Test func aHelpersOwnNotesAreNotGrouped() {
         // Only Tend's notes: a helper's "starting on…" lines stay its own.
         let starts = ["a", "b"].map { ChatMessage(id: "start-\($0)", author: .helper($0), line: .startingOn(title: "t"), at: start, thread: $0) }
