@@ -131,11 +131,6 @@ enum FleetFeed {
             } else if helper.state == .working, before.state != .working, let prompt = helper.lastPrompt, prompt != before.lastPrompt {
                 out.append(ChatMessage(id: "prompt-\(helper.id)-\(prompt.stableHash)", line: .newInstruction(handle: helper.handle, prompt: prompt.firstLine ?? prompt), at: now, thread: helper.id, inMain: false))
             }
-            // Still asking, but something else now: the new question too
-            // (after any answer that came with it).
-            if helper.state == .needsYou, before.state == .needsYou, let question = helper.question, question != before.question {
-                out.append(ask(helper, now: now))
-            }
             if helper.state == .offline, before.state != .offline {
                 out.append(ChatMessage(id: "off-\(helper.id)-\(now.timeIntervalSince1970)", line: .lostTouch(host: helper.host, handle: helper.handle), at: now, thread: helper.id))
             }

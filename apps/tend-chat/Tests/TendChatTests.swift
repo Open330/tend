@@ -1251,11 +1251,6 @@ private final class Marker {}
         }
         #expect(count(store, "Should I merge now?") == 1)
         #expect(store.helpers.first?.state == .needsYou)
-        // Asking something else while still asking: shown, once.
-        for second in 7...8 {
-            store.applyBenchmarkFleet(try fleet(state: waiting, notification: "Which branch?", generated: at(second)))
-        }
-        #expect(count(store, "Which branch?") == 1)
         // Then the answer.
         for second in 9...11 {
             store.applyBenchmarkFleet(try fleet(state: "idle", response: "Merged #12.", generated: at(second)))
@@ -1264,16 +1259,15 @@ private final class Marker {}
         #expect(store.helpers.first?.state != .needsYou)
     }
 
-    @Test func anAnswerWithANewQuestionWhileAskingShowsBoth() throws {
+    @Test func anAnswerWhileStillAskingShowsOnce() throws {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
         store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Tests pass.\n\nShip it?", generated: at(2)))
-        // Still asking: a new response ending in a new question.
+        // Still asking: a new response, fetched twice.
         for second in 3...4 {
             store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Shipped to staging.\n\nPromote to prod?", generated: at(second)))
         }
         #expect(count(store, "Shipped to staging.\n\nPromote to prod?") == 1, "the answer, once")
-        #expect(count(store, "Promote to prod?") == 1, "the new question, once")
     }
 
 }

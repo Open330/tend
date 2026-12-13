@@ -2871,15 +2871,17 @@ async fn device_events_signal_a_state_that_came_and_went_while_unread() {
 async fn device_events_after_a_lag_signal_and_look_again() {
     let (runtime, _) = fleet_with_an_agent().await;
     let store = runtime.store.clone();
+    let mut other = store.host_snapshot("mini").await.unwrap();
+    other.alias = "mbp".into();
+    store.upsert_host(other).await;
     let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
     let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let mut frames = Frames::new(open_events(&app, Some(&token)).await);
     frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
-    // More updates than the broadcast keeps (512), unread, with an answer
-    // in the middle that falls out of it: the receiver lags, and what it
-    // missed is unknown, so it signals. (It also looks at every host again;
-    // the updates it still holds carry digests of the whole host, answer
-    // included, so either brings it up to date.)
+    // More updates than the broadcast keeps (512), unread: an answer on
+    // mini falls out of it, and what is kept is only mbp's clocks. Only the
+    // lag says something was missed (it signals), and only looking again
+    // learns the answer.
     let tick = |i: i64| {
         move |host: &mut crate::fleet::FleetHostSnapshot| {
             host.remote.as_mut().unwrap().agents[0].last_activity_at =
@@ -2895,12 +2897,12 @@ async fn device_events_after_a_lag_signal_and_look_again() {
         })
         .await;
     for i in 600..1200i64 {
-        store.mutate_host("mini", tick(i)).await;
+        store.mutate_host("mbp", tick(i)).await;
     }
     let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
     assert!(signal.starts_with("event: changed"), "{signal}");
     while frames.next(Duration::from_millis(300)).await.is_ok() {}
-    // Up to date, answer included: the same answer sent again and the
+    // Looked again, answer included: the same answer sent again and the
     // clocks alone stay quiet afterwards.
     store
         .mutate_host("mini", |host| {
