@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web dashboard's Settings ▸ Manage access lists external participants (Muse, Dots): name, kind, state (live, device removed, revoked), linked device, when added, and each one's open engagements (task, allowed actions, expiry). The owner can revoke one (after a confirm) or link a paired device as a participant from there. It reads only the owner routes `GET /api/external/participants` and `GET /api/external/engagements`; a device token cannot read them, and everything is rendered as text.
 - Paired devices get how many external items wait, per host, and nothing else: `external_waiting` on each host of `/api/decisions` and on each `decision_hosts` entry of `/api/device/home` and `/api/decisions/turn`. The count includes only items meant for that device's person (marked `mine`). A device approved with the token, which has no person, counts only items assigned to nobody. The cards themselves are still stripped from every device response and a device still cannot decide them. Device boards also take the stripped cards out of lane counts, `counts` and each host's `unanswerable_count`, and drop groups the strip emptied, so a project label no longer hints at them. External cards no longer take page slots on a device's `/api/decisions` or history (`limit` counts only what the device gets). The operator's own responses are unchanged. The iOS app says "N external items waiting. Decide them on the web or Mac." in Your turn when N > 0; an older tendd without the field reads as 0.
 
+## [0.10.81] - 2026-12-13
+
+### Added
+- `GET /api/device/events`: a live "the Fleet changed" signal for paired devices with `operate`, as Server-Sent Events (`ready`, then `changed` coalesced over 200 ms, a heartbeat every 15 s, at most 30 minutes per stream). It is advertised as `fleet_events` in `GET /api/device`, so Tend Chat can fetch the Fleet when something changes instead of every few seconds. Authorization is re-checked before every frame; at most 4 streams per device and 64 in total. See "Live fleet signal" in `docs/DASHBOARD.md`.
+
 ## [0.10.80] - 2026-12-13
 
 ### Added

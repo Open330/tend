@@ -17,6 +17,7 @@
 //! | `POST /api/device/push` | that device | register its APNs token for notifications |
 //! | `POST /api/device/push/remove` | that device | drop that registration |
 //! | `GET /api/device/fleet` | that device, `operate` | the Fleet snapshot, cut down |
+//! | `GET /api/device/events` | that device, `operate` | SSE: a signal when that snapshot may have changed |
 //! | `POST /api/device/capture` | that device, `operate` | one agent's recent output |
 //! | `GET /api/device/work-options` | that device, `operate` | a host's pipelines and projects |
 //! | `POST /api/device/work` | that device, `operate` | start new work (create-only) |
@@ -142,6 +143,8 @@ pub(in crate::dashboard) fn device_auth(
 pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/device/fleet", get(super::operate::fleet))
+        // A live "the Fleet changed" signal, no Fleet data (SSE).
+        .route("/api/device/events", get(super::events::events))
         .route("/api/device/home", get(super::operate::home))
         .route(
             "/api/device/capture",
@@ -617,6 +620,8 @@ async fn whoami(
         features.push("task_finish");
         if state.fleet.is_some() {
             features.extend(["capture", "work"]);
+            // GET /api/device/events: fetch the fleet when it changed.
+            features.push("fleet_events");
             // A follow-up to an existing session (POST /api/device/followup).
             if state.config.allow_session_followup {
                 features.push("followup");
