@@ -2152,7 +2152,7 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
 /// device-readable queue. The sender id sits at the item's top level in the
 /// `/api/decisions` queue shape and under `entry` in a Home lane-group item, so
 /// both are checked.
-fn is_external_item(item: &Value) -> bool {
+pub(in crate::dashboard) fn is_external_item(item: &Value) -> bool {
     let is_external_session = |from: &str| {
         from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
     };
@@ -2294,6 +2294,8 @@ pub(in crate::dashboard) fn board_external_waiting(
 pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
     let flag = |card: &Value, name: &str| card.get(name) == Some(&Value::Bool(true));
     let mut less: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // Per host, the stripped cards its `unanswerable_count` still counts.
+    let mut gone: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let lanes: Vec<String> = board["lanes"]
         .as_object()
         .map(|lanes| lanes.keys().cloned().collect())
@@ -2333,6 +2335,10 @@ pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
         }
         for card in &removed {
             let unanswerable = unanswerable(card);
+            if unanswerable {
+                let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
+                *gone.entry(host.to_owned()).or_default() += 1;
+            }
             match lane.as_str() {
                 "needs_you" if unanswerable => *less.entry("cant_answer".into()).or_default() += 1,
                 "needs_you" => {
@@ -2356,6 +2362,16 @@ pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
             if let Some(n) = counts.get(&name).and_then(Value::as_u64) {
                 counts.insert(name, json!(n.saturating_sub(by)));
             }
+        }
+    }
+    for host in board["decision_hosts"].as_array_mut().into_iter().flatten() {
+        let alias = host
+            .get("alias")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let by = gone.get(alias).copied().unwrap_or(0);
+        if let (true, Some(n)) = (by > 0, host["unanswerable_count"].as_u64()) {
+            host["unanswerable_count"] = json!(n.saturating_sub(by));
         }
     }
     strip_external_for_device(board);

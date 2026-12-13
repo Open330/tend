@@ -279,7 +279,12 @@ pub(super) async fn queue_handler(
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    let mut hosts = queue_sections(&state, limit).await;
+    // A device's page is filled without external cards (which it never gets).
+    let mut hosts = if device.is_some() {
+        device_page(limit, "queue", |n| queue_sections(&state, n)).await
+    } else {
+        queue_sections(&state, limit).await
+    };
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
     let decide_only = !can_allow_permission(device.as_deref());
     let now = time::OffsetDateTime::now_utc();
@@ -369,15 +374,99 @@ pub(super) async fn history_handler(
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    let mut history = history_json(&state, limit, query.closures).await;
-    // A paired device never receives an external participant's card, decided
-    // ones included: an answered external question or a decided outbound
-    // approval still carries its body, the reply and the recipient. Same
-    // predicate as the queue's strip (and the device Home's history).
     if device.is_some() {
-        super::external_work::strip_external_for_device(&mut history);
+        return Json(device_history_json(&state, limit, query.closures).await).into_response();
     }
-    Json(history).into_response()
+    Json(history_json(&state, limit, query.closures).await).into_response()
+}
+
+/// [`history_json`] for a paired device, which never receives an external
+/// participant's card, decided ones included: an answered external question
+/// or a decided outbound approval still carries its body, the reply and the
+/// recipient. They are stripped (same predicate as the queue's), and they take
+/// no page slot: the page is filled with what the device may see.
+pub(in crate::dashboard) async fn device_history_json(
+    state: &AppState,
+    limit: usize,
+    include_closures: bool,
+) -> serde_json::Value {
+    let mut hosts = device_page(limit, "history", |n| async move {
+        history_json(state, n, include_closures).await["hosts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    })
+    .await;
+    hosts
+        .iter_mut()
+        .for_each(super::external_work::strip_external_for_device);
+    // Shaped as `history_json`: `covers` and `history` stay this host's.
+    let local = hosts.first().cloned().unwrap_or_default();
+    json!({ "covers": local["alias"], "history": local["history"], "hosts": hosts })
+}
+
+/// A paired device's page of host sections (`list` is `queue` or `history`):
+/// external cards, which the device never receives, take no page slot. While
+/// a host's page holds fewer than `limit` other items, is truncated and has
+/// hidden ones, it is read again larger (by the hidden count, at most
+/// [`crate::decision_queue::MAX_QUEUE_LIMIT`], a few rounds). Then each host
+/// keeps its external cards (counted, then stripped by the caller) and its
+/// first `limit` others; `truncated` is set when others were cut here.
+async fn device_page<F, Fut>(limit: usize, list: &str, mut read: F) -> Vec<serde_json::Value>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Vec<serde_json::Value>>,
+{
+    const ROUNDS: usize = 4;
+    let max = crate::decision_queue::MAX_QUEUE_LIMIT;
+    let limit = limit.clamp(1, max);
+    let items_at = format!("/{list}/items");
+    let truncated_at = format!("/{list}/truncated");
+    let external = super::external_work::is_external_item;
+    let mut fetch = limit;
+    let mut sections = read(fetch).await;
+    for _ in 1..ROUNDS {
+        let grow = sections
+            .iter()
+            .filter_map(|section| {
+                let items = section.pointer(&items_at)?.as_array()?;
+                let hidden = items.iter().filter(|item| external(item)).count();
+                let short = items.len() - hidden < limit;
+                let more = section.pointer(&truncated_at) == Some(&json!(true));
+                (short && more && hidden > 0).then_some(hidden)
+            })
+            .max();
+        match grow {
+            Some(grow) if fetch < max => {
+                fetch = (fetch + grow).min(max);
+                sections = read(fetch).await;
+            }
+            _ => break,
+        }
+    }
+    for section in &mut sections {
+        let Some(items) = section
+            .pointer_mut(&items_at)
+            .and_then(|v| v.as_array_mut())
+        else {
+            continue;
+        };
+        let mut shown = 0;
+        let before = items.len();
+        items.retain(|item| {
+            if external(item) {
+                return true;
+            }
+            shown += 1;
+            shown <= limit
+        });
+        if items.len() < before {
+            if let Some(truncated) = section.pointer_mut(&truncated_at) {
+                *truncated = json!(true);
+            }
+        }
+    }
+    sections
 }
 
 /// Past decisions per host, as `GET /api/decisions/history` returns them.

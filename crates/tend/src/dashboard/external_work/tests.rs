@@ -1927,7 +1927,7 @@ async fn the_external_count_follows_per_person_scoping() {
             .home_sources
             .operator_board(board.clone(), person, true, Some(person))
             .await;
-        let projected = crate::dashboard::devices::turn_board(&scoped);
+        let projected = crate::dashboard::devices::turn_board(&scoped, true);
         assert_eq!(device_count(&projected), expected, "{person}: {projected}");
         assert!(
             !projected.to_string().contains("secret external text"),
@@ -1945,7 +1945,7 @@ async fn the_external_count_follows_per_person_scoping() {
         .operator_board(board.clone(), "owner", true, None)
         .await;
     unscoped["external_unassigned"] = json!(unassigned);
-    let projected = crate::dashboard::devices::turn_board(&unscoped);
+    let projected = crate::dashboard::devices::turn_board(&unscoped, true);
     assert_eq!(device_count(&projected), 1, "{projected}");
     assert!(
         projected.get("external_unassigned").is_none(),
@@ -1958,7 +1958,7 @@ async fn the_external_count_follows_per_person_scoping() {
         .operator_board(board.clone(), "owner", true, None)
         .await;
     assert_eq!(
-        device_count(&crate::dashboard::devices::turn_board(&bare)),
+        device_count(&crate::dashboard::devices::turn_board(&bare, true)),
         0
     );
     // `/api/decisions`: with a person, after `scope_queue`; without one,
@@ -2017,6 +2017,7 @@ fn the_board_strip_fixes_counts_and_drops_emptied_groups() {
     let local = json!({"type": "decision", "id": "mine", "host": "here", "actionable": true,
         "entry": {"kind": "human_request", "request_id": "mine", "from_session_id": "sess-pane"}});
     let mut board = json!({
+        "decision_hosts": [{"alias": "here", "unanswerable_count": 2}, {"alias": "other", "unanswerable_count": 1}],
         "counts": {"your_turn": 3, "actionable": 3, "older": 1, "fyi": 1, "cant_answer": 1},
         "lanes": {
             "needs_you": {"count": 3, "groups": [
@@ -2049,8 +2050,77 @@ fn the_board_strip_fixes_counts_and_drops_emptied_groups() {
         board["counts"],
         json!({"your_turn": 1, "actionable": 1, "older": 0, "fyi": 0, "cant_answer": 0})
     );
+    // The host's exact count no longer includes the stripped unanswerable card.
+    assert_eq!(board["decision_hosts"][0]["unanswerable_count"], 1);
+    assert_eq!(board["decision_hosts"][1]["unanswerable_count"], 1);
     assert!(!board.to_string().contains("secret-external-project"));
     assert!(!board.to_string().contains(&external));
+}
+
+/// The operator's own `/api/decisions/turn` is unchanged by the device-only
+/// handling: external cards go by the plain strip (as before), and nothing is
+/// recounted, dropped or added — no `external_waiting`, the lane count, the
+/// counts, the hosts' `unanswerable_count` and an emptied group as they were.
+#[test]
+fn the_owner_turn_board_is_unchanged() {
+    let external = format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX);
+    let board = |with_external: bool| {
+        let mut items = vec![
+            json!({"type": "decision", "id": "mine", "host": "here", "actionable": true,
+            "entry": {"kind": "human_request", "request_id": "mine", "from_session_id": "sess-pane"}}),
+        ];
+        if with_external {
+            items.push(
+                json!({"type": "decision", "id": "e1", "host": "here", "actionable": true,
+                "entry": {"kind": "human_request", "request_id": "e1", "from_session_id": external,
+                          "unanswerable": {"cause": "ended"}}}),
+            );
+        }
+        json!({
+            "decision_hosts": [{"alias": "here", "local": true, "unanswerable_count": 1}],
+            "counts": {"your_turn": 2, "cant_answer": 1},
+            "lanes": {"needs_you": {"count": 2, "groups": [
+                {"project": "shared", "items": items},
+                {"project": "external-only", "items": if with_external {
+                    json!([{"type": "decision", "id": "e2", "host": "here", "entry":
+                        {"kind": "human_request", "request_id": "e2", "from_session_id": external}}])
+                } else { json!([]) }},
+            ]}},
+        })
+    };
+    let owner = crate::dashboard::devices::turn_board(&board(true), false);
+    // Exactly the projection of the same board with the cards already gone.
+    assert_eq!(
+        owner,
+        crate::dashboard::devices::turn_board(&board(false), false)
+    );
+    assert!(
+        owner["decision_hosts"][0].get("external_waiting").is_none(),
+        "{owner}"
+    );
+    assert_eq!(owner["decision_hosts"][0]["unanswerable_count"], 1);
+    assert_eq!(owner["counts"], json!({"your_turn": 2, "cant_answer": 1}));
+    assert_eq!(owner["lanes"]["needs_you"]["count"], 2);
+    assert_eq!(
+        owner["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!owner.to_string().contains(&external));
+    // The device projection of the same board does all of that.
+    let device = crate::dashboard::devices::turn_board(&board(true), true);
+    assert_eq!(device["decision_hosts"][0]["external_waiting"], 0);
+    assert_eq!(device["decision_hosts"][0]["unanswerable_count"], 0);
+    assert_eq!(device["lanes"]["needs_you"]["count"], 1);
+    assert_eq!(
+        device["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// The standalone history route strips external cards for a device too: a
@@ -2092,6 +2162,99 @@ async fn a_device_never_sees_a_decided_external_card_in_the_history() {
         assert!(!text.contains(super::OUTBOUND_SESSION), "{route}: {text}");
         assert!(!text.contains("@dots"), "{route}: {text}");
     }
+}
+
+/// An outbound assignment that waits for the owner's approval; its card id.
+async fn approval_card(env: &Env, engagement: &str, path: &str) -> String {
+    let (status, receipt) = env
+        .assign(
+            engagement,
+            json!([{"kind": "excerpt", "path": path, "text": ""}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    receipt["approval_request_id"].as_str().unwrap().to_owned()
+}
+
+/// External cards take no slot of a device's page: with `limit=1` and an
+/// external card ahead of an ordinary one (older in the queue, newer in the
+/// history), the device still gets the ordinary one and no false
+/// `truncated`.
+#[tokio::test]
+async fn external_cards_take_no_slot_of_a_device_page() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
+    std::fs::write(checkout.path().join("b.txt"), "y\n").unwrap();
+    env.bind_checkout(WORK, checkout.path()).await;
+    let ordinary = |id: &'static str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("sess-{id}");
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Approval),
+                body: format!("ordinary {id}"),
+                ..NewRequest::default()
+            },
+        )
+    };
+    // History: an ordinary decision, then an external one decided later.
+    let (from, request) = ordinary("old");
+    let old = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap();
+    env.decide(&old.id, ApprovalDecision::Approved).await;
+    let decided = approval_card(&env, &engagement.id, "a.txt").await;
+    env.decide(&decided, ApprovalDecision::Approved).await;
+    // Queue: an external card, then an ordinary question.
+    let waiting = approval_card(&env, &engagement.id, "b.txt").await;
+    let (from, request) = ordinary("new");
+    let new = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap();
+    // The setup: the external card takes the owner's single slot each time.
+    let (_, owner) = env.get("/api/decisions?limit=1", TOKEN).await;
+    assert!(owner.to_string().contains(&waiting), "{owner}");
+    let (_, owner) = env.get("/api/decisions/history?limit=1", TOKEN).await;
+    assert!(owner.to_string().contains(&decided), "{owner}");
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions?limit=1", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let local = &queue["hosts"][0];
+    let ids: Vec<_> = local["queue"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["request_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(new.id)], "{queue}");
+    assert_eq!(local["queue"]["truncated"], false, "{queue}");
+    assert!(!queue.to_string().contains(&waiting));
+    let (status, history) = env.get("/api/decisions/history?limit=1", &device).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let page = &history["hosts"][0]["history"];
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["request_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(old.id)], "{history}");
+    assert_eq!(page["truncated"], false, "{history}");
+    assert_eq!(history["history"], *page, "the top-level copy matches");
+    assert!(!history.to_string().contains(&decided));
 }
 
 /// F3: a paired device cannot answer an external participant's card through the

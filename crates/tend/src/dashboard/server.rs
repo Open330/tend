@@ -4006,7 +4006,7 @@ mod tests {
         assert!(!report.to_string().contains("private"));
         assert!(!report.to_string().contains(&q.id));
         let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true, None).await;
-        let device = crate::dashboard::devices::turn_board(&scoped);
+        let device = crate::dashboard::devices::turn_board(&scoped, true);
         let waiting = crate::home_board::cards(&device, "waiting_on_you")
             .next()
             .unwrap();

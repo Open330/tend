@@ -1145,9 +1145,12 @@ fn device_group(group: &Value) -> Value {
 /// wait there for this device (a number only).
 fn decision_hosts(
     hosts: &Value,
-    external_waiting: &std::collections::HashMap<String, usize>,
+    external_waiting: Option<&std::collections::HashMap<String, usize>>,
 ) -> Value {
     let mut hosts = bounded_tree(hosts);
+    let Some(external_waiting) = external_waiting else {
+        return hosts;
+    };
     for host in hosts.as_array_mut().into_iter().flatten() {
         let Some(host) = host.as_object_mut() else {
             continue;
@@ -1167,6 +1170,14 @@ fn decision_hosts(
 /// them (`kind` `human_request` / `review`), units as `kind: unit`, and the
 /// decided items from the history for Finished.
 pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
+    project_board(board, history, true)
+}
+
+/// [`device_board`], or with `device: false` the same projection for the
+/// operator's own `/api/decisions/turn`, exactly as before external counts:
+/// external cards are dropped by the plain strip and nothing is recounted or
+/// added.
+pub(super) fn project_board(board: &Value, history: Option<&Value>, device: bool) -> Value {
     // A paired device never receives an external participant's card: its payload
     // (objectives, excerpts, private-repo grants, an external question's text) is
     // for the local owner only. Strip them from the lane groups before
@@ -1184,11 +1195,17 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
     let unassigned: Option<Vec<String>> = owned
         .get("external_unassigned")
         .and_then(|ids| serde_json::from_value(ids.clone()).ok());
-    let external_waiting =
-        crate::dashboard::external_work::board_external_waiting(&owned, unassigned.as_deref());
-    // The strip also takes the cards out of lane counts and `counts`, and
-    // drops groups it emptied, so nothing else hints at them.
-    crate::dashboard::external_work::strip_external_from_board(&mut owned);
+    let external_waiting = device.then(|| {
+        crate::dashboard::external_work::board_external_waiting(&owned, unassigned.as_deref())
+    });
+    // For a device the strip also takes the cards out of lane counts,
+    // `counts` and the hosts' `unanswerable_count`, and drops groups it
+    // emptied, so nothing else hints at them.
+    if device {
+        crate::dashboard::external_work::strip_external_from_board(&mut owned);
+    } else {
+        crate::dashboard::external_work::strip_external_for_device(&mut owned);
+    }
     let board = &owned;
     let owned_history = history.map(|h| {
         let mut h = h.clone();
@@ -1266,7 +1283,7 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
         "decided": decided,
         "decision_hosts": board
             .get("decision_hosts")
-            .map(|hosts| decision_hosts(hosts, &external_waiting)),
+            .map(|hosts| decision_hosts(hosts, external_waiting.as_ref())),
         "agent_count": board.get("agent_count"),
         // Numbers only (apps/shared/Design/COUNTS.md): the lanes above may
         // be cut to fit, these never are.
@@ -1297,7 +1314,7 @@ pub(super) async fn home(
     let actor = crate::dashboard::home::linked_operator(&state, &device.approved_by);
     let (board, history) = tokio::join!(
         crate::dashboard::home::device_board_source(&state, 100, &actor, false, person.as_deref()),
-        crate::dashboard::decisions::history_json(&state, 100, false)
+        crate::dashboard::decisions::device_history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()
 }

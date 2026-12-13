@@ -307,8 +307,14 @@ pub(super) async fn turn_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
-    let board = device_board_source(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await;
-    let mut response = super::devices::turn_board(&board);
+    // Only a paired device gets the device-only external handling (counts,
+    // recounted lanes); the operator's answer is unchanged.
+    let board = if device.is_some() {
+        device_board_source(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await
+    } else {
+        scoped_board(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await
+    };
+    let mut response = super::devices::turn_board(&board, device.is_some());
     for key in [
         "hosts",
         "backlog",
