@@ -2058,14 +2058,16 @@ impl FleetStore {
         let alias = host.alias.clone();
         let state = host.state;
         let revision = host.remote.as_ref().map(|remote| remote.revision);
-        let mut host = host;
-        let device_digest = self
-            .device_view(&mut host)
-            .map(|(digest, (shell, agents))| digest(&shell, &agents));
         let mut hosts = self.hosts.write().await;
         hosts.insert(alias.clone(), host);
+        // Under the lock: a stream that opens after it sees this host in
+        // its first look; one open before it gets the digest.
+        let view = hosts
+            .get_mut(&alias)
+            .and_then(|host| self.device_view(host));
         let content_revision = self.stamps().bump(&alias);
         drop(hosts);
+        let device_digest = view.map(|(digest, (shell, agents))| digest(&shell, &agents));
         let _ = self.updates.send(FleetUpdate {
             host: alias,
             state,

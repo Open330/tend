@@ -2875,27 +2875,33 @@ async fn device_events_after_a_lag_signal_and_look_again() {
     let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let mut frames = Frames::new(open_events(&app, Some(&token)).await);
     frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
-    // More updates than the broadcast keeps (512), unread: the receiver
-    // lags, and what it missed is unknown, so it signals.
+    // More updates than the broadcast keeps (512), unread, with an answer
+    // in the middle that falls out of it: the receiver lags, and what it
+    // missed is unknown, so it signals. (It also looks at every host again;
+    // the updates it still holds carry digests of the whole host, answer
+    // included, so either brings it up to date.)
+    let tick = |i: i64| {
+        move |host: &mut crate::fleet::FleetHostSnapshot| {
+            host.remote.as_mut().unwrap().agents[0].last_activity_at =
+                time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i);
+        }
+    };
     for i in 0..600i64 {
-        store
-            .mutate_host("mini", |host| {
-                host.remote.as_mut().unwrap().agents[0].last_activity_at =
-                    time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i);
-            })
-            .await;
+        store.mutate_host("mini", tick(i)).await;
     }
-    // Last in the flood, an answer.
     store
         .mutate_host("mini", |host| {
             host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());
         })
         .await;
+    for i in 600..1200i64 {
+        store.mutate_host("mini", tick(i)).await;
+    }
     let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
     assert!(signal.starts_with("event: changed"), "{signal}");
     while frames.next(Duration::from_millis(300)).await.is_ok() {}
-    // Looked at again, answer included: the same answer sent again and
-    // the clocks alone stay quiet afterwards.
+    // Up to date, answer included: the same answer sent again and the
+    // clocks alone stay quiet afterwards.
     store
         .mutate_host("mini", |host| {
             host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());

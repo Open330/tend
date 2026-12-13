@@ -36,7 +36,7 @@ enum FleetFeed {
                     title: title,
                     project: agent.cwd?.split(separator: "/").last.map(String.init),
                     state: state(agent, hostOnline: host.online, now: now),
-                    question: (agent.awaitingReply || Self.waits(agent.state)) ? (agent.awaitingQuestion ?? agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
+                    question: (agent.awaitingReply || Self.waits(agent.state)) ? (agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
                     lastPrompt: agent.lastPrompt,
                     lastResponse: agent.lastResponse,
                     lastResponseAt: agent.lastResponseAt ?? (agent.state == "idle" ? agent.stateEnteredAt : nil),
@@ -124,13 +124,17 @@ enum FleetFeed {
                 out.append(ChatMessage(id: "start-\(helper.id)-\(now.timeIntervalSince1970)", author: .helper(helper.id), line: .startingOn(title: helper.title), at: now, thread: helper.id))
                 continue
             }
-            if helper.state == .needsYou, before.state != .needsYou || (helper.question != nil && helper.question != before.question) {
-                // Asking now, or asking something else while still asking.
+            if helper.state == .needsYou, before.state != .needsYou {
                 out.append(ask(helper, now: now))
             } else if let response = helper.lastResponse, response != before.lastResponse, helper.state != .working {
                 out.append(answer(helper, response: response, at: helper.lastResponseAt ?? now))
             } else if helper.state == .working, before.state != .working, let prompt = helper.lastPrompt, prompt != before.lastPrompt {
                 out.append(ChatMessage(id: "prompt-\(helper.id)-\(prompt.stableHash)", line: .newInstruction(handle: helper.handle, prompt: prompt.firstLine ?? prompt), at: now, thread: helper.id, inMain: false))
+            }
+            // Still asking, but something else now: the new question too
+            // (after any answer that came with it).
+            if helper.state == .needsYou, before.state == .needsYou, let question = helper.question, question != before.question {
+                out.append(ask(helper, now: now))
             }
             if helper.state == .offline, before.state != .offline {
                 out.append(ChatMessage(id: "off-\(helper.id)-\(now.timeIntervalSince1970)", line: .lostTouch(host: helper.host, handle: helper.handle), at: now, thread: helper.id))

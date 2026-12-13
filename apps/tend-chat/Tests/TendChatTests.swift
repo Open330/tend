@@ -1094,8 +1094,9 @@ private final class Marker {}
 /// How often the chat fetches, and how late a change shows, under the
 /// signal streams a busy Fleet makes: the same FleetPacer and gaps the
 /// poller uses, run on a virtual clock (fetches take 0.3 s; the poll timer
-/// is exact). A change here is a state that stays until it is shown (a
-/// question waiting, an answer given); one that comes and goes between two
+/// is exact). Each change here is a different helper's state that stays
+/// until it is shown (a question waiting, an answer given), so a fetch
+/// shows every change before it; one that comes and goes between two
 /// fetches is the server's to signal (see the Rust device_events tests).
 @Suite struct FleetPacingTests {
     struct Outcome {
@@ -1263,22 +1264,16 @@ private final class Marker {}
         #expect(store.helpers.first?.state != .needsYou)
     }
 
-    @Test func theQuestionAskedNowWinsOverAnOlderNotification() throws {
-        func asking(_ question: String, at second: Int) throws -> WireFleet {
-            let agent: [String: Any] = ["agent_session_id": "a", "kind": "claude_code", "pane": "%1", "state": "waiting_input", "tmux_session": "w1",
-                                        "last_notification": "Claude needs your permission to use Bash",
-                                        "awaiting_reply": ["question": question, "since": at(second)]]
-            let json: [String: Any] = ["generated_at": at(second), "hosts": [["alias": "h", "state": "online", "remote": ["agents": [agent]]]]]
-            return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
-        }
+    @Test func anAnswerWithANewQuestionWhileAskingShowsBoth() throws {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
-        store.applyBenchmarkFleet(try asking("Run the migration?", at: 2))
-        store.applyBenchmarkFleet(try asking("Run the migration?", at: 3))
-        store.applyBenchmarkFleet(try asking("Drop the old table too?", at: 4))
-        #expect(count(store, "Run the migration?") == 1)
-        #expect(count(store, "Drop the old table too?") == 1)
-        #expect(count(store, "Claude needs your permission to use Bash") == 0)
+        store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Tests pass.\n\nShip it?", generated: at(2)))
+        // Still asking: a new response ending in a new question.
+        for second in 3...4 {
+            store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Shipped to staging.\n\nPromote to prod?", generated: at(second)))
+        }
+        #expect(count(store, "Shipped to staging.\n\nPromote to prod?") == 1, "the answer, once")
+        #expect(count(store, "Promote to prod?") == 1, "the new question, once")
     }
 
 }
