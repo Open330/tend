@@ -94,6 +94,30 @@ private final class Sent: @unchecked Sendable {
         #expect(FleetExternal.link(message, dashboard: nil) == nil)
         let own = try #require(decisions.first { !$0.isExternal })
         #expect(FleetExternal.link(own, dashboard: origin) == nil)
+        #expect(FleetExternal.whereToDecide(message) == "Answer this on the web dashboard.")
+    }
+
+    @Test func anotherHostsExternalCardNamesItsHostInsteadOfAWrongLink() throws {
+        let mini = TendFleetHostIdentity(alias: "jiun-mini", local: false, state: "online", mode: "control")
+        let queue = try JSONDecoder().decode(TendPendingQueue.self, from: Data(queueJSON.utf8))
+        let remote = queue.items.compactMap { item -> FleetDecision? in
+            guard case .humanRequest(let entry) = item else { return nil }
+            return FleetDecision(humanRequest: entry, host: mini)
+        }.filter(\.isExternal)
+        #expect(remote.count == 2)
+        let origin = try #require(TendDashboardLink.origin("https://tend.example"))
+        for decision in remote {
+            // The connected dashboard is this Mac's host's and refuses it.
+            #expect(FleetExternal.link(decision, dashboard: origin) == nil)
+            #expect(FleetExternal.whereToDecide(decision).contains("jiun-mini’s web dashboard"))
+        }
+    }
+
+    @MainActor @Test func theCompactRowCarriesTheMarkBeforeTheText() throws {
+        for decision in try queueDecisions() {
+            let row = FleetCompactRow(decision: decision, isSelected: false) {}
+            #expect(row.external == decision.external)
+        }
     }
 
     @MainActor @Test func answeringOrDecliningOneSendsNothing() async throws {

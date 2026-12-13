@@ -5324,6 +5324,13 @@ impl CollaborationStore {
             Self::reject_foreign_external_write(request, caller)?;
             match request.status {
                 RequestStatus::Queued => request.status = RequestStatus::Cancelled,
+                // A console that pulled its inbox claims an owner-only
+                // external card too, but nobody works on it: a claim is no
+                // decision. The relay (its sender) still withdraws it, so a
+                // dangling approval never stays actionable.
+                RequestStatus::Claimed if is_owner_only_external(request) => {
+                    request.status = RequestStatus::Cancelled;
+                }
                 RequestStatus::Claimed => {
                     return Err(CollaborationError::AlreadyClaimed(request_id.to_string()));
                 }

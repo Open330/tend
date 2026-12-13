@@ -442,6 +442,12 @@ pub(super) fn unanswerable(
     if request.fyi {
         return None;
     }
+    // An external participant's card or an outbound approval is decided
+    // only by the owner on the dashboard: never folded, never closed by a
+    // subject check (a decline would reach the participant).
+    if super::is_owner_only_external(request) {
+        return None;
+    }
     let check = request.subject_check.as_ref()?;
     let since = check.gone_since?;
     (request.needs_human_response()
@@ -469,6 +475,11 @@ fn subjects<'a>(
     requests: &'a HashMap<String, CollaborationRequest>,
 ) -> Option<Vec<Option<&'a Participant>>> {
     use super::system_asks::{system_ask_kind, SystemAskKind};
+    // Not a local agent: an external endpoint or the outbound relay has no
+    // subject this host may judge gone.
+    if super::is_owner_only_external(request) {
+        return None;
+    }
     let Some(kind) = system_ask_kind(request) else {
         // An agent's own question. One that came over Fleet has its asker
         // on another host.
@@ -1417,6 +1428,12 @@ impl CollaborationStore {
             };
             if !request.needs_human_response() {
                 outcome.skipped.push(skip("no longer open"));
+                continue;
+            }
+            if super::is_owner_only_external(request) {
+                outcome.skipped.push(skip(
+                    "an external participant's card is decided on the dashboard",
+                ));
                 continue;
             }
             let Some(check) = request.subject_check.as_ref() else {

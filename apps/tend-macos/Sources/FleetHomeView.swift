@@ -1254,8 +1254,12 @@ struct FleetLaneColumn: View {
                 } else {
                     decisionCard?(decision)
                 }
-                outside(decision.id)
-                later(decision.id)
+                // An external card is decided on the dashboard: no waiting
+                // outside, no Later from here (tendd refuses both too).
+                if !decision.isExternal {
+                    outside(decision.id)
+                    later(decision.id)
+                }
             case .work(let work):
                 workCard(work)
                 if let answerDialog, let target = TendDialogHandoff.target(work) {

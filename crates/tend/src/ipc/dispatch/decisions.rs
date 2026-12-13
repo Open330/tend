@@ -95,6 +95,7 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
 
 // Keep Older out of the shared decisions dispatch frame. Its two reply
 // payloads stay boxed in Response so their size does not tax other requests.
+#[allow(clippy::too_many_lines)] // one arm per Older/outside request; each delegates
 pub(super) async fn older(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -137,6 +138,9 @@ pub(super) async fn older(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeOutside { request } => {
             turn.kind = "home_outside";
+            if let Some(error) = refuse_external_targets(ctx, [request.authority.as_str()]).await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
             if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
@@ -200,6 +204,30 @@ pub(super) async fn older(
     Ok(Flow::Respond(response))
 }
 
+/// What a local-socket Home mutation naming an external card is told.
+#[cfg(feature = "dashboard")]
+pub(crate) const EXTERNAL_HOME_REFUSAL: &str = "an external participant's card is decided only by the owner on the dashboard; it cannot be deferred, triaged, dismissed or set to wait here";
+
+/// Refuse a local-socket Home mutation (Later, batch triage, Dismiss seen,
+/// waiting outside) that names an owner-only external card. Over the socket,
+/// shared with every local agent, it could move or hide a card only the
+/// dashboard's owner decides.
+#[cfg(feature = "dashboard")]
+async fn refuse_external_targets<'a>(
+    ctx: &ServerCtx,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let state = ctx.home_state.as_ref()?;
+    let external = crate::dashboard::external_work::home_external_ids(state).await;
+    if external.is_empty() {
+        return None;
+    }
+    targets
+        .into_iter()
+        .any(|target| external.contains(target))
+        .then(|| EXTERNAL_HOME_REFUSAL.to_owned())
+}
+
 #[allow(clippy::too_many_lines)] // one arm per decision request; each delegates
 pub(super) async fn handle(
     ctx: &ServerCtx,
@@ -228,6 +256,14 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeTriage { request } => {
             *kind = "home_triage";
+            if let Some(error) = refuse_external_targets(
+                ctx,
+                request.cards.iter().map(|card| card.authority.as_str()),
+            )
+            .await
+            {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
             if let Some(error) = refuse_agent_caller(ctx, conn, "Batch triage").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
@@ -249,6 +285,13 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeDismissSeen { request } => {
             *kind = "home_dismiss_seen";
+            if let crate::home_board::dismiss::Request::Dismiss { targets } = &request {
+                if let Some(error) =
+                    refuse_external_targets(ctx, targets.iter().map(|t| t.id.as_str())).await
+                {
+                    return Ok(Flow::Respond(Response::err(error)));
+                }
+            }
             if let Some(error) = refuse_agent_caller(ctx, conn, "Dismiss seen").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
@@ -306,6 +349,9 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeLater { request } => {
             *kind = "home_later";
+            if let Some(error) = refuse_external_targets(ctx, [request.id.as_str()]).await {
+                return Ok(Flow::Respond(Response::err(error)));
+            }
             if let Some(error) = refuse_agent_caller(ctx, conn, "Later").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }

@@ -1731,6 +1731,10 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
                 && !fyi
                 && item["kind"] == "human_request"
                 && !item["unanswerable"].is_object()
+                && !str_of(&item, "from_session_id").is_some_and(|from| {
+                    from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
+                        || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
+                })
                 && item["generation"].is_u64()
             {
                 item["can_wait_outside"] = json!(true);

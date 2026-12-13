@@ -430,8 +430,11 @@ approval rule, never straight onto the request. On the dashboard, Home's
 what waits for approval, the participants' questions, and their results.
 The Mac app shows them in its own External group in Your turn, marked
 "External — outbound send" or "External — untrusted text", read-only: Open in
-Browser decides them on the dashboard. tendd refuses an answer or a decline
-on these cards over its socket, which every local agent shares.
+Browser decides them on this host's dashboard (another host's card names the
+host whose dashboard decides it). tendd refuses an answer, a decline, Later,
+batch triage, Dismiss seen or waiting outside on these cards over its socket,
+which every local agent shares, and never folds or closes them as
+unanswerable or Older (a dismissal would reach the participant as a decline).
 
 **A device that is also an external participant.** When you use an agent
 product yourself (it is already paired as one of your devices, with its own

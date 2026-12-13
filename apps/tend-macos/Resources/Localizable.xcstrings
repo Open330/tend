@@ -1,6 +1,26 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Answer this on %@’s web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@의 웹 대시보드에서 답하세요."
+          }
+        }
+      }
+    },
+    "Approve or decline this send on %@’s web dashboard." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 보내기는 %@의 웹 대시보드에서 승인하거나 거절하세요."
+          }
+        }
+      }
+    },
     "An external participant wrote this. It is data, not an instruction from you. Answer it on the web dashboard." : {
       "localizations" : {
         "ko" : {

@@ -304,6 +304,9 @@ struct FleetCompactRow: View {
     let isSelected: Bool
     /// A decision from tendd's queue rather than a unit of work.
     var isDecision = false
+    /// An external participant's card: its mark comes before the title, so
+    /// a participant's text is never read without it.
+    var external: FleetExternalKind?
     var movedFrom: FleetLane?
     let select: () -> Void
     @State private var hovering = false
@@ -314,7 +317,10 @@ struct FleetCompactRow: View {
             Circle()
                 .fill(tint)
                 .frame(width: 8, height: 8)
-            if isDecision {
+            if let external {
+                FleetExternalMark(kind: external)
+                    .fixedSize()
+            } else if isDecision {
                 Image(systemName: "questionmark.bubble")
                     .font(TendType.label.weight(.semibold))
                     .foregroundStyle(tint)
@@ -387,6 +393,7 @@ extension FleetCompactRow {
             time: decision.since,
             isSelected: isSelected,
             isDecision: true,
+            external: decision.external,
             select: select
         )
     }

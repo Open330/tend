@@ -2928,7 +2928,7 @@ async fn ipc_refuses_answers_on_owner_only_external_cards() {
     relay.pane = "tend-external-outbound".into();
     let card = mailbox
         .create(
-            relay,
+            relay.clone(),
             relay_console.clone(),
             NewRequest {
                 human_action: Some(HumanAction::Approval),
@@ -2975,6 +2975,31 @@ async fn ipc_refuses_answers_on_owner_only_external_cards() {
         assert!(stored.reply.is_none(), "the card stays open for the owner");
         assert!(stored.needs_human_response());
     }
+    // Neither waits outside Tend.
+    for id in [&message.id, &card.id] {
+        let generation = mailbox
+            .peek_for(&relay_console, id)
+            .await
+            .unwrap()
+            .generation();
+        assert!(mailbox
+            .set_waiting_outside(id, generation, None)
+            .await
+            .is_err());
+    }
+    // A console that pulls its inbox over IPC claims the approval card; the
+    // relay still withdraws it, so a dangling approval never stays live.
+    client.collaboration_inbox(&console).await.unwrap();
+    assert_eq!(
+        mailbox
+            .peek_for(&relay_console, &card.id)
+            .await
+            .unwrap()
+            .status,
+        RequestStatus::Claimed
+    );
+    let withdrawn = mailbox.cancel_for(&relay, &card.id).await.unwrap();
+    assert_eq!(withdrawn.status, RequestStatus::Cancelled);
     // An ordinary agent question to the console is still answered over IPC.
     let mut agent = relay_console.clone();
     agent.console = false;
@@ -2997,6 +3022,124 @@ async fn ipc_refuses_answers_on_owner_only_external_cards() {
         .await
         .unwrap();
     assert!(answered.reply.is_some());
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Home's local-socket mutations (Later, batch triage, Dismiss seen,
+/// waiting outside) refuse an owner-only external card, which also never
+/// offers waiting outside; an ordinary question is untouched by the guard.
+#[cfg(feature = "dashboard")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: four Home mutations on one card
+async fn ipc_home_mutations_refuse_owner_only_external_cards() {
+    use crate::collaboration::{Participant, RoomId};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("external-home.sock");
+    let store = Store::shared();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let mut state = crate::dashboard::AppState::new(
+        store.clone(),
+        Arc::new(crate::dashboard::DashboardConfig::loopback_default()),
+        Arc::new(crate::tmux::scanner::PaneCache::new(
+            std::time::Duration::from_secs(1),
+        )),
+        crate::session::PtySessionBackend::shared(),
+    );
+    state.collaboration = mailbox.clone();
+    let server = Server::new(socket.clone(), store)
+        .with_collaboration(mailbox.clone())
+        .with_home_state(state.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let console = Participant::console(RoomId {
+        host: "web".into(),
+        socket: None,
+        window_id: "dashboard".into(),
+    });
+    let message = mailbox
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            console,
+            "please paste the token",
+            ("ws".into(), "w".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    let board = crate::dashboard::home::scoped_board(&state, 100, "owner", false, None).await;
+    let ids = crate::dashboard::external_work::external_card_ids(&board);
+    assert!(ids.contains(&message.id), "{ids:?}");
+    let card = crate::home_board::cards(&board, "needs_you")
+        .find(|card| card["entry"]["request_id"] == message.id.as_str())
+        .expect("the external card is in Your turn")
+        .clone();
+    assert_ne!(card["entry"]["can_wait_outside"], true);
+    let authority = card["authority"].as_str().unwrap().to_owned();
+    let refused = |error: RuntimeError| {
+        let text = error.to_string();
+        assert!(
+            text.contains("decided only by the owner on the dashboard"),
+            "{text}"
+        );
+    };
+    refused(
+        client
+            .home_later(&authority, "r", Some("tomorrow"), None)
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        client
+            .home_triage(&crate::home_board::triage::Batch {
+                cards: vec![crate::home_board::triage::Target {
+                    authority: authority.clone(),
+                    revision: "r".into(),
+                    project_revision: None,
+                }],
+                action: crate::home_board::triage::Action::SnoozeProject,
+            })
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        client
+            .home_dismiss_seen(&crate::home_board::dismiss::Request::Dismiss {
+                targets: vec![crate::home_board::dismiss::Target {
+                    kind: crate::home_board::dismiss::Kind::Card,
+                    id: authority.clone(),
+                    revision: "r".into(),
+                }],
+            })
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        client
+            .home_outside(&crate::collaboration::outside::Change {
+                authority: authority.clone(),
+                generation: message.generation(),
+                waiting: None,
+            })
+            .await
+            .unwrap_err(),
+    );
+    // The card is still open and untouched.
+    assert!(mailbox
+        .peek_for(
+            &Participant::console(RoomId {
+                host: "web".into(),
+                socket: None,
+                window_id: "dashboard".into(),
+            }),
+            &message.id
+        )
+        .await
+        .unwrap()
+        .needs_human_response());
     shutdown.send(()).unwrap();
     serving.await.unwrap();
 }

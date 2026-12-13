@@ -62,10 +62,28 @@ enum FleetExternal {
     }
 
     /// Where the person decides one: its card on the dashboard's Needs you
-    /// page, when tendd names a dashboard.
+    /// page, when tendd names a dashboard. Only for this Mac's own host: the
+    /// dashboard tendd names is this host's, and it refuses another host's
+    /// external card, whose own dashboard this app does not know.
     static func link(_ decision: FleetDecision, dashboard: URL?) -> URL? {
-        guard decision.isExternal, let dashboard, case .humanRequest(let id) = decision.source else { return nil }
+        guard decision.isExternal, decision.host.local, let dashboard,
+              case .humanRequest(let id) = decision.source else { return nil }
         return TendDashboardLink.item(id, host: decision.host.alias, on: dashboard)
+    }
+
+    /// The line on a card: where it is decided, naming the host when it is
+    /// another host's dashboard.
+    static func whereToDecide(_ decision: FleetDecision) -> String {
+        let approval = decision.external == .outboundApproval
+        if decision.host.local {
+            return approval
+                ? String(localized: "Approve or decline this send on the web dashboard.")
+                : String(localized: "Answer this on the web dashboard.")
+        }
+        let host = decision.host.alias
+        return approval
+            ? String(localized: "Approve or decline this send on \(host)’s web dashboard.")
+            : String(localized: "Answer this on \(host)’s web dashboard.")
     }
 }
 

@@ -1474,9 +1474,7 @@ struct FleetDecisionCard: View {
     /// An external card: decided on the dashboard, never here.
     private var externalAction: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: decision.external == .outboundApproval
-                ? String(localized: "Approve or decline this send on the web dashboard.")
-                : String(localized: "Answer this on the web dashboard."))
+            Text(verbatim: FleetExternal.whereToDecide(decision))
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

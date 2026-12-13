@@ -2747,3 +2747,57 @@ async fn outside_recheck_uses_the_chosen_date_thirty_day_limit_or_earlier_deadli
         assert!(!saved.waiting_outside(expected));
     }
 }
+
+/// An external participant's message (and the outbound relay's card) is
+/// decided only by the owner on the dashboard: no subject check judges its
+/// sender, it is never folded, and Close all skips it even with a Gone
+/// check on the row — a dismissal would reach the participant as a decline.
+#[tokio::test]
+async fn an_external_participants_message_is_never_folded_or_closed() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    store.set_close_unanswerable(true);
+    let asker = participant("otpeek", "%42", "default");
+    let q = question(&store, &asker).await;
+    let message = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(asker.room.clone()),
+            "are you there?",
+            ("ws".into(), "w".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    backdate(&store, &message.id, Duration::days(8)).await;
+    drive(&store, &[], &everyone(), 25, gone_scan).await;
+    let gone = folded(&store, &q.id)
+        .await
+        .expect("the agent's question folds");
+    assert!(get(&store, &message.id).await.subject_check.is_none());
+    assert!(folded(&store, &message.id).await.is_none());
+    // Even a Gone check copied onto it never folds or closes it.
+    let mut forged = get(&store, &message.id).await;
+    forged.subject_check = get(&store, &q.id).await.subject_check;
+    put(&store, forged).await;
+    assert!(folded(&store, &message.id).await.is_none());
+    let outcome = store
+        .close_unanswerable(
+            &[CloseItem {
+                request_id: message.id.clone(),
+                episode: gone.episode.clone(),
+            }],
+            &registry(&[]).await,
+            "cli",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.closed.is_empty());
+    assert_eq!(
+        outcome.skipped[0].reason,
+        "an external participant's card is decided on the dashboard"
+    );
+    let open = get(&store, &message.id).await;
+    assert!(open.needs_human_response() && open.reply.is_none());
+}

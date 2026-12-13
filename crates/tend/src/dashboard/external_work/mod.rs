@@ -2163,6 +2163,46 @@ fn is_external_item(item: &Value) -> bool {
     top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
 }
 
+/// Every identifier a Home board gives an owner-only external card (its id,
+/// its authority, its triage authority, its request id), for refusing a
+/// local-socket Later, batch triage, Dismiss seen or waiting-outside that
+/// names one: these cards are decided only by the owner on the dashboard.
+pub(crate) fn external_card_ids(board: &Value) -> std::collections::HashSet<String> {
+    fn walk(value: &Value, out: &mut std::collections::HashSet<String>) {
+        match value {
+            Value::Object(object) => {
+                if is_external_item(value) {
+                    for pointer in [
+                        "/id",
+                        "/authority",
+                        "/triage/authority",
+                        "/entry/request_id",
+                    ] {
+                        if let Some(id) = value.pointer(pointer).and_then(Value::as_str) {
+                            out.insert(id.to_owned());
+                        }
+                    }
+                }
+                object.values().for_each(|child| walk(child, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    walk(board, &mut out);
+    out
+}
+
+/// The owner-only external cards on this host's Home, as the local socket's
+/// Home mutations name them.
+pub(crate) async fn home_external_ids(
+    state: &crate::dashboard::server::AppState,
+) -> std::collections::HashSet<String> {
+    let board = crate::dashboard::home::scoped_board(state, 100, "owner", false, None).await;
+    external_card_ids(&board)
+}
+
 /// Remove external/outbound cards from a decision queue before it is serialized
 /// to a paired device: their payload (objectives, excerpts, private-repo
 /// grants, an external question's text) is for the local owner only, so a

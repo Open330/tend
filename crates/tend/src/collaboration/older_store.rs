@@ -12,6 +12,11 @@ fn exclusion(request: &CollaborationRequest, now: OffsetDateTime) -> Option<&'st
     if !request.needs_human_response() {
         return Some("no longer open");
     }
+    // Decided only by the owner on the dashboard: a dismissal would reach
+    // the external participant as a decline.
+    if crate::collaboration::is_owner_only_external(request) {
+        return Some("an external participant's card is decided on the dashboard");
+    }
     if request.waiting_outside(now) {
         return Some("the person is handling this outside Tend");
     }
@@ -204,5 +209,61 @@ fn reply(status: RequestStatus, body: &str, at: OffsetDateTime) -> Collaboration
         operator_approval: None,
         report: None,
         artifacts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exclusion;
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationStore, NewRequest, Participant, RoomId,
+        EXTERNAL_OUTBOUND_SESSION,
+    };
+    use time::{Duration, OffsetDateTime};
+
+    /// Bulk Older never dismisses an external participant's message or the
+    /// outbound relay's card: a dismissal is a decline the participant reads.
+    #[tokio::test]
+    async fn bulk_older_keeps_owner_only_external_cards() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = Participant::console(RoomId {
+            host: "web".into(),
+            socket: None,
+            window_id: "dashboard".into(),
+        });
+        let message = store
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                console.clone(),
+                "hello",
+                ("ws".into(), "w".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut relay = console.clone();
+        relay.console = false;
+        relay.agent_session_id = EXTERNAL_OUTBOUND_SESSION.into();
+        relay.pane = "tend-external-outbound".into();
+        let card = store
+            .create(
+                relay,
+                console,
+                NewRequest {
+                    body: "Send to external participant @dots".into(),
+                    expects_reply: true,
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let later = OffsetDateTime::now_utc() + Duration::days(30);
+        for request in [message, card] {
+            assert_eq!(
+                exclusion(&request, later),
+                Some("an external participant's card is decided on the dashboard")
+            );
+        }
     }
 }
