@@ -2049,6 +2049,58 @@ mod tests {
         }
     }
 
+    /// A paired device's Older preview never shows a result summary stored
+    /// from an external wake (before an upgrade): the host that holds it
+    /// reads it as a generic one for the `ios` surface; anyone else reads it
+    /// as stored.
+    #[tokio::test]
+    async fn a_device_older_preview_never_shows_a_stored_wake_summary() {
+        use crate::collaboration::{
+            older::{self, Fence, Kind, OnHost, Status},
+            CollaborationOptions, CollaborationStore,
+        };
+        let wake = "[tend] reply from unknown@ about your external assignment";
+        let reviews = ReviewStore::in_memory();
+        let item = reviews
+            .with(|connection| {
+                let mut new = claim(session("standalone"), None);
+                new.summary = wake.into();
+                create(
+                    connection,
+                    Filing { new, patch: None },
+                    None,
+                    None,
+                    OffsetDateTime::now_utc() - time::Duration::days(4),
+                )
+            })
+            .await
+            .unwrap();
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let registry = crate::state::Store::default();
+        let preview = |surface: &str| OnHost {
+            node_id: None,
+            items: vec![Fence {
+                id: item.id.clone(),
+                kind: Kind::Result,
+                generation: item.generation,
+            }],
+            confirm: false,
+            actor: "operator".into(),
+            surface: surface.into(),
+        };
+        let device = older::on_host(&collaboration, &registry, &reviews, preview("ios"))
+            .await
+            .unwrap();
+        assert_eq!(device[0].status, Status::Eligible);
+        assert_eq!(device[0].title.as_deref(), Some(GENERIC_SUMMARY));
+        let web = older::on_host(&collaboration, &registry, &reviews, preview("web"))
+            .await
+            .unwrap();
+        assert_eq!(web[0].title.as_deref(), Some(wake));
+        // The stored item is unchanged.
+        assert_eq!(reviews.get(item.id.clone()).await.unwrap().summary, wake);
+    }
+
     #[tokio::test]
     async fn older_marks_only_standalone_non_blocking_results_reviewed() {
         use crate::collaboration::{

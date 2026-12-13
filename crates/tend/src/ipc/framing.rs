@@ -183,6 +183,7 @@ pub(super) async fn stream_transitions(
     mut rx: broadcast::Receiver<crate::state::Transition>,
     protocol: u32,
     emit_lagged: bool,
+    public_view: Option<Arc<crate::collaboration::CollaborationStore>>,
 ) -> Result<(), RuntimeError> {
     // Periodic keepalive so a watch client that dies without a clean close is
     // detected on the next write (broken pipe) rather than lingering until the
@@ -195,7 +196,13 @@ pub(super) async fn stream_transitions(
     loop {
         tokio::select! {
             recv = rx.recv() => match recv {
-                Ok(t) => {
+                Ok(mut t) => {
+                    // The list is computed from this exact record, as it is
+                    // written, with the external rows known now.
+                    if let Some(collaboration) = &public_view {
+                        let ids = collaboration.external_request_ids().await;
+                        t.agent = Arc::new(crate::collaboration::with_public_omissions(&t.agent, &ids));
+                    }
                     let bytes = encode_line(&t, protocol)?;
                     if writer.write_all(&bytes).await.is_err() {
                         return Ok(());

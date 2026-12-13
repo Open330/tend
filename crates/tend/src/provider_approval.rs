@@ -124,6 +124,28 @@ pub(crate) fn for_agent(agent: &Agent) -> Vec<Card> {
     cards
 }
 
+/// Whether `card`'s tool or input is one of tend's external wake prompts or
+/// names one of this host's external rows (`ids`,
+/// [`crate::collaboration::stale_external_text`]): a card a paired device
+/// never gets or decides.
+pub fn names_external<S: std::hash::BuildHasher>(
+    card: &Card,
+    ids: &std::collections::HashSet<String, S>,
+) -> bool {
+    crate::collaboration::stale_external_text(&card.tool, ids)
+        || crate::collaboration::stale_external_text(&card.detail, ids)
+}
+
+/// The pending card `id`, while it can still be answered.
+pub(crate) fn card(id: uuid::Uuid) -> Option<Card> {
+    PENDING
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|request| Instant::now() < request.deadline)
+        .map(|request| request.card.clone())
+}
+
 pub(crate) fn decide(id: uuid::Uuid, session: &str, choice: Choice) -> bool {
     let mut pending = PENDING.lock().unwrap();
     if !pending.get(&id).is_some_and(|request| {

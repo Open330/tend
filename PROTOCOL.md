@@ -797,6 +797,14 @@ tend's own client (used by `tend watch` and `tend mcp`) sends
 `lagged_markers: true`, because its `TransitionStream` reader understands the
 frame.
 
+`public_omissions` (optional, default `false`; daemons advertising
+`agent_public_view_v1`) writes each transition's `agent` with its own
+`public_omit`: the fields of that exact record a reader other than the
+operator never gets (an external wake prompt, any field naming one of this
+host's external rows), computed as the record is written. `snapshot` takes
+the same flag and writes each agent the same way. A Fleet relay uses both;
+the field is never stored on a row.
+
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:
 

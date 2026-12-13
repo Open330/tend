@@ -503,6 +503,13 @@ pub async fn read_pending_for(
     // and no waiting agents.
     let only = external == ExternalCards::Only;
     let agents = if only { &[] } else { agents };
+    // A paired device's queue: stored and live text classified against this
+    // host's external rows.
+    let device_ids = if external == ExternalCards::Hide {
+        Some(collaboration.external_request_ids().await)
+    } else {
+        None
+    };
     let page = if only {
         Ok(crate::review::ReviewPage::default())
     } else {
@@ -518,11 +525,10 @@ pub async fn read_pending_for(
     let reviews = match page {
         Ok(mut page) => {
             truncated |= page.has_more;
-            if external == ExternalCards::Hide {
-                let ids = collaboration.external_request_ids().await;
+            if let Some(ids) = &device_ids {
                 page.items
                     .iter_mut()
-                    .for_each(|item| item.hide_external_summary(&ids));
+                    .for_each(|item| item.hide_external_summary(ids));
             }
             page.items
         }
@@ -551,9 +557,43 @@ pub async fn read_pending_for(
             }
         }
     }
+    if let Some(ids) = &device_ids {
+        hide_external_agent_text(&mut queue, ids);
+    }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     queue
+}
+
+/// A waiting agent's message, as a paired device reads it, when it is one
+/// of tend's external wake prompts or names an external row.
+pub const GENERIC_WAITING_MESSAGE: &str = crate::provider_approval::OPEN_AGENT;
+
+/// For a paired device: a waiting agent's message that is an external wake
+/// prompt or names one of this host's external rows (`ids`,
+/// [`crate::collaboration::stale_external_text`]) reads as a generic one, and
+/// a provider approval card whose tool or input does is left out (the device
+/// never decides it, and an Allow on a hidden input would be blind: such a
+/// request is answered in the agent, [`crate::provider_approval::OPEN_AGENT`]).
+pub fn hide_external_agent_text<S: std::hash::BuildHasher>(
+    queue: &mut PendingQueue,
+    ids: &std::collections::HashSet<String, S>,
+) {
+    use crate::collaboration::stale_external_text;
+    for item in &mut queue.items {
+        let PendingItem::AgentWaiting(entry) = item else {
+            continue;
+        };
+        if let Some(message) = entry.message.as_mut() {
+            if stale_external_text(message, ids) {
+                message.clear();
+                message.push_str(GENERIC_WAITING_MESSAGE);
+            }
+        }
+        entry
+            .provider_approvals
+            .retain(|card| !crate::provider_approval::names_external(card, ids));
+    }
 }
 
 /// Read the decision history; the same operator rule as [`read_pending`].

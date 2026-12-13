@@ -4275,6 +4275,98 @@ mod tests {
         assert_eq!(ids, ["ext", "plain"]);
     }
 
+    /// A paired device's Older titles from a Fleet host that does not
+    /// classify its own text for a device are generic (it would send a
+    /// stored wake summary as it is); a host that does sends them already
+    /// classified, and the operator reads them as sent.
+    #[tokio::test]
+    async fn a_device_older_title_from_an_unclassifying_host_is_generic() {
+        use crate::collaboration::older::{Fence, Kind, OnHost, Receipt, Status};
+        use crate::fleet::{
+            FleetCommandResult, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
+        };
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let host = |alias: &str, filters: bool| {
+            let mut host = fleet_host(alias, "test");
+            host.node_id = Some(crate::NodeId::generate());
+            host.mode = HostAccessMode::Control;
+            host.capabilities = vec![
+                FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                FLEET_DECISION_OLDER_CAPABILITY.into(),
+            ];
+            if filters {
+                host.capabilities
+                    .push(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into());
+            }
+            host
+        };
+        let (old, new) = (host("old", false), host("new", true));
+        store.upsert_host(old.clone()).await;
+        store.upsert_host(new.clone()).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let FleetOperation::DecisionOlder { action } = command.operation else {
+                    panic!("unexpected {:?}", command.operation);
+                };
+                let receipts = action
+                    .items
+                    .into_iter()
+                    .map(|item| Receipt {
+                        title: Some(format!("[tend] external assignment wake for {}", item.id)),
+                        item,
+                        reason: None,
+                        status: Status::Eligible,
+                    })
+                    .collect();
+                let _ = command
+                    .reply
+                    .send(Ok(FleetCommandResult::decision_older(receipts)));
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet));
+        let action = |host: &crate::fleet::FleetHostSnapshot, surface: &str| OnHost {
+            node_id: host.node_id.clone(),
+            items: vec![
+                Fence {
+                    id: "rv_1".into(),
+                    kind: Kind::Result,
+                    generation: 1,
+                },
+                Fence {
+                    id: "q_1".into(),
+                    kind: Kind::Question,
+                    generation: 1,
+                },
+            ],
+            confirm: false,
+            actor: "person".into(),
+            surface: surface.into(),
+        };
+        let titles = |receipts: Vec<Receipt>| {
+            receipts
+                .into_iter()
+                .map(|receipt| receipt.title.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let device =
+            super::super::older::on_host(&state, false, Some(&old), action(&old, "ios")).await;
+        assert_eq!(
+            titles(device),
+            [
+                crate::review::GENERIC_SUMMARY,
+                crate::collaboration::older::GENERIC_QUESTION_TITLE
+            ]
+        );
+        let operator =
+            super::super::older::on_host(&state, false, Some(&old), action(&old, "web")).await;
+        assert!(titles(operator)[0].contains("rv_1"));
+        let classified =
+            super::super::older::on_host(&state, false, Some(&new), action(&new, "ios")).await;
+        assert!(titles(classified)[1].contains("q_1"));
+    }
+
     /// A paired device's Dismiss seen reads the device board: its preview
     /// and dismissal never name an external card, and undoing a batch that
     /// also hid an external card restores and names only the ordinary one;
@@ -7010,43 +7102,41 @@ mod tests {
 
     /// Another Fleet host's agents, for a reader other than the operator: a
     /// host that classifies its own (`fleet_agent_public_view_v1`) has the
-    /// fields it lists left out (and an agent it listed nothing for loses all
-    /// free text); a host that does not loses all free text. Public
+    /// fields each record lists inside itself left out (and a record that
+    /// carries no list loses all free text); a host that does not loses all
+    /// free text. Public
     /// `/api/fleet`, the device Fleet and the device Home board alike; the
     /// operator reads every field. Two synthetic hosts, no relay or tendd.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // two hosts, three readers
     async fn other_hosts_agents_reach_non_operators_only_as_those_hosts_classify_them() {
         let secret = "tend msg wait dispatch-remote-secret";
-        let row = |session: &str| {
+        let row = |session: &str, omit: Option<&[&str]>| {
             let mut agent = crate::agent_locator::tests::agent(session, None);
             agent.pending_command = Some(secret.into());
             agent.ai_title = Some(format!("title naming dispatch-remote-secret for {session}"));
             agent.last_response = Some(format!("plain response of {session}"));
             agent.state = crate::AgentState::Working;
+            agent.public_omit = omit.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
             serde_json::to_value(&agent).unwrap()
         };
         let fleet = Arc::new(crate::fleet::FleetStore::new());
-        let remote = |agents: Vec<Value>, omit: Value| {
+        let remote = |agents: Vec<Value>| {
             serde_json::from_value(json!({
                 "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
                 "agents": agents, "panes": [], "sessions": [], "backends": [],
-                "public_omit": omit,
             }))
             .unwrap()
         };
         let mut capable = fleet_host("current", "test");
         capable.capabilities = vec![crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY.into()];
-        capable.remote = Some(remote(
-            vec![row("listed"), row("unlisted")],
-            json!({"listed": ["pending_command", "ai_title"]}),
-        ));
+        capable.remote = Some(remote(vec![
+            row("listed", Some(&["pending_command", "ai_title"])),
+            row("unlisted", None),
+        ]));
         let mut older = fleet_host("older", "test");
         // An older relay sends no list, and a list it did send is ignored.
-        older.remote = Some(remote(
-            vec![row("old")],
-            json!({"old": ["pending_command"]}),
-        ));
+        older.remote = Some(remote(vec![row("old", Some(&["pending_command"]))]));
         fleet.upsert_host(capable).await;
         fleet.upsert_host(older).await;
         let (runtime, _commands) = FleetRuntime::new(fleet);
@@ -7767,6 +7857,150 @@ mod tests {
                 .await
                 .status(),
             StatusCode::CONFLICT
+        );
+    }
+
+    /// A paired device's queue never shows a waiting agent's message, or a
+    /// provider approval card's input, that names one of this host's
+    /// external rows (`tend msg wait <id>`): the message reads as generic,
+    /// the card is left out, and the device cannot decide it by id. The
+    /// operator reads both as they are; an ordinary card still reaches the
+    /// device.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two agents, two readers, the decision
+    async fn a_device_never_gets_or_decides_agent_text_naming_an_external_row() {
+        use crate::collaboration::{ExternalCards, Participant, RoomId};
+        use crate::decision_queue::{read_pending_for, PendingItem};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::{register, Choice};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let agent = |session: &str, pane: &str| crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: session.into(),
+            surface: None,
+            pane: Some(pane.into()),
+            tmux_socket: None,
+            cwd: None,
+        };
+        let (reading, plain) = (agent("reading-ext", "%31"), agent("plain-card", "%32"));
+        let at = time::OffsetDateTime::now_utc();
+        for (id, message) in [
+            (&reading, format!("Run tend msg wait {external}?")),
+            (&plain, "Run cargo test?".to_owned()),
+        ] {
+            state
+                .store
+                .apply(&AgentEvent::Started { id: id.clone(), at })
+                .await;
+            state
+                .store
+                .apply(&AgentEvent::NotificationFired {
+                    id: id.clone(),
+                    level: NotificationLevel::NeedsChoice,
+                    message,
+                    at,
+                })
+                .await;
+        }
+        let (secret_card, _secret_answer) = register(
+            reading.clone(),
+            "Bash".into(),
+            json!({"command": format!("tend msg wait {external}")}).to_string(),
+        )
+        .unwrap();
+        let (plain_card, _plain_answer) = register(
+            plain.clone(),
+            "Bash".into(),
+            json!({"command": "cargo test"}).to_string(),
+        )
+        .unwrap();
+        let agents = state.store.snapshot().await;
+        let read = |external_cards| {
+            read_pending_for(
+                &state.reviews,
+                &state.collaboration,
+                &agents,
+                50,
+                true,
+                external_cards,
+            )
+        };
+        let waiting = |queue: &crate::decision_queue::PendingQueue, session: &str| {
+            queue
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    PendingItem::AgentWaiting(entry) if entry.session_id == session => {
+                        Some(entry.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{session}: {queue:?}"))
+        };
+        let device = read(ExternalCards::Hide).await;
+        let text = serde_json::to_string(&device).unwrap();
+        assert!(!text.contains(&external), "{text}");
+        let entry = waiting(&device, "reading-ext");
+        assert_eq!(
+            entry.message.as_deref(),
+            Some(crate::decision_queue::GENERIC_WAITING_MESSAGE)
+        );
+        assert!(entry.provider_approvals.is_empty(), "{entry:?}");
+        let entry = waiting(&device, "plain-card");
+        assert_eq!(entry.message.as_deref(), Some("Run cargo test?"));
+        assert_eq!(entry.provider_approvals.len(), 1, "{entry:?}");
+        let operator = read(ExternalCards::Include).await;
+        let entry = waiting(&operator, "reading-ext");
+        assert!(entry.message.unwrap().contains(&external));
+        assert_eq!(entry.provider_approvals.len(), 1);
+
+        let app = &matrix.app;
+        let post = |principal, id: uuid::Uuid, session: &str| {
+            let headers = matrix
+                .credentials
+                .iter()
+                .find(|(who, _)| *who == principal)
+                .unwrap();
+            let path = format!("/api/decisions/provider-permissions/{id}");
+            let body = json!({"session_id": session, "choice": Choice::Deny});
+            async move { matrix_call(app, "POST", &path, &headers.1, Some(body)).await }
+        };
+        assert_eq!(
+            post(OperateDevice, secret_card.id(), "reading-ext")
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(OperateDevice, plain_card.id(), "plain-card")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(OperatorBearer, secret_card.id(), "reading-ext")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
         );
     }
 
@@ -10388,6 +10622,7 @@ mod tests {
         let mut stream = BroadcastStream::new(rx);
 
         let agent = Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -10507,6 +10742,7 @@ mod tests {
         // Fill + overflow the buffer. Capacity is 2; we send 5 so the
         // receiver is now 3 messages behind.
         let agent = Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

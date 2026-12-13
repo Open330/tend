@@ -516,7 +516,7 @@ async fn confirm_on_host(
     prior.clone()
 }
 
-async fn on_host(
+pub(super) async fn on_host(
     state: &AppState,
     local: bool,
     host: Option<&FleetHostSnapshot>,
@@ -566,7 +566,11 @@ async fn on_host(
     {
         return failure("host does not allow Bulk Older over Fleet");
     }
-    match fleet
+    // A host that does not classify its own text for a paired device
+    // (`fleet_decision_external_filter_v1`) gives such a preview only
+    // generic titles: it would send a stored wake summary as it is.
+    let generic_titles = action.surface == DEVICE_SURFACE && !decisions::filters_external(host);
+    let receipts = match fleet
         .execute(
             host.alias.clone(),
             FleetOperation::DecisionOlder {
@@ -585,7 +589,29 @@ async fn on_host(
             ),
         Ok(_) => failure("host refused the request"),
         Err(error) => failure(&error),
+    };
+    if generic_titles {
+        generic_receipt_titles(receipts)
+    } else {
+        receipts
     }
+}
+
+/// `receipts` with each title generic: a result's
+/// ([`crate::review::GENERIC_SUMMARY`]) or a question's
+/// ([`crate::collaboration::older::GENERIC_QUESTION_TITLE`]).
+fn generic_receipt_titles(mut receipts: Vec<Receipt>) -> Vec<Receipt> {
+    for receipt in &mut receipts {
+        if let Some(title) = receipt.title.as_mut() {
+            title.clear();
+            title.push_str(if receipt.item.kind == Kind::Result {
+                crate::review::GENERIC_SUMMARY
+            } else {
+                crate::collaboration::older::GENERIC_QUESTION_TITLE
+            });
+        }
+    }
+    receipts
 }
 
 fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {

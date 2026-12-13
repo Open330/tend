@@ -1665,8 +1665,23 @@ pub(super) async fn provider_permission_handler(
 ) -> Response {
     use crate::provider_approval::{self, Choice};
     let (by, _) = operator_identity(&state, &headers, device.as_deref());
+    // A card a paired device never gets is never its to decide: such a
+    // request is answered in the agent.
+    let external = if device.is_some() {
+        match provider_approval::card(id) {
+            Some(card) => {
+                let ids = state.collaboration.external_request_ids().await;
+                provider_approval::names_external(&card, &ids)
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
     let status = if answer.choice == Choice::AllowOnce && !can_allow_permission(device.as_deref()) {
         StatusCode::FORBIDDEN
+    } else if external {
+        StatusCode::CONFLICT
     } else if provider_approval::decide(id, &answer.session_id, answer.choice) {
         StatusCode::ACCEPTED
     } else {

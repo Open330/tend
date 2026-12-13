@@ -520,6 +520,7 @@ mod tests {
 
     fn agent(kind: AgentKind, pane: Option<&str>, prompt: Option<&str>) -> Agent {
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

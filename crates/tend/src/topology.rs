@@ -875,6 +875,7 @@ mod tests {
     fn agent(agent_session_id: &str, socket: Option<&str>) -> Agent {
         let now = OffsetDateTime::UNIX_EPOCH;
         Agent {
+            public_omit: None,
             ask_origin: None,
             kind: AgentKind::Codex,
             session_id: agent_session_id.into(),

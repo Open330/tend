@@ -210,6 +210,10 @@ pub(crate) fn non_blocking_result(item: &crate::review::ReviewItem) -> bool {
 
 const REVIEWED_NOTE: &str = "Marked reviewed in Older.";
 
+/// The title a paired device's Older preview shows for a question whose own
+/// text is an external wake prompt or names an external row.
+pub(crate) const GENERIC_QUESTION_TITLE: &str = "Question";
+
 pub(crate) async fn on_host(
     collaboration: &super::CollaborationStore,
     registry: &crate::state::Store,
@@ -243,11 +247,31 @@ pub(crate) async fn on_host(
             .map_err(|error| error.to_string())?
     }
     .into_iter();
+    // A paired device's preview never shows a stored text that is an external
+    // wake prompt or names an external row (a result summary recorded from a
+    // wake before an upgrade): classified here, where the rows are.
+    let device = (action.surface == crate::collaboration_audit::DEVICE_SURFACE)
+        .then_some(collaboration.external_request_ids().await);
     let mut receipts = Vec::with_capacity(action.items.len());
     for item in action.items {
         if item.kind == Kind::Result {
-            receipts.push(review_result(reviews, item, action.confirm, &action.actor).await);
-        } else if let Some(receipt) = answers.next() {
+            receipts.push(
+                review_result(
+                    reviews,
+                    item,
+                    action.confirm,
+                    &action.actor,
+                    device.as_ref(),
+                )
+                .await,
+            );
+        } else if let Some(mut receipt) = answers.next() {
+            if let (Some(ids), Some(title)) = (&device, receipt.title.as_mut()) {
+                if super::stale_external_text(title, ids) {
+                    title.clear();
+                    title.push_str(GENERIC_QUESTION_TITLE);
+                }
+            }
             receipts.push(receipt);
         }
     }
@@ -259,14 +283,19 @@ async fn review_result(
     item: Fence,
     confirm: bool,
     actor: &str,
+    device: Option<&std::collections::HashSet<String>>,
 ) -> Receipt {
     use crate::review::{ActorKind, DispositionKind, ReviewActor};
-    let result = match reviews.get(item.id.clone()).await {
+    let mut result = match reviews.get(item.id.clone()).await {
         Ok(result) => result,
         Err(error) => return review_error(item, error, confirm),
     };
     if result.generation != item.generation {
         return Receipt::kept(item, "result changed after it was read");
+    }
+    // Only the title read: the disposition below is the stored item's.
+    if let Some(ids) = device {
+        result.hide_external_summary(ids);
     }
     if !is_old(result.requested_at, OffsetDateTime::now_utc()) || !non_blocking_result(&result) {
         return Receipt::kept(

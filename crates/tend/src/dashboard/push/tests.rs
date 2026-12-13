@@ -1725,3 +1725,46 @@ fn a_waiting_agents_push_never_previews_an_external_wake() {
     .unwrap();
     assert!(format!("{:?}", entry(&item).unwrap()).contains("port the parser"));
 }
+
+/// A push for a waiting agent whose message names one of this host's
+/// external rows (`tend msg wait <id>`) previews a generic message, even
+/// with content allowed on both sides.
+#[tokio::test]
+async fn a_waiting_agents_push_never_names_an_external_row() {
+    use crate::collaboration::{Participant, RoomId};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], true)).await;
+    let (phone, _) = pair(&h.app, "phone").await;
+    register(&h.app, &phone, PHONE_A, "production", true).await;
+    tick(&h, 0).await;
+    let _ = fake.take();
+    let room = RoomId {
+        host: "tmux".into(),
+        socket: Some("default".into()),
+        window_id: "@1".into(),
+    };
+    let external = h
+        .state
+        .collaboration
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(room),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    waiting(&h.state, "w-ext", &format!("Run tend msg wait {external}?")).await;
+    tick(&h, 15).await;
+    let sent = fake.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let body = sent[0].body.to_string();
+    assert!(!body.contains(&external), "{body}");
+    assert!(
+        body.contains(crate::decision_queue::GENERIC_WAITING_MESSAGE),
+        "{body}"
+    );
+}

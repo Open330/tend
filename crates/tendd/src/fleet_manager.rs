@@ -340,7 +340,7 @@ impl LocalTask {
                     match transition {
                         Ok(transition) => {
                             let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-                            self.store.apply_transition(LOCAL_HOST_ALIAS, revision, transition, None).await;
+                            self.store.apply_transition(LOCAL_HOST_ALIAS, revision, transition).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             self.revision.fetch_add(skipped, Ordering::SeqCst);
@@ -1278,7 +1278,6 @@ async fn collect_local_snapshot(
         pipeline_runs: Vec::new(),
         owned_tasks: Vec::new(),
         projects: tend::home_board::ProjectObservation::default(),
-        public_omit: std::collections::BTreeMap::new(),
     }
 }
 
@@ -2124,7 +2123,6 @@ impl HostTask {
                     pipeline_runs: Vec::new(),
                     owned_tasks: Vec::new(),
                     projects: tend::home_board::ProjectObservation::default(),
-                    public_omit: std::collections::BTreeMap::new(),
                 });
             })
             .await;
@@ -2788,11 +2786,10 @@ impl HostTask {
             RelayFrame::Transition {
                 revision,
                 transition,
-                public_omit,
             } => {
                 connected.decision_reuse.invalidate();
                 self.store
-                    .apply_transition(&self.alias, revision, transition, public_omit)
+                    .apply_transition(&self.alias, revision, transition)
                     .await;
             }
             RelayFrame::Keepalive {
@@ -3957,7 +3954,6 @@ mod tests {
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
             projects: tend::home_board::ProjectObservation::default(),
-            public_omit: std::collections::BTreeMap::new(),
         };
         let host = local_host(&cfg, NodeId::generate(), 9, remote, None);
         assert!(host.local);
@@ -3995,7 +3991,6 @@ mod tests {
                     pipeline_runs: Vec::new(),
                     owned_tasks: Vec::new(),
                     projects: tend::home_board::ProjectObservation::default(),
-                    public_omit: std::collections::BTreeMap::new(),
                 },
                 None,
             ))
@@ -4331,7 +4326,6 @@ mod tests {
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
             projects: tend::home_board::ProjectObservation::default(),
-            public_omit: std::collections::BTreeMap::new(),
         };
         let stale_scan = tend::fleet::RemoteSnapshot {
             revision: 1,
@@ -4343,7 +4337,6 @@ mod tests {
             pipeline_runs: Vec::new(),
             owned_tasks: Vec::new(),
             projects: tend::home_board::ProjectObservation::default(),
-            public_omit: std::collections::BTreeMap::new(),
         };
 
         let merged = merge_remote_snapshot(Some(current), stale_scan);

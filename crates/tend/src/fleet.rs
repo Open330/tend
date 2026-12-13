@@ -509,20 +509,14 @@ pub struct RemoteSnapshot {
         skip_serializing_if = "crate::home_board::ProjectObservation::is_empty"
     )]
     pub projects: crate::home_board::ProjectObservation,
-    /// Per agent session, the fields a reader other than the operator never
-    /// gets, as the host itself classifies them
-    /// ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]). Empty from an older relay,
-    /// whose agents such a reader gets without any free text
-    /// ([`public_remote_agents`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub public_omit: BTreeMap<String, Vec<String>>,
 }
 
-/// `hello` capability: the relay's snapshot and each transition say, per
-/// agent, which fields a reader other than the operator never gets
-/// ([`RemoteSnapshot::public_omit`], classified by that host's own tendd:
-/// its external wake prompts and any field naming one of its external rows).
-/// Advertised only over a daemon with
+/// `hello` capability: every agent record the relay sends (its snapshot's
+/// and each transition's) carries, inside the record, the fields of that
+/// record a reader other than the operator never gets
+/// ([`crate::state::Agent::public_omit`], classified by that host's own
+/// tendd from that record: its external wake prompts and any field naming
+/// one of its external rows). Advertised only over a daemon with
 /// [`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`].
 pub const FLEET_AGENT_PUBLIC_VIEW_CAPABILITY: &str = "fleet_agent_public_view_v1";
 
@@ -555,11 +549,12 @@ const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
 /// A serialized Fleet snapshot (its `hosts`), or one host, as a reader other
 /// than the operator gets its other hosts' agents: from a host that
 /// classifies its own ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]), each agent
-/// without the fields that host lists for it, and without any free text when
-/// it lists nothing for that agent (a transition whose list could not be
-/// read); from any other host, without any free text
-/// ([`STRUCTURAL_AGENT_FIELDS`] only). This host's own row is left to its
-/// own scrub. The per-agent lists are taken out either way.
+/// without the fields its own record lists
+/// ([`crate::state::Agent::public_omit`]); a record that carries no list of
+/// its own, or any agent from another host, without any free text
+/// ([`STRUCTURAL_AGENT_FIELDS`] only). No list ever applies to a record but
+/// the one carrying it. This host's own row is left to its own scrub. The
+/// lists are taken out either way.
 pub fn public_remote_agents(value: &mut serde_json::Value) {
     if let Some(hosts) = value
         .get_mut("hosts")
@@ -585,10 +580,6 @@ pub fn public_remote_agents(value: &mut serde_json::Value) {
     else {
         return;
     };
-    let omit = remote.remove("public_omit").unwrap_or_default();
-    if local {
-        return;
-    }
     for agent in remote
         .get_mut("agents")
         .and_then(serde_json::Value::as_array_mut)
@@ -598,12 +589,11 @@ pub fn public_remote_agents(value: &mut serde_json::Value) {
         let Some(row) = agent.as_object_mut() else {
             continue;
         };
-        let listed = row
-            .get("agent_session_id")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|session| omit.get(session))
-            .and_then(serde_json::Value::as_array);
-        match listed {
+        let listed = row.remove("public_omit");
+        if local {
+            continue;
+        }
+        match listed.as_ref().and_then(serde_json::Value::as_array) {
             Some(fields) if capable => {
                 for field in fields.iter().filter_map(serde_json::Value::as_str) {
                     row.remove(field);
@@ -1051,11 +1041,6 @@ pub enum RelayFrame {
     Transition {
         revision: u64,
         transition: Transition,
-        /// The fields of this transition's agent a reader other than the
-        /// operator never gets ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]);
-        /// absent from an older relay, or when its daemon could not say.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        public_omit: Option<Vec<String>>,
     },
     Keepalive {
         revision: u64,
@@ -2295,13 +2280,7 @@ impl FleetStore {
         let _ = self.updates.send(update);
     }
 
-    pub async fn apply_transition(
-        &self,
-        alias: &str,
-        revision: u64,
-        transition: Transition,
-        public_omit: Option<Vec<String>>,
-    ) {
+    pub async fn apply_transition(&self, alias: &str, revision: u64, transition: Transition) {
         self.mutate_host(alias, |host| {
             let Some(remote) = host.remote.as_mut() else {
                 host.state = FleetHostState::Degraded;
@@ -2318,19 +2297,9 @@ impl FleetStore {
                     remote.revision.saturating_add(1)
                 ));
             }
+            // The record replaces the old one whole, its own list (or its
+            // lack of one) with it.
             let incoming = transition.agent.as_ref();
-            // An agent whose list did not come has none: such a reader gets
-            // it without free text until one does.
-            match public_omit {
-                Some(fields) => {
-                    remote
-                        .public_omit
-                        .insert(incoming.session_id.clone(), fields);
-                }
-                None => {
-                    remote.public_omit.remove(&incoming.session_id);
-                }
-            }
             if let Some(existing) = remote.agents.iter_mut().find(|agent| {
                 agent.kind == incoming.kind && agent.session_id == incoming.session_id
             }) {
@@ -2641,11 +2610,12 @@ fn valid_dns_subdomain(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
 
-    /// A host classifies its agents' public fields, and a transition
-    /// replaces its agent's list; one without a list drops it, so the agent
-    /// reads without free text until one comes.
+    /// A host classifies each agent record it sends, inside the record: a
+    /// newer record never takes an older record's list (the snapshot's list
+    /// stays with the snapshot's record), and one without a list of its own
+    /// reads without free text.
     #[tokio::test]
-    async fn a_transition_carries_its_agents_public_fields() {
+    async fn each_agent_record_carries_its_own_public_fields() {
         async fn public(store: &FleetStore) -> serde_json::Value {
             let mut value = serde_json::to_value(store.snapshot_selected(None).await).unwrap();
             public_remote_agents(&mut value);
@@ -2658,47 +2628,70 @@ mod tests {
             "capabilities": [FLEET_AGENT_PUBLIC_VIEW_CAPABILITY],
         }))
         .unwrap();
-        let agent: Agent = serde_json::from_value(serde_json::json!({
-            "kind": "claude_code", "agent_session_id": "s1", "pane": "%1", "state": "working",
-            "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
-            "state_entered_at": "2026-12-14T00:00:00Z",
-            "pending_command": "tend msg wait dispatch-x", "last_response": "done",
-        }))
-        .unwrap();
+        let record = |pending: &str, response: &str, omit: Option<&[&str]>| -> Agent {
+            let mut agent: Agent = serde_json::from_value(serde_json::json!({
+                "kind": "claude_code", "agent_session_id": "s1", "pane": "%1", "state": "working",
+                "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+                "state_entered_at": "2026-12-14T00:00:00Z",
+                "pending_command": pending, "last_response": response,
+            }))
+            .unwrap();
+            agent.public_omit = omit.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
+            agent
+        };
+        let snapshot_record = record(
+            "tend msg wait dispatch-x",
+            "done",
+            Some(&["pending_command"]),
+        );
         host.remote = Some(
             serde_json::from_value(serde_json::json!({
-                "revision": 1, "observed_at": "2026-12-14T00:00:00Z", "agents": [agent],
-                "panes": [], "sessions": [], "backends": [],
-                "public_omit": {"s1": ["pending_command"]},
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": [snapshot_record], "panes": [], "sessions": [], "backends": [],
             }))
             .unwrap(),
         );
         store.upsert_host(host).await;
-        let transition = |agent: &Agent| Transition {
+        let transition = |agent: Agent| Transition {
             from: crate::AgentState::Idle,
             to: crate::AgentState::Working,
-            agent: std::sync::Arc::new(agent.clone()),
+            agent: std::sync::Arc::new(agent),
         };
         let row = public(&store).await;
         assert!(row.get("pending_command").is_none(), "{row}");
         assert_eq!(row["last_response"], "done");
+        assert!(row.get("public_omit").is_none(), "{row}");
+        // A newer record that names an external row in another field and
+        // came without a list: the snapshot's list does not apply to it.
         store
             .apply_transition(
                 "mini",
                 2,
-                transition(&agent),
-                Some(vec!["last_response".into()]),
+                transition(record("cargo test", "see dispatch-x", None)),
+            )
+            .await;
+        let row = public(&store).await;
+        assert!(
+            row.get("pending_command").is_none() && row.get("last_response").is_none(),
+            "{row}"
+        );
+        assert_eq!(row["state"], "working");
+        // A record with its own list: exactly that list applies.
+        store
+            .apply_transition(
+                "mini",
+                3,
+                transition(record(
+                    "cargo test",
+                    "see dispatch-x",
+                    Some(&["last_response"]),
+                )),
             )
             .await;
         let row = public(&store).await;
         assert!(row.get("last_response").is_none(), "{row}");
-        assert_eq!(row["pending_command"], "tend msg wait dispatch-x");
-        store
-            .apply_transition("mini", 3, transition(&agent), None)
-            .await;
-        let row = public(&store).await;
-        assert!(row.get("pending_command").is_none() && row.get("last_response").is_none());
-        assert_eq!(row["state"], "working");
+        assert_eq!(row["pending_command"], "cargo test");
+        assert!(row.get("public_omit").is_none(), "{row}");
     }
     use super::*;
 

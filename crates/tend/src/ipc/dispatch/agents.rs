@@ -281,26 +281,18 @@ async fn snapshot(
         } else {
             None
         };
-        let omit = if public_omissions {
+        // Each record carries its own list, computed from that record.
+        let agents = if public_omissions {
             let ids = ctx.collaboration.external_request_ids().await;
-            Some(
-                agents
-                    .iter()
-                    .filter_map(|agent| {
-                        let value = serde_json::to_value(agent).ok()?;
-                        Some((
-                            agent.session_id.clone(),
-                            crate::collaboration::public_omissions(&value, &ids),
-                        ))
-                    })
-                    .collect(),
-            )
+            agents
+                .iter()
+                .map(|agent| crate::collaboration::with_public_omissions(agent, &ids))
+                .collect()
         } else {
-            None
+            agents
         };
         let mut response = Response::with_agents(agents);
         response.launch_identities = identities;
-        response.agent_public_omit = omit;
         response
     };
     Ok(Flow::Respond(response))

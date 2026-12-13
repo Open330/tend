@@ -901,6 +901,7 @@ mod tests {
     fn agent(state: AgentState) -> Agent {
         let now = OffsetDateTime::UNIX_EPOCH;
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

@@ -1202,6 +1202,7 @@ pub(crate) fn agent(
     prompt: &str,
 ) -> Agent {
     Agent {
+        public_omit: None,
         ask_origin: None,
         tmux_socket: None,
         tmux_session: None,

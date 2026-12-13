@@ -2072,6 +2072,7 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
 /// An idle row for `pane`, rebuilt from its newest prompt in the history.
 fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
     tend::Agent {
+        public_omit: None,
         ask_origin: None,
         kind: entry.kind,
         session_id: entry.session_id,

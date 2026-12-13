@@ -368,6 +368,15 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub working_unverified_since: Option<OffsetDateTime>,
+    /// The fields of this exact record a reader other than the operator
+    /// never gets, as its own host's tendd classified them when it wrote
+    /// the record for a Fleet relay
+    /// ([`crate::collaboration::public_omissions`],
+    /// [`crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]). Set only on
+    /// such a copy, never on a stored row; a record without it reaches such
+    /// a reader without free text ([`crate::fleet::public_remote_agents`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_omit: Option<Vec<String>>,
 }
 
 /// Capability a daemon advertises once its rows carry
@@ -612,6 +621,7 @@ impl Agent {
         at: OffsetDateTime,
     ) -> Self {
         Self {
+            public_omit: None,
             ask_origin: None,
             kind,
             session_id,
@@ -4364,6 +4374,7 @@ mod tests {
     ) -> Agent {
         let at = datetime!(2026-05-05 12:00:00 UTC);
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -9015,6 +9026,7 @@ mod tests {
             agents.insert(
                 "real-old".into(),
                 Agent {
+                    public_omit: None,
                     ask_origin: None,
                     tmux_socket: None,
                     tmux_session: None,
@@ -9058,6 +9070,7 @@ mod tests {
             agents.insert(
                 "real-new".into(),
                 Agent {
+                    public_omit: None,
                     ask_origin: None,
                     tmux_socket: None,
                     tmux_session: None,
@@ -9130,6 +9143,7 @@ mod tests {
                 agents.insert(
                     sid.into(),
                     Agent {
+                        public_omit: None,
                         ask_origin: None,
                         tmux_socket: None,
                         tmux_session: None,
@@ -9207,6 +9221,7 @@ mod tests {
         // Two candidates: "live" already exists (must skip),
         // "fresh" is new (must insert).
         let mk = |sid: &str, pane: &str, prompt: &str| Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

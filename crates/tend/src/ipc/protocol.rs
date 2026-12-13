@@ -55,8 +55,9 @@ pub(super) enum RequestBody {
     Snapshot {
         #[serde(default)]
         launch_identity: bool,
-        /// Also say, per agent, which fields a reader other than the
-        /// operator never gets (a Fleet relay's public agent view).
+        /// Write each agent with its own list of the fields a reader other
+        /// than the operator never gets (a Fleet relay's public agent view,
+        /// [`crate::state::Agent::public_omit`]).
         #[serde(default)]
         public_omissions: bool,
     },
@@ -754,6 +755,12 @@ pub(super) enum RequestBody {
     Subscribe {
         #[serde(default)]
         lagged_markers: bool,
+        /// Write each transition's agent with its own list of the fields a
+        /// reader other than the operator never gets, computed from that
+        /// record as it is written
+        /// ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]).
+        #[serde(default)]
+        public_omissions: bool,
     },
 
     /// Control action: inject `text` into `pane` as literal keystrokes,
@@ -1591,11 +1598,6 @@ pub(super) const STOP_CAPABILITY: &str = "stop";
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_identities: Option<Arc<BTreeMap<String, crate::launch_identity::LaunchIdentity>>>,
-    /// `snapshot` with `public_omissions` ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]):
-    /// per agent session, the fields a reader other than the operator never
-    /// gets ([`crate::collaboration::public_omissions`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_public_omit: Option<BTreeMap<String, Vec<String>>>,
     pub ok: bool,
     pub protocol: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1911,7 +1913,6 @@ impl Response {
             error: None,
             agents: None,
             launch_identities: None,
-            agent_public_omit: None,
             agent_locations: None,
             prompts: None,
             health: None,

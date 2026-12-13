@@ -210,7 +210,20 @@ impl Client {
     pub async fn subscribe(&self) -> Result<TransitionStream, RuntimeError> {
         // Only the handshake is bounded — the returned stream is long-lived by
         // design. A wedged daemon must not block watch's background setup here.
-        tokio::time::timeout(CLIENT_CALL_TIMEOUT, self.subscribe_inner("subscribe"))
+        tokio::time::timeout(
+            CLIENT_CALL_TIMEOUT,
+            self.subscribe_inner("subscribe", false),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
+    }
+
+    /// [`Self::subscribe`] with each transition's agent carrying its own list
+    /// of the fields a reader other than the operator never gets
+    /// ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]), for a Fleet
+    /// relay over a daemon that has it.
+    pub async fn subscribe_with_public_omissions(&self) -> Result<TransitionStream, RuntimeError> {
+        tokio::time::timeout(CLIENT_CALL_TIMEOUT, self.subscribe_inner("subscribe", true))
             .await
             .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
     }
@@ -219,7 +232,7 @@ impl Client {
     pub async fn subscribe_agent_changes(&self) -> Result<TransitionStream, RuntimeError> {
         tokio::time::timeout(
             CLIENT_CALL_TIMEOUT,
-            self.subscribe_inner("subscribe_agent_changes"),
+            self.subscribe_inner("subscribe_agent_changes", false),
         )
         .await
         .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
@@ -228,6 +241,7 @@ impl Client {
     pub(super) async fn subscribe_inner(
         &self,
         kind: &str,
+        public_omissions: bool,
     ) -> Result<TransitionStream, RuntimeError> {
         let stream = Stream::connect(&self.socket_path)
             .await
@@ -250,6 +264,7 @@ impl Client {
             // `tend_wait_for_change` both consume the stream through this
             // client and want the explicit overflow signal.
             "lagged_markers": true,
+            "public_omissions": public_omissions,
         }))?;
         req.push(b'\n');
         if req.len() > MAX_IPC_LINE_BYTES {

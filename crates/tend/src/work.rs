@@ -1382,6 +1382,7 @@ pub(crate) mod tests {
     pub(crate) fn agent(pane: &str, state: AgentState) -> Agent {
         let now = OffsetDateTime::now_utc();
         Agent {
+            public_omit: None,
             ask_origin: None,
             kind: AgentKind::Codex,
             session_id: format!("s-{pane}"),

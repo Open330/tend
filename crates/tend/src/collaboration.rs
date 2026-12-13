@@ -756,11 +756,30 @@ pub fn stale_external_text<S: std::hash::BuildHasher>(
     external_wake_prompt(text) || mentions_any(text, ids)
 }
 
-/// `hello` capability: `snapshot` takes `public_omissions` and answers, per
-/// agent, the fields a reader other than the operator never gets
-/// ([`public_omissions`]), so a Fleet relay can send its host's public agent
-/// view (`fleet_agent_public_view_v1`).
+/// `hello` capability: `snapshot` and `subscribe` take `public_omissions`
+/// and write each agent record with its own list of the fields a reader
+/// other than the operator never gets ([`public_omissions`],
+/// [`crate::state::Agent::public_omit`]), so a Fleet relay can send its
+/// host's public agent view (`fleet_agent_public_view_v1`).
 pub const AGENT_PUBLIC_VIEW_CAPABILITY: &str = "agent_public_view_v1";
+
+/// A copy of `agent` carrying, inside the record, the fields of that exact
+/// record a reader other than the operator never gets
+/// ([`public_omissions`] over `ids`).
+#[must_use]
+pub fn with_public_omissions<S: std::hash::BuildHasher>(
+    agent: &crate::state::Agent,
+    ids: &std::collections::HashSet<String, S>,
+) -> crate::state::Agent {
+    let mut copy = agent.clone();
+    copy.public_omit = None;
+    // A record that cannot be read whole carries no list: such a reader
+    // gets it without free text.
+    copy.public_omit = serde_json::to_value(&copy)
+        .ok()
+        .map(|value| public_omissions(&value, ids));
+    copy
+}
 
 /// The top-level fields of a serialized agent row that a reader other than
 /// the operator never gets: an external wake prompt ([`omit_external_wake`])

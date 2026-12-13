@@ -2315,6 +2315,7 @@ mod tests {
         let t0 = datetime!(2026-04-24 12:00:00 UTC);
 
         let mk = |sid: &str, state: AgentState| Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
