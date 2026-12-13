@@ -137,6 +137,7 @@ pub fn names_external<S: std::hash::BuildHasher>(
 }
 
 /// The pending card `id`, while it can still be answered.
+#[cfg(feature = "dashboard")]
 pub(crate) fn card(id: uuid::Uuid) -> Option<Card> {
     PENDING
         .lock()

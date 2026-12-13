@@ -156,11 +156,13 @@ pub(super) enum RequestBody {
         session_id: String,
         choice: crate::provider_approval::Choice,
     },
-    /// The ids of this host's external rows (tombstones included), for a
-    /// Fleet relay to redact a device read it answers
-    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
-    /// Refused to an agent caller.
-    ExternalRequestIds,
+    /// A pane capture a Fleet relay took for a paired device's read, sent
+    /// back with this daemon's own external row ids redacted
+    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]): the
+    /// ids never leave the daemon. Refused to an agent caller.
+    DeviceCapture {
+        text: String,
+    },
     #[cfg(feature = "dashboard")]
     HomeWhy {
         hosts: Option<Vec<String>>,
@@ -227,6 +229,10 @@ pub(super) enum RequestBody {
     },
     ReviewSubmissionCheck {
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device's read relayed over Fleet: the receipt comes back
+        /// with this daemon's external row ids redacted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         recovery: crate::collaboration::start_failed::StartRecovery,
@@ -1209,6 +1215,12 @@ pub(super) enum RequestBody {
         request_id: String,
         #[serde(default)]
         view: collaboration::CollaborationReadView,
+        /// A paired device's read relayed over Fleet: an external row (or
+        /// a pruned one's id) reads exactly as an unknown id, before any
+        /// other check, and any other row comes back with this daemon's
+        /// external row ids redacted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationUpdate {
         origin: CollaborationOrigin,
@@ -1603,8 +1615,6 @@ pub(super) const STOP_CAPABILITY: &str = "stop";
 #[derive(Debug, Serialize)]
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub external_request_ids: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_identities: Option<Arc<BTreeMap<String, crate::launch_identity::LaunchIdentity>>>,
     pub ok: bool,
     pub protocol: u32,
@@ -1921,7 +1931,6 @@ impl Response {
             error: None,
             agents: None,
             launch_identities: None,
-            external_request_ids: None,
             agent_locations: None,
             prompts: None,
             health: None,

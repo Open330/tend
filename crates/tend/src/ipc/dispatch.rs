@@ -292,10 +292,10 @@ fn route<'a>(
         | RequestBody::ExpectPrompt { .. }
         | RequestBody::ForgetExpectedPrompt { .. }
         | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)),
-        RequestBody::ExternalRequestIds => Box::pin(async move {
-            turn.kind = "external_request_ids";
+        RequestBody::DeviceCapture { text } => Box::pin(async move {
+            turn.kind = "device_capture";
             Ok(Flow::Respond(
-                Box::pin(decisions::external_request_ids(ctx, conn)).await,
+                Box::pin(decisions::device_capture(ctx, conn, text)).await,
             ))
         }),
         RequestBody::ProviderPermissionDecide {

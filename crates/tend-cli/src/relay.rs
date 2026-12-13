@@ -321,8 +321,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     Ok(())
 }
 
-/// A paired device's read: answered only over a daemon that redacts, and
-/// redacted here with that daemon's external row ids.
+/// A paired device's read: answered only over a daemon that redacts it.
 fn device_read(request: &RelayRequest) -> bool {
     match request {
         RelayRequest::Capture { device, .. }
@@ -343,26 +342,21 @@ fn device_read(request: &RelayRequest) -> bool {
 /// connections whose own `hello` lists
 /// [`tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY`] (so a
 /// daemon replaced under this relay by one without it is never asked), and
-/// its answer has every string redacted with that daemon's external row
-/// ids, read on such a connection too.
+/// each of its daemon requests carries the device flag: the daemon answers
+/// it already redacted, from its own store, in that one request (its
+/// external row ids never leave it).
 async fn handle_request(
     request: RelayRequest,
     client: Client,
     backends: Vec<SharedBackend>,
     revision: Arc<AtomicU64>,
 ) -> Result<RelayFrame> {
-    if !device_read(&request) {
-        return Box::pin(answer_request(request, client, backends, revision)).await;
-    }
-    let client = client.requiring(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY);
-    let frame = Box::pin(answer_request(request, client.clone(), backends, revision)).await?;
-    let ids = client
-        .external_request_ids()
-        .await
-        .context("reading this host's external rows for a device read")?;
-    let mut value = serde_json::to_value(&frame)?;
-    tend::collaboration::redact::redact_value(&mut value, &ids);
-    Ok(serde_json::from_value(value)?)
+    let client = if device_read(&request) {
+        client.requiring(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY)
+    } else {
+        client
+    };
+    Box::pin(answer_request(request, client, backends, revision)).await
 }
 
 #[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
@@ -385,7 +379,9 @@ async fn answer_request(
             result: Box::new(FleetCommandResult::accepted("pong")),
         }),
         RelayRequest::Capture {
-            request_id, pane, ..
+            request_id,
+            pane,
+            device,
         } => {
             let backend = exact_backend(&backends, &pane).await?;
             let socket = pane.window.session.endpoint.socket.clone();
@@ -395,9 +391,25 @@ async fn answer_request(
             })
             .await
             .context("capture task panicked")?;
+            let result = if device {
+                // A device gets the text only, never the raw bytes, and the
+                // text redacted by this host's daemon.
+                let text = match capture.map(tend::fleet::sanitize_capture_text) {
+                    Some(text) => Some(
+                        client
+                            .device_capture(&text)
+                            .await
+                            .context("redacting a device's capture")?,
+                    ),
+                    None => None,
+                };
+                FleetCommandResult::capture(text)
+            } else {
+                FleetCommandResult::capture_with_raw(capture)
+            };
             Ok(RelayFrame::Result {
                 request_id,
-                result: Box::new(FleetCommandResult::capture_with_raw(capture)),
+                result: Box::new(result),
             })
         }
         RelayRequest::CaptureWindow { request_id, window } => {
@@ -642,9 +654,11 @@ async fn answer_request(
             })
         }
         RelayRequest::ReviewSubmissionCheck {
-            request_id, check, ..
+            request_id,
+            check,
+            device,
         } => {
-            let receipt = client.review_submission_check(&check).await?;
+            let receipt = client.review_submission_check(&check, device).await?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::review_submission_check(receipt)),
@@ -930,12 +944,18 @@ async fn answer_request(
             pane,
             collaboration_request_id,
             peek,
-            ..
+            device,
         } => {
             let origin = collaboration_origin(&pane, true);
             // The cause stays in the message: a dashboard tells "the host
-            // has no such request" from "no answer" by it.
-            let request = if peek {
+            // has no such request" from "no answer" by it. A device's read
+            // never acknowledges, and the daemon answers an external row as
+            // an unknown id.
+            let request = if device {
+                client
+                    .collaboration_peek_for_device(&origin, &collaboration_request_id)
+                    .await
+            } else if peek {
                 client
                     .collaboration_peek(&origin, &collaboration_request_id)
                     .await
@@ -1928,10 +1948,12 @@ mod tests {
     }
 
     /// A device read is answered only over a connection whose own daemon
-    /// lists the redaction capability, and redacted with that daemon's
-    /// external row ids: a question receipt (a peeked request) whose text
-    /// names an external row reads `[external]` for a device and as written
-    /// for the owner; a daemon on the connection without the capability gets
+    /// lists the redaction capability, already redacted by that daemon in
+    /// the one flagged request: a question receipt (a peeked request) whose
+    /// text names an external row reads `[external]` for a device and as
+    /// written for the owner; the external row itself reads as an unknown
+    /// id; a capture comes as redacted text without raw bytes; no request
+    /// lists the ids; a daemon on the connection without the capability gets
     /// no device read at all (nothing past its `hello`).
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // the redacting daemon, then one without it
@@ -1978,8 +2000,46 @@ mod tests {
             .await
             .unwrap()
             .id;
+        // A review decided elsewhere with a note naming the external row.
+        let reviews = tend::review::ReviewStore::in_memory();
+        let actor = |kind| tend::review::ReviewActor {
+            kind,
+            label: Some("web".into()),
+        };
+        let review = reviews
+            .create(tend::review::NewReview {
+                target: tend::review::ReviewTarget::Session {
+                    provider: None,
+                    session_id: "s".into(),
+                },
+                summary: "check the migration".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: actor(tend::review::ActorKind::Agent),
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let theirs = tend::decision::Submission {
+            key: uuid::Uuid::new_v4().to_string(),
+            actor: "web:token".into(),
+            by: None,
+        };
+        reviews
+            .dispose_submitted(
+                review.id.clone(),
+                tend::review::DispositionKind::Accepted,
+                actor(tend::review::ActorKind::User),
+                Some(format!("fine once {external} lands")),
+                None,
+                theirs,
+                true,
+            )
+            .await
+            .unwrap();
         let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
-            .with_collaboration(mailbox.clone());
+            .with_collaboration(mailbox.clone())
+            .with_reviews(reviews);
         let (shutdown, rx) = tokio::sync::broadcast::channel(1);
         let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
         for _ in 0..100 {
@@ -1988,6 +2048,31 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        let receipt = |device: bool| {
+            handle_request(
+                RelayRequest::ReviewSubmissionCheck {
+                    request_id: "receipt".into(),
+                    check: tend::decision::ReviewSubmissionCheck {
+                        id: review.id.clone(),
+                        submission: tend::decision::Submission {
+                            key: uuid::Uuid::new_v4().to_string(),
+                            actor: "device:dev_phone".into(),
+                            by: None,
+                        },
+                        generation: None,
+                    },
+                    device,
+                },
+                Client::new(socket.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        let text = serde_json::to_string(&receipt(true).await.unwrap()).unwrap();
+        assert!(text.contains("fine once [external] lands"), "{text}");
+        assert!(!text.contains(&external), "{text}");
+        let text = serde_json::to_string(&receipt(false).await.unwrap()).unwrap();
+        assert!(text.contains(&external), "{text}");
         let pane = PaneKey {
             window: WindowKey {
                 session: SessionKey {
@@ -2017,6 +2102,89 @@ mod tests {
         assert!(!text.contains(&external), "{text}");
         let owner = read(Client::new(socket.clone()), get(false)).await.unwrap();
         assert!(serde_json::to_string(&owner).unwrap().contains(&external));
+
+        // The external row itself: the source daemon refuses a device's
+        // read exactly as one of an id it never had, before anything is
+        // returned; the owner still reads it.
+        let refused = |id: &str| {
+            let id = id.to_owned();
+            let request = RelayRequest::CollaborationGet {
+                request_id: "get".into(),
+                pane: pane.clone(),
+                collaboration_request_id: id.clone(),
+                peek: true,
+                device: true,
+            };
+            let client = Client::new(socket.clone());
+            async move { format!("{:#}", read(client, request).await.unwrap_err()).replace(&id, "<id>") }
+        };
+        let unknown = "req_18e0000000000000_1";
+        assert_eq!(refused(&external).await, refused(unknown).await);
+        assert!(refused(unknown).await.contains("not found"));
+        let owner = read(
+            Client::new(socket.clone()),
+            RelayRequest::CollaborationGet {
+                request_id: "get".into(),
+                pane: pane.clone(),
+                collaboration_request_id: external.clone(),
+                peek: true,
+                device: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_string(&owner).unwrap().contains(&external));
+
+        // A device's capture: the text only (no raw bytes), redacted by
+        // this daemon on the same request; the owner's keeps both.
+        let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
+            "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
+            "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
+            "title": "", "pane_pid": 0,
+        }))
+        .unwrap();
+        let key = PaneKey::from_pane(HostKind::Tmux, &info);
+        let screen = format!("waiting on {external}\nnext line ends {}", &external[..12]);
+        let backend: SharedBackend = Arc::new(ScreenBackend {
+            pane: info,
+            screen: screen.clone(),
+        });
+        let capture = |device: bool| {
+            handle_request(
+                RelayRequest::Capture {
+                    request_id: "capture".into(),
+                    pane: key.clone(),
+                    device,
+                },
+                Client::new(socket.clone()),
+                vec![Arc::clone(&backend)],
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        let RelayFrame::Result { result, .. } = capture(true).await.unwrap() else {
+            panic!("a capture answers with a result")
+        };
+        assert!(result.capture_raw_base64.is_none(), "{result:?}");
+        let text = result.capture.clone().unwrap();
+        assert!(text.contains("waiting on [external]"), "{text}");
+        assert!(!text.contains(&external[..12]), "{text}");
+        let RelayFrame::Result { result, .. } = capture(false).await.unwrap() else {
+            panic!("a capture answers with a result")
+        };
+        assert!(result.capture_raw_base64.is_some());
+        assert!(result.capture.unwrap().contains(&external));
+
+        // No IPC request hands this daemon's external row ids out.
+        let listed = Client::new(socket.clone())
+            .call(&serde_json::json!({
+                "protocol": tend::event::PROTOCOL_VERSION, "kind": "external_request_ids",
+            }))
+            .await;
+        assert!(
+            listed.as_ref().map_or(true, |answer| answer["ok"] != true
+                && answer.get("external_request_ids").is_none()),
+            "{listed:?}"
+        );
         let _ = shutdown.send(());
         handle.await.unwrap();
 
@@ -2066,6 +2234,39 @@ mod tests {
         );
         let _ = read(Client::new(old), get(false)).await;
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A pane whose screen is fixed, for a relayed capture.
+    struct ScreenBackend {
+        pane: tend::tmux::PaneInfo,
+        screen: String,
+    }
+
+    impl tend::backend::PaneBackend for ScreenBackend {
+        fn kind(&self) -> HostKind {
+            HostKind::Tmux
+        }
+        fn list_panes(&self) -> Vec<tend::tmux::PaneInfo> {
+            vec![self.pane.clone()]
+        }
+        fn resolve_pane(&self, _: &str) -> Option<tend::tmux::PaneInfo> {
+            Some(self.pane.clone())
+        }
+        fn capture_pane(&self, _: &str) -> Option<String> {
+            Some(self.screen.clone())
+        }
+        fn capture_pane_on(&self, _: Option<&str>, _: &str) -> Option<String> {
+            Some(self.screen.clone())
+        }
+        fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
+            std::collections::HashMap::new()
+        }
+        fn current_pane(&self) -> Option<String> {
+            None
+        }
+        fn focus_pane(&self, _: &str) -> bool {
+            false
+        }
     }
 
     /// A paired device's answer, relayed, is refused by the holding daemon

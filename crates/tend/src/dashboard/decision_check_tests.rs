@@ -639,6 +639,15 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
     let mut refusing = capable.clone();
     refusing.alias = "stale".into();
     refusing.ssh_target = "stale".into();
+    // Hosts answering a device's read of the row in other shapes than the
+    // source daemon's not-found: with its id redacted, or refused as not
+    // addressed. Each must read exactly as an unknown id.
+    for alias in ["redacted", "foreign"] {
+        let mut host = capable.clone();
+        host.alias = alias.into();
+        host.ssh_target = alias.into();
+        store.upsert_host(host).await;
+    }
     store.upsert_host(capable).await;
     store.upsert_host(refusing).await;
     store.upsert_host(fleet_host("old")).await;
@@ -667,6 +676,22 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
                 )));
                 continue;
             }
+            if device && rows.contains_key(&request_id) {
+                if command.host == "redacted" {
+                    let mut row = rows[&request_id].clone();
+                    row.id = "[external]".into();
+                    let _ = command
+                        .reply
+                        .send(Ok(FleetCommandResult::collaboration_request(row)));
+                    continue;
+                }
+                if command.host == "foreign" {
+                    let _ = command.reply.send(Err(format!(
+                        "reading collaboration request: request {request_id} does not belong to the calling participant"
+                    )));
+                    continue;
+                }
+            }
             // The relay passes the host's own words on as an error.
             let result = rows
                 .get(&request_id)
@@ -693,7 +718,14 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
         generation: None,
     };
     let unknown = "req_0123456789abcdef_9";
-    for host in [None, Some("mini"), Some("old"), Some("stale")] {
+    for host in [
+        None,
+        Some("mini"),
+        Some("old"),
+        Some("stale"),
+        Some("redacted"),
+        Some("foreign"),
+    ] {
         let (unknown_status, unknown_body) =
             super::check_submission(&state, &check(unknown, host), &mine, true).await;
         assert_eq!(unknown_status, StatusCode::OK, "{host:?} {unknown_body}");
@@ -731,7 +763,7 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
     assert!(
         device_reads
             .iter()
-            .all(|(host, _, _)| host == "mini" || host == "stale"),
+            .all(|(host, _, _)| ["mini", "stale", "redacted", "foreign"].contains(&host.as_str())),
         "{device_reads:?}"
     );
     assert!(

@@ -1005,6 +1005,59 @@ async fn the_mcp_body_cap_holds_for_external_tokens() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// A chunked `/mcp` body (no size known up front) is read for the ids the
+/// caller sent like a sized one: a JSON-RPC id that is an external row's
+/// comes back as sent, exactly as an unknown one does; past the route's
+/// limit the body is refused.
+#[tokio::test]
+async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let unknown = "req_0123456789abcdef_9".to_owned();
+    let device = device_token(&env).await;
+    let chunked = |text: String| {
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = text
+            .into_bytes()
+            .chunks(7)
+            .map(|chunk| Ok(axum::body::Bytes::copy_from_slice(chunk)))
+            .collect();
+        Body::from_stream(futures::stream::iter(chunks))
+    };
+    let call = |body: Body| {
+        let request = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {device}"))
+            .body(body)
+            .unwrap();
+        env.app.clone().oneshot(request)
+    };
+    let mut answers = Vec::new();
+    for rpc_id in [&id, &unknown] {
+        let body = json!({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}});
+        let response = call(chunked(body.to_string())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], json!(rpc_id), "{reply}");
+        answers.push(reply.to_string().replace(rpc_id.as_str(), "ID"));
+    }
+    assert_eq!(answers[0], answers[1]);
+    let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": {"pad": "x".repeat(70 * 1024)}});
+    let response = call(chunked(big.to_string())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 // ---- A local agent's proposals ----
 
 fn agent(cwd: Option<&std::path::Path>) -> Participant {

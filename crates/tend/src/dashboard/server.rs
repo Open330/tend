@@ -1452,8 +1452,8 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
 pub(in crate::dashboard) struct ScopedExternalResult;
 
 /// The most of a request body read to learn which ids the caller sent: the
-/// routes' own body limit. A larger or unsized body is passed on untouched,
-/// and none of its ids count as sent.
+/// routes' own body limit (a sized or chunked body alike). A larger one is
+/// refused, as every route behind the middleware would refuse it.
 const ECHO_BODY_LIMIT: usize = CONTROL_BODY_LIMIT_BYTES;
 
 /// The most of a JSON response read back for redaction. A larger one is
@@ -1464,6 +1464,16 @@ const REDACTION_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 /// bounded across concurrent readers ([`REDACTION_RESPONSE_LIMIT`] each).
 static REDACTION_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
+/// A slot to hold a response for redaction, or, with none free, an empty
+/// 503 at once: no reader waits in a queue behind the others.
+fn redaction_slot(
+    slots: &tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, StatusCode> {
+    slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
 
 /// The words the caller sent, as the handlers read them: decoded path
 /// segments, decoded query keys and values, and the strings and keys of a
@@ -1546,36 +1556,29 @@ fn percent_decode(segment: &str) -> Result<String, std::str::Utf8Error> {
 /// non-operator surface spans dozens of handlers across modules (devices,
 /// decisions, Home, remote MCP, sharing, the read API), and a missed one
 /// would leak; here no route can opt out by accident. It is bounded: a
-/// request body is read only when it is sized within the routes' own limit
-/// ([`ECHO_BODY_LIMIT`]), a response only when it is JSON, at most
-/// [`REDACTION_RESPONSE_LIMIT`], with at most a few held at once
-/// ([`REDACTION_SLOTS`]). Event streams (not JSON) are never touched; they
-/// scrub each frame themselves.
+/// request body is read up to the routes' own limit ([`ECHO_BODY_LIMIT`]),
+/// a response only when it is JSON, at most [`REDACTION_RESPONSE_LIMIT`],
+/// with at most a few held at once ([`REDACTION_SLOTS`]; with none free
+/// the answer is an empty 503 at once, never a queue). Event streams (not
+/// JSON) are never touched; they scrub each frame themselves.
 async fn external_redaction_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    use axum::body::HttpBody;
     if dashboard_details_authorized(&state, req.headers()) {
         return next.run(req).await;
     }
     let (request_parts, request_body) = req.into_parts();
-    let small = request_body
-        .size_hint()
-        .exact()
-        .is_some_and(|size| usize::try_from(size).is_ok_and(|size| size <= ECHO_BODY_LIMIT));
-    let (request_body, sent_body) = if small {
-        let Ok(bytes) = axum::body::to_bytes(request_body, ECHO_BODY_LIMIT).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-        };
-        (Body::from(bytes.clone()), Some(bytes))
-    } else {
-        (request_body, None)
+    // Sized or chunked alike: a body within the routes' limit is read
+    // whole (and handed on as read); a larger one is refused here, as
+    // every route would refuse it.
+    let Ok(sent_body) = axum::body::to_bytes(request_body, ECHO_BODY_LIMIT).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let sent = sent_words(&request_parts.uri, sent_body.as_deref());
+    let sent = sent_words(&request_parts.uri, Some(&sent_body));
     let response = next
-        .run(Request::from_parts(request_parts, request_body))
+        .run(Request::from_parts(request_parts, Body::from(sent_body)))
         .await;
     if response
         .extensions()
@@ -1597,8 +1600,9 @@ async fn external_redaction_middleware(
     if ids.is_empty() {
         return response;
     }
-    let Ok(_slot) = REDACTION_SLOTS.acquire().await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let _slot = match redaction_slot(&REDACTION_SLOTS) {
+        Ok(slot) => slot,
+        Err(busy) => return busy.into_response(),
     };
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, REDACTION_RESPONSE_LIMIT).await else {
@@ -3714,6 +3718,30 @@ mod tests {
         assert!(value["updates"][0].get("body").is_none());
         assert_eq!(value["updates"][0]["sequence"], 1);
         assert_eq!(value["interruption"]["reason"], "error");
+    }
+
+    /// With every redaction slot held, the next reader is not queued: it
+    /// gets an empty 503 at once, and a slot freed is taken again.
+    #[tokio::test]
+    async fn a_full_set_of_redaction_slots_fails_closed_at_once_with_an_empty_503() {
+        let slots = tokio::sync::Semaphore::new(2);
+        let first = super::redaction_slot(&slots).unwrap();
+        let _second = super::redaction_slot(&slots).unwrap();
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+            super::redaction_slot(&slots)
+        })
+        .await
+        .expect("never waits for a slot");
+        let Err(busy) = busy else {
+            panic!("no slot is free")
+        };
+        assert_eq!(busy, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(busy.into_response().into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "{body:?}");
+        drop(first);
+        assert!(super::redaction_slot(&slots).is_ok());
     }
 
     use super::*;

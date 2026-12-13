@@ -811,12 +811,18 @@ for the `ios` surface are answered with every string redacted: each
 whole-token occurrence of one of this host's external row ids (tombstones of
 pruned ones included), or a string's cut-off last word that starts one,
 reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v1`
-only over such a daemon. Such a daemon also answers
-`{ "kind": "external_request_ids" }` with `external_request_ids` (refused to
-a known agent caller); the relay sends each device read (`device: true` on
-`capture`, `review_submission_check`, `collaboration_get`; hidden queue and
-history; Bulk Older for `ios`) only over a connection whose `hello` lists
-the capability, and redacts the answer with those ids.
+only over such a daemon. Such a daemon also takes `device: true` on
+`review_submission_check` (the receipt comes back redacted the same way) and
+on `collaboration_peek` (an external row, or a pruned one's id, reads exactly
+as an unknown id, `request not found: <id>`, before any other check; any other
+row comes back redacted), and answers `{ "kind": "device_capture", "text": … }`
+with `capture`, that text redacted (refused to a known agent caller). A Fleet
+relay sends each device read (`device: true` on the relay's `capture`,
+`review_submission_check`, `collaboration_get`; hidden queue and history;
+Bulk Older for `ios`) only over a connection whose `hello` lists the
+capability, as one of those flagged requests: the daemon answers it already
+redacted from its own store, and its external row ids never leave it. A
+device's capture carries the text only, never `capture_raw_base64`.
 
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:

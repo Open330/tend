@@ -12,17 +12,18 @@ fn field<T: serde::de::DeserializeOwned>(
 }
 
 impl Client {
-    /// This host's external row ids
-    /// ([`crate::ipc::RequestBody::ExternalRequestIds`]).
-    pub async fn external_request_ids(
-        &self,
-    ) -> Result<std::collections::HashSet<String>, RuntimeError> {
-        let req =
-            serde_json::json!({ "protocol": PROTOCOL_VERSION, "kind": "external_request_ids" });
+    /// `text`, a capture taken for a paired device, with this daemon's
+    /// external row ids redacted by the daemon
+    /// ([`crate::ipc::RequestBody::DeviceCapture`]).
+    pub async fn device_capture(&self, text: &str) -> Result<String, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "device_capture", "text": text,
+        });
         let resp = self.call_checked(&req).await?;
-        Ok(serde_json::from_value(
-            resp["external_request_ids"].clone(),
-        )?)
+        resp["capture"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| RuntimeError::Daemon("the daemon sent no capture".into()))
     }
 
     /// Fleet-wide Your turn for the local operator.
@@ -195,12 +196,16 @@ impl Client {
         field(&response, "review_evidence_diff")
     }
 
+    /// `device`: a paired device's read relayed over Fleet; the daemon
+    /// redacts its external row ids from the receipt.
     pub async fn review_submission_check(
         &self,
         check: &crate::decision::ReviewSubmissionCheck,
+        device: bool,
     ) -> Result<serde_json::Value, RuntimeError> {
         let request = serde_json::json!({
             "protocol": PROTOCOL_VERSION, "kind": "review_submission_check", "check": check,
+            "device": device,
         });
         field(
             &self.call_checked(&request).await?,

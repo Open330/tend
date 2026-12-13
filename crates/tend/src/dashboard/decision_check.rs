@@ -262,6 +262,9 @@ async fn request_remote(
                     )
                 }
             }
+            // A device's read never tells an id the host would not show it
+            // from one it does not have.
+            Some(_) if device => gone(),
             Some(_) => refused(
                 StatusCode::BAD_GATEWAY,
                 format!("{alias} answered for another request"),
@@ -271,7 +274,12 @@ async fn request_remote(
         // The Fleet manager refused a device's read to a relay that does
         // not take one (newer than the snapshot said): as on such a host.
         Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => unknown(),
+        // The source daemon refuses a device's read of an external row as
+        // an unknown id; a refusal for not being addressed reads the same.
         Err(error) if error.contains("not found") => gone(),
+        Err(error) if device && error.contains("does not belong to the calling participant") => {
+            gone()
+        }
         Err(error) => refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }
 }

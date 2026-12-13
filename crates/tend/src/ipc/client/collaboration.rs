@@ -926,6 +926,26 @@ impl Client {
         .await
     }
 
+    /// A paired device's exact read relayed over Fleet
+    /// ([`crate::ipc::RequestBody::CollaborationPeek`] `device`): an
+    /// external row reads as an unknown id, anything else comes back
+    /// redacted by the daemon.
+    pub async fn collaboration_peek_for_device(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_peek",
+            "origin": origin,
+            "request_id": request_id,
+            "device": true,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
+    }
+
     pub async fn collaboration_peek_view(
         &self,
         origin: &CollaborationOrigin,

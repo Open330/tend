@@ -322,10 +322,14 @@ pub(super) async fn handle(
             }
         }
 
-        RequestBody::ReviewSubmissionCheck { check } => {
+        RequestBody::ReviewSubmissionCheck { check, device } => {
             *kind = "review_submission_check";
             match Box::pin(check.read(reviews)).await {
-                Ok(receipt) => {
+                Ok(mut receipt) => {
+                    if device {
+                        let ids = ctx.collaboration.external_request_ids().await;
+                        crate::collaboration::redact::redact_value(&mut receipt, &ids);
+                    }
                     let mut response = Response::ok();
                     response.review_submission_check = Some(Box::new(receipt));
                     response
@@ -578,25 +582,17 @@ async fn review_dispose(
     }
 }
 
-/// This host's external row ids, for its Fleet relay's device reads. Not to
-/// a caller that is a known agent row (an agent never needs the list; the
-/// ids name rows on this host, which the relay already reads in full as the
-/// operator console).
-pub(super) async fn external_request_ids(ctx: &ServerCtx, conn: &mut Conn) -> Response {
+/// A capture its Fleet relay took for a paired device, with this host's
+/// external row ids redacted here, from this daemon's own store. Not to a
+/// caller that is a known agent row (an agent never reads for a device, and
+/// the answer would tell which words are external ids).
+pub(super) async fn device_capture(ctx: &ServerCtx, conn: &mut Conn, text: String) -> Response {
     if caller_is_agent(ctx, conn).await {
-        return Response::err("an agent does not read the external row ids");
+        return Response::err("an agent does not read for a device");
     }
-    let mut ids: Vec<String> = ctx
-        .collaboration
-        .external_request_ids()
-        .await
-        .into_iter()
-        .collect();
-    ids.sort();
-    Response {
-        external_request_ids: Some(ids),
-        ..Response::ok()
-    }
+    let ids = ctx.collaboration.external_request_ids().await;
+    let text = crate::collaboration::redact::redact_text(&text, &ids).unwrap_or(text);
+    Response::with_capture(Some(text))
 }
 
 pub(super) async fn resolve_permission(

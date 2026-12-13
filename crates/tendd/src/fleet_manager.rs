@@ -434,12 +434,27 @@ impl LocalTask {
                     "refreshed local revision {revision}"
                 )))
             }
-            FleetOperation::Capture { pane, .. } => {
+            FleetOperation::Capture { pane, device } => {
                 if self.fleet.capture_policy == FleetCapturePolicy::Never {
                     return Err("fleet capture policy is 'never'".into());
                 }
                 audit_operation(LOCAL_HOST_ALIAS, "capture", 0);
-                local_capture(&self.backends, pane).await
+                let result = local_capture(&self.backends, pane).await?;
+                if !device {
+                    return Ok(result);
+                }
+                // A device gets the text only, never the raw bytes, with
+                // this host's external row ids redacted by its daemon.
+                let text = match result.capture {
+                    Some(text) => Some(
+                        self.client
+                            .device_capture(&text)
+                            .await
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    None => None,
+                };
+                Ok(FleetCommandResult::capture(text))
             }
             FleetOperation::CaptureWindow { window } => {
                 if self.fleet.capture_policy == FleetCapturePolicy::Never {
@@ -520,9 +535,9 @@ impl LocalTask {
                     .map(FleetCommandResult::review_evidence_diff)
                     .map_err(|error| error.to_string())
             }
-            FleetOperation::ReviewSubmissionCheck { check, .. } => self
+            FleetOperation::ReviewSubmissionCheck { check, device } => self
                 .client
-                .review_submission_check(&check)
+                .review_submission_check(&check, device)
                 .await
                 .map(FleetCommandResult::review_submission_check)
                 .map_err(|error| error.to_string()),
