@@ -1844,7 +1844,7 @@ pub struct FleetUpdate {
     pub content_revision: Option<u64>,
     /// What a paired device reads of the host after this change, as a
     /// fingerprint, once a device has asked for them
-    /// ([`FleetStore::enable_device_digest`]). In process only.
+    /// ([`FleetStore::listen_for_devices`]). In process only.
     #[serde(skip)]
     pub device_digest: Option<u64>,
 }
