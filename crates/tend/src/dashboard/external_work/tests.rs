@@ -1052,10 +1052,84 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         answers.push(reply.to_string().replace(rpc_id.as_str(), "ID"));
     }
     assert_eq!(answers[0], answers[1]);
+    // A cut piece of the external row's id as the JSON-RPC id (its start,
+    // its end) comes back as sent, as a random piece of the same shape does.
+    let cuts = [
+        (
+            id[..12].to_owned(),
+            format!("{}{}", &id[..4], "0".repeat(8)),
+        ),
+        (id[id.len() - 10..].to_owned(), "9".repeat(10)),
+    ];
+    for (cut, random) in cuts {
+        assert_ne!(cut, random);
+        let mut answers = Vec::new();
+        for rpc_id in [&cut, &random] {
+            let body =
+                json!({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}});
+            let (status, reply) = env.post("/mcp", &device, &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(reply["id"], json!(rpc_id), "{reply}");
+            answers.push(reply.to_string().replace(rpc_id.as_str(), "ID"));
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
         "params": {"pad": "x".repeat(70 * 1024)}});
     let response = call(chunked(big.to_string())).await.unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// A write takes a slot only once its route has authenticated it and its
+/// body is in: without a credential it never takes one (401, not 503),
+/// with one and no slot free its handler never runs (an empty 503, the
+/// device still paired), and a remote MCP tool's own in-process route call
+/// takes no second slot under the tool's.
+#[tokio::test]
+async fn writes_are_admitted_after_authentication_once_per_logical_write() {
+    static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let env = env().await;
+    let device = device_token(&env).await;
+    let send = |app: Router, uri: &str, bearer: Option<&str>, body: Value| {
+        let mut request = Request::post(uri).header(header::CONTENT_TYPE, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+            (status, bytes)
+        }
+    };
+    let full = router(env.state.clone().with_redaction_slots(&READS, &NONE_FREE));
+    // No credential: refused by the route, never by the slots.
+    let (status, _) = send(full.clone(), "/api/device/forget", None, json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let (status, _) = send(full.clone(), "/mcp", None, rpc.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A device, no slot free: an empty 503 and the handler never ran.
+    let (status, body) = send(full.clone(), "/api/device/forget", Some(&device), json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.is_empty(), "{body:?}");
+    let (status, body) = send(full.clone(), "/mcp", Some(&device), rpc).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.is_empty(), "{body:?}");
+    let (status, _) = env.get("/api/device", &device).await;
+    assert_eq!(status, StatusCode::OK, "the device was not forgotten");
+    // One slot: the tool's in-process POST runs under the tool's own slot.
+    let one = router(env.state.clone().with_redaction_slots(&READS, &ONE));
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "mark_reviewed", "arguments": {"id": "rev_missing", "review_key": "k"}}});
+    let (status, body) = send(one, "/mcp", Some(&device), call).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("503"), "{text}");
+    assert_eq!(ONE.available_permits(), 1);
 }
 
 // ---- A local agent's proposals ----

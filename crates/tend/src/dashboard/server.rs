@@ -196,6 +196,12 @@ pub struct AppState {
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
+    /// The redaction middleware's read and write slots
+    /// ([`REDACTION_SLOTS`], [`WRITE_SLOTS`]); a test swaps in its own.
+    pub(super) redaction_slots: (
+        &'static tokio::sync::Semaphore,
+        &'static tokio::sync::Semaphore,
+    ),
 }
 
 #[derive(Clone, Default)]
@@ -239,6 +245,7 @@ impl AppState {
     ) -> Self {
         let metrics = store.metrics();
         Self {
+            redaction_slots: (&REDACTION_SLOTS, &WRITE_SLOTS),
             store,
             collaboration: CollaborationStore::in_memory(CollaborationOptions::default()),
             sharing: super::sharing::Sharing::new(config.sharing.clone()),
@@ -381,6 +388,18 @@ impl AppState {
         self
     }
 
+    /// Redaction slots of the test's own (see [`Self::redaction_slots`]).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn with_redaction_slots(
+        mut self,
+        reads: &'static tokio::sync::Semaphore,
+        writes: &'static tokio::sync::Semaphore,
+    ) -> Self {
+        self.redaction_slots = (reads, writes);
+        self
+    }
+
     #[must_use]
     pub fn with_fleet(mut self, fleet: Option<FleetRuntime>) -> Self {
         self.fleet = fleet;
@@ -497,6 +516,7 @@ pub fn router(state: AppState) -> Router {
             "/api/tasks/{workspace}/{work}/cleanup",
             post(super::task_finish::cleanup),
         )
+        .layer(middleware::from_fn(admit_write_middleware))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(write_auth_layer);
     // Operator-only reads. Pane output can hold secrets the redacted read
@@ -561,6 +581,7 @@ pub fn router(state: AppState) -> Router {
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),
         )
+        .layer(middleware::from_fn(admit_write_middleware))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1465,16 +1486,83 @@ const REDACTION_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 static REDACTION_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
 
-/// How many requests that may write (any method but `GET`, `HEAD`,
-/// `OPTIONS`) a non-operator may have in flight at once, each admitted
-/// before its handler runs and holding its slot through the redaction of
-/// its answer. Apart from [`REDACTION_SLOTS`], so a few slow reads never
-/// turn a write away, and larger, because a write's handler holds its slot
-/// for its whole run (a Fleet round trip, a device's capture). A write's
-/// answer is a JSON body its handler already built in memory; holding it
-/// for redaction adds at most a parsed copy.
+/// How many authenticated requests that may write (any method but `GET`,
+/// `HEAD`, `OPTIONS`) a non-operator may have in flight at once, each
+/// admitted once its credential is checked and its body read, before its
+/// handler runs ([`WriteAdmission`]), and holding its slot through the
+/// redaction of its answer. Apart from [`REDACTION_SLOTS`], so a few slow
+/// reads never turn a write away, and larger, because a write's handler
+/// holds its slot for its whole run (a Fleet round trip, a device's
+/// capture). A write's answer is a JSON body its handler already built in
+/// memory; holding it for redaction adds at most a parsed copy.
 static WRITE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(64));
+
+/// The most of the answer to a write no route admitted read back for
+/// redaction without a slot: as much as such a request's own body. The
+/// unauthenticated writes (pairing, OAuth, sign-out) answer far less.
+const UNADMITTED_RESPONSE_LIMIT: usize = ECHO_BODY_LIMIT;
+
+/// How long a non-operator's request body may take to arrive (it is read
+/// whole, up to [`ECHO_BODY_LIMIT`], before anything else).
+const BODY_INTAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A non-operator's write, waiting to be admitted to a [`WRITE_SLOTS`]
+/// slot. The redaction middleware attaches it after the body is read; the
+/// route's own authentication admits it ([`admit_write_middleware`] inside
+/// each authenticated route group, or the handler itself once it has
+/// checked the caller, as `/mcp` does), so a request without a valid
+/// credential never takes a slot. The slot then covers the answer's
+/// redaction too.
+#[derive(Clone)]
+pub(in crate::dashboard) struct WriteAdmission {
+    slots: &'static tokio::sync::Semaphore,
+    held: Arc<std::sync::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>>,
+}
+
+impl WriteAdmission {
+    /// Take the slot (once; again is a no-op), or an empty 503 with none
+    /// free: the handler must then not run.
+    pub(in crate::dashboard) fn admit(&self) -> Result<(), StatusCode> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(redaction_slot(self.slots)?);
+        }
+        Ok(())
+    }
+
+    fn take(&self) -> Option<tokio::sync::SemaphorePermit<'static>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Admit a write ([`WriteAdmission`]) that reached this layer, i.e. passed
+/// the route group's authentication: an empty 503 instead of the handler
+/// when no slot is free.
+pub(in crate::dashboard) async fn admit_write_middleware(
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(admission) = req.extensions().get::<WriteAdmission>() {
+        if let Err(busy) = admission.admit() {
+            return busy.into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Marks a request the dashboard sends itself through its own router (a
+/// remote MCP tool calling a route) under a write already admitted: it
+/// takes no slot of its own, for admission or for its answer's redaction.
+/// Set only in process; no HTTP request carries it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct AdmittedInProcess;
 
 /// A slot to hold a response for redaction, or, with none free, an empty
 /// 503 at once: no reader waits in a queue behind the others.
@@ -1579,44 +1667,56 @@ async fn external_redaction_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    redact_through(&state, &REDACTION_SLOTS, &WRITE_SLOTS, req, next).await
+    let (reads, writes) = state.redaction_slots;
+    redact_through(&state, reads, writes, req, next).await
 }
 
-/// [`external_redaction_middleware`] over `reads` and `writes`. A request
-/// that may change something (any method but `GET`, `HEAD` and `OPTIONS`)
-/// takes a `writes` slot before the handler runs, and with none free is
-/// answered with an empty 503 without running it: an overload never follows
-/// a write that took effect. A read takes a `reads` slot only once it has a
-/// response to redact (an empty 503 then has changed nothing).
+/// [`external_redaction_middleware`] over `reads` and `writes`. The body
+/// is read first (bounded in size and time). A request that may change
+/// something (any method but `GET`, `HEAD` and `OPTIONS`) then carries a
+/// [`WriteAdmission`] for `writes`, taken only once the route has
+/// authenticated it and before its handler runs; with none free it is
+/// answered with an empty 503 without running: an overload never follows a
+/// write that took effect. Any other answer takes a `reads` slot only once
+/// it has something to redact (an empty 503 then has changed nothing).
 async fn redact_through(
     state: &AppState,
-    reads: &tokio::sync::Semaphore,
-    writes: &tokio::sync::Semaphore,
+    reads: &'static tokio::sync::Semaphore,
+    writes: &'static tokio::sync::Semaphore,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     if dashboard_details_authorized(state, req.headers()) {
         return next.run(req).await;
     }
+    let in_process = req.extensions().get::<AdmittedInProcess>().is_some();
     let safe = matches!(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
-    let mut slot = None;
-    if !safe {
-        match redaction_slot(writes) {
-            Ok(held) => slot = Some(held),
-            Err(busy) => return busy.into_response(),
-        }
-    }
-    let (request_parts, request_body) = req.into_parts();
+    let (mut request_parts, request_body) = req.into_parts();
     // Sized or chunked alike: a body within the routes' limit is read
     // whole (and handed on as read); a larger one is refused here, as
-    // every route would refuse it.
-    let Ok(sent_body) = axum::body::to_bytes(request_body, ECHO_BODY_LIMIT).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    // every route would refuse it, and one that does not arrive in time
+    // too. Nothing is held while it arrives.
+    let sent_body = match tokio::time::timeout(
+        BODY_INTAKE_TIMEOUT,
+        axum::body::to_bytes(request_body, ECHO_BODY_LIMIT),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let sent = sent_words(&request_parts.uri, Some(&sent_body));
+    let admission = (!safe && !in_process).then(|| WriteAdmission {
+        slots: writes,
+        held: Arc::new(std::sync::Mutex::new(None)),
+    });
+    if let Some(admission) = &admission {
+        request_parts.extensions.insert(admission.clone());
+    }
     let response = next
         .run(Request::from_parts(request_parts, Body::from(sent_body)))
         .await;
@@ -1640,19 +1740,26 @@ async fn redact_through(
     if ids.is_empty() {
         return response;
     }
-    let _slot = match slot {
-        Some(held) => held,
+    // The admitted write's own slot; an in-process request under one needs
+    // none. A write no route admitted (no credential, or a route that checks
+    // its caller in the handler) is never turned away after it ran: its
+    // answer is read without a slot, but only up to the request body's own
+    // bound. A read takes a read slot now.
+    let (_slot, limit) = match admission.as_ref().and_then(WriteAdmission::take) {
+        Some(held) => (Some(held), REDACTION_RESPONSE_LIMIT),
+        None if in_process => (None, REDACTION_RESPONSE_LIMIT),
+        None if !safe => (None, UNADMITTED_RESPONSE_LIMIT),
         None => match redaction_slot(reads) {
-            Ok(held) => held,
+            Ok(held) => (Some(held), REDACTION_RESPONSE_LIMIT),
             Err(busy) => return busy.into_response(),
         },
     };
     let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, REDACTION_RESPONSE_LIMIT).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        crate::collaboration::redact::redact_value(&mut value, &ids);
+        crate::collaboration::redact::redact_value_echoing(&mut value, &ids, &sent);
         let Ok(out) = serde_json::to_vec(&value) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -1660,7 +1767,7 @@ async fn redact_through(
     } else {
         // Not JSON after all: no id may pass in it either.
         let text = String::from_utf8_lossy(&bytes);
-        crate::collaboration::redact::redact_text(&text, &ids)
+        crate::collaboration::redact::redact_text_echoing(&text, &ids, &sent)
             .unwrap_or_else(|| text.into_owned())
             .into_bytes()
     };
@@ -3763,6 +3870,55 @@ mod tests {
         assert_eq!(value["interruption"]["reason"], "error");
     }
 
+    /// A caller's own text echoed back reads the same whether or not part of
+    /// it is a cut-off piece of a known external id: a `public_read`
+    /// visitor asking for a terminal session named by the start of an
+    /// external row's id gets the same not-found as for a random one.
+    #[tokio::test]
+    async fn an_echoed_fragment_of_an_external_id_reads_as_a_random_one() {
+        use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let app = router(public_read_state("tok").with_collaboration(mailbox));
+        let fragment = external[..12].to_owned();
+        let random = format!("{}{}", &external[..4], "0".repeat(8));
+        assert_ne!(fragment, random);
+        let mut answers = Vec::new();
+        for id in [&fragment, &random] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/terminal-sessions/{id}/capture"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8_lossy(&body).replace(id.as_str(), "ID");
+            answers.push((status, text));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert!(!answers[0].1.contains("[external]"), "{:?}", answers[0]);
+    }
+
     /// With no redaction slot free, a non-operator's write is turned away
     /// with an empty 503 before its handler runs; a read still runs (it
     /// changes nothing) and is answered as usual when nothing needs
@@ -3782,6 +3938,8 @@ mod tests {
         let state = fresh_state();
         let app = axum::Router::new()
             .route("/w", axum::routing::post(handler.clone()).get(handler))
+            // As inside an authenticated route group.
+            .layer(axum::middleware::from_fn(super::admit_write_middleware))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 |State(state): State<AppState>, req: Request<Body>, next: Next| async move {
