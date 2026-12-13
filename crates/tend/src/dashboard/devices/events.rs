@@ -6,23 +6,26 @@
 //! `/api/device/fleet` reads may have changed, numbered per connection.
 //! The source is the same `FleetStore` that route reads, through its own
 //! broadcast (`FleetStore::subscribe`): every host insert or visible change
-//! publishes there. Each stream keeps, per host, a fingerprint of what the
-//! device reads of it (the route's own cut), without the fields that move
-//! on their own: the host's `last_seen_at` and each agent's
-//! `last_activity_at`. An update whose host fingerprint is unchanged sends
-//! nothing, so a busy Fleet whose agents only tick their activity clocks
-//! (and hosts their relay pings, latency, panes the device never sees) is
-//! quiet; a question, an answer, a state, an agent coming or going is
-//! signalled once. Mailbox-only notices are skipped without a look; the
-//! app's slow poll picks up the timestamps. On the wire
-//! (`text/event-stream`):
+//! publishes there. Once a device has opened a stream, every published
+//! change carries a fingerprint of what a device reads of that host (the
+//! route's own cut, without the fields that move on their own: the host's
+//! `last_seen_at` and each agent's `last_activity_at`), computed once by
+//! the store for all streams ([`device_digest`]). Each stream remembers the
+//! fingerprint per host and signals an update whose fingerprint differs,
+//! so a busy Fleet whose agents only tick their activity clocks (and hosts
+//! their relay pings, latency, panes the device never sees) is quiet; a
+//! question, an answer, a state, an agent coming or going is signalled. An
+//! update carries the host as it was then, so a state that came and went
+//! again (one a fetch may have caught) is signalled too. Mailbox-only
+//! notices are skipped without a look; the app's slow poll picks up the
+//! timestamps. On the wire (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
 //! - `event: changed` / `data: <n>`: fetch again. Bursts are coalesced: the
 //!   first change after a quiet [`COALESCE`] is sent at once, later ones in
-//!   the same window are folded into one signal at its end. After a lagged
-//!   receiver every host is looked at again.
+//!   the same window are folded into one signal at its end. A lagged
+//!   receiver (or a resync) is a change, and every host is looked at again.
 //! - `:` comment lines every [`HEARTBEAT`], so proxies (a Cloudflare
 //!   tunnel) keep the connection open and the client notices a dead one.
 //!
@@ -162,6 +165,12 @@ pub(super) fn fingerprint(host: Option<&FleetHostSnapshot>) -> u64 {
     hasher.finish()
 }
 
+/// [`fingerprint`] of a host that is there: what the store computes for
+/// each published change once a device stream is open.
+pub(super) fn device_digest(host: &FleetHostSnapshot) -> u64 {
+    fingerprint(Some(host))
+}
+
 /// When to send a `changed` signal for a change seen at `now`: at once
 /// after a quiet window, else at the end of the current one.
 pub(super) fn due(last_signal: Option<Instant>, now: Instant) -> Instant {
@@ -178,8 +187,11 @@ struct Watch {
     device: String,
     updates: broadcast::Receiver<FleetUpdate>,
     store: Arc<FleetStore>,
-    /// Per host, the fingerprint last signalled (or seen before `ready`).
-    seen: HashMap<String, u64>,
+    /// Per host: the content stamp and fingerprint looked at before
+    /// `ready` (updates up to that stamp are in what the app fetches after
+    /// it), and the newest stamp and fingerprint since.
+    baseline: HashMap<String, u64>,
+    seen: HashMap<String, (u64, u64)>,
     /// A change not yet signalled, and when its signal is due.
     pending: Option<Instant>,
     last_signal: Option<Instant>,
@@ -197,23 +209,45 @@ impl Watch {
             .is_some_and(|auth| auth.id == self.device && auth.scope == Scope::Operate)
     }
 
-    /// Whether `host` now reads differently to the device; remembers it.
-    async fn host_changed(&mut self, host: &str) -> bool {
-        let now = fingerprint(self.store.host_snapshot(host).await.as_ref());
-        self.seen.insert(host.to_owned(), now) != Some(now)
+    /// Whether this update shows the device something other than what it
+    /// last showed for its host. An update from before `ready` is in the
+    /// first fetch already. One older than the newest seen (published out
+    /// of order) still counts when it differs: a fetch may have caught it.
+    async fn host_changed(&mut self, update: &FleetUpdate) -> bool {
+        let stamp = update.content_revision;
+        if let (Some(stamp), Some(baseline)) = (stamp, self.baseline.get(&update.host)) {
+            if stamp <= *baseline {
+                return false;
+            }
+        }
+        let digest = match update.device_digest {
+            Some(digest) => digest,
+            // Published before the store computed digests: as it is now.
+            None => fingerprint(self.store.host_snapshot(&update.host).await.as_ref()),
+        };
+        let seen = self.seen.get(&update.host).copied();
+        if seen.is_none_or(|(newest, _)| stamp.is_none_or(|stamp| stamp > newest)) {
+            let newest = stamp.or(seen.map(|(newest, _)| newest)).unwrap_or_default();
+            self.seen.insert(update.host.clone(), (newest, digest));
+        }
+        seen.is_none_or(|(_, last)| last != digest)
     }
 
-    /// Every host looked at again (first, and after a lag): whether any
-    /// reads differently, one gone included.
-    async fn all_changed(&mut self) -> bool {
-        let snapshot = self.store.snapshot_selected(None).await;
-        let mut now = HashMap::with_capacity(snapshot.hosts.len());
+    /// Every host looked at (first, and after a lag or a resync), with
+    /// each one's stamp read under the same lock.
+    async fn look_at_all(&mut self) {
+        let (snapshot, stamps) = self.store.snapshot_with_revisions(None, None).await;
+        self.seen.clear();
         for host in &snapshot.hosts {
-            now.insert(host.alias.clone(), fingerprint(Some(host)));
+            let stamp = stamps.get(&host.alias).copied().unwrap_or_default();
+            self.seen
+                .insert(host.alias.clone(), (stamp, fingerprint(Some(host))));
         }
-        let changed = now != self.seen;
-        self.seen = now;
-        changed
+        self.baseline = self
+            .seen
+            .iter()
+            .map(|(host, (stamp, _))| (host.clone(), *stamp))
+            .collect();
     }
 
     /// The next frame, or `None` when the stream ends.
@@ -225,7 +259,11 @@ impl Watch {
             }
             // Before `ready`: the app fetches after it, so it holds at
             // least this, and a change after it differs from it.
-            self.all_changed().await;
+            self.look_at_all().await;
+            // That took a moment: authorized right before the frame.
+            if Instant::now() >= self.ends_at || !self.authorized() {
+                return None;
+            }
             return Some(Event::default().event("ready").data("0").retry(RETRY));
         }
         loop {
@@ -258,8 +296,12 @@ impl Watch {
                     }
                     let changed = match received {
                         Ok(update) if !visible(&update) => false,
-                        Ok(update) if !update.resync => self.host_changed(&update.host).await,
-                        Ok(_) | Err(RecvError::Lagged(_)) => self.all_changed().await,
+                        Ok(update) if !update.resync => self.host_changed(&update).await,
+                        // What was missed is unknown: a fetch, and a new look.
+                        Ok(_) | Err(RecvError::Lagged(_)) => {
+                            self.look_at_all().await;
+                            true
+                        }
                         Err(RecvError::Closed) => return None,
                     };
                     if changed && self.pending.is_none() {
@@ -296,9 +338,12 @@ pub(super) async fn events(
         credential.insert(header::AUTHORIZATION, value.clone());
     }
     let now = Instant::now();
+    // Every change published from now on carries a device's view of it.
+    fleet.store.enable_device_digest(device_digest);
     let watch = Watch {
         updates: fleet.store.subscribe(),
         store: fleet.store.clone(),
+        baseline: HashMap::new(),
         seen: HashMap::new(),
         state: state.clone(),
         credential,
@@ -353,6 +398,7 @@ mod tests {
             resync,
             mailbox_revision: mailbox,
             content_revision: Some(1),
+            device_digest: None,
         };
         assert!(visible(&update(None, false)));
         assert!(!visible(&update(Some(3), false)));

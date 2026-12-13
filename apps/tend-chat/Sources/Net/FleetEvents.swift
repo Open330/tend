@@ -180,24 +180,32 @@ enum FleetLink: Equatable, Sendable {
 }
 
 /// How long the poller waits after a fetch before the next one. Signals
-/// that never stop (a dashboard that signals every small change, a burst
-/// of real ones) would have it fetch every 1.5 s; each wake already
-/// waiting when the wait ends stretches the next wait (1.5, 3, then 4 s,
-/// no slower than the old 4 s poll), and a wake it had to wait for brings
-/// it back to 1.5 s, so a change after a quiet spell shows at once.
+/// that keep coming without anything new (a dashboard that signals every
+/// small change) would have it fetch every 1.5 s for nothing; each such
+/// wake stretches the next wait (1.5, 3, then 4 s, no slower than the old
+/// 4 s poll). A fetch that found something steps it back one (a run of
+/// real changes is soon at 1.5 s again), and a wake after a quiet spell
+/// brings it straight back, so a change on its own shows at once.
 struct FleetPacer: Equatable, Sendable {
     static let gaps: [Double] = [FleetLink.minGap, 3, 4]
-    /// A wake that came within this of the wait's end was already there.
-    static let quiet: Double = 0.25
+    /// A wake this long after the wait ended is not part of a stream.
+    static let quiet: Double = 2
 
     private(set) var streak = 0
 
     /// Seconds from a fetch's start to the next.
     var gap: Double { Self.gaps[streak] }
 
-    /// A wake taken `waited` seconds after the last wait ended.
-    mutating func woke(after waited: Double) {
-        streak = waited < Self.quiet ? min(streak + 1, Self.gaps.count - 1) : 0
+    /// A wake taken `waited` seconds after the last wait ended, the last
+    /// fetch having changed something shown or not.
+    mutating func woke(after waited: Double, lastFetchChanged: Bool) {
+        if waited >= Self.quiet {
+            streak = 0
+        } else if lastFetchChanged {
+            streak = max(streak - 1, 0)
+        } else {
+            streak = min(streak + 1, Self.gaps.count - 1)
+        }
     }
 }
 

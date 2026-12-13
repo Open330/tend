@@ -1842,6 +1842,11 @@ pub struct FleetUpdate {
     /// at an equal or newer stamp can skip the update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_revision: Option<u64>,
+    /// What a paired device reads of the host after this change, as a
+    /// fingerprint, once a device has asked for them
+    /// ([`FleetStore::enable_device_digest`]). In process only.
+    #[serde(skip)]
+    pub device_digest: Option<u64>,
 }
 
 /// Advertised when `fleet_snapshot` accepts a `hosts` filter, returns
@@ -1859,6 +1864,9 @@ pub struct FleetStore {
     /// so they keep increasing across a daemon restart.
     stamps: std::sync::Mutex<ContentStamps>,
     updates: broadcast::Sender<FleetUpdate>,
+    /// Set by the device events stream: each published change carries
+    /// what a device sees of the host, computed once for every listener.
+    device_digest: std::sync::OnceLock<fn(&FleetHostSnapshot) -> u64>,
 }
 
 struct ContentStamps {
@@ -1897,7 +1905,18 @@ impl FleetStore {
                 hosts: BTreeMap::new(),
             }),
             updates,
+            device_digest: std::sync::OnceLock::new(),
         }
+    }
+
+    /// From now on every published host change carries `digest(host)`
+    /// (a device's view of it); the first call wins.
+    pub fn enable_device_digest(&self, digest: fn(&FleetHostSnapshot) -> u64) {
+        let _ = self.device_digest.set(digest);
+    }
+
+    fn device_digest(&self, host: &FleetHostSnapshot) -> Option<u64> {
+        self.device_digest.get().map(|digest| digest(host))
     }
 
     pub async fn snapshot(&self) -> FleetSnapshot {
@@ -2006,6 +2025,7 @@ impl FleetStore {
         let alias = host.alias.clone();
         let state = host.state;
         let revision = host.remote.as_ref().map(|remote| remote.revision);
+        let device_digest = self.device_digest(&host);
         let mut hosts = self.hosts.write().await;
         hosts.insert(alias.clone(), host);
         let content_revision = self.stamps().bump(&alias);
@@ -2017,6 +2037,7 @@ impl FleetStore {
             resync: false,
             mailbox_revision: None,
             content_revision: Some(content_revision),
+            device_digest,
         });
     }
 
@@ -2033,6 +2054,7 @@ impl FleetStore {
             resync: false,
             mailbox_revision: None,
             content_revision: Some(self.stamps().bump(alias)),
+            device_digest: self.device_digest(host),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -2063,6 +2085,7 @@ impl FleetStore {
             resync: false,
             mailbox_revision: None,
             content_revision: Some(self.stamps().bump(alias)),
+            device_digest: self.device_digest(host),
         };
         drop(hosts);
         let _ = self.updates.send(update);
@@ -2080,6 +2103,7 @@ impl FleetStore {
             resync: false,
             mailbox_revision: Some(mailbox_revision),
             content_revision: self.stamps().get(alias),
+            device_digest: None,
         };
         drop(hosts);
         let _ = self.updates.send(update);

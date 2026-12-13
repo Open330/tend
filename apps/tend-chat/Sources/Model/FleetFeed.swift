@@ -36,7 +36,7 @@ enum FleetFeed {
                     title: title,
                     project: agent.cwd?.split(separator: "/").last.map(String.init),
                     state: state(agent, hostOnline: host.online, now: now),
-                    question: (agent.awaitingReply || agent.state == "waiting") ? (agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
+                    question: (agent.awaitingReply || Self.waits(agent.state)) ? (agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
                     lastPrompt: agent.lastPrompt,
                     lastResponse: agent.lastResponse,
                     lastResponseAt: agent.lastResponseAt ?? (agent.state == "idle" ? agent.stateEnteredAt : nil),
@@ -51,9 +51,16 @@ enum FleetFeed {
         return result.sorted { ($0.since ?? .distantPast) > ($1.since ?? .distantPast) }
     }
 
+    /// Tend's states for a helper stopped on you: a reply or permission
+    /// (`waiting_input`), a menu to pick from (`waiting_choice`); `waiting`
+    /// from older tends.
+    static func waits(_ state: String) -> Bool {
+        state == "waiting_input" || state == "waiting_choice" || state == "waiting"
+    }
+
     static func state(_ agent: WireAgent, hostOnline: Bool, now: Date) -> HelperState {
         if !hostOnline { return .offline }
-        if agent.awaitingReply || agent.state == "waiting" || agent.state == "needs_attention" { return .needsYou }
+        if agent.awaitingReply || Self.waits(agent.state) || agent.state == "needs_attention" { return .needsYou }
         if agent.state == "working" || agent.state == "starting" { return .working }
         if let at = agent.lastResponseAt ?? agent.stateEnteredAt, now.timeIntervalSince(at) < finishedWindow, agent.lastResponse != nil {
             return .finished
@@ -117,7 +124,8 @@ enum FleetFeed {
                 out.append(ChatMessage(id: "start-\(helper.id)-\(now.timeIntervalSince1970)", author: .helper(helper.id), line: .startingOn(title: helper.title), at: now, thread: helper.id))
                 continue
             }
-            if helper.state == .needsYou, before.state != .needsYou {
+            if helper.state == .needsYou, before.state != .needsYou || (helper.question != nil && helper.question != before.question) {
+                // Asking now, or asking something else while still asking.
                 out.append(ask(helper, now: now))
             } else if let response = helper.lastResponse, response != before.lastResponse, helper.state != .working {
                 out.append(answer(helper, response: response, at: helper.lastResponseAt ?? now))

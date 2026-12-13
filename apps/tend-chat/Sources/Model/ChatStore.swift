@@ -806,31 +806,33 @@ final class ChatStore {
     /// fetch is always fetched.
     private func run(connection mine: Int, wakes: AsyncStream<Void>) async {
         var pacer = FleetPacer()
-        await fetchOnce(connection: mine, gap: pacer.gap)
+        var changed = await fetchOnce(connection: mine, gap: pacer.gap)
         var rested = ContinuousClock.now
         for await _ in wakes {
             guard owns(mine) else { return }
-            pacer.woke(after: FleetLink.seconds(ContinuousClock.now - rested))
-            await fetchOnce(connection: mine, gap: pacer.gap)
+            pacer.woke(after: FleetLink.seconds(ContinuousClock.now - rested), lastFetchChanged: changed)
+            changed = await fetchOnce(connection: mine, gap: pacer.gap)
             rested = ContinuousClock.now
         }
     }
 
-    private func fetchOnce(connection mine: Int, gap minimum: Double) async {
+    /// Whether the fetch changed anything shown.
+    private func fetchOnce(connection mine: Int, gap minimum: Double) async -> Bool {
         // A cancelled loop from an earlier connection must not fetch for
         // this one (it may first run after this one's features arrived).
-        guard owns(mine) else { return }
+        guard owns(mine) else { return true }
         if hasFleetEvents == nil {
             await loadFeatures(connection: mine)
-            guard owns(mine) else { return }
+            guard owns(mine) else { return true }
             startStream(connection: mine)
         }
         let started = ContinuousClock.now
         lastFetch = started
-        await poll(first: !loaded)
-        guard owns(mine) else { return }
+        let changed = await poll(first: !loaded)
+        guard owns(mine) else { return changed }
         let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now, gap: minimum)
         if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
+        return changed
     }
 
     /// Wakes the poller when no fetch has started for its poll interval:
@@ -952,17 +954,21 @@ final class ChatStore {
         hasFleetEvents = features.contains("fleet_events")
     }
 
-    private func poll(first: Bool) async {
-        guard let client else { return }
+    /// Whether the fetch changed anything shown (a failed one counts as a
+    /// change: nothing to slow down for).
+    @discardableResult
+    private func poll(first: Bool) async -> Bool {
+        guard let client else { return true }
         let asked = generation
+        var changed = true
         do {
             let fleet = try await client.fleet()
             // Another dashboard, the demo or signed out meanwhile.
-            guard asked == generation else { return }
+            guard asked == generation else { return true }
             if resumed {
-                apply(fleet, first: false, stagger: true, resumedNow: true)
+                changed = apply(fleet, first: false, stagger: true, resumedNow: true)
             } else {
-                apply(fleet, first: first || !loaded, stagger: !loaded)
+                changed = apply(fleet, first: first || !loaded, stagger: !loaded)
             }
             if problem != nil, problem == lastPollProblem { problem = nil }
             lastPollProblem = nil
@@ -975,6 +981,7 @@ final class ChatStore {
             lastPollProblem = error.localizedDescription
             problem = lastPollProblem
         }
+        return changed
     }
 
     /// How often to look, in seconds: as set while a window shows, no
@@ -984,7 +991,8 @@ final class ChatStore {
     }
 
     #if os(macOS)
-    func applyBenchmarkFleet(_ fleet: WireFleet) {
+    @discardableResult
+    func applyBenchmarkFleet(_ fleet: WireFleet) -> Bool {
         apply(fleet, first: false)
     }
     #endif
@@ -1019,11 +1027,15 @@ final class ChatStore {
 
     /// `resumedNow`: the first look after picking the chat up from the
     /// archive; what changed meanwhile goes under a "New" line.
-    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false, resumedNow: Bool = false) {
+    /// Whether anything shown changed (helpers or computers): the pacer
+    /// waits longer only after fetches that found nothing.
+    @discardableResult
+    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false, resumedNow: Bool = false) -> Bool {
         let now = Date()
         let newComputers = FleetFeed.computers(fleet)
         let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
         let helpersChanged = newHelpers != rawHelpers
+        let changed = first || helpersChanged || newComputers != allComputers
         let incoming = first || helpersChanged
             ? FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
             : []
@@ -1059,7 +1071,7 @@ final class ChatStore {
         if fresh.isEmpty {
             if isDemo { settleDeliveries() }
             if !loaded { loaded = true }
-            return
+            return changed
         }
         if stagger {
             arrive(one: fresh, intro: intro ? Self.intro(now) : [])
@@ -1070,6 +1082,7 @@ final class ChatStore {
         }
         if isDemo { settleDeliveries() }
         if !loaded { loaded = true }
+        return changed
     }
 
     /// New sessions' rooms go on the right; rooms whose helpers all left go.

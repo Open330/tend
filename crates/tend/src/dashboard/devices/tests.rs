@@ -2844,6 +2844,78 @@ async fn device_events_signal_a_new_host_and_a_host_gone() {
     assert!(frames.next(Duration::from_millis(500)).await.is_err());
 }
 
+#[tokio::test]
+async fn device_events_signal_a_state_that_came_and_went_while_unread() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // The stream is not read meanwhile: a question comes and goes (a fetch
+    // may have shown it), and the host ends as it began.
+    let set = |question: Option<&str>| {
+        let question = question.map(str::to_owned);
+        move |host: &mut crate::fleet::FleetHostSnapshot| {
+            host.remote.as_mut().unwrap().agents[0].last_notification = question;
+        }
+    };
+    store.mutate_host("mini", set(Some("Merge now?"))).await;
+    store.mutate_host("mini", set(None)).await;
+    let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(signal, "event: changed\ndata: 1");
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_after_a_lag_signal_and_look_again() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // More updates than the broadcast keeps (512), unread: the receiver
+    // lags, and what it missed is unknown, so it signals.
+    for i in 0..600i64 {
+        store
+            .mutate_host("mini", |host| {
+                host.remote.as_mut().unwrap().agents[0].last_activity_at =
+                    time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i);
+            })
+            .await;
+    }
+    let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(signal.starts_with("event: changed"), "{signal}");
+    // Looked at again: the clocks alone stay quiet afterwards.
+    while frames.next(Duration::from_millis(300)).await.is_ok() {}
+    store
+        .mutate_host("mini", |host| host.latency_ms = Some(1))
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_a_change_before_ready_is_in_the_first_fetch() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    // Subscribed when the response is made; the first frame (and its look
+    // at the Fleet) only when the body is read.
+    let response = open_events(&app, Some(&token)).await;
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("early".into());
+        })
+        .await;
+    let mut frames = Frames::new(response);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+    // The app fetches after `ready` and sees it: no second signal for it.
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
 /// A busy synthetic Fleet (4 hosts, 200 agents) whose agents tick their
 /// activity clocks nonstop, with three real changes in it: how many
 /// signals a device gets, with the old rule (any host update) beside it.
@@ -2890,6 +2962,43 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let mut frames = Frames::new(open_events(&app, Some(&token)).await);
     frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // Three more streams (four is a device's most): a digest is worked out
+    // once per change, whatever the number of listeners.
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        let mut other = Frames::new(open_events(&app, Some(&token)).await);
+        other.next(Duration::from_secs(1)).await.unwrap().unwrap();
+        others.push(other);
+    }
+    let timed = std::time::Instant::now();
+    for _ in 0..20 {
+        store
+            .mutate_host("mbp", |host| host.latency_ms = Some(1))
+            .await;
+    }
+    eprintln!(
+        "a change to a 50-agent host with digests on: {:?} each (store side, once for all streams)",
+        timed.elapsed() / 20
+    );
+    for other in &mut others {
+        while other.next(Duration::from_millis(100)).await.is_ok() {}
+    }
+    // Each read alongside, as an app would.
+    let others: Vec<_> = others
+        .into_iter()
+        .map(|mut other| {
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let mut got = 0u32;
+                while started.elapsed() < Duration::from_millis(7000) {
+                    if let Ok(Some(frame)) = other.next(Duration::from_millis(500)).await {
+                        got += u32::from(frame.starts_with("event: changed"));
+                    }
+                }
+                got
+            })
+        })
+        .collect();
 
     // The old rule's count: every visible host update, coalesced the same.
     let mut updates = store.subscribe();
@@ -2963,6 +3072,9 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     }
     churn.await.unwrap();
     old.abort();
+    for other in others {
+        assert_eq!(other.await.unwrap(), 3, "every stream sees the same three");
+    }
     let old_signals = old_signals.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "busy fleet 200 agents, 6 s: new rule {new_signals} signals at {latencies:?}; old rule {old_signals} signals"
