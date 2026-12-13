@@ -151,6 +151,7 @@
         "review items"
       ],
       "decides_reviews": true,
+      "external_waiting": 0,
       "local": true,
       "truncated": false,
       "unavailable": []

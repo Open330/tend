@@ -1154,6 +1154,9 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
     // The HISTORY (decided items) is stripped the same way, so a declined or
     // answered external card never reaches a device's "decided" list either.
     let mut owned = board.clone();
+    // Before stripping, how many of those cards this person would see, per
+    // host: only that number goes out (`decision_hosts[].external_waiting`).
+    let external_waiting = crate::dashboard::external_work::board_external_waiting(&owned);
     crate::dashboard::external_work::strip_external_for_device(&mut owned);
     let board = &owned;
     let owned_history = history.map(|h| {
@@ -1230,7 +1233,16 @@ pub(super) fn device_board(board: &Value, history: Option<&Value>) -> Value {
             "fyi": lane("fyi"),
         },
         "decided": decided,
-        "decision_hosts": board.get("decision_hosts").map(bounded_tree),
+        "decision_hosts": board.get("decision_hosts").map(|hosts| {
+            let mut hosts = bounded_tree(hosts);
+            for host in hosts.as_array_mut().into_iter().flatten() {
+                let Some(host) = host.as_object_mut() else { continue };
+                let alias = host.get("alias").and_then(Value::as_str).unwrap_or_default();
+                let count = external_waiting.get(alias).copied().unwrap_or(0);
+                host.insert("external_waiting".into(), json!(count));
+            }
+            hosts
+        }),
         "agent_count": board.get("agent_count"),
         // Numbers only (apps/shared/Design/COUNTS.md): the lanes above may
         // be cut to fit, these never are.

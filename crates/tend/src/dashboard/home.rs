@@ -81,21 +81,10 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
 /// The board, built now: everything gathered, then the finished units'
 /// reviewed marks looked up by their exact keys.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
-    let (hosts, mut decisions) = tokio::join!(
+    let (hosts, decisions) = tokio::join!(
         board_hosts(state),
         super::decisions::queue_sections(state, limit)
     );
-    // Per host, how many External-group cards wait (outbound approvals and
-    // external participants' messages): a number only. The board's
-    // `decision_hosts` carries it, so a paired device — which never receives
-    // those cards (`strip_external_for_device` in the device projection) —
-    // can still say that some wait on the web or Mac.
-    for section in &mut decisions {
-        let waiting = section
-            .get("queue")
-            .map_or(0, super::external_work::count_external_for_device);
-        section["external_waiting"] = json!(waiting);
-    }
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;

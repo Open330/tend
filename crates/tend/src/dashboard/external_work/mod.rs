@@ -2163,11 +2163,21 @@ fn is_external_item(item: &Value) -> bool {
     top.is_some_and(is_external_session) || nested.is_some_and(is_external_session)
 }
 
-/// How many external/outbound cards [`strip_external_for_device`] would remove
-/// from `value`: the outermost matches only (a removed card's nested items are
-/// gone with it), walked exactly as the strip walks. A paired device gets this
-/// number and nothing else about those cards — no names, no text, no
-/// recipients — so it can say "N external items wait on the web or Mac".
+/// Whether the requesting person would see this card: a card the per-person
+/// scoping marked `mine: false` (meant for another operator on a host with
+/// several) is not theirs. No `mine` at all means no per-person scoping, so
+/// every card is theirs.
+fn seen_by_requester(item: &Value) -> bool {
+    item.get("mine") != Some(&Value::Bool(false))
+}
+
+/// How many external/outbound cards [`strip_external_for_device`] removes from
+/// `value` that the requesting person would see: the outermost matches only (a
+/// removed card's nested items go with it), walked exactly as the strip walks,
+/// and only cards the per-person scoping did not mark `mine: false`. A paired
+/// device gets this number and nothing else about those cards — no names, no
+/// text, no recipients — so it can say "N external items wait on the web or
+/// Mac". Call it after `scope_queue`, before the strip.
 pub(in crate::dashboard) fn count_external_for_device(value: &Value) -> usize {
     match value {
         Value::Object(object) => object.values().map(count_external_for_device).sum(),
@@ -2175,7 +2185,7 @@ pub(in crate::dashboard) fn count_external_for_device(value: &Value) -> usize {
             .iter()
             .map(|item| {
                 if is_external_item(item) {
-                    1
+                    usize::from(seen_by_requester(item))
                 } else {
                     count_external_for_device(item)
                 }
@@ -2183,6 +2193,42 @@ pub(in crate::dashboard) fn count_external_for_device(value: &Value) -> usize {
             .sum(),
         _ => 0,
     }
+}
+
+/// The board lanes that hold cards still waiting on the person (a card is in
+/// exactly one of them; `dismissed` holds cards already marked seen).
+const WAITING_LANES: [&str; 5] = [
+    "needs_you",
+    "fyi",
+    "deferred",
+    "needs_account",
+    "waiting_on_you",
+];
+
+/// Per host alias, how many external cards wait on a board already projected
+/// for the requesting person (Home's per-person scoping has set `mine`), the
+/// same rule as [`count_external_for_device`]. Call it before the strip.
+pub(in crate::dashboard) fn board_external_waiting(
+    board: &Value,
+) -> std::collections::HashMap<String, usize> {
+    let mut waiting = std::collections::HashMap::new();
+    for lane in WAITING_LANES {
+        let groups = board
+            .pointer(&format!("/lanes/{lane}/groups"))
+            .and_then(Value::as_array);
+        let cards = groups
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("items").and_then(Value::as_array))
+            .flatten();
+        for card in cards {
+            if is_external_item(card) && seen_by_requester(card) {
+                let host = card.get("host").and_then(Value::as_str).unwrap_or_default();
+                *waiting.entry(host.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    waiting
 }
 
 /// Remove external/outbound cards from a decision queue before it is serialized

@@ -2547,10 +2547,6 @@ impl BoardDraft<'_> {
                 // Another host's: why Keep or Close all cannot be sent there.
                 "unanswerable_note": section.get("unanswerable_note"),
                 "unanswerable_count": section.pointer("/queue/unanswerable_count"),
-                // How many External-group cards wait on this host: a count
-                // only, so a paired device (which never gets those cards)
-                // can point to the web or Mac. Absent when not counted.
-                "external_waiting": section.get("external_waiting"),
             })).collect::<Vec<_>>(),
             "agent_count": agents.len(),
         })
