@@ -271,7 +271,7 @@ enum FleetBoard {
             return request.sessionID == nil && request.label == nil ? nil : request
         }
         let firstLine = prompt.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
-        if firstLine.hasPrefix("[tend:req_") {
+        if (firstLine.hasPrefix("[tend:req_") || firstLine.hasPrefix("[tend:xreq_")) {
             if firstLine.contains("Completed reply") || firstLine.contains("replies are ready") { return nil }
             for marker in ["representing ", " from "] {
                 if let range = firstLine.range(of: marker),

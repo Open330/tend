@@ -1311,7 +1311,7 @@ pub fn helper_request(prompt: &str) -> Option<HelperRequest> {
         });
     }
     let line = text.lines().next().unwrap_or("");
-    if line.starts_with("[tend:req_") {
+    if line.starts_with("[tend:req_") || line.starts_with("[tend:xreq_") {
         if line.contains("Completed reply") || line.contains("replies are ready") {
             return None;
         }

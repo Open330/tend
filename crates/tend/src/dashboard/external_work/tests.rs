@@ -1005,10 +1005,10 @@ async fn the_mcp_body_cap_holds_for_external_tokens() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// A chunked `/mcp` body (no size known up front) is read for the ids the
-/// caller sent like a sized one: a JSON-RPC id that is an external row's
-/// comes back as sent, exactly as an unknown one does; past the route's
-/// limit the body is refused.
+/// A chunked `/mcp` body (no size known up front) is read like a sized one:
+/// a JSON-RPC id that is an external row's comes back exactly as a made-up
+/// id of the same shape does (both `[external]`: redaction reads the shape,
+/// never which rows exist); past the route's limit the body is refused.
 #[tokio::test]
 async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() {
     let env = env().await;
@@ -1023,7 +1023,8 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         .await;
     assert!(!is_error, "{sent}");
     let id = sent["id"].as_str().unwrap().to_owned();
-    let unknown = "req_0123456789abcdef_9".to_owned();
+    assert!(crate::collaboration::external_id_shape(&id), "{id}");
+    let unknown = "xreq_0123456789abcdef_9_x".to_owned();
     let device = device_token(&env).await;
     let chunked = |text: String| {
         let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = text
@@ -1048,18 +1049,26 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(reply["id"], json!(rpc_id), "{reply}");
-        answers.push(reply.to_string().replace(rpc_id.as_str(), "ID"));
+        assert_eq!(reply["id"], json!("[external]"), "{reply}");
+        answers.push(reply.to_string());
     }
     assert_eq!(answers[0], answers[1]);
     // A cut piece of the external row's id as the JSON-RPC id (its start,
-    // its end) comes back as sent, as a random piece of the same shape does.
+    // its end) comes back as a made-up piece of the same shape does.
+    let prefix = crate::collaboration::EXTERNAL_ID_PREFIXES
+        .iter()
+        .find(|prefix| id.starts_with(*prefix))
+        .unwrap()
+        .len();
     let cuts = [
         (
-            id[..12].to_owned(),
-            format!("{}{}", &id[..4], "0".repeat(8)),
+            id[..prefix + 3].to_owned(),
+            format!("{}{}", &id[..prefix], "0".repeat(3)),
         ),
-        (id[id.len() - 10..].to_owned(), "9".repeat(10)),
+        (
+            id[id.len() - 10..].to_owned(),
+            format!("{}{}", "9".repeat(8), &id[id.len() - 2..]),
+        ),
     ];
     for (cut, random) in cuts {
         assert_ne!(cut, random);
@@ -1069,8 +1078,8 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
                 json!({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}});
             let (status, reply) = env.post("/mcp", &device, &body).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(reply["id"], json!(rpc_id), "{reply}");
-            answers.push(reply.to_string().replace(rpc_id.as_str(), "ID"));
+            assert_eq!(reply["id"], json!("[external]"), "{rpc_id}: {reply}");
+            answers.push(reply.to_string());
         }
         assert_eq!(answers[0], answers[1]);
     }
@@ -1078,7 +1087,7 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
     // credential, the same for a piece of an external id as for a made-up
     // one of the same shape.
     let mut answers = Vec::new();
-    for version in [id[..12].to_owned(), format!("{}000", &id[..9])] {
+    for version in [id[..prefix + 3].to_owned(), format!("{}000", &id[..prefix])] {
         let request = Request::post("/mcp")
             .header(header::CONTENT_TYPE, "application/json")
             .header("mcp-protocol-version", version.as_str())
@@ -1092,10 +1101,10 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             reply["error"]["data"]["requested"],
-            json!(version),
+            json!("[external]"),
             "{reply}"
         );
-        answers.push((status, reply.to_string().replace(version.as_str(), "V")));
+        answers.push((status, reply.to_string()));
     }
     assert_eq!(answers[0], answers[1]);
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
@@ -2458,7 +2467,7 @@ async fn a_device_cannot_decide_an_external_card_nor_learn_it_exists() {
         .await;
     assert!(!is_error, "{sent}");
     let id = sent["id"].as_str().unwrap().to_owned();
-    let unknown = "req_0123456789abcdef_9".to_owned();
+    let unknown = "xreq_0123456789abcdef_9_x".to_owned();
     let device = device_token(&env).await;
     let calls = |id: &str| {
         vec![
@@ -4491,9 +4500,9 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
         assert!(!text.contains(&external), "{bearer:?}: {text}");
     }
     // A value the handler decodes and reflects (the kind parser's error),
-    // sent percent-encoded: an error message never reflects a request id,
-    // so an external id reads back exactly as an unknown one does.
-    let unknown = "req_0123456789abcdef_9";
+    // sent percent-encoded: an external id reads back exactly as a made-up
+    // one of the same shape does.
+    let unknown = "xreq_0123456789abcdef_9_x";
     let reflected = |id: &str| {
         let encoded: String = id
             .chars()
@@ -4527,8 +4536,8 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     let (status, text) = reflected(&external).await;
     let (unknown_status, unknown_text) = reflected(unknown).await;
     assert_eq!(status, unknown_status);
-    // The error message reflects neither id: both read the same.
+    // Neither id reads back: both read as the placeholder.
     assert!(!text.contains(&external), "{text}");
-    assert!(!text.contains("[external]"), "{text}");
+    assert!(text.contains("[external]"), "{text}");
     assert_eq!(text, unknown_text);
 }

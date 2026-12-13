@@ -252,17 +252,45 @@ fn same_endpoint_in_room(left: &Participant, right: &Participant) -> bool {
     left.same_endpoint(right) && left.room == right.room
 }
 
+/// The id of the row sent under dispatch id `uuid`: `dispatch-<uuid>`, or
+/// for an external row ([`involves_external`]) `xdispatch-<uuid>-x`
+/// ([`redact`], [`EXTERNAL_ID_PREFIXES`]).
+#[must_use]
+pub fn dispatch_row_id(uuid: &impl std::fmt::Display, external: bool) -> String {
+    if external {
+        format!("xdispatch-{uuid}-x")
+    } else {
+        format!("dispatch-{uuid}")
+    }
+}
+
+/// How the id of a row an external participant is part of begins
+/// (`xreq_<nanos>_<n>_x`, `xdispatch-<uuid>-x`); every other row's id
+/// begins `req_` or `dispatch-`. A reader other than the operator finds
+/// such ids by their shape alone ([`redact`]), never by asking which rows
+/// exist.
+pub const EXTERNAL_ID_PREFIXES: [&str; 2] = ["xreq_", "xdispatch-"];
+
+/// Whether `id` has an external row's shape ([`EXTERNAL_ID_PREFIXES`]).
+#[must_use]
+pub fn external_id_shape(id: &str) -> bool {
+    EXTERNAL_ID_PREFIXES
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
 fn dispatch_request_id(
     input: &NewRequest,
     now: OffsetDateTime,
+    external: bool,
 ) -> Result<String, CollaborationError> {
     let id = if let Some(dispatch_id) = input.dispatch_id.as_deref() {
         let uuid = uuid::Uuid::parse_str(dispatch_id).map_err(|_| {
             CollaborationError::InvalidDispatch("dispatch_id must be a UUID".into())
         })?;
-        format!("dispatch-{uuid}")
+        dispatch_row_id(&uuid, external)
     } else {
-        next_request_id(now)
+        request_id_for(now, external)
     };
     if let Some(parent) = &input.delegation_parent {
         if parent.request_id.is_empty() || parent.request_id.len() > 256 {
@@ -652,13 +680,28 @@ pub fn external_progress_notice(request: &CollaborationRequest) -> bool {
 /// ([`CollaborationQuery::hide_external`]).
 #[must_use]
 pub fn involves_external(request: &CollaborationRequest) -> bool {
-    [&request.from, &request.to].into_iter().any(|end| {
-        end.is_external()
-            || end.room.host == EXTERNAL_ROOM_HOST
-            || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
-            || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
-    }) || external_progress_notice(request)
+    [&request.from, &request.to].into_iter().any(external_end)
+        || external_progress_notice(request)
         || wraps_external(request)
+}
+
+/// An external endpoint or the outbound relay.
+fn external_end(end: &Participant) -> bool {
+    end.is_external()
+        || end.room.host == EXTERNAL_ROOM_HOST
+        || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
+        || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
+}
+
+/// Whether a row about to be created from these parts will be external
+/// ([`involves_external`]), so it is given an external id from the start.
+fn new_row_external(from: &Participant, to: &Participant, kind: RequestKind, body: &str) -> bool {
+    external_end(from)
+        || external_end(to)
+        || (kind == RequestKind::Notice
+            && from.console
+            && body.starts_with("[tend:")
+            && body.contains(EXTERNAL_NOTICE_MARK))
 }
 
 /// Whether `prompt` is tend's own wake or notice about an external
@@ -813,15 +856,12 @@ pub fn omit_external_mentions<S: std::hash::BuildHasher>(
     value: &mut serde_json::Value,
     ids: &std::collections::HashSet<String, S>,
 ) {
-    if ids.is_empty() {
-        return;
-    }
-    // Whole ids, and the cut-off start or end of one at a line's edge (a
-    // shortened field), as the one redactor reads them.
+    // This host's known ids, whole or cut off at a line's edge (a shortened
+    // field), and any external-shaped id ([`redact`]).
     let named = |value: &serde_json::Value| {
         value
             .as_str()
-            .is_some_and(|s| redact::redact_text(s, ids).is_some())
+            .is_some_and(|s| redact::names_known_id(s, ids) || redact::redact_text(s).is_some())
     };
     match value {
         serde_json::Value::Array(items) => {
@@ -4298,7 +4338,7 @@ impl CollaborationStore {
         // Rechecked at the write boundary too: staging awaits after this.
         let external_deadline = input.external_expires_at;
         let now = OffsetDateTime::now_utc();
-        let id = dispatch_request_id(&input, now)?;
+        let id = dispatch_request_id(&input, now, new_row_external(&from, &to, input.kind, &body))?;
         {
             let requests = self.requests.read().await;
             if let Some(existing) = requests.get(&id) {
@@ -5353,16 +5393,15 @@ impl CollaborationStore {
         self.read_for(caller, request_id, false).await
     }
 
-    /// A paired device's exact read (relayed over Fleet): the row and the
-    /// external row ids to redact it with, both read under the transaction
-    /// lock, so no external row or reply written in between is missed. An
-    /// external row (or a pruned one's id) reads exactly as an unknown id,
-    /// before anything else is looked at.
+    /// A paired device's exact read (relayed over Fleet), under the
+    /// transaction lock: an external row (or a pruned one's id) reads
+    /// exactly as an unknown id, before anything else is looked at. The
+    /// caller redacts what it returns by shape ([`redact`]).
     pub async fn peek_for_device(
         &self,
         caller: &Participant,
         request_id: &str,
-    ) -> Result<(CollaborationRequest, HashSet<String>), CollaborationError> {
+    ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let ids = self.external_request_ids().await;
@@ -5370,10 +5409,10 @@ impl CollaborationStore {
             return Err(CollaborationError::NotFound(request_id.to_string()));
         }
         let request = self.read_for_locked(caller, request_id, false).await?;
-        if involves_external(&request) {
+        if involves_external(&request) || external_id_shape(request_id) {
             return Err(CollaborationError::NotFound(request_id.to_string()));
         }
-        Ok((request, ids))
+        Ok(request)
     }
 
     async fn read_for(
@@ -8361,9 +8400,19 @@ pub async fn room_context(
 }
 
 fn next_request_id(now: OffsetDateTime) -> String {
+    request_id_for(now, false)
+}
+
+/// A new row's id: `req_<nanos>_<n>`, or for an external row
+/// `xreq_<nanos>_<n>_x` ([`EXTERNAL_ID_PREFIXES`]).
+fn request_id_for(now: OffsetDateTime, external: bool) -> String {
     let nanos = now.unix_timestamp_nanos();
     let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("req_{nanos:x}_{counter:x}")
+    if external {
+        format!("xreq_{nanos:x}_{counter:x}_x")
+    } else {
+        format!("req_{nanos:x}_{counter:x}")
+    }
 }
 
 /// `claude`, then `claude2`, `claude3`… — the first name in the family the

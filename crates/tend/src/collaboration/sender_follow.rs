@@ -16,8 +16,8 @@
 //! [`SENDER_GONE_GRACE`] instead of dropping the wake silently. The wake stays
 //! owed either way, so a returning session still gets it.
 use super::{
-    next_request_id, CollaborationError, CollaborationRequest, CollaborationStore, HumanAction,
-    Participant, RecipientSlot, RequestKind, RequestStatus, WorkMode,
+    CollaborationError, CollaborationRequest, CollaborationStore, HumanAction, Participant,
+    RecipientSlot, RequestKind, RequestStatus, WorkMode,
 };
 use crate::state::Agent;
 use crate::tmux::PaneInfo;
@@ -341,7 +341,11 @@ impl CollaborationStore {
             }
             existing
         } else {
-            gone_sender_action(parent, next_request_id(now), now)
+            gone_sender_action(
+                parent,
+                super::request_id_for(now, super::involves_external(parent)),
+                now,
+            )
         };
         parent
             .sender_follow

@@ -277,10 +277,10 @@ pub(crate) async fn on_host(
     }
     // Every title left loses any external row's id, whole or cut short by
     // the title's length limit.
-    if let Some(ids) = &device {
+    if device.is_some() {
         for receipt in &mut receipts {
             for text in receipt.title.iter_mut().chain(receipt.reason.iter_mut()) {
-                if let Some(redacted) = super::redact::redact_text(text, ids) {
+                if let Some(redacted) = super::redact::redact_text(text) {
                     *text = redacted;
                 }
             }

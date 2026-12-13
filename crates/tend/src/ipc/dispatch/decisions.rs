@@ -327,8 +327,7 @@ pub(super) async fn handle(
             match Box::pin(check.read(reviews)).await {
                 Ok(mut receipt) => {
                     if device {
-                        let ids = ctx.collaboration.external_request_ids().await;
-                        crate::collaboration::redact::redact_value(&mut receipt, &ids);
+                        crate::collaboration::redact::redact_value(&mut receipt);
                     }
                     let mut response = Response::ok();
                     response.review_submission_check = Some(Box::new(receipt));
@@ -624,8 +623,7 @@ pub(super) async fn device_capture(
     let Some(text) = text.map(crate::fleet::sanitize_capture_text) else {
         return Response::with_capture(None);
     };
-    let ids = ctx.collaboration.external_request_ids().await;
-    let redacted = crate::collaboration::redact::redact_text(&text, &ids).unwrap_or(text);
+    let redacted = crate::collaboration::redact::redact_text(&text).unwrap_or(text);
     Response::with_capture(Some(redacted))
 }
 

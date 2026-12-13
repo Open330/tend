@@ -336,11 +336,10 @@ impl Push {
         sections
             .iter_mut()
             .for_each(super::external_work::strip_external_from_section);
-        // And no text in them names one of this host's external rows (each
-        // Fleet host redacts its own at the source).
-        let ids = state.collaboration.external_request_ids().await;
+        // And no text in them names an external row (by the id's shape;
+        // each Fleet host redacts its own at the source too).
         for section in &mut sections {
-            crate::collaboration::redact::redact_value(section, &ids);
+            crate::collaboration::redact::redact_value(section);
         }
         let reads: Vec<tracker::HostRead> = sections.iter().map(host_read).collect();
         // Consent is read again here, after the queue: a registration that

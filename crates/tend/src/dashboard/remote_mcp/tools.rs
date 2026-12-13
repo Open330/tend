@@ -255,25 +255,6 @@ fn modern_request(headers: &HeaderMap, message: &Value, id: &Value) -> Result<bo
 /// one (2026-07-28: every request stands alone, `server/discover`
 /// optional), both served statelessly.
 pub(super) async fn mcp(
-    state: State<AppState>,
-    admission: Option<axum::Extension<crate::dashboard::server::WriteAdmission>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let mut response = Box::pin(answer_mcp(state, admission, headers, body)).await;
-    // The JSON-RPC `id` and the protocol version a client asked for are the
-    // caller's own values, echoed as sent; every other field is redacted
-    // for a non-operator in full.
-    response
-        .extensions_mut()
-        .insert(crate::dashboard::server::EchoFields(vec![
-            "/id".to_owned(),
-            "/error/data/requested".to_owned(),
-        ]));
-    response
-}
-
-async fn answer_mcp(
     State(state): State<AppState>,
     admission: Option<axum::Extension<crate::dashboard::server::WriteAdmission>>,
     headers: HeaderMap,

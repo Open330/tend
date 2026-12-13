@@ -3136,19 +3136,26 @@ async fn a_pruned_external_rows_id_stays_external() {
     let reloaded = CollaborationStore::load(options).await.unwrap();
     let ids = reloaded.external_request_ids().await;
     assert!(ids.contains(&dispatched.id), "{ids:?}");
+    // Its id has the external shape, so text naming it reads redacted by
+    // shape alone.
+    assert!(
+        super::external_id_shape(&dispatched.id),
+        "{}",
+        dispatched.id
+    );
     let summary = format!("Looks good: {}", dispatched.id);
     assert_eq!(
-        super::redact::redact_text(&summary, &ids).as_deref(),
+        super::redact::redact_text(&summary).as_deref(),
         Some("Looks good: [external]")
     );
 }
 
-/// A device's exact read takes the row and the external ids under the
-/// transaction lock: it waits while a write holds it, and then sees every
-/// external row that write added; the external row itself reads exactly as
-/// an unknown id.
+/// Rows an external participant is part of get external-shaped ids
+/// (`xreq_…`, `xdispatch-…-x`), ordinary rows keep theirs; a device's exact
+/// read never returns an external row (it reads as an unknown id of the
+/// same shape) and redacts what it returns by shape.
 #[tokio::test]
-async fn a_device_peek_reads_the_row_and_the_external_ids_under_one_lock() {
+async fn external_rows_get_external_ids_and_a_device_peek_redacts_by_shape() {
     let store = CollaborationStore::in_memory(CollaborationOptions::default());
     let owner = pane("%1", "owner");
     let ordinary = store
@@ -3164,6 +3171,7 @@ async fn a_device_peek_reads_the_row_and_the_external_ids_under_one_lock() {
         .await
         .unwrap()
         .id;
+    assert!(ordinary.starts_with("req_"), "{ordinary}");
     let external = store
         .external_dispatch(
             owner.clone(),
@@ -3174,6 +3182,23 @@ async fn a_device_peek_reads_the_row_and_the_external_ids_under_one_lock() {
         .await
         .unwrap()
         .id;
+    assert!(super::external_id_shape(&external), "{external}");
+    let message = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(owner.room.clone()),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        message.starts_with("xdispatch-") && message.ends_with("-x"),
+        "{message}"
+    );
     store
         .reply_as_operator(
             &Participant::console(owner.room.clone()),
@@ -3187,36 +3212,24 @@ async fn a_device_peek_reads_the_row_and_the_external_ids_under_one_lock() {
         .await
         .unwrap();
     let reader = Participant::console(owner.room.clone());
-    // The external row lands while a write holds the lock and the device's
-    // read is already waiting: the read must still see its id.
-    let row = store.requests.write().await.remove(&external).unwrap();
-    let held = store.transaction_lock.lock().await;
-    let read = tokio::spawn({
-        let store = Arc::clone(&store);
-        let reader = reader.clone();
-        let ordinary = ordinary.clone();
-        async move { store.peek_for_device(&reader, &ordinary).await }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(!read.is_finished(), "the read waits for the lock");
-    store.requests.write().await.insert(external.clone(), row);
-    drop(held);
-    let (row, ids) = read.await.unwrap().unwrap();
-    assert!(ids.contains(&external));
+    let row = store.peek_for_device(&reader, &ordinary).await.unwrap();
     let mut value = serde_json::to_value(&row).unwrap();
-    super::redact::redact_value(&mut value, &ids);
+    super::redact::redact_value(&mut value);
     assert!(value.to_string().contains("after [external]"), "{value}");
+    let made_up = "xreq_0123456789abcdef_9_x";
     let unknown = store
-        .peek_for_device(&reader, "req_0123456789abcdef_9")
+        .peek_for_device(&reader, made_up)
         .await
         .unwrap_err()
         .to_string()
-        .replace("req_0123456789abcdef_9", "ID");
-    let refused = store
-        .peek_for_device(&reader, &external)
-        .await
-        .unwrap_err()
-        .to_string()
-        .replace(&external, "ID");
-    assert_eq!(refused, unknown);
+        .replace(made_up, "ID");
+    for id in [&external, &message] {
+        let refused = store
+            .peek_for_device(&reader, id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .replace(id.as_str(), "ID");
+        assert_eq!(refused, unknown);
+    }
 }

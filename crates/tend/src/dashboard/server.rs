@@ -1440,7 +1440,7 @@ fn parse_collaboration_cursor(raw: &str) -> Result<CollaborationCursor, String> 
         .ok_or_else(|| "invalid collaboration cursor".to_string())?;
     if id.is_empty()
         || id.len() > COLLABORATION_CURSOR_ID_MAX_BYTES
-        || !id.starts_with("req_")
+        || !(id.starts_with("req_") || id.starts_with("xreq_"))
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -1465,47 +1465,12 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     ) && operator_auth(state, headers).is_some()
 }
 
-/// Where a JSON error answer keeps its message: the dashboard's
-/// `{"error": "..."}` and JSON-RPC's `error.message`.
-const ERROR_MESSAGES: [&str; 2] = ["/error", "/error/message"];
-
-/// What stands for a request id in an error message to a non-operator.
-const ID_IN_ERROR: &str = "<id>";
-
-/// `text` with every word shaped like a request id or its start (`req_…`,
-/// `dispatch-…`) read as [`ID_IN_ERROR`]: an error message that reflects a
-/// requested id reads the same for every id, known, external or made up.
-fn without_ids(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if word.starts_with("req_") || word.starts_with("dispatch-") {
-            out.push_str(ID_IN_ERROR);
-        } else {
-            out.push_str(word);
-        }
-        word.clear();
-    };
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut word, &mut out);
-    out
+/// Whether `bytes` may hold an external-shaped id or the cut-off end of
+/// one ([`crate::collaboration::redact`]): a quick look before parsing.
+fn may_name_external(bytes: &[u8]) -> bool {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    has(b"xreq_") || has(b"xdispatch-") || has(b"_x") || has(b"-x")
 }
-
-/// Marks fields of a JSON response that echo the caller's own input (JSON
-/// pointers, such as a JSON-RPC answer's `/id`): the redactor passes each
-/// exactly as the handler wrote it, so an echo reads the same whether or
-/// not it matches an external row's id. Every other field is redacted in
-/// full, whatever the caller sent. A handler marks only fields it fills
-/// from the request and nothing else.
-#[derive(Clone, Debug, Default)]
-pub(in crate::dashboard) struct EchoFields(pub(in crate::dashboard) Vec<String>);
 
 /// Marks a response that is an authorized `ext_*` tool result: an external
 /// participant's own projection (or a linked device acting as it), scoped by
@@ -1622,12 +1587,11 @@ fn redaction_slot(
 /// ([`crate::collaboration::redact`]): any string naming one of this host's
 /// external rows (whole, or cut off at a line's edge) reads `[external]`.
 /// The backstop under every per-field rule. Exempt: the operator, and an
-/// authorized `ext_*` tool result ([`ScopedExternalResult`]); and the
-/// fields a handler marks as echoes of the caller's input ([`EchoFields`]),
-/// passed as written. Nothing else depends on what the caller sent: the
-/// whole id set is matched, and the slot and size bound are chosen without
-/// it. A handler answering a non-operator does not reflect a caller's value
-/// in free text (an unknown id reads generically).
+/// authorized `ext_*` tool result ([`ScopedExternalResult`]). The redactor
+/// reads ids by their shape alone (`xreq_…`, `xdispatch-…`), never which
+/// rows exist, and the slot and size bound are chosen without regard to
+/// the store or the caller's input: a value the caller sent comes back the
+/// same whether or not it names a row.
 ///
 /// A middleware rather than a JSON responder in every handler: the
 /// non-operator surface spans dozens of handlers across modules (devices,
@@ -1712,20 +1676,12 @@ async fn redact_through(
     if !json {
         return response;
     }
-    let ids = state.collaboration.external_request_ids().await;
-    if ids.is_empty() {
-        return response;
-    }
-    let echoes = response
-        .extensions()
-        .get::<EchoFields>()
-        .cloned()
-        .unwrap_or_default();
     // The admitted write's own slot; an in-process request under one needs
     // none. A write no route admitted (no credential, or a route that checks
     // its caller in the handler) is never turned away after it ran: its
     // answer is read without a slot, but only up to the request body's own
-    // bound. A read takes a read slot now.
+    // bound. A read takes a read slot now. None of this depends on the
+    // store or on what the caller sent.
     let (_slot, limit) = match admission.as_ref().and_then(WriteAdmission::take) {
         Some(held) => (Some(held), REDACTION_RESPONSE_LIMIT),
         None if in_process => (None, REDACTION_RESPONSE_LIMIT),
@@ -1739,30 +1695,13 @@ async fn redact_through(
     let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    // Nothing shaped like an external id, nor like the end of one: sent as
+    // it is. The test reads the answer alone.
+    if !may_name_external(&bytes) {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
     let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        // An error message never reflects a request id (nor the start of
-        // one) to a non-operator, whatever the caller sent and whatever the
-        // store holds: each reads `<id>`, and nothing else in the message is
-        // rewritten. A marked echo field is passed as written.
-        let mut kept: Vec<_> = ERROR_MESSAGES
-            .iter()
-            .filter_map(|pointer| {
-                let text = value.pointer(pointer)?.as_str()?;
-                Some((*pointer, serde_json::Value::String(without_ids(text))))
-            })
-            .collect();
-        kept.extend(
-            echoes
-                .0
-                .iter()
-                .filter_map(|pointer| Some((pointer.as_str(), value.pointer(pointer)?.clone()))),
-        );
-        crate::collaboration::redact::redact_value(&mut value, &ids);
-        for (pointer, original) in kept {
-            if let Some(field) = value.pointer_mut(pointer) {
-                *field = original;
-            }
-        }
+        crate::collaboration::redact::redact_value(&mut value);
         let Ok(out) = serde_json::to_vec(&value) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -1770,7 +1709,7 @@ async fn redact_through(
     } else {
         // Not JSON after all: no id may pass in it either.
         let text = String::from_utf8_lossy(&bytes);
-        crate::collaboration::redact::redact_text(&text, &ids)
+        crate::collaboration::redact::redact_text(&text)
             .unwrap_or_else(|| text.into_owned())
             .into_bytes()
     };
@@ -3873,12 +3812,12 @@ mod tests {
         assert_eq!(value["interruption"]["reason"], "error");
     }
 
-    /// An error message never reflects a request id to a non-operator: a
-    /// `public_read` visitor asking for a terminal session named by the
-    /// start of an external row's id gets the same not-found as for a
-    /// made-up piece of the same shape, with the id read as `<id>`.
+    /// Redaction reads only the shape of what it sees: a `public_read`
+    /// visitor asking for a terminal session named by the start of an
+    /// external row's id gets the same answer as for a made-up piece of the
+    /// same shape, the echoed id read as `[external]` in both.
     #[tokio::test]
-    async fn an_error_never_reflects_a_requested_id() {
+    async fn an_echo_reads_the_same_for_a_real_and_a_made_up_external_id() {
         use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let room = RoomId {
@@ -3901,7 +3840,7 @@ mod tests {
         let app = router(public_read_state("tok").with_collaboration(mailbox));
         let fragment = external[..12].to_owned();
         // A made-up piece of the same shape.
-        let random = format!("{}{}", &external[..9], "0".repeat(3));
+        let random = format!("{}{}", &external[..10], "0".repeat(2));
         assert_ne!(fragment, random);
         let mut answers = Vec::new();
         for id in [&fragment, &random] {
@@ -3920,8 +3859,8 @@ mod tests {
             answers.push((status, text));
         }
         assert_eq!(answers[0], answers[1]);
-        assert!(!answers[0].1.contains("[external]"), "{:?}", answers[0]);
-        assert!(answers[0].1.contains("<id>"), "{:?}", answers[0]);
+        assert!(answers[0].1.contains("[external]"), "{:?}", answers[0]);
+        assert!(!answers[0].1.contains("ID"), "{:?}", answers[0]);
     }
 
     /// The slot and the size bound are chosen without regard to what the
@@ -3950,7 +3889,7 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let made_up = "req_0123456789abcdef_9".to_owned();
+        let made_up = "xreq_0123456789abcdef_9_x".to_owned();
         let state = public_read_state("tok")
             .with_collaboration(mailbox)
             .with_redaction_slots(&NONE_FREE, &NONE_FREE);
@@ -3989,13 +3928,13 @@ mod tests {
         }
     }
 
-    /// With no redaction slot free, a non-operator's write is turned away
-    /// with an empty 503 before its handler runs; a read still runs (it
-    /// changes nothing) and is answered as usual when nothing needs
-    /// redacting. The operator is never held.
+    /// With no write slot free, a non-operator's write is turned away with
+    /// an empty 503 before its handler runs; a read (it changes nothing)
+    /// still runs on its own read slot. The operator is never held.
     #[tokio::test]
     async fn a_write_without_a_redaction_slot_never_reaches_its_handler() {
         static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&ran);
         let handler = move || {
@@ -4013,7 +3952,7 @@ mod tests {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 |State(state): State<AppState>, req: Request<Body>, next: Next| async move {
-                    super::redact_through(&state, &NONE_FREE, &NONE_FREE, req, next).await
+                    super::redact_through(&state, &READS, &NONE_FREE, req, next).await
                 },
             ));
         let response = app
@@ -5270,10 +5209,16 @@ mod tests {
                 ),
             ]
         };
-        let unknown = "req_0123456789abcdef_9".to_owned();
         let mut answers = BTreeMap::<&str, Vec<_>>::new();
         for host in ["mini", "old", "stale"] {
             for id in &ids {
+                // Each id against a made-up one of its own shape.
+                let unknown = if crate::collaboration::external_id_shape(id) {
+                    "xreq_0123456789abcdef_9_x"
+                } else {
+                    "req_0123456789abcdef_9"
+                }
+                .to_owned();
                 for ((path, body), (unknown_path, unknown_body)) in
                     calls(id, host).into_iter().zip(calls(&unknown, host))
                 {

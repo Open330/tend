@@ -1273,9 +1273,9 @@ async fn collaboration_peek(
             collaboration_actor.take_request_panes(),
         )
         .await;
-        // A device's read: the store reads the row and this daemon's
-        // external row ids under one lock; an external row reads exactly
-        // as an unknown id, and what is returned is redacted here.
+        // A device's read: an external row reads exactly as an unknown id
+        // (the store checks under its lock); what is returned is redacted
+        // here by the ids' shape.
         let not_found = || {
             Response::err(
                 crate::collaboration::CollaborationError::NotFound(request_id.clone()).to_string(),
@@ -1284,14 +1284,14 @@ async fn collaboration_peek(
         let response = match topology.resolve_origin(&origin) {
             Ok(current) if device => {
                 match collaboration.peek_for_device(&current, &request_id).await {
-                    Ok((request, ids)) => {
+                    Ok(request) => {
                         let request = observe_recipient(store, request).await;
                         // A row that does not read back after redaction (only
                         // strings change, so it never should) is not returned.
                         serde_json::to_value(&request)
                             .ok()
                             .and_then(|mut value| {
-                                crate::collaboration::redact::redact_value(&mut value, &ids);
+                                crate::collaboration::redact::redact_value(&mut value);
                                 serde_json::from_value(value).ok()
                             })
                             .map_or_else(not_found, Response::with_collaboration_request)

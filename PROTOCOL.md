@@ -807,15 +807,20 @@ the field is never stored on a row.
 
 `device_redaction_v2` (hello capability): a `decision_queue` with
 `external: "hide"`, a `decision_history` with `hide_external`, and Bulk Older
-for the `ios` surface are answered with every string redacted: each
-whole-token occurrence of one of this host's external row ids (tombstones of
-pruned ones included), or a string's cut-off last word that starts one,
-reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v2`
+for the `ios` surface are answered with every string redacted by shape:
+rows an external participant is part of have ids `xreq_<nanos>_<n>_x` or
+`xdispatch-<uuid>-x` (all others `req_…` / `dispatch-…`), and each word
+starting `xreq_` or `xdispatch-`, or a line's first word that is the cut-off
+end of one (6+ characters ending `_x`/`-x`, with a digit or only lowercase
+hex, `_` and `-` before it), reads `[external]`. The redaction reads the
+text alone, never which rows exist, and no id list crosses the socket; ids
+of rows created before this shape (`req_…`) are not rewritten in text.
+A Fleet relay advertises `fleet_device_redaction_v2`
 only over such a daemon. Such a daemon also takes `device: true` on
 `review_submission_check` (the receipt comes back redacted the same way) and
-on `collaboration_peek` (the row and the ids are read under one transaction
-lock; an external row, or a pruned one's id, reads exactly as an unknown id,
-`request not found: <id>`; any other row comes back redacted), and answers
+on `collaboration_peek` (an external row, a pruned one's id, or any id of
+the external shape reads exactly as an unknown id, `request not found:
+<id>`; any other row comes back redacted), and answers
 `{ "kind": "device_capture", "pane": <PaneKey> }` by capturing that exact pane
 itself (it must be listed by the backend now) and returning `capture`, its
 sanitized text redacted (refused to a known agent caller; no request takes

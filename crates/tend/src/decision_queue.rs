@@ -593,7 +593,7 @@ pub async fn read_pending_for(
         hide_external_agent_text(&mut queue, ids);
         // Then every text left (a question's body, `decision.needed`, its
         // updates) loses any external row's id, cut short or whole.
-        crate::collaboration::redact::redact_typed(&mut queue, ids);
+        crate::collaboration::redact::redact_typed(&mut queue);
     }
     queue
 }
@@ -706,8 +706,8 @@ pub async fn read_history_for(
     history.truncated |= truncated;
     history.unavailable = unavailable;
     // Every other text (an answer, a question naming an external row) too.
-    if let Some(ids) = &device_ids {
-        crate::collaboration::redact::redact_typed(&mut history, ids);
+    if hide_external {
+        crate::collaboration::redact::redact_typed(&mut history);
     }
     history
 }

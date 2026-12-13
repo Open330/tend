@@ -1330,7 +1330,8 @@ impl Relay {
     /// so that is `false` like any other failure, and the caller leaves the
     /// row for the next sweep instead of Refusing behind a card that may live.
     async fn cancel_dangling_card(&self, row: &Row) -> bool {
-        let request_id = format!("dispatch-{}", card_dispatch_id(&row.id));
+        // The card is an external row (sent by the outbound relay).
+        let request_id = crate::collaboration::dispatch_row_id(&card_dispatch_id(&row.id), true);
         match self
             .collaboration
             .cancel_for(&outbound_sender(), &request_id)
