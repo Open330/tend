@@ -462,6 +462,10 @@ pub(in crate::dashboard) async fn device_history_json(
     json!({ "covers": local["alias"], "history": local["history"], "hosts": hosts })
 }
 
+/// How long a device's page may spend reading hosts again (all at once) after
+/// the first read: well inside the app's 30-second request timeout.
+const REFILL_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// A paired device's page of host sections (`list` is `queue` or `history`),
 /// from a first read of `limit + 1` per host: external cards, which the device
 /// never receives, take no page slot and never show as `truncated`. A host
@@ -469,7 +473,10 @@ pub(in crate::dashboard) async fn device_history_json(
 /// ones is read again alone (`reread`), larger by the hidden count (at most
 /// [`crate::decision_queue::MAX_QUEUE_LIMIT`], a few rounds); a reread that
 /// comes back with fewer items (a failed read) is dropped and the earlier
-/// section kept. Other hosts' sections are left as they were read. Then each
+/// section kept. Other hosts' sections are left as they were read. Hosts are
+/// read again concurrently, all within [`REFILL_BUDGET`]: a host whose
+/// rereads have not finished by then keeps its first read, so a slow Fleet
+/// host never holds the answer past the app's timeout. Then each
 /// host keeps its external cards (counted, then stripped by the caller) and
 /// its first `limit` others, and `truncated` says whether more visible items
 /// were read than shown (or, with no hidden card on the page, what the host
@@ -477,11 +484,11 @@ pub(in crate::dashboard) async fn device_history_json(
 async fn device_page<F, Fut>(
     limit: usize,
     list: &str,
-    mut sections: Vec<serde_json::Value>,
-    mut reread: F,
+    sections: Vec<serde_json::Value>,
+    reread: F,
 ) -> Vec<serde_json::Value>
 where
-    F: FnMut(serde_json::Value, usize) -> Fut,
+    F: Fn(serde_json::Value, usize) -> Fut,
     Fut: std::future::Future<Output = Option<serde_json::Value>>,
 {
     const ROUNDS: usize = 3;
@@ -495,20 +502,34 @@ where
         let hidden = items.map_or(0, |items| items.iter().filter(|i| external(i)).count());
         (len, hidden)
     };
-    for section in &mut sections {
+    let tally = &tally;
+    let truncated_at = &truncated_at;
+    let reread = &reread;
+    // One host's rereads, on its own copy; the first read when none helps.
+    let refill = |mut section: serde_json::Value| async move {
         let mut fetch = limit + 1;
         for _ in 0..ROUNDS {
-            let (len, hidden) = tally(section);
-            let more = section.pointer(&truncated_at) == Some(&json!(true));
+            let (len, hidden) = tally(&section);
+            let more = section.pointer(truncated_at) == Some(&json!(true));
             if len - hidden > limit || !more || hidden == 0 || fetch >= max {
                 break;
             }
             fetch = (fetch + hidden).min(max);
             match reread(section.clone(), fetch).await {
-                Some(again) if tally(&again).0 >= len => *section = again,
+                Some(again) if tally(&again).0 >= len => section = again,
                 _ => break,
             }
         }
+        section
+    };
+    let deadline = tokio::time::Instant::now() + REFILL_BUDGET;
+    let mut sections = futures::future::join_all(sections.into_iter().map(|first| async move {
+        tokio::time::timeout_at(deadline, refill(first.clone()))
+            .await
+            .unwrap_or(first)
+    }))
+    .await;
+    for section in &mut sections {
         let (_, hidden) = tally(section);
         let Some(items) = section
             .pointer_mut(&items_at)
@@ -524,7 +545,7 @@ where
             shown += 1;
             shown <= limit
         });
-        if let Some(truncated) = section.pointer_mut(&truncated_at) {
+        if let Some(truncated) = section.pointer_mut(truncated_at) {
             let host_said = *truncated == json!(true);
             *truncated = json!(shown > limit || (hidden == 0 && host_said));
         }
@@ -2247,6 +2268,48 @@ mod device_page_tests {
             vec![item("h1", true), item("v1", false), item("h2", true)],
             false,
         )
+    }
+
+    /// Hosts are read again at the same time, and one whose rereads outlast the
+    /// budget keeps its first read while the other's reread is used.
+    #[tokio::test(start_paused = true)]
+    async fn hosts_are_read_again_concurrently_within_a_budget() {
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        let short = |alias: &str| section(alias, vec![item("h1", true), item("v1", false)], true);
+        let first = vec![short("slow"), short("quick")];
+        let page = super::device_page(1, "queue", first, |section, _| {
+            let (in_flight, peak) = (&in_flight, &peak);
+            async move {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = in_flight.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                let wait = if section["alias"] == "slow" { 60 } else { 1 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                in_flight.fetch_sub(1, SeqCst);
+                let alias = section["alias"].as_str().unwrap().to_owned();
+                Some(section_with(
+                    &alias,
+                    vec![item("h1", true), item("v1", false), item("v2", false)],
+                ))
+            }
+        })
+        .await;
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both at once"
+        );
+        // The slow host: its first read (one visible, nothing more shown).
+        assert_eq!(ids(&page[0]), vec!["h1", "v1"]);
+        assert_eq!(page[0]["queue"]["truncated"], false);
+        // The quick host: its reread, cut to the page.
+        assert_eq!(ids(&page[1]), vec!["h1", "v1"]);
+        assert_eq!(page[1]["queue"]["truncated"], true);
+    }
+
+    fn section_with(alias: &str, items: Vec<Value>) -> Value {
+        section(alias, items, false)
     }
 
     /// A hidden row after a full visible page never shows as `truncated`, and a

@@ -2324,15 +2324,26 @@ pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
         // first, tendd's own group last), decided with the stripped cards
         // still there: order them again by their first remaining card, so a
         // hidden older card does not show through where its group stands.
-        groups.sort_by_key(|group| {
-            let since = group
-                .pointer("/items/0/since")
+        // Ties are broken by the first card's id, then the group's key —
+        // visible data only, never the order the stripped cards set.
+        groups.sort_by_cached_key(|group| {
+            let first = |field: &str| {
+                group
+                    .pointer(&format!("/items/0/{field}"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let since = first("since").and_then(|at| {
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
+            let key = group
+                .get("project_id")
+                .or_else(|| group.get("project"))
                 .and_then(Value::as_str)
-                .and_then(|at| {
-                    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
-                        .ok()
-                });
-            (group["system"] == true, since)
+                .map(str::to_owned);
+            let empty = group["items"].as_array().is_none_or(Vec::is_empty);
+            (group["system"] == true, empty, since, first("id"), key)
         });
         let unanswerable = |card: &Value| {
             card.pointer("/entry/unanswerable")

@@ -2078,6 +2078,26 @@ fn the_board_strip_fixes_counts_and_drops_emptied_groups() {
         vec![json!("y"), json!("x"), Value::Null],
         "{ordered}"
     );
+    // Equal `since`: the order comes from visible data (the first card's id),
+    // whatever order the hidden cards gave the groups.
+    for hidden_first in [true, false] {
+        let mut groups = vec![
+            json!({"project": "b", "items": [card("hb", "2026-11-30T00:00:00Z", true), card("vb", "2026-12-05T00:00:00Z", false)]}),
+            json!({"project": "a", "items": [card("va", "2026-12-05T00:00:00Z", false)]}),
+        ];
+        if !hidden_first {
+            groups.reverse();
+        }
+        let mut tied = json!({"lanes": {"needs_you": {"count": 2, "groups": groups}}});
+        super::strip_external_from_board(&mut tied);
+        let order: Vec<_> = tied["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["project"].clone())
+            .collect();
+        assert_eq!(order, vec![json!("a"), json!("b")], "{tied}");
+    }
     // The host's exact count no longer includes the stripped unanswerable card.
     assert_eq!(board["decision_hosts"][0]["unanswerable_count"], 1);
     assert_eq!(board["decision_hosts"][1]["unanswerable_count"], 1);
