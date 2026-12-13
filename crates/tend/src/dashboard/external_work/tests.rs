@@ -1074,6 +1074,30 @@ async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() 
         }
         assert_eq!(answers[0], answers[1]);
     }
+    // The protocol version a client asks for is echoed, before any
+    // credential, the same for a piece of an external id as for a made-up
+    // one of the same shape.
+    let mut answers = Vec::new();
+    for version in [id[..12].to_owned(), format!("{}000", &id[..9])] {
+        let request = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-protocol-version", version.as_str())
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
+            ))
+            .unwrap();
+        let response = env.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            reply["error"]["data"]["requested"],
+            json!(version),
+            "{reply}"
+        );
+        answers.push((status, reply.to_string().replace(version.as_str(), "V")));
+    }
+    assert_eq!(answers[0], answers[1]);
     let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
         "params": {"pad": "x".repeat(70 * 1024)}});
     let response = call(chunked(big.to_string())).await.unwrap();
@@ -4413,6 +4437,16 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     assert!(text.contains(&question), "{text}");
     assert!(!text.contains(&external), "{text}");
     assert!(text.contains("[external]"), "{text}");
+    // The caller sending the id itself changes nothing: the server's own
+    // fields (the answer naming it) are still redacted.
+    let (status, history) = env
+        .get(&format!("/api/decisions/history?probe={external}"), &device)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let text = history.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("[external]"), "{text}");
     let source = crate::decision_queue::read_history_for(
         &env.state.reviews,
         &env.state.collaboration,
@@ -4457,8 +4491,8 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
         assert!(!text.contains(&external), "{bearer:?}: {text}");
     }
     // A value the handler decodes and reflects (the kind parser's error),
-    // sent percent-encoded: an external id reads back exactly as an unknown
-    // one does, never as `[external]`.
+    // sent percent-encoded: an error message never reflects a request id,
+    // so an external id reads back exactly as an unknown one does.
     let unknown = "req_0123456789abcdef_9";
     let reflected = |id: &str| {
         let encoded: String = id
@@ -4493,12 +4527,8 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     let (status, text) = reflected(&external).await;
     let (unknown_status, unknown_text) = reflected(unknown).await;
     assert_eq!(status, unknown_status);
-    assert!(
-        text.contains(&external),
-        "the parser reflects what it read: {text}"
-    );
-    assert_eq!(
-        text.replace(&external, "ID"),
-        unknown_text.replace(unknown, "ID")
-    );
+    // The error message reflects neither id: both read the same.
+    assert!(!text.contains(&external), "{text}");
+    assert!(!text.contains("[external]"), "{text}");
+    assert_eq!(text, unknown_text);
 }

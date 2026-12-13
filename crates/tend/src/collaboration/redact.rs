@@ -60,64 +60,6 @@ fn partial_suffix<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool 
 /// as well. `None` when nothing changed.
 #[must_use]
 pub fn redact_text<S: BuildHasher>(text: &str, ids: &HashSet<String, S>) -> Option<String> {
-    redact_text_keeping(text, ids, &|_| false)
-}
-
-/// [`redact_text`], leaving every word the caller itself sent as it is:
-/// a word that occurs within any of `sent` (the caller's own decoded words,
-/// whole or cut) is never replaced, whether it is a whole id, a cut-off
-/// start or a cut-off end. So an echo of the caller's input reads the same
-/// whether or not it matches a known id; only text the caller did not send
-/// is redacted.
-#[must_use]
-pub fn redact_text_echoing<S: BuildHasher, T: BuildHasher>(
-    text: &str,
-    ids: &HashSet<String, S>,
-    sent: &HashSet<String, T>,
-) -> Option<String> {
-    redact_text_keeping(text, ids, &|word| {
-        sent.iter().any(|mine| mine.contains(word))
-    })
-}
-
-/// [`redact_value`] with [`redact_text_echoing`].
-pub fn redact_value_echoing<S: BuildHasher, T: BuildHasher>(
-    value: &mut serde_json::Value,
-    ids: &HashSet<String, S>,
-    sent: &HashSet<String, T>,
-) {
-    use serde_json::Value;
-    if ids.is_empty() {
-        return;
-    }
-    match value {
-        Value::String(text) => {
-            if let Some(redacted) = redact_text_echoing(text, ids, sent) {
-                *text = redacted;
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_value_echoing(item, ids, sent);
-            }
-        }
-        Value::Object(fields) => {
-            fields.retain(|key, _| redact_text_echoing(key, ids, sent).is_none());
-            for field in fields.values_mut() {
-                redact_value_echoing(field, ids, sent);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
-}
-
-/// [`redact_text`], except that a word `keep` accepts is never replaced
-/// (asked only of a word that would be).
-fn redact_text_keeping<S: BuildHasher>(
-    text: &str,
-    ids: &HashSet<String, S>,
-    keep: &dyn Fn(&str) -> bool,
-) -> Option<String> {
     if ids.is_empty() {
         return None;
     }
@@ -149,10 +91,9 @@ fn redact_text_keeping<S: BuildHasher>(
             Some(newline) => cut_filler(&before[newline + 1..]),
             None => index == 0 && cut_filler(before),
         };
-        let hidden = (ids.contains(word)
+        let hidden = ids.contains(word)
             || (ends_line && partial_prefix(word, ids))
-            || (starts_line && partial_suffix(word, ids)))
-            && !keep(word);
+            || (starts_line && partial_suffix(word, ids));
         if hidden {
             out.push_str(&text[copied..from]);
             out.push_str(PLACEHOLDER);
@@ -216,32 +157,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_word_the_caller_sent_is_never_replaced() {
-        let ids = ids();
-        let sent: HashSet<String> = ["req_18e7f3", "x47e8_36"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        // The caller's own cut-off start, at a line's end: kept.
-        assert_eq!(
-            redact_text_echoing("not found: req_18e7f3", &ids, &sent),
-            None
-        );
-        // A part of a word the caller sent: kept.
-        assert!(redact_text("47e8_36\nmore", &ids).is_some());
-        assert_eq!(redact_text_echoing("47e8_36\nmore", &ids, &sent), None);
-        // Text the caller did not send is still redacted.
-        assert_eq!(
-            redact_text_echoing("ends req_18e7f3fc81", &ids, &sent).as_deref(),
-            Some("ends [external]")
-        );
-        assert_eq!(
-            redact_text_echoing("see req_18e7f3fc81ee47e8_36 here", &ids, &sent).as_deref(),
-            Some("see [external] here")
-        );
-    }
 
     fn ids() -> HashSet<String> {
         ["req_18e7f3fc81ee47e8_36", "dispatch-1f2e3d4c"]

@@ -2515,7 +2515,28 @@ pub(super) async fn close_unanswerable_handler(
     )
     .await;
     match result {
-        Ok(closed) => Json(closed).into_response(),
+        Ok(closed) => {
+            // A skipped item names the id the caller asked to close, as
+            // sent: an echo, the same for an external id as for an unknown
+            // one.
+            let echoes = closed
+                .skipped
+                .iter()
+                .enumerate()
+                .filter(|(_, skipped)| {
+                    close
+                        .items
+                        .iter()
+                        .any(|item| item.request_id == skipped.request_id)
+                })
+                .map(|(index, _)| format!("/skipped/{index}/request_id"))
+                .collect();
+            let mut response = Json(closed).into_response();
+            response
+                .extensions_mut()
+                .insert(super::server::EchoFields(echoes));
+            response
+        }
         Err(_) => error(code, outcome),
     }
 }
