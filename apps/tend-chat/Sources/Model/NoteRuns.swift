@@ -100,8 +100,9 @@ enum NoteRuns {
     /// a new run, so a run counts helpers, each once, and the reconnect
     /// stays in the history.
     /// `foldWaiting` (Tend's room) also folds helpers that only say they
-    /// wait. `unreadFrom` starts a run of its own, so the "new" line
-    /// above a run never covers messages already read.
+    /// wait, but only before `unreadFrom`: a wait you have not seen keeps
+    /// its card. `unreadFrom` also starts a run of its own, so the "new"
+    /// line above a run never covers notes already read.
     static func rows(_ messages: [ChatMessage], foldWaiting: Bool = false, unreadFrom: String? = nil) -> [ChatRow] {
         var rows: [ChatRow] = []
         rows.reserveCapacity(messages.count)
@@ -120,8 +121,10 @@ enum NoteRuns {
             runKind = nil
         }
 
+        var unseen = false
         for message in messages {
-            let kind = kind(of: message, foldWaiting: foldWaiting)
+            if message.id == unreadFrom { unseen = true }
+            let kind = kind(of: message, foldWaiting: foldWaiting && !unseen)
             let helper = message.thread ?? message.id
             if let kind, kind == runKind, message.id != unreadFrom, let last = run.last, message.at.timeIntervalSince(last.at) <= gap,
                !runHelpers.contains(helper) {

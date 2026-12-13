@@ -917,11 +917,20 @@ private final class Marker {}
         #expect(NoteRuns.rows([asks("a"), asks("b", at: 1)]).count == 2)
     }
 
-    @Test func aRunStartsAtTheFirstUnread() throws {
+    @Test func onlyWaitsAlreadySeenFold() throws {
+        // From the first unread on, each wait keeps its card.
         let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("c", at: 2), asks("d", at: 3)], foldWaiting: true, unreadFrom: "ask-c-2")
+        #expect(rows.count == 3)
+        guard case .notes(let read) = rows[0] else { Issue.record("not grouped"); return }
+        #expect(read.helperIDs == ["a", "b"])
+        #expect(rows[1].id == "ask-c-2" && rows[2].id == "ask-d-3")
+    }
+
+    @Test func aNoteRunStartsAtTheFirstUnread() throws {
+        let rows = NoteRuns.rows([lost("a"), lost("b", at: 1), lost("c", at: 2)], unreadFrom: lost("b", at: 1).id)
         #expect(rows.count == 2)
-        guard case .notes(let read) = rows[0], case .notes(let new) = rows[1] else { Issue.record("not grouped"); return }
-        #expect(read.helperIDs == ["a", "b"] && new.messages.first?.id == "ask-c-2")
+        guard case .notes(let new) = rows[1] else { Issue.record("not grouped"); return }
+        #expect(new.messages.first?.id == lost("b", at: 1).id)
     }
 
     @Test func aHelpersOwnNotesAreNotGrouped() {
