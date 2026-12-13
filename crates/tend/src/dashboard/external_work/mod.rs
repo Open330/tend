@@ -2320,6 +2320,20 @@ pub(in crate::dashboard) fn strip_external_from_board(board: &mut Value) {
         if removed.is_empty() {
             continue;
         }
+        // The board orders groups by their first card (the longest wait
+        // first, tendd's own group last), decided with the stripped cards
+        // still there: order them again by their first remaining card, so a
+        // hidden older card does not show through where its group stands.
+        groups.sort_by_key(|group| {
+            let since = group
+                .pointer("/items/0/since")
+                .and_then(Value::as_str)
+                .and_then(|at| {
+                    time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+            (group["system"] == true, since)
+        });
         let unanswerable = |card: &Value| {
             card.pointer("/entry/unanswerable")
                 .is_some_and(|u| !u.is_null())

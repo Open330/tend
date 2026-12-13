@@ -2050,6 +2050,34 @@ fn the_board_strip_fixes_counts_and_drops_emptied_groups() {
         board["counts"],
         json!({"your_turn": 1, "actionable": 1, "older": 0, "fyi": 0, "cant_answer": 0})
     );
+    // Group order follows the first remaining card: a group whose oldest card
+    // was hidden moves behind a group with an older visible card.
+    let card = |id: &str, since: &str, hidden: bool| {
+        let from = if hidden {
+            external.clone()
+        } else {
+            "sess-pane".to_owned()
+        };
+        json!({"type": "decision", "id": id, "host": "here", "since": since,
+               "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
+    };
+    let mut ordered = json!({"lanes": {"needs_you": {"count": 3, "groups": [
+        {"project": "x", "items": [card("hx", "2026-12-01T00:00:00Z", true), card("vx", "2026-12-03T00:00:00Z", false)]},
+        {"project": "y", "items": [card("vy", "2026-12-02T00:00:00Z", false)]},
+        {"project": null, "system": true, "items": [card("vs", "2026-11-01T00:00:00Z", false)]},
+    ]}}});
+    super::strip_external_from_board(&mut ordered);
+    let order: Vec<_> = ordered["lanes"]["needs_you"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["project"].clone())
+        .collect();
+    assert_eq!(
+        order,
+        vec![json!("y"), json!("x"), Value::Null],
+        "{ordered}"
+    );
     // The host's exact count no longer includes the stripped unanswerable card.
     assert_eq!(board["decision_hosts"][0]["unanswerable_count"], 1);
     assert_eq!(board["decision_hosts"][1]["unanswerable_count"], 1);
@@ -2189,6 +2217,9 @@ async fn external_cards_take_no_slot_of_a_device_page() {
     let checkout = tempfile::tempdir().unwrap();
     std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
     std::fs::write(checkout.path().join("b.txt"), "y\n").unwrap();
+    for name in ["c.txt", "d.txt"] {
+        std::fs::write(checkout.path().join(name), "z\n").unwrap();
+    }
     env.bind_checkout(WORK, checkout.path()).await;
     let ordinary = |id: &'static str| {
         let mut pane = relay_console();
@@ -2204,7 +2235,9 @@ async fn external_cards_take_no_slot_of_a_device_page() {
             },
         )
     };
-    // History: an ordinary decision, then an external one decided later.
+    // History: an external decision, an ordinary one, then an external one.
+    let earlier = approval_card(&env, &engagement.id, "c.txt").await;
+    env.decide(&earlier, ApprovalDecision::Approved).await;
     let (from, request) = ordinary("old");
     let old = env
         .state
@@ -2224,6 +2257,8 @@ async fn external_cards_take_no_slot_of_a_device_page() {
         .create(from, relay_console(), request)
         .await
         .unwrap();
+    // And an external card after it: a hidden row past the device's page.
+    let later = approval_card(&env, &engagement.id, "d.txt").await;
     // The setup: the external card takes the owner's single slot each time.
     let (_, owner) = env.get("/api/decisions?limit=1", TOKEN).await;
     assert!(owner.to_string().contains(&waiting), "{owner}");
@@ -2242,6 +2277,7 @@ async fn external_cards_take_no_slot_of_a_device_page() {
     assert_eq!(ids, vec![json!(new.id)], "{queue}");
     assert_eq!(local["queue"]["truncated"], false, "{queue}");
     assert!(!queue.to_string().contains(&waiting));
+    assert!(!queue.to_string().contains(&later));
     let (status, history) = env.get("/api/decisions/history?limit=1", &device).await;
     assert_eq!(status, StatusCode::OK, "{history}");
     let page = &history["hosts"][0]["history"];
@@ -2255,6 +2291,7 @@ async fn external_cards_take_no_slot_of_a_device_page() {
     assert_eq!(page["truncated"], false, "{history}");
     assert_eq!(history["history"], *page, "the top-level copy matches");
     assert!(!history.to_string().contains(&decided));
+    assert!(!history.to_string().contains(&earlier));
 }
 
 /// F3: a paired device cannot answer an external participant's card through the

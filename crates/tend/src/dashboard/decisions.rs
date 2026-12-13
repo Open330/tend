@@ -281,7 +281,12 @@ pub(super) async fn queue_handler(
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
     // A device's page is filled without external cards (which it never gets).
     let mut hosts = if device.is_some() {
-        device_page(limit, "queue", |n| queue_sections(&state, n)).await
+        let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
+        let first = queue_sections(&state, page + 1).await;
+        device_page(page, "queue", first, |section, n| {
+            reread_queue_section(&state, section, n)
+        })
+        .await
     } else {
         queue_sections(&state, limit).await
     };
@@ -321,6 +326,23 @@ pub(super) async fn queue_handler(
 /// The decision queue, one section per host, as `GET /api/decisions`
 /// returns it (Home's board interleaves these into Your turn).
 pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
+    let fleet_hosts = fleet_hosts(state).await;
+    let mut hosts = vec![local_queue_section(state, local_alias(&fleet_hosts), limit).await];
+    if let Some(fleet) = &state.fleet {
+        let sections = futures::future::join_all(
+            fleet_hosts
+                .into_iter()
+                .filter(|host| !host.local)
+                .map(|host| remote_queue_section(state, fleet, host, limit)),
+        )
+        .await;
+        hosts.extend(sections);
+    }
+    hosts
+}
+
+/// This host's queue section, as [`queue_sections`] lists it first.
+async fn local_queue_section(state: &AppState, alias: String, limit: usize) -> serde_json::Value {
     let agents = state.store.snapshot().await;
     let mut local = crate::decision_queue::read_pending(
         &state.reviews,
@@ -331,9 +353,8 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
     )
     .await;
     super::turn_people::enrich(state, &mut local, None).await;
-    let fleet_hosts = fleet_hosts(state).await;
-    let mut hosts = vec![json!({
-        "alias": local_alias(&fleet_hosts), "local": true, "control": true,
+    json!({
+        "alias": alias, "local": true, "control": true,
         "decides_reviews": true,
         // Unanswerable questions are folded (`subject_check_v1`) and can be
         // kept here; Close all only while `[review] close_unanswerable` is on.
@@ -342,26 +363,53 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
         "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
         "covers": ["questions", "waiting agents", "review items"],
         "unavailable": local.unavailable.clone(), "queue": local,
-    })];
-    if let Some(fleet) = &state.fleet {
-        let sections =
-            futures::future::join_all(fleet_hosts.into_iter().filter(|host| !host.local).map(
-                |host| async move {
-                    let dashboard = host
-                        .annotations
-                        .get("tend.dashboard_url")
-                        .and_then(|value| approval_dashboard_url(value));
-                    let mut section = remote_section(state, fleet, host, limit).await;
-                    if let Some(dashboard) = dashboard {
-                        section["approval_dashboard"] = json!(dashboard.as_str());
-                    }
-                    section
-                },
-            ))
-            .await;
-        hosts.extend(sections);
+    })
+}
+
+/// One Fleet host's queue section, as [`queue_sections`] lists it.
+async fn remote_queue_section(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    host: crate::fleet::FleetHostSnapshot,
+    limit: usize,
+) -> serde_json::Value {
+    let dashboard = host
+        .annotations
+        .get("tend.dashboard_url")
+        .and_then(|value| approval_dashboard_url(value));
+    let mut section = remote_section(state, fleet, host, limit).await;
+    if let Some(dashboard) = dashboard {
+        section["approval_dashboard"] = json!(dashboard.as_str());
     }
-    hosts
+    section
+}
+
+/// The Fleet host a section came from (not this host), to read it again.
+async fn section_host(
+    state: &AppState,
+    section: &serde_json::Value,
+) -> Option<crate::fleet::FleetHostSnapshot> {
+    let alias = section.get("alias")?.as_str()?;
+    fleet_hosts(state)
+        .await
+        .into_iter()
+        .find(|host| !host.local && host.alias == alias)
+}
+
+/// One host's queue section read again with a larger page, for
+/// [`device_page`]; `None` when that host can no longer be named.
+async fn reread_queue_section(
+    state: &AppState,
+    section: serde_json::Value,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    if section["local"] == true {
+        let alias = section["alias"].as_str()?.to_owned();
+        return Some(local_queue_section(state, alias, limit).await);
+    }
+    let fleet = state.fleet.as_ref()?;
+    let host = section_host(state, &section).await?;
+    Some(remote_queue_section(state, fleet, host, limit).await)
 }
 
 /// `GET /api/decisions/history`: past decisions, newest first, per host
@@ -390,11 +438,20 @@ pub(in crate::dashboard) async fn device_history_json(
     limit: usize,
     include_closures: bool,
 ) -> serde_json::Value {
-    let mut hosts = device_page(limit, "history", |n| async move {
-        history_json(state, n, include_closures).await["hosts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+    let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
+    let first = history_json(state, page + 1, include_closures).await["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut hosts = device_page(page, "history", first, |section, n| async move {
+        if section["local"] == true {
+            return Some(
+                local_history_section(state, section["alias"].clone(), n, include_closures).await,
+            );
+        }
+        let fleet = state.fleet.as_ref()?;
+        let host = section_host(state, &section).await?;
+        Some(remote_history(fleet, host, n, include_closures).await)
     })
     .await;
     hosts
@@ -405,46 +462,54 @@ pub(in crate::dashboard) async fn device_history_json(
     json!({ "covers": local["alias"], "history": local["history"], "hosts": hosts })
 }
 
-/// A paired device's page of host sections (`list` is `queue` or `history`):
-/// external cards, which the device never receives, take no page slot. While
-/// a host's page holds fewer than `limit` other items, is truncated and has
-/// hidden ones, it is read again larger (by the hidden count, at most
-/// [`crate::decision_queue::MAX_QUEUE_LIMIT`], a few rounds). Then each host
-/// keeps its external cards (counted, then stripped by the caller) and its
-/// first `limit` others; `truncated` is set when others were cut here.
-async fn device_page<F, Fut>(limit: usize, list: &str, mut read: F) -> Vec<serde_json::Value>
+/// A paired device's page of host sections (`list` is `queue` or `history`),
+/// from a first read of `limit + 1` per host: external cards, which the device
+/// never receives, take no page slot and never show as `truncated`. A host
+/// whose page holds at most `limit` other items, is truncated and has hidden
+/// ones is read again alone (`reread`), larger by the hidden count (at most
+/// [`crate::decision_queue::MAX_QUEUE_LIMIT`], a few rounds); a reread that
+/// comes back with fewer items (a failed read) is dropped and the earlier
+/// section kept. Other hosts' sections are left as they were read. Then each
+/// host keeps its external cards (counted, then stripped by the caller) and
+/// its first `limit` others, and `truncated` says whether more visible items
+/// were read than shown (or, with no hidden card on the page, what the host
+/// said).
+async fn device_page<F, Fut>(
+    limit: usize,
+    list: &str,
+    mut sections: Vec<serde_json::Value>,
+    mut reread: F,
+) -> Vec<serde_json::Value>
 where
-    F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = Vec<serde_json::Value>>,
+    F: FnMut(serde_json::Value, usize) -> Fut,
+    Fut: std::future::Future<Output = Option<serde_json::Value>>,
 {
-    const ROUNDS: usize = 4;
+    const ROUNDS: usize = 3;
     let max = crate::decision_queue::MAX_QUEUE_LIMIT;
-    let limit = limit.clamp(1, max);
     let items_at = format!("/{list}/items");
     let truncated_at = format!("/{list}/truncated");
     let external = super::external_work::is_external_item;
-    let mut fetch = limit;
-    let mut sections = read(fetch).await;
-    for _ in 1..ROUNDS {
-        let grow = sections
-            .iter()
-            .filter_map(|section| {
-                let items = section.pointer(&items_at)?.as_array()?;
-                let hidden = items.iter().filter(|item| external(item)).count();
-                let short = items.len() - hidden < limit;
-                let more = section.pointer(&truncated_at) == Some(&json!(true));
-                (short && more && hidden > 0).then_some(hidden)
-            })
-            .max();
-        match grow {
-            Some(grow) if fetch < max => {
-                fetch = (fetch + grow).min(max);
-                sections = read(fetch).await;
-            }
-            _ => break,
-        }
-    }
+    let tally = |section: &serde_json::Value| {
+        let items = section.pointer(&items_at).and_then(|v| v.as_array());
+        let len = items.map_or(0, Vec::len);
+        let hidden = items.map_or(0, |items| items.iter().filter(|i| external(i)).count());
+        (len, hidden)
+    };
     for section in &mut sections {
+        let mut fetch = limit + 1;
+        for _ in 0..ROUNDS {
+            let (len, hidden) = tally(section);
+            let more = section.pointer(&truncated_at) == Some(&json!(true));
+            if len - hidden > limit || !more || hidden == 0 || fetch >= max {
+                break;
+            }
+            fetch = (fetch + hidden).min(max);
+            match reread(section.clone(), fetch).await {
+                Some(again) if tally(&again).0 >= len => *section = again,
+                _ => break,
+            }
+        }
+        let (_, hidden) = tally(section);
         let Some(items) = section
             .pointer_mut(&items_at)
             .and_then(|v| v.as_array_mut())
@@ -452,7 +517,6 @@ where
             continue;
         };
         let mut shown = 0;
-        let before = items.len();
         items.retain(|item| {
             if external(item) {
                 return true;
@@ -460,10 +524,9 @@ where
             shown += 1;
             shown <= limit
         });
-        if items.len() < before {
-            if let Some(truncated) = section.pointer_mut(&truncated_at) {
-                *truncated = json!(true);
-            }
+        if let Some(truncated) = section.pointer_mut(&truncated_at) {
+            let host_said = *truncated == json!(true);
+            *truncated = json!(shown > limit || (hidden == 0 && host_said));
         }
     }
     sections
@@ -475,20 +538,10 @@ pub(in crate::dashboard) async fn history_json(
     limit: usize,
     include_closures: bool,
 ) -> serde_json::Value {
-    let history = crate::decision_queue::read_history(
-        &state.reviews,
-        &state.collaboration,
-        limit,
-        true,
-        include_closures,
-    )
-    .await;
     let fleet_hosts = fleet_hosts(state).await;
     let covers = local_alias(&fleet_hosts);
-    let mut hosts = vec![json!({
-        "alias": covers, "local": true, "unavailable": history.unavailable.clone(),
-        "history": history,
-    })];
+    let mut hosts =
+        vec![local_history_section(state, json!(covers), limit, include_closures).await];
     if let Some(fleet) = &state.fleet {
         let sections = futures::future::join_all(
             fleet_hosts
@@ -501,6 +554,27 @@ pub(in crate::dashboard) async fn history_json(
     }
     // `history` stays this host's, for a page from before per-host history.
     json!({ "covers": covers, "history": hosts[0]["history"].clone(), "hosts": hosts })
+}
+
+/// This host's past decisions, as [`history_json`] lists them first.
+async fn local_history_section(
+    state: &AppState,
+    alias: serde_json::Value,
+    limit: usize,
+    include_closures: bool,
+) -> serde_json::Value {
+    let history = crate::decision_queue::read_history(
+        &state.reviews,
+        &state.collaboration,
+        limit,
+        true,
+        include_closures,
+    )
+    .await;
+    json!({
+        "alias": alias, "local": true, "unavailable": history.unavailable.clone(),
+        "history": history,
+    })
 }
 
 /// One Fleet host's past decisions.
@@ -2106,5 +2180,89 @@ mod reply_body_tests {
         assert_eq!(reply_body("not now".into(), true), "not now");
         // An answer is never replaced, even an empty one (refused elsewhere).
         assert_eq!(reply_body(String::new(), false), "");
+    }
+}
+
+#[cfg(test)]
+mod device_page_tests {
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    fn external() -> String {
+        format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX)
+    }
+
+    fn item(id: &str, hidden: bool) -> Value {
+        let from = if hidden {
+            external()
+        } else {
+            "sess-pane".to_owned()
+        };
+        json!({"kind": "human_request", "request_id": id, "from_session_id": from})
+    }
+
+    fn section(alias: &str, items: Vec<Value>, truncated: bool) -> Value {
+        json!({"alias": alias, "queue": {"items": items, "truncated": truncated}})
+    }
+
+    fn ids(section: &Value) -> Vec<String> {
+        section["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["request_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Only the host that needs it is read again; the other host's first
+    /// read stays exactly as it was (a reread there could have failed).
+    #[tokio::test]
+    async fn only_the_short_host_is_read_again() {
+        let calls = Mutex::new(Vec::new());
+        let first = vec![
+            // limit 1, read 2: a hidden card and one visible, more beyond.
+            section("short", vec![item("h1", true), item("v1", false)], true),
+            section("fine", vec![item("f1", false), item("f2", false)], true),
+        ];
+        let kept = first[1].clone();
+        let page = super::device_page(1, "queue", first, |section, n| {
+            calls.lock().unwrap().push((section["alias"].clone(), n));
+            async move { (section["alias"] == "short").then(section_again) }
+        })
+        .await;
+        assert_eq!(*calls.lock().unwrap(), vec![(json!("short"), 3)]);
+        assert_eq!(ids(&page[0]), vec!["h1", "v1", "h2"]);
+        // One visible item read, one shown: nothing more visible exists.
+        assert_eq!(page[0]["queue"]["truncated"], false);
+        // The other host: its first read, cut to the page; more visible
+        // items were read than shown, so it is truncated.
+        assert_eq!(ids(&page[1]), vec!["f1"]);
+        assert_eq!(page[1]["queue"]["truncated"], true);
+        assert_eq!(page[1]["alias"], kept["alias"]);
+    }
+
+    fn section_again() -> Value {
+        section(
+            "short",
+            vec![item("h1", true), item("v1", false), item("h2", true)],
+            false,
+        )
+    }
+
+    /// A hidden row after a full visible page never shows as `truncated`, and a
+    /// reread that comes back smaller (a failed read) keeps the first one.
+    #[tokio::test]
+    async fn truncated_counts_visible_items_only() {
+        let first = vec![section(
+            "a",
+            vec![item("v1", false), item("h1", true)],
+            true,
+        )];
+        let page = super::device_page(1, "queue", first, |_, _| async {
+            Some(section("a", Vec::new(), false))
+        })
+        .await;
+        assert_eq!(ids(&page[0]), vec!["v1", "h1"]);
+        assert_eq!(page[0]["queue"]["truncated"], false);
     }
 }
