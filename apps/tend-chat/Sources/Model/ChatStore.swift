@@ -250,7 +250,12 @@ final class ChatStore {
     /// Reads GET /api/device/events and wakes the poller on a signal.
     @ObservationIgnored private var stream: Task<Void, Never>?
     /// How the live signal stands (written by the stream task).
-    @ObservationIgnored private(set) var link: FleetLink = .off
+    @ObservationIgnored private(set) var link: FleetLink = .off {
+        didSet { if oldValue == .live, link != .live { linkDrops &+= 1 } }
+    }
+    /// How many times the live signal has stopped, so a wait sees a drop
+    /// even when the link is back before it looks.
+    @ObservationIgnored private var linkDrops = 0
     /// The dashboard lists `fleet_events`; nil until features are read.
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
@@ -833,10 +838,14 @@ final class ChatStore {
         let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live)
         // A longer wait ends at the usual 1.5 s once the signal has stopped
         // being live (dropped, or the app went to the background), even if
-        // it is back before the wait would have ended.
+        // it is back before the wait looks; and the pacing starts over.
+        let drops = linkDrops
         var dropped = false
         while owns(mine) {
-            if link != .live { dropped = true }
+            if link != .live || linkDrops != drops {
+                dropped = true
+                pacer = FleetPacer()
+            }
             let now = ContinuousClock.now
             let left = FleetLink.gapLeft(after: started, now: now, gap: dropped ? FleetLink.minGap : minimum)
             if left <= 0 { return }

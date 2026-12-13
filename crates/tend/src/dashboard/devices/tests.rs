@@ -2983,6 +2983,25 @@ async fn device_events_a_change_before_ready_is_in_the_first_fetch() {
     assert!(frames.next(Duration::from_millis(500)).await.is_err());
 }
 
+/// How long a reader waits for its next frame: a short step while `done`
+/// is unset, then whatever is left of one quiet second from when it is
+/// first seen set; `None` once that second is over.
+fn quiet_second(
+    done: &std::sync::atomic::AtomicBool,
+    until: &mut Option<std::time::Instant>,
+) -> Option<Duration> {
+    let now = std::time::Instant::now();
+    if until.is_none() && done.load(std::sync::atomic::Ordering::SeqCst) {
+        *until = Some(now + Duration::from_secs(1));
+    }
+    match until {
+        None => Some(Duration::from_millis(100)),
+        Some(until) => until
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero()),
+    }
+}
+
 /// A busy synthetic Fleet (4 hosts, 200 agents) whose agents tick their
 /// activity clocks nonstop, with three real changes in it: how many
 /// signals a device gets, with the old rule (any host update) beside it.
@@ -3059,14 +3078,15 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
             let done = done.clone();
             tokio::spawn(async move {
                 let mut got = 0u32;
-                loop {
-                    match other.next(Duration::from_secs(1)).await {
+                let mut until = None;
+                while let Some(wait) = quiet_second(&done, &mut until) {
+                    match other.next(wait).await {
                         Ok(Some(frame)) => got += u32::from(frame.starts_with("event: changed")),
                         Ok(None) => panic!("the stream ended"),
-                        Err(()) if done.load(std::sync::atomic::Ordering::SeqCst) => return got,
                         Err(()) => {}
                     }
                 }
+                got
             })
         })
         .collect();
@@ -3136,14 +3156,14 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     };
     let mut latencies = Vec::new();
     let mut new_signals = 0u32;
-    loop {
-        match frames.next(Duration::from_secs(1)).await {
+    let mut until = None;
+    while let Some(wait) = quiet_second(&done, &mut until) {
+        match frames.next(wait).await {
             Ok(Some(frame)) if frame.starts_with("event: changed") => {
                 new_signals += 1;
                 latencies.push(std::time::Instant::now());
             }
             Ok(None) => panic!("the stream ended"),
-            Err(()) if done.load(std::sync::atomic::Ordering::SeqCst) => break,
             Ok(Some(_)) | Err(()) => {}
         }
     }

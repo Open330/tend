@@ -198,6 +198,23 @@ pub(super) fn due(last_signal: Option<Instant>, now: Instant) -> Instant {
     }
 }
 
+/// Per host, what was last seen (newest stamp, its fingerprint, the one
+/// before it) against an update's stamp and fingerprint: what is seen
+/// after it, and whether it shows the device something new.
+fn compare(
+    seen: Option<(u64, u64, u64)>,
+    stamp: Option<u64>,
+    digest: u64,
+) -> ((u64, u64, u64), bool) {
+    let Some((newest, last, before)) = seen else {
+        return ((stamp.unwrap_or_default(), digest, digest), true);
+    };
+    if stamp.is_none_or(|stamp| stamp > newest) {
+        return ((stamp.unwrap_or(newest), digest, last), last != digest);
+    }
+    ((newest, last, before), last != digest && before != digest)
+}
+
 struct Watch {
     state: AppState,
     /// Only the `Authorization` header, to authorize each frame again.
@@ -209,7 +226,7 @@ struct Watch {
     /// `ready` (updates up to that stamp are in what the app fetches after
     /// it), and the newest stamp and fingerprint since.
     baseline: HashMap<String, u64>,
-    seen: HashMap<String, (u64, u64)>,
+    seen: HashMap<String, (u64, u64, u64)>,
     /// A change not yet signalled, and when its signal is due.
     pending: Option<Instant>,
     last_signal: Option<Instant>,
@@ -247,7 +264,9 @@ impl Watch {
     /// Whether this update shows the device something other than what it
     /// last showed for its host. An update from before `ready` is in the
     /// first fetch already. One older than the newest seen (published out
-    /// of order) still counts when it differs: a fetch may have caught it.
+    /// of order) counts only when it differs from both the newest and the
+    /// one before it: a fetch may have caught a state that came and went,
+    /// but a late clock tick is not a reversal.
     async fn host_changed(&mut self, update: &FleetUpdate) -> bool {
         let stamp = update.content_revision;
         if let (Some(stamp), Some(baseline)) = (stamp, self.baseline.get(&update.host)) {
@@ -260,12 +279,9 @@ impl Watch {
             // Published before the store computed digests: as it is now.
             None => host_digest(self.store.host_snapshot(&update.host).await.as_ref()),
         };
-        let seen = self.seen.get(&update.host).copied();
-        if seen.is_none_or(|(newest, _)| stamp.is_none_or(|stamp| stamp > newest)) {
-            let newest = stamp.or(seen.map(|(newest, _)| newest)).unwrap_or_default();
-            self.seen.insert(update.host.clone(), (newest, digest));
-        }
-        seen.is_none_or(|(_, last)| last != digest)
+        let (seen, changed) = compare(self.seen.get(&update.host).copied(), stamp, digest);
+        self.seen.insert(update.host.clone(), seen);
+        changed
     }
 
     /// Every host looked at (first, and after a lag or a resync), with
@@ -275,13 +291,14 @@ impl Watch {
         self.seen.clear();
         for host in &snapshot.hosts {
             let stamp = stamps.get(&host.alias).copied().unwrap_or_default();
+            let digest = host_digest(Some(host));
             self.seen
-                .insert(host.alias.clone(), (stamp, host_digest(Some(host))));
+                .insert(host.alias.clone(), (stamp, digest, digest));
         }
         self.baseline = self
             .seen
             .iter()
-            .map(|(host, (stamp, _))| (host.clone(), *stamp))
+            .map(|(host, (stamp, _, _))| (host.clone(), *stamp))
             .collect();
     }
 
@@ -424,6 +441,23 @@ mod tests {
         let now = Instant::now();
         let last = now - Duration::from_millis(50);
         assert_eq!(due(Some(last), now), last + COALESCE);
+    }
+
+    #[test]
+    fn a_late_update_counts_only_as_a_state_that_came_and_went() {
+        // 10: A; 12: an answer (B); then 11, a clock tick (A), late.
+        let (seen, changed) = compare(Some((10, 1, 1)), Some(12), 2);
+        assert!(changed);
+        let (seen, changed) = compare(Some(seen), Some(11), 1);
+        assert!(!changed, "a late tick is not a reversal");
+        assert_eq!(seen, (12, 2, 1));
+        // 10: A; 12: back to A; then 11 (B), late: a fetch may have caught it.
+        let (seen, changed) = compare(Some((10, 1, 1)), Some(12), 1);
+        assert!(!changed);
+        assert!(compare(Some(seen), Some(11), 2).1);
+        // In order, the same fingerprint again is quiet.
+        assert!(!compare(Some((10, 1, 1)), Some(11), 1).1);
+        assert!(compare(None, Some(3), 1).1);
     }
 
     #[test]
