@@ -18,7 +18,7 @@ struct TendRoom: View {
     /// Where the end of the conversation is on screen (∞ when far away):
     /// new messages scroll into view only if you were already near it.
     @State private var endY: CGFloat = .infinity
-    @State private var runs = NoteRuns.Memo()
+    @State private var runs = NoteRuns.Memo(foldWaiting: true)
     /// Told, while the end of the conversation is on screen, the number
     /// (ChatMessage.seq) of the last message there; nil when it is not.
     var atEnd: (Int?) -> Void = { _ in }
@@ -30,7 +30,7 @@ struct TendRoom: View {
         let main = store.mainMessages
         // Like notes in a row ("lost touch" per helper) as one line; the
         // same messages give the same rows without another pass.
-        let rows = runs.rows(main)
+        let rows = runs.rows(main, unreadFrom: unreadFrom)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
@@ -59,7 +59,8 @@ struct TendRoom: View {
                                 .transition(.messageArrival(mine: message.author == .me))
                             case .notes(let run):
                                 VStack(alignment: .leading, spacing: 14) {
-                                    if let unreadFrom, run.contains(unreadFrom) { UnreadLine() }
+                                    // A run starts at the first unread, never spans it.
+                                    if run.messages.first?.id == unreadFrom { UnreadLine() }
                                     NoteRunRow(run: run, go: go).equatable()
                                 }
                                 .id(run.id)
@@ -405,7 +406,8 @@ struct NoteRunRow: View, Equatable {
                 Button { go(id) } label: {
                     HStack(spacing: 8) {
                         TendBlob(look: look, mood: helper?.state.mood ?? .sleeping, size: 18, live: false)
-                        Text(helper.map { "@\($0.handle)" } ?? String(localized: "a helper"))
+                        // A helper since gone keeps its own name: its id.
+                        Text(helper.map { "@\($0.handle)" } ?? id)
                             .font(.rounded(.caption, weight: .bold))
                             .foregroundStyle(Theme.tint(look))
                         if let helper {

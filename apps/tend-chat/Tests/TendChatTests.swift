@@ -881,7 +881,7 @@ private final class Marker {}
     @Test func helpersThatOnlySayTheyWaitAreOneLine() throws {
         var bare = asks("c", "Tend needs you")
         bare.line = .needYou
-        let rows = NoteRuns.rows([asks("a"), asks("b", "Codex is waiting for your input.", at: 1), bare])
+        let rows = NoteRuns.rows([asks("a"), asks("b", "Codex is waiting for your input.", at: 1), bare], foldWaiting: true)
         #expect(rows.count == 1)
         guard case .notes(let run) = rows[0] else { Issue.record("not grouped"); return }
         #expect(run.kind == .waiting)
@@ -899,15 +899,29 @@ private final class Marker {}
             asks("c", options: ["Merge", "Wait"]),
             answered,
             asks("e", "Claude is waiting for your input\nand more"),
-        ])
-        #expect(rows.count == 5)
+            asks("f", "Production deploy is waiting for your input."),
+            asks("g"),
+        ], foldWaiting: true)
+        #expect(rows.count == 7)
         #expect(rows.allSatisfy { if case .message = $0 { true } else { false } })
     }
 
     @Test func aWaitingRunCountsEachHelperOnce() {
         // The same helper asking again starts a new run.
-        let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("a", at: 2), asks("c", at: 3)])
+        let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("a", at: 2), asks("c", at: 3)], foldWaiting: true)
         #expect(rows.count == 2)
+    }
+
+    @Test func onlyTendsRoomFoldsWaits() {
+        // A crew room has nowhere to send each: a card per helper there.
+        #expect(NoteRuns.rows([asks("a"), asks("b", at: 1)]).count == 2)
+    }
+
+    @Test func aRunStartsAtTheFirstUnread() throws {
+        let rows = NoteRuns.rows([asks("a"), asks("b", at: 1), asks("c", at: 2), asks("d", at: 3)], foldWaiting: true, unreadFrom: "ask-c-2")
+        #expect(rows.count == 2)
+        guard case .notes(let read) = rows[0], case .notes(let new) = rows[1] else { Issue.record("not grouped"); return }
+        #expect(read.helperIDs == ["a", "b"] && new.messages.first?.id == "ask-c-2")
     }
 
     @Test func aHelpersOwnNotesAreNotGrouped() {

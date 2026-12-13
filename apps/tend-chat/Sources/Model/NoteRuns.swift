@@ -65,8 +65,10 @@ enum NoteRuns {
     static let gap: TimeInterval = 3600
 
     /// What makes a note alike with others; nil for anything else.
-    static func kind(of message: ChatMessage) -> NoteRun.Kind? {
+    static func kind(of message: ChatMessage, foldWaiting: Bool = false) -> NoteRun.Kind? {
         if case .helper = message.author, case .question(let options) = message.kind {
+            // Only Tend's room folds them: it has a room to send each to.
+            guard foldWaiting else { return nil }
             // A real question, or one with options to pick, keeps its card.
             guard options.isEmpty, message.answered == nil, message.attachments.isEmpty else { return nil }
             return message.line == .needYou || isBareWait(message.text) ? .waiting : nil
@@ -79,19 +81,28 @@ enum NoteRuns {
         }
     }
 
-    /// "Claude is waiting for your input" and the like: the agent's own
-    /// notice that it stopped, which says nothing a row per helper adds to.
+    /// The agents' own notices that they stopped, word for word: they say
+    /// nothing a row per helper adds to. Anything else keeps its card.
+    static let bareWaits: Set<String> = [
+        "claude is waiting for your input",
+        "codex is waiting for your input",
+        "gemini is waiting for your input",
+    ]
+
     static func isBareWait(_ text: String) -> Bool {
-        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard line.count <= 60, !line.contains("\n") else { return false }
-        return line.range(of: #"^[\w .-]{1,24} is waiting for your input[.!]?$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        var line = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if line.hasSuffix(".") || line.hasSuffix("!") { line.removeLast() }
+        return bareWaits.contains(line)
     }
 
     /// The messages as rows: two or more like notes in a row become one.
     /// A helper already in the run (it came back and went again) starts
     /// a new run, so a run counts helpers, each once, and the reconnect
     /// stays in the history.
-    static func rows(_ messages: [ChatMessage]) -> [ChatRow] {
+    /// `foldWaiting` (Tend's room) also folds helpers that only say they
+    /// wait. `unreadFrom` starts a run of its own, so the "new" line
+    /// above a run never covers messages already read.
+    static func rows(_ messages: [ChatMessage], foldWaiting: Bool = false, unreadFrom: String? = nil) -> [ChatRow] {
         var rows: [ChatRow] = []
         rows.reserveCapacity(messages.count)
         var run: [ChatMessage] = []
@@ -110,9 +121,9 @@ enum NoteRuns {
         }
 
         for message in messages {
-            let kind = kind(of: message)
+            let kind = kind(of: message, foldWaiting: foldWaiting)
             let helper = message.thread ?? message.id
-            if let kind, kind == runKind, let last = run.last, message.at.timeIntervalSince(last.at) <= gap,
+            if let kind, kind == runKind, message.id != unreadFrom, let last = run.last, message.at.timeIntervalSince(last.at) <= gap,
                !runHelpers.contains(helper) {
                 run.append(message)
                 runHelpers.insert(helper)
@@ -135,14 +146,19 @@ enum NoteRuns {
     /// room keeps one until a message changes) gives the same rows
     /// without another pass. Held by a view; changing it redraws nothing.
     final class Memo {
+        private let foldWaiting: Bool
         private var input: [ChatMessage] = []
+        private var unread: String?
         private var output: [ChatRow] = []
 
-        func rows(_ messages: [ChatMessage]) -> [ChatRow] {
+        init(foldWaiting: Bool = false) { self.foldWaiting = foldWaiting }
+
+        func rows(_ messages: [ChatMessage], unreadFrom: String? = nil) -> [ChatRow] {
             // Arrays sharing storage compare equal at once.
-            if messages == input { return output }
+            if messages == input, unreadFrom == unread { return output }
             input = messages
-            output = NoteRuns.rows(messages)
+            unread = unreadFrom
+            output = NoteRuns.rows(messages, foldWaiting: foldWaiting, unreadFrom: unreadFrom)
             return output
         }
     }
