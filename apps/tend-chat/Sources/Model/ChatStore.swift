@@ -831,11 +831,14 @@ final class ChatStore {
         guard owns(mine) else { return }
         // Decided now, from what this fetch found.
         let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live)
-        // A longer wait ends at the usual 1.5 s once the signal is no
-        // longer live (dropped, or the app went to the background).
+        // A longer wait ends at the usual 1.5 s once the signal has stopped
+        // being live (dropped, or the app went to the background), even if
+        // it is back before the wait would have ended.
+        var dropped = false
         while owns(mine) {
+            if link != .live { dropped = true }
             let now = ContinuousClock.now
-            let left = FleetLink.gapLeft(after: started, now: now, gap: link == .live ? minimum : FleetLink.minGap)
+            let left = FleetLink.gapLeft(after: started, now: now, gap: dropped ? FleetLink.minGap : minimum)
             if left <= 0 { return }
             try? await Task.sleep(for: .seconds(min(left, 0.25)))
         }

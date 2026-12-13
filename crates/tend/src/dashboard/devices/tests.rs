@@ -2875,8 +2875,10 @@ async fn device_events_signal_a_state_that_came_and_went_while_unread() {
     store.mutate_host("mini", set(Some("Merge now?"))).await;
     store.mutate_host("mini", set(None)).await;
     let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // At least once (the reversal may land in the next window and be
+    // signalled again).
     assert_eq!(signal, "event: changed\ndata: 1");
-    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+    frames.drain(Duration::from_millis(500)).await;
 }
 
 #[tokio::test]
@@ -3048,19 +3050,23 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     for other in &mut others {
         other.drain(Duration::from_millis(100)).await;
     }
-    // Each read alongside, as an app would.
+    // Each read alongside, as an app would, until the churn is over and a
+    // quiet second has passed.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let others: Vec<_> = others
         .into_iter()
         .map(|mut other| {
+            let done = done.clone();
             tokio::spawn(async move {
-                let started = std::time::Instant::now();
                 let mut got = 0u32;
-                while started.elapsed() < Duration::from_millis(7000) {
-                    if let Ok(Some(frame)) = other.next(Duration::from_millis(500)).await {
-                        got += u32::from(frame.starts_with("event: changed"));
+                loop {
+                    match other.next(Duration::from_secs(1)).await {
+                        Ok(Some(frame)) => got += u32::from(frame.starts_with("event: changed")),
+                        Ok(None) => panic!("the stream ended"),
+                        Err(()) if done.load(std::sync::atomic::Ordering::SeqCst) => return got,
+                        Err(()) => {}
                     }
                 }
-                got
             })
         })
         .collect();
@@ -3095,9 +3101,9 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
 
     // 6 s: every 50 ms one host's agents tick their clocks; at 1, 3 and
     // 5 s an agent answers.
-    let started = std::time::Instant::now();
     let churn = {
         let store = store.clone();
+        let done = done.clone();
         tokio::spawn(async move {
             let hosts = ["mini", "mbp", "rtzr", "local"];
             let mut answered = Vec::new();
@@ -3124,18 +3130,21 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
             answered
         })
     };
     let mut latencies = Vec::new();
     let mut new_signals = 0u32;
-    while started.elapsed() < Duration::from_millis(6500) {
-        let Ok(Some(frame)) = frames.next(Duration::from_millis(500)).await else {
-            continue;
-        };
-        if frame.starts_with("event: changed") {
-            new_signals += 1;
-            latencies.push(std::time::Instant::now());
+    loop {
+        match frames.next(Duration::from_secs(1)).await {
+            Ok(Some(frame)) if frame.starts_with("event: changed") => {
+                new_signals += 1;
+                latencies.push(std::time::Instant::now());
+            }
+            Ok(None) => panic!("the stream ended"),
+            Err(()) if done.load(std::sync::atomic::Ordering::SeqCst) => break,
+            Ok(Some(_)) | Err(()) => {}
         }
     }
     let answered = churn.await.unwrap();
@@ -3143,7 +3152,10 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     let latencies: Vec<Duration> = latencies
         .iter()
         .zip(&answered)
-        .map(|(signal, answer)| signal.saturating_duration_since(*answer))
+        .map(|(signal, answer)| {
+            assert!(signal >= answer, "a signal before its answer");
+            signal.duration_since(*answer)
+        })
         .collect();
     old.abort();
     for other in others {
