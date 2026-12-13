@@ -1928,9 +1928,8 @@ async fn answer_remote(
     };
     // A paired device's answer goes only to a host that reads it without
     // acknowledging and treats it as a device's; elsewhere it is answered
-    // as for an id that host does not have.
-    let peek = device_decisions(host);
-    if device && !peek {
+    // as for an id that host does not have. The owner reads as before.
+    if device && !device_decisions(host) {
         return unknown();
     }
     let read_back = || async {
@@ -1940,7 +1939,8 @@ async fn answer_remote(
                 FleetOperation::CollaborationGet {
                     pane: console_route(),
                     request_id: id.to_owned(),
-                    peek,
+                    peek: device,
+                    device,
                 },
                 FLEET_WRITE_TIMEOUT,
             )
@@ -2157,12 +2157,14 @@ async fn answer_remote(
                 status,
                 body: body.to_owned(),
                 report: None,
+                device,
             },
             FLEET_WRITE_TIMEOUT,
         )
         .await
     {
         Ok(_) => recorded(receipt),
+        Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => unknown(),
         Err(error) if error.contains("already") => decision_submit::elsewhere_said(error),
         Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }

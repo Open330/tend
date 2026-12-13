@@ -453,6 +453,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/timeline", get(timeline_handler))
         .route("/api/events", get(events_handler))
         .route("/api/metrics", get(metrics_handler));
+    // Every JSON read: no external wake prompt for anyone but the operator.
+    // The event stream redacts its own frames (`events_handler`).
+    let read_api = read_api.layer(middleware::from_fn_with_state(
+        state.clone(),
+        omit_wake_prompts_middleware,
+    ));
     let read_api = if matches!(state.config.auth, DashboardAuthMode::Token) {
         read_api.layer(read_auth_layer)
     } else {
@@ -887,6 +893,51 @@ async fn read_auth_middleware(
         result => result?,
     }
     Ok(next.run(req).await)
+}
+
+/// Leave tend's external wake prompts out of every JSON read for anyone but
+/// the operator: wherever an agent record sits in the response (`/api/agents`,
+/// `/api/fleet`'s host snapshots, `/api/works`' run panes, ...), its
+/// `last_prompt` goes when it is one
+/// ([`crate::collaboration::omit_external_wake`]), with no marker. One
+/// pass over the serialized response, so a route added later is covered
+/// too. The operator's responses pass through untouched.
+async fn omit_wake_prompts_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let operator = dashboard_details_authorized(&state, req.headers());
+    let response = next.run(req).await;
+    if operator
+        || !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Only a response that names `last_prompt` can carry one.
+    if !bytes
+        .windows(b"\"last_prompt\"".len())
+        .any(|w| w == b"\"last_prompt\"")
+    {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    crate::collaboration::omit_external_wake(&mut value);
+    let Ok(bytes) = serde_json::to_vec(&value) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// Control authentication. This layer always wraps mutation routes. A
@@ -1436,17 +1487,12 @@ struct AgentsResponse {
     agents: Vec<Agent>,
 }
 
-async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let response = AgentsResponse {
+/// Anyone but the operator gets it without external wake prompts
+/// (`omit_wake_prompts_middleware`).
+async fn agents_handler(State(state): State<AppState>) -> Json<AgentsResponse> {
+    Json(AgentsResponse {
         agents: state.store.snapshot().await,
-    };
-    if dashboard_details_authorized(&state, &headers) {
-        return Json(response).into_response();
-    }
-    // Anyone but the operator: no external wake prompt.
-    let mut value = serde_json::to_value(&response).unwrap_or_default();
-    crate::collaboration::omit_external_wake(&mut value);
-    Json(value).into_response()
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4373,6 +4419,70 @@ mod tests {
             .await
             .unwrap();
         let external_id = external.id.clone();
+        // Progress notices to an agent about an external participant's
+        // update: from the external room, and as stored before, from the
+        // dashboard's own console. Known, they would read "not addressed to
+        // you".
+        let mut cards = vec![external.clone()];
+        let worker: Participant = serde_json::from_value(json!({
+            "launch_purpose": "worker", "agent_kind": "claude_code", "agent_session_id": "w",
+            "pane": "%42", "socket": "default",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap();
+        for room in [
+            RoomId {
+                host: crate::collaboration::EXTERNAL_ROOM_HOST.into(),
+                socket: None,
+                window_id: "notices".into(),
+            },
+            RoomId {
+                host: "web".into(),
+                socket: None,
+                window_id: "dashboard".into(),
+            },
+        ] {
+            cards.push(
+                scratch
+                    .create(
+                        Participant::console(room),
+                        worker.clone(),
+                        crate::collaboration::NewRequest {
+                            kind: crate::collaboration::RequestKind::Notice,
+                            body: format!(
+                                "[tend:{external_id}] @dots (external participant) posted 1 new update(s) on your assignment, latest #2."
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        // An ordinary question to the console: a device may answer it, but
+        // a relay that reconnected older between the read and the (unkeyed)
+        // write is refused it at dispatch, which reads as an unknown id.
+        let plain = scratch
+            .create(
+                worker.clone(),
+                Participant::console(RoomId {
+                    host: "tmux".into(),
+                    socket: Some("default".into()),
+                    window_id: "@1".into(),
+                }),
+                crate::collaboration::NewRequest {
+                    kind: crate::collaboration::RequestKind::Question,
+                    body: "which branch?".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(plain.to.console);
+        cards.push(plain.clone());
+        let ids: Vec<String> = cards.iter().map(|card| card.id.clone()).collect();
+        let plain_id = plain.id.clone();
         let store = Arc::new(crate::fleet::FleetStore::new());
         for alias in ["mini", "old", "stale"] {
             let mut host = fleet_host(alias, "test");
@@ -4412,13 +4522,19 @@ mod tests {
                 }
                 let result = match command.operation {
                     FleetOperation::CollaborationGet {
-                        request_id, peek, ..
+                        request_id,
+                        peek,
+                        device,
+                        ..
                     } => {
-                        assert!(peek, "a device's read acknowledges nothing");
-                        if request_id == external.id {
-                            Ok(FleetCommandResult::collaboration_request(external.clone()))
-                        } else {
-                            missing("reading collaboration request", &request_id)
+                        // A device's read acknowledges nothing; the owner
+                        // reads as before.
+                        assert_eq!(peek, device, "{request_id}");
+                        match cards.iter().find(|card| card.id == request_id) {
+                            Some(card) => {
+                                Ok(FleetCommandResult::collaboration_request(card.clone()))
+                            }
+                            None => missing("reading collaboration request", &request_id),
                         }
                     }
                     FleetOperation::DecisionSeen { seen } => {
@@ -4440,6 +4556,18 @@ mod tests {
                                 .collect(),
                         }),
                     ),
+                    FleetOperation::CollaborationReply {
+                        request_id, device, ..
+                    } if request_id == plain.id => {
+                        if device {
+                            Err(format!(
+                                "{}: host 'mini' does not take a paired device's decisions",
+                                crate::fleet::DEVICE_DECISION_REFUSED
+                            ))
+                        } else {
+                            Ok(FleetCommandResult::collaboration_request(plain.clone()))
+                        }
+                    }
                     other => panic!("a device decision went further: {other:?}"),
                 };
                 let _ = command.reply.send(result);
@@ -4483,17 +4611,20 @@ mod tests {
         let unknown = "req_0123456789abcdef_9".to_owned();
         let mut answers = BTreeMap::<&str, Vec<_>>::new();
         for host in ["mini", "old", "stale"] {
-            for ((path, body), (unknown_path, unknown_body)) in calls(&external_id, host)
-                .into_iter()
-                .zip(calls(&unknown, host))
-            {
-                let named = call(path.clone(), body, external_id.clone()).await;
-                let not_there = call(unknown_path, unknown_body, unknown.clone()).await;
-                assert_eq!(named, not_there, "{host} {path}");
-                answers
-                    .entry(host)
-                    .or_default()
-                    .push((named.0, named.1.replace(host, "HOST")));
+            for id in &ids {
+                for ((path, body), (unknown_path, unknown_body)) in
+                    calls(id, host).into_iter().zip(calls(&unknown, host))
+                {
+                    let named = call(path.clone(), body, id.clone()).await;
+                    let not_there = call(unknown_path, unknown_body, unknown.clone()).await;
+                    assert_eq!(named, not_there, "{host} {path} {id}");
+                    if *id == external_id {
+                        answers
+                            .entry(host)
+                            .or_default()
+                            .push((named.0, named.1.replace(host, "HOST")));
+                    }
+                }
             }
         }
         // The refused host reads exactly as an id the capable host lacks.
@@ -4501,6 +4632,12 @@ mod tests {
         assert_eq!(answers["old"], answers["mini"]);
         let devices = sent.lock().unwrap().clone();
         assert!(devices.iter().any(|line| line.starts_with("stale ")));
+        assert!(
+            devices
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationReply")),
+            "the plain answer reached the write: {devices:?}"
+        );
         assert!(
             !devices.iter().any(|line| line.starts_with("old ")),
             "nothing goes to a host without the capability: {devices:?}"
@@ -4532,6 +4669,36 @@ mod tests {
             "{owner}"
         );
         assert!(owner.contains("device: false"), "{owner}");
+
+        // The owner's answer reads as before (acknowledging, not a
+        // device's) and writes as the owner's.
+        let before = sent.lock().unwrap().len();
+        let response = matrix_call(
+            &app,
+            "POST",
+            &format!("/api/decisions/requests/{plain_id}"),
+            &as_owner,
+            Some(json!({"answer": "main", "host": "mini"})),
+        )
+        .await;
+        let status = response.status();
+        assert_eq!(status, StatusCode::OK, "{}", body_json(response).await);
+        let owner = sent.lock().unwrap()[before..].to_vec();
+        assert!(
+            owner
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationGet")
+                    && line.contains("peek: false")
+                    && line.contains("device: false")),
+            "{owner:?}"
+        );
+        assert!(
+            owner
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationReply")
+                    && line.contains("device: false")),
+            "{owner:?}"
+        );
     }
 
     /// The operator's Home board takes its snooze sample from the device
@@ -6550,6 +6717,7 @@ mod tests {
     /// `/api/agents` and `/api/events` in `public_read`, a device's fleet
     /// rows and its Home board.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every route that embeds an agent record
     async fn external_wake_prompts_reach_only_the_operator() {
         let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready. Read it with tend_wait or `tend msg wait dispatch-secret-1`.";
         let mut agent = crate::agent_locator::tests::agent("woken", None);
@@ -6581,6 +6749,65 @@ mod tests {
         assert_eq!(public["agents"][0]["agent_session_id"], "woken", "{public}");
         let owner = get("/api/agents", Some("Bearer secret")).await;
         assert_eq!(owner["agents"][0]["last_prompt"], wake, "{owner}");
+
+        // Every other read that embeds an agent record: a Fleet host's
+        // snapshot and a Work run's pane.
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(
+            serde_json::from_value(json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": [serde_json::to_value(&agent).unwrap()],
+                "panes": [], "sessions": [], "backends": [],
+            }))
+            .unwrap(),
+        );
+        fleet.upsert_host(host).await;
+        let (runtime, _commands) = FleetRuntime::new(fleet);
+        let reads = state.clone().with_fleet(Some(runtime));
+        let mut worker = crate::work::tests::agent("%7", crate::AgentState::Working);
+        worker.last_prompt = Some(wake.into());
+        state.store.hydrate(vec![worker]).await;
+        reads
+            .pane_cache
+            .get_or_refresh(|| async {
+                crate::tmux::scanner::ScanResult {
+                    panes: vec![crate::work::tests::pane("%7", "@1", true)],
+                    errors: Vec::new(),
+                    fetched_at: OffsetDateTime::now_utc(),
+                }
+            })
+            .await;
+        let app = router(reads);
+        for (uri, at) in [
+            ("/api/fleet", "/hosts/0/remote/agents/0"),
+            ("/api/works", "/works/0/runs/0/panes/0/agent"),
+        ] {
+            let read = |auth: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder().uri(uri);
+                    if let Some(auth) = auth {
+                        builder = builder.header(header::AUTHORIZATION, auth);
+                    }
+                    let response = app
+                        .oneshot(builder.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                    body_json(response).await
+                }
+            };
+            let public = read(None).await;
+            let row = public
+                .pointer(at)
+                .unwrap_or_else(|| panic!("{uri}: {public}"));
+            assert!(row.get("last_prompt").is_none(), "{uri}: {row}");
+            assert!(!public.to_string().contains("secret-1"), "{uri}: {public}");
+            let owner = read(Some("Bearer secret")).await;
+            assert_eq!(owner.pointer(at).unwrap()["last_prompt"], wake, "{uri}");
+        }
+        state.store.hydrate(vec![agent.clone()]).await;
 
         // The event stream's first frame (the snapshot).
         let response = app

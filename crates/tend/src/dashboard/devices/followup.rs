@@ -1444,6 +1444,7 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
             pane,
             request_id: request_id.clone(),
             peek: false,
+            device: false,
         },
         READ_TIMEOUT,
     )

@@ -2356,6 +2356,7 @@ fn spawn_collaboration_reply(
                     request_id,
                     status: RequestStatus::Completed,
                     body,
+                    device: false,
                 },
             )
             .await

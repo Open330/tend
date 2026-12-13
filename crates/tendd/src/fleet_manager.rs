@@ -633,6 +633,7 @@ impl LocalTask {
                 pane,
                 request_id,
                 peek,
+                ..
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_get", 0);
                 let origin = fleet_collaboration_origin(&pane, true);
@@ -675,6 +676,7 @@ impl LocalTask {
                 status,
                 body,
                 report,
+                ..
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_reply", body.len());
                 let request = self
@@ -914,10 +916,11 @@ fn device_decision_refusal(
         FleetOperation::DecisionSeen { seen } => seen.device,
         FleetOperation::DecisionKeep { keep } => keep.device,
         FleetOperation::DecisionCloseUnanswerable { close } => close.device,
-        FleetOperation::DecisionAnswer { device, .. } => *device,
-        // A non-acknowledging read needs a relay that does one; an older
-        // one would mark a reply read.
-        FleetOperation::CollaborationGet { peek, .. } => *peek,
+        FleetOperation::DecisionAnswer { device, .. }
+        | FleetOperation::CollaborationReply { device, .. } => *device,
+        // A device's read, and any non-acknowledging read: an older relay
+        // would mark a reply read.
+        FleetOperation::CollaborationGet { peek, device, .. } => *peek || *device,
         _ => false,
     };
     if !device
@@ -2552,7 +2555,7 @@ impl HostTask {
                             );
                             RelayRequest::CollaborationMailbox { request_id: id, pane, operator_only, if_unchanged }
                         }
-                        FleetOperation::CollaborationGet { pane, request_id, peek } => {
+                        FleetOperation::CollaborationGet { pane, request_id, peek, .. } => {
                             audit_operation(&self.alias, "collaboration_get", 0);
                             pending.insert(
                                 id.clone(),
@@ -2578,7 +2581,7 @@ impl HostTask {
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
                             RelayRequest::CollaborationUpdate { request_id: id, pane, collaboration_request_id: request_id, body }
                         }
-                        FleetOperation::CollaborationReply { pane, request_id, status, body, report } => {
+                        FleetOperation::CollaborationReply { pane, request_id, status, body, report, .. } => {
                             audit_operation(&self.alias, "collaboration_reply", body.len());
                             pending.insert(
                                 id.clone(),
@@ -3627,30 +3630,35 @@ mod tests {
         assert!(decision_queue_refusal("remote", &current, &only).is_none());
         // A non-acknowledging read (a device's) goes only to a relay that
         // does one; the plain read still reaches an older one.
-        let read = |peek| FleetOperation::CollaborationGet {
-            pane: tend::PaneKey {
-                window: tend::WindowKey {
-                    session: tend::SessionKey {
-                        endpoint: tend::BackendEndpoint {
-                            host: HostKind::Tmux,
-                            socket: "default".into(),
-                        },
-                        session_id: "console".into(),
+        let console = tend::PaneKey {
+            window: tend::WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
                     },
-                    window_id: "console".into(),
+                    session_id: "console".into(),
                 },
-                pane_id: "console".into(),
+                window_id: "console".into(),
             },
+            pane_id: "console".into(),
+        };
+        let read = |peek, device| FleetOperation::CollaborationGet {
+            pane: console.clone(),
             request_id: "req_1".into(),
             peek,
+            device,
         };
-        let refusal = device_decision_refusal("remote", &older, &read(true)).unwrap();
-        assert!(
-            refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
-            "{refusal}"
-        );
-        assert!(device_decision_refusal("remote", &current, &read(true)).is_none());
-        assert!(device_decision_refusal("remote", &older, &read(false)).is_none());
+        for (peek, device) in [(true, true), (true, false), (false, true)] {
+            let refusal = device_decision_refusal("remote", &older, &read(peek, device)).unwrap();
+            assert!(
+                refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+                "{refusal}"
+            );
+            assert!(device_decision_refusal("remote", &current, &read(peek, device)).is_none());
+        }
+        // The operator's plain read still reaches an older relay.
+        assert!(device_decision_refusal("remote", &older, &read(false, false)).is_none());
         // A device's Seen, Keep, Close all and answer likewise, checked at
         // dispatch against the relay connected now; the operator's still go.
         for device in [false, true] {
@@ -3694,7 +3702,16 @@ mod tests {
                 },
                 device,
             };
-            for operation in [&seen, &keep, &close, &answer] {
+            // An older host's unkeyed answer.
+            let reply = FleetOperation::CollaborationReply {
+                pane: console.clone(),
+                request_id: "req_1".into(),
+                status: tend::collaboration::RequestStatus::Completed,
+                body: "ok".into(),
+                report: None,
+                device,
+            };
+            for operation in [&seen, &keep, &close, &answer, &reply] {
                 assert_eq!(
                     device_decision_refusal("remote", &older, operation).is_some(),
                     device,
@@ -4021,6 +4038,7 @@ mod tests {
                     pane: pane.clone(),
                     request_id: "dispatch-x".into(),
                     peek: false,
+                    device: false,
                 },
                 reply,
             };

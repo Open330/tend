@@ -2858,6 +2858,7 @@ async fn an_external_dispatch_refuses_side_effects_on_other_requests() {
 /// external participant is part of (a dispatch to one, their message, an
 /// outbound approval card) is counted or paged, in memory or in SQLite.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one store per row kind, both backends
 async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
     for durable in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -2917,6 +2918,31 @@ async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
             )
             .await
             .unwrap();
+        // A progress notice as stored before notices came from the external
+        // room: from the dashboard's own console. Its body is the durable
+        // mark. An ordinary console notice stays.
+        let dashboard = Participant::console(RoomId {
+            host: "web".into(),
+            socket: None,
+            window_id: "dashboard".into(),
+        });
+        for body in [
+            "[tend:req_0123456789abcdef_4] @muse (external participant) posted 1 new update(s) on your assignment, latest #3.",
+            "Deployed to staging.",
+        ] {
+            store
+                .create(
+                    dashboard.clone(),
+                    pane("%2", "worker"),
+                    NewRequest {
+                        kind: RequestKind::Notice,
+                        body: body.into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
 
         let read = |hide_external| {
             let store = Arc::clone(&store);
@@ -2937,12 +2963,16 @@ async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
             }
         };
         let all = read(false).await;
-        assert_eq!(all.total, 4, "durable={durable}");
+        assert_eq!(all.total, 6, "durable={durable}");
         let hidden = read(true).await;
-        assert_eq!(hidden.total, 1, "durable={durable}");
-        assert_eq!(hidden.requests.len(), 1);
-        assert_eq!(hidden.requests[0].body, "ordinary");
+        assert_eq!(hidden.total, 2, "durable={durable}");
+        let mut bodies: Vec<_> = hidden.requests.iter().map(|r| r.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["Deployed to staging.", "ordinary"]);
         let text = serde_json::to_string(&hidden).unwrap();
-        assert!(!text.contains("dots") && !text.contains("eng-1"), "{text}");
+        assert!(
+            !text.contains("dots") && !text.contains("eng-1") && !text.contains("muse"),
+            "{text}"
+        );
     }
 }

@@ -614,9 +614,30 @@ pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
     from == EXTERNAL_OUTBOUND_SESSION || from.starts_with(EXTERNAL_SESSION_PREFIX)
 }
 
+/// What every progress notice about an external participant's update
+/// says, after `[tend:<assignment>] @<name>`: the durable mark that tells
+/// one apart from any other console notice, including notices stored
+/// before they came from the external room ([`external_progress_notice`]).
+pub const EXTERNAL_NOTICE_MARK: &str = " (external participant) posted ";
+
+/// Whether `request` is the dashboard's progress notice about an external
+/// participant's update on an assignment: a console notice whose body is
+/// `[tend:<assignment>] @<name> (external participant) posted ...`. Read on
+/// the stored row, so a notice written before notices came from the
+/// external room (from the dashboard's own console) is one too.
+#[must_use]
+pub fn external_progress_notice(request: &CollaborationRequest) -> bool {
+    request.kind == RequestKind::Notice
+        && request.from.console
+        && request.body.starts_with("[tend:")
+        && request.body.contains(EXTERNAL_NOTICE_MARK)
+}
+
 /// Whether an external participant is part of `request`: sent by or to an
-/// external endpoint or the outbound relay. Readers other than the operator
-/// never get these rows ([`CollaborationQuery::hide_external`]).
+/// external endpoint or the outbound relay, or a progress notice about an
+/// external participant's update ([`external_progress_notice`]). Readers
+/// other than the operator never get these rows
+/// ([`CollaborationQuery::hide_external`]).
 #[must_use]
 pub fn involves_external(request: &CollaborationRequest) -> bool {
     [&request.from, &request.to].into_iter().any(|end| {
@@ -624,7 +645,7 @@ pub fn involves_external(request: &CollaborationRequest) -> bool {
             || end.room.host == EXTERNAL_ROOM_HOST
             || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
             || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
-    })
+    }) || external_progress_notice(request)
 }
 
 /// Whether `prompt` is tend's own wake or notice about an external
@@ -642,8 +663,11 @@ pub fn involves_external(request: &CollaborationRequest) -> bool {
 pub fn external_wake_prompt(prompt: &str) -> bool {
     let text = prompt.trim_start();
     let line = text.lines().next().unwrap_or("");
-    (text.starts_with("[tend")
-        && (line.contains("external participant") || line.contains("external assignment")))
+    // A progress notice's body, anywhere in the prompt: the full and
+    // operator-full transports carry it below the first line.
+    (text.starts_with("[tend") && text.contains(EXTERNAL_NOTICE_MARK))
+        || (text.starts_with("[tend")
+            && (line.contains("external participant") || line.contains("external assignment")))
         || (line.contains(" external assignments have a new question")
             && line
                 .split_whitespace()
@@ -685,14 +709,18 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
 }
 
 /// The SQL form of `NOT` [`involves_external`], over the indexed endpoint
-/// columns (constants only, no values bound).
+/// columns and a progress notice's stored body (constants only, no values
+/// bound).
 fn not_external_clause() -> String {
     format!(
         "NOT (from_room_host = '{EXTERNAL_ROOM_HOST}' OR to_room_host = '{EXTERNAL_ROOM_HOST}' \
          OR substr(from_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
          OR substr(to_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
          OR from_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
-         OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}')",
+         OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
+         OR (kind = 'notice' AND json_extract(payload, '$.from.console') = 1 \
+             AND substr(json_extract(payload, '$.body'), 1, 6) = '[tend:' \
+             AND instr(json_extract(payload, '$.body'), '{EXTERNAL_NOTICE_MARK}') > 0))",
         n = EXTERNAL_SESSION_PREFIX.len(),
     )
 }

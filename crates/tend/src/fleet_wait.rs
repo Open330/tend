@@ -134,6 +134,7 @@ impl FleetRuntime {
                         pane: key.1.clone(),
                         request_id: key.2.clone(),
                         peek: false,
+                        device: false,
                     },
                     COMMAND_TIMEOUT,
                 )

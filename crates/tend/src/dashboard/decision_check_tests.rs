@@ -634,21 +634,39 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
     capable
         .capabilities
         .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
+    // Its snapshot says it takes a device's reads; the relay connected now
+    // does not, so the Fleet manager refuses a device's read at dispatch.
+    let mut refusing = capable.clone();
+    refusing.alias = "stale".into();
+    refusing.ssh_target = "stale".into();
     store.upsert_host(capable).await;
+    store.upsert_host(refusing).await;
     store.upsert_host(fleet_host("old")).await;
     let (runtime, mut commands) = FleetRuntime::new(store);
-    let asked = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool)>::new()));
     let log = Arc::clone(&asked);
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let FleetOperation::CollaborationGet {
-                request_id, peek, ..
+                request_id,
+                peek,
+                device,
+                ..
             } = command.operation
             else {
                 let _ = command.reply.send(Err("unexpected".into()));
                 continue;
             };
-            log.lock().unwrap().push((command.host.clone(), peek));
+            log.lock()
+                .unwrap()
+                .push((command.host.clone(), peek, device));
+            if command.host == "stale" && (peek || device) {
+                let _ = command.reply.send(Err(format!(
+                    "{}: host 'stale' does not take a paired device's decisions",
+                    crate::fleet::DEVICE_DECISION_REFUSED
+                )));
+                continue;
+            }
             // The relay passes the host's own words on as an error.
             let result = rows
                 .get(&request_id)
@@ -675,16 +693,17 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
         generation: None,
     };
     let unknown = "req_0123456789abcdef_9";
-    for host in [None, Some("mini"), Some("old")] {
+    for host in [None, Some("mini"), Some("old"), Some("stale")] {
         let (unknown_status, unknown_body) =
             super::check_submission(&state, &check(unknown, host), &mine, true).await;
+        assert_eq!(unknown_status, StatusCode::OK, "{host:?} {unknown_body}");
         for id in [&external, &assignment] {
             let (status, body) =
                 super::check_submission(&state, &check(id, host), &mine, true).await;
             assert_eq!(status, unknown_status, "{host:?} {body}");
             assert_eq!(body, unknown_body, "{host:?}");
         }
-        let expected = if host == Some("old") {
+        let expected = if matches!(host, Some("old" | "stale")) {
             "unknown"
         } else {
             "gone"
@@ -694,20 +713,31 @@ async fn a_device_receipt_check_reads_an_external_card_as_gone() {
             "{host:?} {unknown_body}"
         );
     }
-    for host in [None, Some("mini")] {
+    let device_reads: Vec<(String, bool, bool)> = asked.lock().unwrap().clone();
+    // The owner reads as before (an acknowledging read, not a device's),
+    // so a stale snapshot never refuses the owner.
+    for host in [None, Some("mini"), Some("stale")] {
         let (_, owner) =
             super::check_submission(&state, &check(&external, host), &mine, false).await;
         assert!(owner.to_string().contains("SECRET"), "{host:?} {owner}");
     }
-    // A device's checks went only to the host that reads without
-    // acknowledging, and always as such a read.
-    let device_reads: Vec<(String, bool)> = asked.lock().unwrap().clone();
+    let owner_reads: Vec<_> = asked.lock().unwrap()[device_reads.len()..].to_vec();
     assert!(
-        device_reads.iter().all(|(host, _)| host == "mini"),
+        !owner_reads.is_empty() && owner_reads.iter().all(|(_, peek, device)| !peek && !device),
+        "{owner_reads:?}"
+    );
+    // A device's checks went only to hosts whose snapshot takes them, and
+    // always as a device's non-acknowledging read.
+    assert!(
+        device_reads
+            .iter()
+            .all(|(host, _, _)| host == "mini" || host == "stale"),
         "{device_reads:?}"
     );
     assert!(
-        device_reads.iter().all(|(_, peek)| *peek),
+        device_reads
+            .iter()
+            .all(|(_, peek, device)| *peek && *device),
         "{device_reads:?}"
     );
     let row = f.mailbox.peek_for(&console(), &assignment).await.unwrap();

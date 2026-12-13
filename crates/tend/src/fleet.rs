@@ -1141,6 +1141,10 @@ pub enum FleetOperation {
         /// ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]); never sent as `false`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         peek: bool,
+        /// A paired device's read: dispatched only to a relay that
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationClaim {
         pane: PaneKey,
@@ -1158,6 +1162,11 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer (an older host's unkeyed one):
+        /// dispatched only to a relay that advertises
+        /// [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// `fleet_decision_submission_v1`: answer a question addressed to the
     /// host's operator console as the person, checked and recorded in the

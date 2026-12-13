@@ -219,10 +219,10 @@ async fn request_remote(
     let alias = &host.alias;
     // A paired device's check goes only to a host that reads without
     // acknowledging a reply and treats it as a device's: elsewhere every id
-    // reads alike, as not known.
-    let peek = crate::dashboard::decisions::device_decisions(host);
-    if device && !peek {
-        return ok(json!({ "state": "unknown" }));
+    // reads alike, as not known. The owner reads as before.
+    let unknown = || ok(json!({ "state": "unknown" }));
+    if device && !crate::dashboard::decisions::device_decisions(host) {
+        return unknown();
     }
     let read = read_on_host(
         fleet,
@@ -230,7 +230,8 @@ async fn request_remote(
         FleetOperation::CollaborationGet {
             pane: console_route(),
             request_id: check.id.clone(),
-            peek,
+            peek: device,
+            device,
         },
     )
     .await;
@@ -267,6 +268,9 @@ async fn request_remote(
             ),
             None => gone(),
         },
+        // The Fleet manager refused a device's read to a relay that does
+        // not take one (newer than the snapshot said): as on such a host.
+        Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => unknown(),
         Err(error) if error.contains("not found") => gone(),
         Err(error) => refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }
