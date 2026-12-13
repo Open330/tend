@@ -65,9 +65,7 @@ use crate::timeline::{
     TimelineRange, TimelineTotals,
 };
 use crate::tmux::scanner::{self, PaneCache, PaneSummary, ScanError};
-use crate::work::{
-    self, ExecutionIdentity, WorkIdentity, WorkMetadataPatch, WorkRecord, WorkSnapshot,
-};
+use crate::work::{self, ExecutionIdentity, WorkIdentity, WorkMetadataPatch, WorkRecord};
 use crate::work_control::{self, WorkUpError, WorkUpRequest};
 
 /// SSE keep-alive ping interval. Picked long enough to be invisible
@@ -453,12 +451,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/timeline", get(timeline_handler))
         .route("/api/events", get(events_handler))
         .route("/api/metrics", get(metrics_handler));
-    // Every JSON read: no external wake prompt for anyone but the operator.
-    // The event stream redacts its own frames (`events_handler`).
-    let read_api = read_api.layer(middleware::from_fn_with_state(
-        state.clone(),
-        omit_wake_prompts_middleware,
-    ));
     let read_api = if matches!(state.config.auth, DashboardAuthMode::Token) {
         read_api.layer(read_auth_layer)
     } else {
@@ -895,49 +887,28 @@ async fn read_auth_middleware(
     Ok(next.run(req).await)
 }
 
-/// Leave tend's external wake prompts out of every JSON read for anyone but
-/// the operator: wherever an agent record sits in the response (`/api/agents`,
-/// `/api/fleet`'s host snapshots, `/api/works`' run panes, ...), its
-/// `last_prompt` goes when it is one
-/// ([`crate::collaboration::omit_external_wake`]), with no marker. One
-/// pass over the serialized response, so a route added later is covered
-/// too. The operator's responses pass through untouched.
-async fn omit_wake_prompts_middleware(
-    State(state): State<AppState>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    let operator = dashboard_details_authorized(&state, req.headers());
-    let response = next.run(req).await;
-    if operator
-        || !response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/json"))
-    {
-        return response;
+/// A read that carries agent records (`/api/agents`, `/api/fleet`'s host
+/// snapshots, `/api/works`' run panes): for anyone but the operator, an
+/// agent's `last_prompt` is left out when it is one of tend's external wake
+/// prompts ([`crate::collaboration::omit_external_wake`]), with no marker.
+/// The operator's response is serialized as before. The event stream
+/// redacts its own frames (`events_handler`), and a device's routes their
+/// own rows.
+fn agent_records_json<T: Serialize>(state: &AppState, headers: &HeaderMap, value: &T) -> Response {
+    if dashboard_details_authorized(state, headers) {
+        return Json(value).into_response();
     }
-    let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    // Only a response that names `last_prompt` can carry one.
-    if !bytes
-        .windows(b"\"last_prompt\"".len())
-        .any(|w| w == b"\"last_prompt\"")
-    {
-        return Response::from_parts(parts, Body::from(bytes));
+    match serde_json::to_value(value) {
+        Ok(mut value) => {
+            crate::collaboration::omit_external_wake(&mut value);
+            Json(value).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": error.to_string() })),
+        )
+            .into_response(),
     }
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Response::from_parts(parts, Body::from(bytes));
-    };
-    crate::collaboration::omit_external_wake(&mut value);
-    let Ok(bytes) = serde_json::to_vec(&value) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    parts.headers.remove(header::CONTENT_LENGTH);
-    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// Control authentication. This layer always wraps mutation routes. A
@@ -1487,12 +1458,11 @@ struct AgentsResponse {
     agents: Vec<Agent>,
 }
 
-/// Anyone but the operator gets it without external wake prompts
-/// (`omit_wake_prompts_middleware`).
-async fn agents_handler(State(state): State<AppState>) -> Json<AgentsResponse> {
-    Json(AgentsResponse {
+async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let response = AgentsResponse {
         agents: state.store.snapshot().await,
-    })
+    };
+    agent_records_json(&state, &headers, &response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1500,7 +1470,11 @@ struct FleetQuery {
     selector: Option<String>,
 }
 
-async fn fleet_handler(State(state): State<AppState>, Query(query): Query<FleetQuery>) -> Response {
+async fn fleet_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FleetQuery>,
+) -> Response {
     let Some(fleet) = &state.fleet else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1519,7 +1493,8 @@ async fn fleet_handler(State(state): State<AppState>, Query(query): Query<FleetQ
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
         }
     };
-    Json(fleet.store.snapshot_selected(selector.as_ref()).await).into_response()
+    let snapshot = fleet.store.snapshot_selected(selector.as_ref()).await;
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1625,7 +1600,7 @@ async fn panes_handler(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
-async fn works_handler(State(state): State<AppState>) -> Json<WorkSnapshot> {
+async fn works_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let scan = state.refresh_pane_scan().await;
     let agents = state.store.snapshot().await;
     let mut work_store = state.work_store.lock().await;
@@ -1639,12 +1614,8 @@ async fn works_handler(State(state): State<AppState>) -> Json<WorkSnapshot> {
     }
     let records = work_store.records();
     drop(work_store);
-    Json(work::build_snapshot(
-        &scan.panes,
-        &agents,
-        &records,
-        scan.fetched_at,
-    ))
+    let snapshot = work::build_snapshot(&scan.panes, &agents, &records, scan.fetched_at);
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Serialize)]

@@ -718,9 +718,9 @@ fn not_external_clause() -> String {
          OR substr(to_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
          OR from_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
          OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
-         OR (kind = 'notice' AND json_extract(payload, '$.from.console') = 1 \
-             AND substr(json_extract(payload, '$.body'), 1, 6) = '[tend:' \
-             AND instr(json_extract(payload, '$.body'), '{EXTERNAL_NOTICE_MARK}') > 0))",
+         OR (kind = 'notice' AND COALESCE(json_extract(payload, '$.from.console'), 0) = 1 \
+             AND substr(COALESCE(json_extract(payload, '$.body'), ''), 1, 6) = '[tend:' \
+             AND instr(COALESCE(json_extract(payload, '$.body'), ''), '{EXTERNAL_NOTICE_MARK}') > 0))",
         n = EXTERNAL_SESSION_PREFIX.len(),
     )
 }
@@ -5314,6 +5314,63 @@ impl CollaborationStore {
     }
 
     async fn query_for_offset_locked(
+        &self,
+        caller: &Participant,
+        mailbox: RequestMailbox,
+        scope: MailboxScope,
+        query: &CollaborationQuery,
+        offset: usize,
+    ) -> Result<CollaborationPage, CollaborationError> {
+        if !query.hide_external {
+            return self
+                .query_page_locked(caller, mailbox, scope, query, offset)
+                .await;
+        }
+        // A reader who is not the operator learns no external row's id: a
+        // parent or thread filter on one reads as on an unknown id, and an
+        // ordinary row's link to one (a human escalation under an external
+        // assignment) is left out.
+        let linked: HashSet<String> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| involves_external(request))
+            .flat_map(|request| [Some(request.id.clone()), request.thread_id.clone()])
+            .flatten()
+            .collect();
+        let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
+        if probes.into_iter().flatten().any(|id| linked.contains(id)) {
+            return Ok(CollaborationPage {
+                requests: Vec::new(),
+                total: 0,
+                has_more: false,
+                next_cursor: None,
+            });
+        }
+        let mut page = self
+            .query_page_locked(caller, mailbox, scope, query, offset)
+            .await?;
+        for request in &mut page.requests {
+            if request
+                .parent_request_id
+                .as_ref()
+                .is_some_and(|id| linked.contains(id))
+            {
+                request.parent_request_id = None;
+            }
+            if request
+                .thread_id
+                .as_ref()
+                .is_some_and(|id| linked.contains(id))
+            {
+                request.thread_id = None;
+            }
+        }
+        Ok(page)
+    }
+
+    async fn query_page_locked(
         &self,
         caller: &Participant,
         mailbox: RequestMailbox,

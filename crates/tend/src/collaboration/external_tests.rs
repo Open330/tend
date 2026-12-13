@@ -2943,6 +2943,20 @@ async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
                 .await
                 .unwrap();
         }
+        // An agent's own notice that happens to read like one stays: only a
+        // console's is a progress notice, in SQLite as in memory.
+        store
+            .create(
+                pane("%2", "worker"),
+                owner.clone(),
+                NewRequest {
+                    kind: RequestKind::Notice,
+                    body: "[tend:req_x] @me (external participant) posted 1 new update(s)".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         let read = |hide_external| {
             let store = Arc::clone(&store);
@@ -2963,16 +2977,119 @@ async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
             }
         };
         let all = read(false).await;
-        assert_eq!(all.total, 6, "durable={durable}");
+        assert_eq!(all.total, 7, "durable={durable}");
         let hidden = read(true).await;
-        assert_eq!(hidden.total, 2, "durable={durable}");
+        assert_eq!(hidden.total, 3, "durable={durable}");
         let mut bodies: Vec<_> = hidden.requests.iter().map(|r| r.body.as_str()).collect();
         bodies.sort_unstable();
-        assert_eq!(bodies, ["Deployed to staging.", "ordinary"]);
+        assert_eq!(
+            bodies,
+            [
+                "Deployed to staging.",
+                "[tend:req_x] @me (external participant) posted 1 new update(s)",
+                "ordinary"
+            ]
+        );
         let text = serde_json::to_string(&hidden).unwrap();
         assert!(
             !text.contains("dots") && !text.contains("eng-1") && !text.contains("muse"),
             "{text}"
         );
+    }
+}
+
+/// A reader who is not the operator learns no external row's id through an
+/// ordinary row linked to it: a human escalation under an external
+/// assignment comes without its parent and thread, and a parent or thread
+/// filter on the assignment reads as on an unknown id. The operator keeps
+/// both. In memory and in SQLite.
+#[tokio::test]
+async fn hidden_external_rows_leave_no_links_or_filters_behind() {
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = if durable {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join("links.sqlite3")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
+        let owner = pane("%1", "owner");
+        let console = Participant::console(owner.room.clone());
+        let assignment = store
+            .external_dispatch(
+                owner.clone(),
+                Participant::external("dots", "eng-1"),
+                dispatch_input(),
+                None,
+            )
+            .await
+            .unwrap();
+        let child = store
+            .create(
+                owner.clone(),
+                console.clone(),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "which repo for the outside work?".into(),
+                    expects_reply: true,
+                    human_action: Some(HumanAction::Choice),
+                    parent_request_id: Some(assignment.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            child.parent_request_id.as_deref(),
+            Some(assignment.id.as_str())
+        );
+        assert!(child.thread_id.is_some());
+        let read = |hide_external, parent: Option<String>, thread: Option<String>| {
+            let store = Arc::clone(&store);
+            let console = console.clone();
+            async move {
+                store
+                    .query_for(
+                        &console,
+                        RequestMailbox::All,
+                        MailboxScope::All,
+                        &CollaborationQuery {
+                            hide_external,
+                            parent_request_id: parent,
+                            thread_id: thread,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let hidden = read(true, None, None).await;
+        assert_eq!(hidden.total, 1, "durable={durable}");
+        assert_eq!(hidden.requests[0].id, child.id);
+        assert!(hidden.requests[0].parent_request_id.is_none());
+        assert!(hidden.requests[0].thread_id.is_none());
+        let text = serde_json::to_string(&hidden).unwrap();
+        assert!(!text.contains(&assignment.id), "{text}");
+        let unknown = read(true, Some("req_0123456789abcdef_9".into()), None).await;
+        let thread = child.thread_id.clone().unwrap();
+        assert_eq!(read(true, Some(assignment.id.clone()), None).await, unknown);
+        assert_eq!(read(true, None, Some(thread.clone())).await, unknown);
+        assert_eq!(
+            read(true, None, Some("thread-unknown".into())).await,
+            unknown
+        );
+        // The operator keeps the links and the filters.
+        let operator = read(false, Some(assignment.id.clone()), None).await;
+        assert_eq!(operator.requests.len(), 1);
+        assert_eq!(
+            operator.requests[0].parent_request_id.as_deref(),
+            Some(assignment.id.as_str())
+        );
+        assert_eq!(read(false, None, Some(thread)).await.total, 2);
     }
 }
