@@ -61,10 +61,26 @@ pub(crate) async fn run(
     } else {
         Some(state.store.snapshot().await)
     };
-    let outcome = state
+    let mut outcome = state
         .home_sources
         .dismiss_seen(&board, agents.as_deref(), actor, device, request)
         .await?;
+    // A title stored before an upgrade from an agent's raw last prompt (an
+    // external wake prompt) or naming an external row reads, for a device,
+    // as the generic one: an agent's session id, else none.
+    if device {
+        let ids = state.collaboration.external_request_ids().await;
+        for item in &mut outcome.items {
+            if item
+                .title
+                .as_deref()
+                .is_some_and(|title| crate::collaboration::stale_external_text(title, &ids))
+            {
+                item.title = (item.target.kind == crate::home_board::dismiss::Kind::Agent)
+                    .then(|| item.target.id.clone());
+            }
+        }
+    }
     if outcome.dismissed + outcome.restored > 0 {
         state.home_sources.forget_boards().await;
     }
@@ -173,5 +189,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(undone.restored, 1);
+    }
+
+    /// A Dismiss-seen title stored before the upgrade from an agent's raw
+    /// last prompt (an external wake prompt), or naming an external row,
+    /// reads on a device's Undo as the generic one (the session id); the
+    /// operator's Undo still names it as stored.
+    #[tokio::test]
+    async fn a_devices_undo_never_returns_a_title_stored_from_an_external_wake() {
+        let dash = dashboard();
+        let mut outside = crate::dashboard::external_work::relay_console();
+        outside.console = false;
+        outside.agent_session_id = "external:p1:e1".into();
+        outside.pane = "%7".into();
+        let external = dash
+            .collaboration
+            .create(
+                outside,
+                crate::dashboard::external_work::relay_console(),
+                crate::collaboration::NewRequest {
+                    body: "Which repo?".into(),
+                    human_action: Some(crate::collaboration::HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let now = OffsetDateTime::now_utc();
+        for (title, device) in [
+            (
+                "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.".to_owned(),
+                true,
+            ),
+            (format!("read {external} next"), true),
+            (format!("read {external} next"), false),
+        ] {
+            dash.store.hydrate(vec![unknown(now)]).await;
+            let preview = run(&dash, "owner", false, false, Request::Preview)
+                .await
+                .unwrap();
+            let dismissed = run(
+                &dash,
+                "owner",
+                false,
+                false,
+                Request::Dismiss {
+                    targets: agent_targets(&preview),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(dismissed.dismissed, 1, "{dismissed:?}");
+            dash.home_sources
+                .retitle_seen_for_test("owner", &title)
+                .await;
+            let undone = run(
+                &dash,
+                "owner",
+                false,
+                device,
+                Request::Undo {
+                    batch: dismissed.batch.unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+            let shown = undone.items[0].title.as_deref();
+            if device {
+                assert_eq!(shown, Some("silent"), "{title}");
+            } else {
+                assert_eq!(shown, Some(title.as_str()), "the operator's, as stored");
+            }
+        }
     }
 }

@@ -520,7 +520,7 @@ impl LocalTask {
                     .map(FleetCommandResult::review_evidence_diff)
                     .map_err(|error| error.to_string())
             }
-            FleetOperation::ReviewSubmissionCheck { check } => self
+            FleetOperation::ReviewSubmissionCheck { check, .. } => self
                 .client
                 .review_submission_check(&check)
                 .await
@@ -935,6 +935,31 @@ fn device_decision_refusal(
     }
     Some(format!(
         "{}: host '{alias}' does not take a paired device's decisions",
+        tend::fleet::DEVICE_DECISION_REFUSED
+    ))
+}
+
+/// A paired device's exact review receipt check goes only to a relay that
+/// leaves external cards out of its decision reads at the source, as every
+/// other device read of that host: the controller's snapshot can be older
+/// than the relay connected now. Refused like a device's decision on an older
+/// host, which the device reads as not known.
+fn device_filter_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let FleetOperation::ReviewSubmissionCheck { device: true, .. } = operation else {
+        return None;
+    };
+    let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
+    if has(tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
+        && has(tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}: host '{alias}' does not leave external cards out for a paired device",
         tend::fleet::DEVICE_DECISION_REFUSED
     ))
 }
@@ -2268,6 +2293,13 @@ impl HostTask {
                                 )
                             })
                             .or_else(|| {
+                                device_filter_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
                                 review_dispose_refusal(
                                     &self.alias,
                                     &connected.hello,
@@ -2455,7 +2487,7 @@ impl HostTask {
                             );
                             RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
                         }
-                        FleetOperation::ReviewSubmissionCheck { check } => {
+                        FleetOperation::ReviewSubmissionCheck { check, .. } => {
                             audit_operation(&self.alias, "review_submission_check", 0);
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
                             RelayRequest::ReviewSubmissionCheck { request_id: id, check }
@@ -3661,6 +3693,32 @@ mod tests {
         }
         // The operator's plain read still reaches an older relay.
         assert!(device_decision_refusal("remote", &older, &read(false, false)).is_none());
+        // A device's exact review receipt goes only to a relay that filters
+        // external cards now, whatever the snapshot said; the owner's goes
+        // to any relay that checks receipts.
+        let receipt = |device| FleetOperation::ReviewSubmissionCheck {
+            check: tend::decision::ReviewSubmissionCheck {
+                id: "rev_1".into(),
+                submission: tend::decision::Submission {
+                    key: "k".into(),
+                    actor: "device:phone".into(),
+                    by: None,
+                },
+                generation: None,
+            },
+            device,
+        };
+        let checks_only = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+        ]);
+        let refusal = device_filter_refusal("remote", &checks_only, &receipt(true)).unwrap();
+        assert!(
+            refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+            "{refusal}"
+        );
+        assert!(device_filter_refusal("remote", &checks_only, &receipt(false)).is_none());
+        assert!(device_filter_refusal("remote", &current, &receipt(true)).is_none());
         // A device's Seen, Keep, Close all and answer likewise, checked at
         // dispatch against the relay connected now; the operator's still go.
         for device in [false, true] {

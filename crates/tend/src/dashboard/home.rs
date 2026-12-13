@@ -265,11 +265,14 @@ pub(in crate::dashboard) async fn device_raw_board(
         board_hosts(state),
         super::decisions::device_queue_sections(state, limit, count)
     );
-    // A device's agent lines never read an external wake prompt.
+    // A device's agent lines never read an external wake prompt, nor any
+    // field naming an external row of this host.
+    let ids = state.collaboration.external_request_ids().await;
     for host in &mut hosts {
-        host.agents
-            .iter_mut()
-            .for_each(crate::collaboration::omit_external_wake);
+        for agent in &mut host.agents {
+            crate::collaboration::omit_external_wake(agent);
+            crate::collaboration::omit_external_mentions(agent, &ids);
+        }
     }
     visible
         .iter_mut()
@@ -522,7 +525,16 @@ pub(super) async fn reviewed_handler(
     .await;
     state.home_sources.forget_boards().await;
     match result {
-        Some((item, key)) => Json(json!({"review": item, "review_key": key})).into_response(),
+        Some((mut item, key)) => {
+            // A Looks Good replayed onto a review stored before an upgrade
+            // returns that review: a device never reads its summary when it
+            // came from an external wake prompt or names an external row.
+            if device.is_some() {
+                let ids = state.collaboration.external_request_ids().await;
+                item.hide_external_summary(&ids);
+            }
+            Json(json!({"review": item, "review_key": key})).into_response()
+        }
         None => refusal(status, &outcome),
     }
 }
@@ -716,7 +728,11 @@ pub(super) async fn instruction_handler(
 
 /// The review record for a unit: on its Work or its agent's session,
 /// summarized by its line (or title), under the Mac's key.
-fn new_review(unit: &Value, key: &str, by: &str) -> crate::review::NewReview {
+pub(in crate::dashboard) fn new_review(
+    unit: &Value,
+    key: &str,
+    by: &str,
+) -> crate::review::NewReview {
     let source = unit.get("source").cloned().unwrap_or(Value::Null);
     let field = |name: &str| {
         source

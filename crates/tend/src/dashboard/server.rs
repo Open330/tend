@@ -894,13 +894,24 @@ async fn read_auth_middleware(
 /// The operator's response is serialized as before. The event stream
 /// redacts its own frames (`events_handler`), and a device's routes their
 /// own rows.
-fn agent_records_json<T: Serialize>(state: &AppState, headers: &HeaderMap, value: &T) -> Response {
+///
+/// Any string in them that names an external row's id (an agent's
+/// `pending_command` after a reply wake, `tend msg wait <id>`) is left out
+/// too ([`crate::collaboration::omit_external_mentions`]), with this host's
+/// external ids read once per response.
+async fn agent_records_json<T: Serialize>(
+    state: &AppState,
+    headers: &HeaderMap,
+    value: &T,
+) -> Response {
     if dashboard_details_authorized(state, headers) {
         return Json(value).into_response();
     }
     match serde_json::to_value(value) {
         Ok(mut value) => {
             crate::collaboration::omit_external_wake(&mut value);
+            let ids = state.collaboration.external_request_ids().await;
+            crate::collaboration::omit_external_mentions(&mut value, &ids);
             Json(value).into_response()
         }
         Err(error) => (
@@ -1497,7 +1508,7 @@ async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
     let response = AgentsResponse {
         agents: state.store.snapshot().await,
     };
-    agent_records_json(&state, &headers, &response)
+    agent_records_json(&state, &headers, &response).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1529,7 +1540,7 @@ async fn fleet_handler(
         }
     };
     let snapshot = fleet.store.snapshot_selected(selector.as_ref()).await;
-    agent_records_json(&state, &headers, &snapshot)
+    agent_records_json(&state, &headers, &snapshot).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1650,7 +1661,7 @@ async fn works_handler(State(state): State<AppState>, headers: HeaderMap) -> Res
     let records = work_store.records();
     drop(work_store);
     let snapshot = work::build_snapshot(&scan.panes, &agents, &records, scan.fetched_at);
-    agent_records_json(&state, &headers, &snapshot)
+    agent_records_json(&state, &headers, &snapshot).await
 }
 
 #[derive(Debug, Serialize)]
@@ -3365,6 +3376,8 @@ async fn events_handler(
     let mut snapshot = serde_json::to_value(&snapshot).unwrap_or_default();
     if redact {
         crate::collaboration::omit_external_wake(&mut snapshot);
+        let ids = state.collaboration.external_request_ids().await;
+        crate::collaboration::omit_external_mentions(&mut snapshot, &ids);
     }
 
     // Construct the `SubscriberGuard` *first* so the connect bump and
@@ -3383,14 +3396,25 @@ async fn events_handler(
     // We capture the metrics handle so the `move`-d closure can read
     // the current count without needing to hop back to `state`.
     let metrics_for_stream = state.metrics.clone();
-    let live = BroadcastStream::new(rx).map(move |res| {
+    let collaboration = Arc::clone(&state.collaboration);
+    let live = BroadcastStream::new(rx).then(move |res| {
         if res.is_ok() {
             tracing::trace!(
                 subscribers = metrics_for_stream.sse_subscribers(),
                 "sse.transition_broadcast",
             );
         }
-        map_transition_recv_to_sse(res, redact)
+        let collaboration = Arc::clone(&collaboration);
+        async move {
+            // The external ids as of this frame, so a row made external
+            // after the stream opened is left out too.
+            let ids = if redact {
+                collaboration.external_request_ids().await
+            } else {
+                std::collections::HashSet::new()
+            };
+            map_transition_recv_to_sse(res, redact, &ids)
+        }
     });
 
     // `SubscriberGuard` decrements on stream drop — handles browser
@@ -3422,12 +3446,14 @@ async fn events_handler(
 pub(crate) fn map_transition_recv_to_sse(
     res: Result<Transition, BroadcastStreamRecvError>,
     redact: bool,
+    external_ids: &std::collections::HashSet<String>,
 ) -> SseEvent {
     match res {
         Ok(t) => {
             let mut value = serde_json::to_value(&t).unwrap_or_default();
             if redact {
                 crate::collaboration::omit_external_wake(&mut value);
+                crate::collaboration::omit_external_mentions(&mut value, external_ids);
             }
             SseEvent::default()
                 .event("transition")
@@ -5948,6 +5974,7 @@ mod tests {
                     submission: submission.clone(),
                     generation: None,
                 },
+                device: false,
             }),
             json!(FleetOperation::StartRecovery {
                 recovery: crate::collaboration::start_failed::StartRecovery {
@@ -6976,6 +7003,128 @@ mod tests {
             !text.contains("secret-1") && !text.contains("muse"),
             "{board}"
         );
+    }
+
+    /// Any field of an agent record that names an external row's id (here
+    /// `pending_command`, as an agent following a reply wake runs `tend msg
+    /// wait <id>`) is left out for every reader but the operator:
+    /// `/api/agents`, the event stream's snapshot and transitions, a
+    /// device's Home agent lines. An ordinary id stays.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every reader of an agent record
+    async fn no_agent_field_names_an_external_row_to_anyone_but_the_operator() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let mut outside = console();
+        outside.console = false;
+        outside.agent_session_id = "external:p1:e1".into();
+        outside.pane = "%7".into();
+        let ask = || NewRequest {
+            human_action: Some(HumanAction::Choice),
+            body: "Which repo?".into(),
+            ..NewRequest::default()
+        };
+        let external = collaboration
+            .create(outside, console(), ask())
+            .await
+            .unwrap()
+            .id;
+        let mut inside = console();
+        inside.console = false;
+        inside.agent_session_id = "sess-a".into();
+        inside.pane = "%8".into();
+        let ordinary = collaboration
+            .create(inside, console(), ask())
+            .await
+            .unwrap()
+            .id;
+        let row = |session: &str, command: String| {
+            let mut agent = crate::agent_locator::tests::agent(session, None);
+            agent.pending_command = Some(command);
+            agent.state = crate::AgentState::Working;
+            agent.started_at = OffsetDateTime::now_utc();
+            agent.last_activity_at = OffsetDateTime::now_utc();
+            agent.state_entered_at = OffsetDateTime::now_utc();
+            agent
+        };
+        let reading = row("reading", format!("tend msg wait {external}"));
+        let plain = row("plain", format!("tend msg wait {ordinary}"));
+        let state = public_read_state("secret").with_collaboration(Arc::clone(&collaboration));
+        state
+            .store
+            .hydrate(vec![reading.clone(), plain.clone()])
+            .await;
+        let app = router(state.clone());
+        let get = |auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri("/api/agents");
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get(None).await;
+        let text = public.to_string();
+        assert!(!text.contains(external.as_str()), "{public}");
+        assert!(
+            text.contains(&format!("tend msg wait {ordinary}")),
+            "{public}"
+        );
+        assert!(text.contains("reading"), "the agent itself stays: {public}");
+        let owner = get(Some("Bearer secret")).await.to_string();
+        assert!(
+            owner.contains(&format!("tend msg wait {external}")),
+            "{owner}"
+        );
+
+        // The event stream: its snapshot, and a transition.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&first);
+        assert!(
+            first.contains("reading") && !first.contains(external.as_str()),
+            "{first}"
+        );
+        let ids = collaboration.external_request_ids().await;
+        let transition = Transition {
+            from: crate::AgentState::Idle,
+            to: crate::AgentState::Working,
+            agent: Arc::new(reading.clone()),
+        };
+        let frame = map_transition_recv_to_sse(Ok(transition), true, &ids);
+        let frame = format!("{frame:?}");
+        assert!(!frame.contains(external.as_str()), "{frame}");
+
+        // A device's Home agent lines.
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert!(!board.to_string().contains(external.as_str()), "{board}");
     }
 
     #[tokio::test]
@@ -8585,6 +8734,7 @@ mod tests {
     /// comes from its own board, a stale key is refused, and the mark is
     /// the Mac's record, so the operator's board shows it reviewed.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario: earlier record, mark, history
     async fn an_operate_device_marks_looks_good_on_the_boards_key() {
         let matrix = home_matrix(DashboardAuthMode::Token).await;
         let id = AgentId {
@@ -8631,6 +8781,23 @@ mod tests {
             .as_str()
             .expect("the device board carries the key");
         let id = unit["id"].as_str().unwrap();
+        // A Looks Good a build before the upgrade recorded for this unit,
+        // its summary taken from an agent's raw external wake prompt: the
+        // device's mark replays onto it and never reads that summary, nor
+        // does its history. The operator's history keeps it as stored.
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.";
+        let owner_board =
+            crate::dashboard::home::board(&matrix.state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let owner_unit = owner_board["lanes"]["finished"]["groups"][0]["items"][0].clone();
+        let mut earlier = crate::dashboard::home::new_review(&owner_unit, key, "web:token");
+        earlier.summary = wake.into();
+        matrix
+            .state
+            .reviews
+            .record(earlier, crate::review::DispositionKind::Accepted, None)
+            .await
+            .unwrap();
         let stale = matrix_call(
             &matrix.app,
             "POST",
@@ -8651,14 +8818,38 @@ mod tests {
         assert_eq!(marked.status(), StatusCode::OK);
         let record = body_json(marked).await;
         assert_eq!(record["review_key"], key);
-        let by = record["review"]["disposition"]["by"]["label"]
-            .as_str()
-            .unwrap_or("");
+        assert_eq!(
+            record["review"]["summary"],
+            crate::review::GENERIC_HOME_SUMMARY,
+            "{record}"
+        );
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        assert!(!history.to_string().contains("secret-1"), "{history}");
         assert!(
-            by.contains("route-matrix"),
-            "recorded as the device: {record}"
+            history
+                .to_string()
+                .contains(crate::review::GENERIC_HOME_SUMMARY),
+            "{history}"
         );
         let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_history = body_json(
+            matrix_call(
+                &matrix.app,
+                "GET",
+                "/api/decisions/history",
+                &operator,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            owner_history.to_string().contains("secret-1"),
+            "{owner_history}"
+        );
         let board =
             body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
         assert_eq!(
@@ -10037,7 +10228,7 @@ mod tests {
             .await
             .expect("stream should yield the buffered Transition")
             .expect("Ok(Transition), not Lagged");
-        let sse = map_transition_recv_to_sse(Ok(next), false);
+        let sse = map_transition_recv_to_sse(Ok(next), false, &std::collections::HashSet::new());
 
         // To assert the on-the-wire shape (event-type tag + JSON payload),
         // hand the encoded `SseEvent` to `Sse::new` and consume the resulting
@@ -10162,7 +10353,7 @@ mod tests {
             matches!(next, Err(BroadcastStreamRecvError::Lagged(_))),
             "expected Lagged after overflowing capacity-2 channel with 5 sends, got {next:?}",
         );
-        let lagged_sse = map_transition_recv_to_sse(next, false);
+        let lagged_sse = map_transition_recv_to_sse(next, false, &std::collections::HashSet::new());
         // axum's `Event` Debug renders the on-the-wire SSE bytes
         // (e.g. `event: lagged\ndata: 3\n\n`), so a substring match on the
         // formatted Debug output asserts the encoded event-type tag.
@@ -10186,7 +10377,8 @@ mod tests {
             recovered.is_ok(),
             "post-lag poll should yield a regular Transition: {recovered:?}",
         );
-        let ok_sse = map_transition_recv_to_sse(recovered, false);
+        let ok_sse =
+            map_transition_recv_to_sse(recovered, false, &std::collections::HashSet::new());
         let ok_dbg = format!("{ok_sse:?}");
         assert!(
             ok_dbg.contains("transition"),

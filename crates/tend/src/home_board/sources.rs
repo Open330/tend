@@ -180,6 +180,12 @@ impl HomeSources {
         }
     }
 
+    /// [`super::later::Store::retitle_seen_for_test`].
+    #[cfg(test)]
+    pub(crate) async fn retitle_seen_for_test(&self, actor: &str, title: &str) {
+        self.later.retitle_seen_for_test(actor, title).await;
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,

@@ -516,8 +516,14 @@ pub async fn read_pending_for(
             .await
     };
     let reviews = match page {
-        Ok(page) => {
+        Ok(mut page) => {
             truncated |= page.has_more;
+            if external == ExternalCards::Hide {
+                let ids = collaboration.external_request_ids().await;
+                page.items
+                    .iter_mut()
+                    .for_each(|item| item.hide_external_summary(&ids));
+            }
             page.items
         }
         Err(error) => {
@@ -602,8 +608,16 @@ pub async fn read_history_for(
         Vec::new()
     };
     let decided = match reviews.decided(limit).await {
-        Ok(page) => {
+        Ok(mut page) => {
             truncated |= page.has_more;
+            // A summary stored from an external wake prompt (before an
+            // upgrade) or naming an external row never reaches a device.
+            if hide_external {
+                let ids = collaboration.external_request_ids().await;
+                page.items
+                    .iter_mut()
+                    .for_each(|item| item.hide_external_summary(&ids));
+            }
             page.items
         }
         Err(error) => {

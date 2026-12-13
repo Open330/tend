@@ -307,6 +307,7 @@ async fn review_remote(
         host,
         FleetOperation::ReviewSubmissionCheck {
             check: review_check(check, mine),
+            device,
         },
     )
     .await;

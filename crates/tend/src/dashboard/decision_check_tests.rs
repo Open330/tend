@@ -460,7 +460,7 @@ fn run_review_check_relay(
                 ) => FleetCommandResult::decision_history(
                     read_history(&reviews, &mailbox, limit, true, false).await,
                 ),
-                ("upgraded", FleetOperation::ReviewSubmissionCheck { check }) => {
+                ("upgraded", FleetOperation::ReviewSubmissionCheck { check, .. }) => {
                     FleetCommandResult::review_submission_check(check.read(&reviews).await.unwrap())
                 }
                 other => panic!("unexpected Fleet operation {other:?}"),
@@ -779,7 +779,12 @@ async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
     let mut exact = old.clone();
     exact.alias = "exact".into();
     exact.capabilities.push(SUBMISSION_CHECK_CAPABILITY.into());
-    for host in [old, filtering, exact] {
+    let mut current = filtering.clone();
+    current.alias = "current".into();
+    current
+        .capabilities
+        .push(SUBMISSION_CHECK_CAPABILITY.into());
+    for host in [old, filtering, exact, current] {
         store.upsert_host(host).await;
     }
     let (runtime, mut commands) = FleetRuntime::new(store);
@@ -811,6 +816,12 @@ async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
                         read_history_for(&reviews, &mailbox, limit, true, false, hide_external)
                             .await,
                     )
+                }
+                // The device flag rides the exact check, so the Fleet
+                // manager can hold it to the relay connected now.
+                FleetOperation::ReviewSubmissionCheck { check, device } => {
+                    log.lock().unwrap().push(format!("{host}:exact:{device}"));
+                    FleetCommandResult::review_submission_check(check.read(&reviews).await.unwrap())
                 }
                 other => panic!("unexpected Fleet operation {other:?}"),
             };
@@ -844,6 +855,15 @@ async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
         );
     }
     assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    assert_eq!(
+        receipt("current", true).await,
+        json!({"state": "pending", "generation": 1})
+    );
+    assert_eq!(asked.lock().unwrap().clone(), ["current:exact:true"]);
+    asked.lock().unwrap().clear();
+    receipt("current", false).await;
+    assert_eq!(asked.lock().unwrap().clone(), ["current:exact:false"]);
+    asked.lock().unwrap().clear();
     assert_eq!(
         receipt("filtering", true).await,
         json!({"state": "pending", "generation": 1})

@@ -1083,6 +1083,12 @@ pub enum FleetOperation {
     },
     ReviewSubmissionCheck {
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device asks: sent only to a relay that leaves external
+        /// cards out of its decision reads at the source
+        /// ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]), checked by the
+        /// Fleet manager against the relay connected now. Not sent on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         recovery: crate::collaboration::start_failed::StartRecovery,

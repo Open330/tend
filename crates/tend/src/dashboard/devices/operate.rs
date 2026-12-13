@@ -214,7 +214,13 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
     match serde_json::to_value(&snapshot) {
-        Ok(value) => Json(cut(&value)).into_response(),
+        Ok(value) => {
+            // Nor any field naming an external row of this host.
+            let mut cut = cut(&value);
+            let ids = state.collaboration.external_request_ids().await;
+            crate::collaboration::omit_external_mentions(&mut cut, &ids);
+            Json(cut).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),

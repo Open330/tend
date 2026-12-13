@@ -275,6 +275,38 @@ pub struct ReviewDisposition {
     pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
+/// The summary a paired device reads in place of one stored from an
+/// external wake prompt or naming an external row
+/// ([`ReviewItem::hide_external_summary`]).
+pub const GENERIC_HOME_SUMMARY: &str = "Reviewed in Home";
+/// [`GENERIC_HOME_SUMMARY`] for a review not filed from Home.
+pub const GENERIC_SUMMARY: &str = "Result for review";
+
+impl ReviewItem {
+    /// For a paired device: a summary stored (before an upgrade, from an
+    /// agent's raw last prompt) that is one of tend's external wake prompts
+    /// or names an external row's id
+    /// ([`crate::collaboration::stale_external_text`]) reads as a generic
+    /// one instead.
+    pub fn hide_external_summary<S: std::hash::BuildHasher>(
+        &mut self,
+        ids: &std::collections::HashSet<String, S>,
+    ) {
+        if crate::collaboration::stale_external_text(&self.summary, ids) {
+            let home = self
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("home:"));
+            self.summary.clear();
+            self.summary.push_str(if home {
+                GENERIC_HOME_SUMMARY
+            } else {
+                GENERIC_SUMMARY
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewItem {
     pub id: String,

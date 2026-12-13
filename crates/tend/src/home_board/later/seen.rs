@@ -349,3 +349,21 @@ impl Store {
         .map_err(|error| error.to_string())?
     }
 }
+
+#[cfg(test)]
+impl Store {
+    /// Give every Dismiss-seen mark of `actor` the stored title `title`, as
+    /// a build before the upgrade could have written it (route tests).
+    pub(crate) async fn retitle_seen_for_test(&self, actor: &str, title: &str) {
+        let title = title.to_owned();
+        self.update(actor, move |own| {
+            for (key, mark) in own.iter_mut() {
+                if split(key).is_some() {
+                    mark.title = Some(title.clone());
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

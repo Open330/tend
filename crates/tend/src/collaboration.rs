@@ -728,6 +728,63 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
     }
 }
 
+/// Whether `text` names one of `ids` as a whole word (an id is made of
+/// letters, digits, `_`, `-` and `:`), so `req_1` is not found in `req_10`.
+#[must_use]
+pub fn mentions_any<S: std::hash::BuildHasher>(
+    text: &str,
+    ids: &std::collections::HashSet<String, S>,
+) -> bool {
+    !ids.is_empty()
+        && text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':')))
+            .any(|word| !word.is_empty() && ids.contains(word))
+}
+
+/// Text stored before an upgrade that a paired device must not get: derived
+/// from one of tend's external wake prompts ([`external_wake_prompt`], every
+/// wording it has had) or naming an external row's id ([`mentions_any`]).
+/// Such a stored title or summary is replaced by a generic one on device
+/// output.
+#[must_use]
+pub fn stale_external_text<S: std::hash::BuildHasher>(
+    text: &str,
+    ids: &std::collections::HashSet<String, S>,
+) -> bool {
+    external_wake_prompt(text) || mentions_any(text, ids)
+}
+
+/// Take out of a serialized response, at any depth, every string that names
+/// an external row's id (`ids`, [`CollaborationStore::external_request_ids`]):
+/// an object's field is left out entirely, an array's item dropped. For
+/// agent records read by anyone but the operator: an agent's
+/// `pending_command` (`tend msg wait <id>` after a reply wake), or any other
+/// field that came to hold such an id, never shows it.
+pub fn omit_external_mentions<S: std::hash::BuildHasher>(
+    value: &mut serde_json::Value,
+    ids: &std::collections::HashSet<String, S>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let named = |value: &serde_json::Value| value.as_str().is_some_and(|s| mentions_any(s, ids));
+    match value {
+        serde_json::Value::Array(items) => {
+            items.retain(|item| !named(item));
+            for item in items {
+                omit_external_mentions(item, ids);
+            }
+        }
+        serde_json::Value::Object(row) => {
+            row.retain(|_, field| !named(field));
+            for field in row.values_mut() {
+                omit_external_mentions(field, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The SQL form of `NOT` [`involves_external`], over the indexed endpoint
 /// columns and a progress notice's stored body (constants only, no values
 /// bound).
