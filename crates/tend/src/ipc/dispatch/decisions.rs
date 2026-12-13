@@ -773,6 +773,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
         let by = crate::fleet_decisions::Decider {
             actor: &actor,
             surface,
+            device: false,
         };
         return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
             .await
@@ -787,6 +788,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",
+        device: false,
     };
     let (close, request_id, episode) = match body {
         RequestBody::DecisionKeepOnHost {

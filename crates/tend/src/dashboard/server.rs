@@ -1436,10 +1436,17 @@ struct AgentsResponse {
     agents: Vec<Agent>,
 }
 
-async fn agents_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(AgentsResponse {
+async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let response = AgentsResponse {
         agents: state.store.snapshot().await,
-    })
+    };
+    if dashboard_details_authorized(&state, &headers) {
+        return Json(response).into_response();
+    }
+    // Anyone but the operator: no external wake prompt.
+    let mut value = serde_json::to_value(&response).unwrap_or_default();
+    crate::collaboration::omit_external_wake(&mut value);
+    Json(value).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3296,9 +3303,17 @@ async fn agents_by_state_cached(state: &AppState) -> (BTreeMap<String, u64>, u64
 /// then subscribe — would *miss* such a transition entirely.
 async fn events_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = state.store.subscribe();
     let snapshot = state.store.snapshot().await;
+    // Anyone but the operator reads no external wake prompt, in the
+    // snapshot or a transition.
+    let redact = !dashboard_details_authorized(&state, &headers);
+    let mut snapshot = serde_json::to_value(&snapshot).unwrap_or_default();
+    if redact {
+        crate::collaboration::omit_external_wake(&mut snapshot);
+    }
 
     // Construct the `SubscriberGuard` *first* so the connect bump and
     // matching disconnect bump are owned by the same RAII handle —
@@ -3323,7 +3338,7 @@ async fn events_handler(
                 "sse.transition_broadcast",
             );
         }
-        map_transition_recv_to_sse(res)
+        map_transition_recv_to_sse(res, redact)
     });
 
     // `SubscriberGuard` decrements on stream drop — handles browser
@@ -3354,12 +3369,19 @@ async fn events_handler(
 /// full HTTP roundtrip and without duplicating the encoding rules.
 pub(crate) fn map_transition_recv_to_sse(
     res: Result<Transition, BroadcastStreamRecvError>,
+    redact: bool,
 ) -> SseEvent {
     match res {
-        Ok(t) => SseEvent::default()
-            .event("transition")
-            .json_data(&t)
-            .unwrap_or_else(|_| SseEvent::default().event("transition").data("{}")),
+        Ok(t) => {
+            let mut value = serde_json::to_value(&t).unwrap_or_default();
+            if redact {
+                crate::collaboration::omit_external_wake(&mut value);
+            }
+            SseEvent::default()
+                .event("transition")
+                .json_data(&value)
+                .unwrap_or_else(|_| SseEvent::default().event("transition").data("{}"))
+        }
         Err(BroadcastStreamRecvError::Lagged(n)) => {
             SseEvent::default().event("lagged").data(n.to_string())
         }
@@ -4321,9 +4343,13 @@ mod tests {
     /// does not have, which the host says in its own words (an error the
     /// relay passes on). A host whose relay does not advertise
     /// `fleet_device_decisions_v1` is sent nothing for a device and answers
-    /// every id alike. Reads go out without acknowledging.
+    /// every id alike. A host whose snapshot still advertises it but whose
+    /// relay no longer does (the Fleet manager refuses the device's command
+    /// at dispatch) answers every id alike too. Reads go out without
+    /// acknowledging, and the owner's Close all labelled `ios` goes out as
+    /// the owner's.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // one matrix, both hosts
+    #[allow(clippy::too_many_lines)] // one matrix, three hosts
     async fn a_device_decision_on_a_remote_external_card_reads_as_an_unknown_id() {
         use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
         use crate::collaboration::Participant;
@@ -4348,7 +4374,7 @@ mod tests {
             .unwrap();
         let external_id = external.id.clone();
         let store = Arc::new(crate::fleet::FleetStore::new());
-        for alias in ["mini", "old"] {
+        for alias in ["mini", "old", "stale"] {
             let mut host = fleet_host(alias, "test");
             host.node_id = Some(crate::NodeId::generate());
             host.mode = HostAccessMode::Control;
@@ -4358,7 +4384,7 @@ mod tests {
                 crate::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY.into(),
                 crate::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY.into(),
             ];
-            if alias == "mini" {
+            if alias != "old" {
                 host.capabilities
                     .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
             }
@@ -4375,6 +4401,15 @@ mod tests {
                 log.lock()
                     .unwrap()
                     .push(format!("{} {:?}", command.host, command.operation));
+                if command.host == "stale" {
+                    // What the Fleet manager answers at dispatch when the
+                    // relay it holds does not take a device's decisions.
+                    let _ = command.reply.send(Err(format!(
+                        "{}: host 'stale' does not take a paired device's decisions",
+                        crate::fleet::DEVICE_DECISION_REFUSED
+                    )));
+                    continue;
+                }
                 let result = match command.operation {
                     FleetOperation::CollaborationGet {
                         request_id, peek, ..
@@ -4446,7 +4481,8 @@ mod tests {
             ]
         };
         let unknown = "req_0123456789abcdef_9".to_owned();
-        for host in ["mini", "old"] {
+        let mut answers = BTreeMap::<&str, Vec<_>>::new();
+        for host in ["mini", "old", "stale"] {
             for ((path, body), (unknown_path, unknown_body)) in calls(&external_id, host)
                 .into_iter()
                 .zip(calls(&unknown, host))
@@ -4454,14 +4490,48 @@ mod tests {
                 let named = call(path.clone(), body, external_id.clone()).await;
                 let not_there = call(unknown_path, unknown_body, unknown.clone()).await;
                 assert_eq!(named, not_there, "{host} {path}");
+                answers
+                    .entry(host)
+                    .or_default()
+                    .push((named.0, named.1.replace(host, "HOST")));
             }
         }
-        let sent = sent.lock().unwrap().clone();
-        assert!(!sent.is_empty());
+        // The refused host reads exactly as an id the capable host lacks.
+        assert_eq!(answers["stale"], answers["mini"]);
+        assert_eq!(answers["old"], answers["mini"]);
+        let devices = sent.lock().unwrap().clone();
+        assert!(devices.iter().any(|line| line.starts_with("stale ")));
         assert!(
-            sent.iter().all(|line| line.starts_with("mini ")),
-            "nothing goes to a host without the capability: {sent:?}"
+            !devices.iter().any(|line| line.starts_with("old ")),
+            "nothing goes to a host without the capability: {devices:?}"
         );
+        for line in devices
+            .iter()
+            .filter(|line| !line.contains("CollaborationGet"))
+        {
+            assert!(line.contains("device: true"), "{line}");
+        }
+
+        // The owner's Close all labelled `ios` carries no device flag.
+        let as_owner = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/close-unanswerable",
+            &as_owner,
+            Some(
+                json!({"items": [{"request_id": external_id, "episode": "e1"}],
+                "host": "mini", "by_label": "ios"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let owner = sent.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            owner.starts_with("mini DecisionCloseUnanswerable"),
+            "{owner}"
+        );
+        assert!(owner.contains("device: false"), "{owner}");
     }
 
     /// The operator's Home board takes its snooze sample from the device
@@ -6471,6 +6541,103 @@ mod tests {
             let status = response.status();
             assert!(status.is_client_error(), "{status}");
         }
+    }
+
+    /// An agent whose last prompt is tend's wake about an external
+    /// participant's work (here in the earlier wording, as a snapshot or
+    /// prompt history saved before an upgrade hydrates it) keeps it for the
+    /// operator, and every other reader's response leaves the field out:
+    /// `/api/agents` and `/api/events` in `public_read`, a device's fleet
+    /// rows and its Home board.
+    #[tokio::test]
+    async fn external_wake_prompts_reach_only_the_operator() {
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready. Read it with tend_wait or `tend msg wait dispatch-secret-1`.";
+        let mut agent = crate::agent_locator::tests::agent("woken", None);
+        agent.last_prompt = Some(wake.into());
+        agent.state = crate::AgentState::Working;
+        agent.started_at = OffsetDateTime::now_utc();
+        agent.last_activity_at = OffsetDateTime::now_utc();
+        agent.state_entered_at = OffsetDateTime::now_utc();
+        let state = public_read_state("secret");
+        state.store.hydrate(vec![agent.clone()]).await;
+        let app = router(state.clone());
+        let get = |uri: &'static str, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get("/api/agents", None).await;
+        assert!(public["agents"][0].get("last_prompt").is_none(), "{public}");
+        assert_eq!(public["agents"][0]["agent_session_id"], "woken", "{public}");
+        let owner = get("/api/agents", Some("Bearer secret")).await;
+        assert_eq!(owner["agents"][0]["last_prompt"], wake, "{owner}");
+
+        // The event stream's first frame (the snapshot).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&first);
+        assert!(
+            first.contains("woken") && !first.contains("secret-1"),
+            "{first}"
+        );
+
+        // A device's fleet rows and Home board.
+        let rows = crate::dashboard::devices::operate_cut_for_test(&json!({"hosts": [
+            {"alias": "here", "remote": {"agents": [serde_json::to_value(&agent).unwrap()]}}
+        ]}));
+        assert!(
+            rows["hosts"][0]["remote"]["agents"][0]
+                .get("last_prompt")
+                .is_none(),
+            "{rows}"
+        );
+        let mut noticed = agent.clone();
+        noticed.session_id = "noticed".into();
+        noticed.last_prompt = Some(
+            "[tend:req_notice_1] @muse (external participant) posted 1 new update(s) on your assignment, latest #4.".into(),
+        );
+        state.store.hydrate(vec![agent.clone(), noticed]).await;
+        let owner_board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(
+            owner_board.to_string().contains("muse"),
+            "the case: {owner_board}"
+        );
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let text = board.to_string();
+        assert!(
+            !text.contains("secret-1") && !text.contains("muse"),
+            "{board}"
+        );
     }
 
     #[tokio::test]
@@ -9484,7 +9651,7 @@ mod tests {
             .await
             .expect("stream should yield the buffered Transition")
             .expect("Ok(Transition), not Lagged");
-        let sse = map_transition_recv_to_sse(Ok(next));
+        let sse = map_transition_recv_to_sse(Ok(next), false);
 
         // To assert the on-the-wire shape (event-type tag + JSON payload),
         // hand the encoded `SseEvent` to `Sse::new` and consume the resulting
@@ -9609,7 +9776,7 @@ mod tests {
             matches!(next, Err(BroadcastStreamRecvError::Lagged(_))),
             "expected Lagged after overflowing capacity-2 channel with 5 sends, got {next:?}",
         );
-        let lagged_sse = map_transition_recv_to_sse(next);
+        let lagged_sse = map_transition_recv_to_sse(next, false);
         // axum's `Event` Debug renders the on-the-wire SSE bytes
         // (e.g. `event: lagged\ndata: 3\n\n`), so a substring match on the
         // formatted Debug output asserts the encoded event-type tag.
@@ -9633,7 +9800,7 @@ mod tests {
             recovered.is_ok(),
             "post-lag poll should yield a regular Transition: {recovered:?}",
         );
-        let ok_sse = map_transition_recv_to_sse(recovered);
+        let ok_sse = map_transition_recv_to_sse(recovered, false);
         let ok_dbg = format!("{ok_sse:?}");
         assert!(
             ok_dbg.contains("transition"),

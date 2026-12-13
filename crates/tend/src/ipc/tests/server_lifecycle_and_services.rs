@@ -3821,6 +3821,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             actor: "device:phone-1".into(),
             surface: "ios".into(),
             controller: "jiun-mbp".into(),
+            device: true,
         })
         .await
         .unwrap();
@@ -3831,6 +3832,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             actor: "web:owner@example.com".into(),
             surface: "web".into(),
             controller: "jiun-mbp".into(),
+            device: false,
         })
         .await
         .unwrap();
@@ -3857,6 +3859,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             controller: "jiun-mbp".into(),
             actor: "device:phone-1".into(),
             surface: "ios".into(),
+            device: true,
         })
     );
     assert_eq!(
@@ -3865,6 +3868,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             controller: "jiun-mbp".into(),
             actor: "web:owner@example.com".into(),
             surface: "web".into(),
+            device: false,
         })
     );
     tx.send(()).unwrap();
@@ -4052,9 +4056,11 @@ async fn a_relayed_device_decision_reads_an_external_card_as_unknown() {
         .id;
     let unknown = "req_0123456789abcdef_9".to_owned();
     let reviews = crate::review::ReviewStore::in_memory();
-    let outcome = |id: &str, surface: &str| {
-        let via =
-            serde_json::json!({"controller": "mini", "actor": "device:phone", "surface": surface});
+    // The device flag, not the surface label, says a paired device decided:
+    // the owner's own Close all can carry the label "ios".
+    let outcome = |id: &str, surface: &str, device: bool| {
+        let via = serde_json::json!({"controller": "mini", "actor": "device:phone",
+            "surface": surface, "device": device});
         let origin = crate::decision_queue::operator_origin();
         let bodies = [
             serde_json::json!({"kind": "fleet_decision_seen", "request_id": id, "origin": origin,
@@ -4080,7 +4086,7 @@ async fn a_relayed_device_decision_reads_an_external_card_as_unknown() {
             out
         }
     };
-    let device_unknown = outcome(&unknown, "ios").await;
+    let device_unknown = outcome(&unknown, "ios", true).await;
     assert!(
         device_unknown[0].contains("not found"),
         "{device_unknown:?}"
@@ -4093,11 +4099,20 @@ async fn a_relayed_device_decision_reads_an_external_card_as_unknown() {
         device_unknown[2].contains("no such request"),
         "{device_unknown:?}"
     );
-    assert_eq!(outcome(&external, "ios").await, device_unknown);
-    let operator = outcome(&external, "web").await;
-    let operator_unknown = outcome(&unknown, "web").await;
+    assert_eq!(outcome(&external, "ios", true).await, device_unknown);
+    let operator = outcome(&external, "web", false).await;
+    let operator_unknown = outcome(&unknown, "web", false).await;
     for (seen, unseen) in operator.iter().zip(&operator_unknown) {
         assert_ne!(seen, unseen, "the operator still reaches the card");
+    }
+    // The owner labelled "ios" without the device flag keeps real outcomes.
+    let labelled = outcome(&external, "ios", false).await;
+    let labelled_unknown = outcome(&unknown, "ios", false).await;
+    for (seen, unseen) in labelled.iter().zip(&labelled_unknown) {
+        assert_ne!(
+            seen, unseen,
+            "the owner labelled ios still reaches the card"
+        );
     }
     let row = mailbox.row_for_test(&external).await.unwrap();
     assert!(row.needs_human_response() && row.seen.is_none());

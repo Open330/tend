@@ -261,10 +261,16 @@ pub(in crate::dashboard) async fn device_raw_board(
     limit: usize,
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
-    let (hosts, (mut visible, full)) = tokio::join!(
+    let (mut hosts, (mut visible, full)) = tokio::join!(
         board_hosts(state),
         super::decisions::device_queue_sections(state, limit, count)
     );
+    // A device's agent lines never read an external wake prompt.
+    for host in &mut hosts {
+        host.agents
+            .iter_mut()
+            .for_each(crate::collaboration::omit_external_wake);
+    }
     visible
         .iter_mut()
         .for_each(super::external_work::strip_external_from_section);

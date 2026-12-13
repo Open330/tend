@@ -1134,6 +1134,24 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
         .expect("a notice for the local agent");
     assert!(!notice.body.contains(secret_question), "metadata only");
     assert!(notice.body.contains("untrusted"));
+    // An external row: a reader who is not the operator never gets it, nor
+    // a count of it, in collaboration history.
+    assert!(crate::collaboration::involves_external(notice));
+    let hidden = env
+        .state
+        .collaboration
+        .query_for(
+            &relay_console(),
+            crate::collaboration::RequestMailbox::All,
+            crate::collaboration::MailboxScope::All,
+            &crate::collaboration::CollaborationQuery {
+                hide_external: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hidden.requests.iter().all(|r| r.id != notice.id));
     // Told once.
     env.relay().process_follow_ups().await;
     let count = env

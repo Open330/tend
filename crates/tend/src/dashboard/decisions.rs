@@ -1956,7 +1956,7 @@ async fn answer_remote(
         }
         Ok(Some(stored)) => stored,
         Ok(None) => return unknown(),
-        Err(error) if device && error.contains(&format!("request not found: {id}")) => {
+        Err(error) if device && device_unknown_message(&error, id) => {
             return unknown();
         }
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
@@ -2069,6 +2069,7 @@ async fn answer_remote(
                     body: body.to_owned(),
                     generation,
                     submission: submission.clone(),
+                    device,
                 },
                 FLEET_WRITE_TIMEOUT,
             )
@@ -2107,6 +2108,10 @@ async fn answer_remote(
                 },
                 _ => decision_submit::elsewhere_said(error),
             },
+            // Refused at dispatch: the relay no longer takes a device's.
+            Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => {
+                unknown()
+            }
             Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
         };
     }
@@ -2249,6 +2254,7 @@ pub(super) async fn seen_handler(
                 let decider = crate::fleet_decisions::Decider {
                     actor: &by,
                     surface,
+                    device: device.is_some(),
                 };
                 crate::fleet_decisions::seen_remote(
                     fleet,
@@ -2322,9 +2328,10 @@ pub(super) async fn close_unanswerable_handler(
     Json(close): Json<CloseUnanswerableRequest>,
 ) -> Response {
     let (by, account) = operator_identity(&state, &headers, device.as_deref());
-    // A paired device's Close all is always `ios`: its host, and a Fleet
-    // host it closes on, read that as a device's and leave external cards
-    // out exactly as unknown ids.
+    // A paired device's Close all is always `ios` and carries the device
+    // flag: its host, and a Fleet host it closes on, leave external cards
+    // out exactly as unknown ids. The label alone never makes a device: the
+    // owner's own Close all may say `ios` and keeps real outcomes.
     let surface = if device.is_some() {
         crate::collaboration_audit::DEVICE_SURFACE.to_owned()
     } else {
@@ -2438,7 +2445,11 @@ async fn keep_remote(
         alias,
         &keep.request_id,
         &keep.episode,
-        &crate::fleet_decisions::Decider { actor: by, surface },
+        &crate::fleet_decisions::Decider {
+            actor: by,
+            surface,
+            device,
+        },
     )
     .await
     .map_err(|refused| device_refusal(refused, device, alias, &keep.request_id))
@@ -2470,14 +2481,19 @@ fn device_refusal(
     alias: &str,
     id: &str,
 ) -> (StatusCode, String) {
-    if device
-        && refused
-            .message()
-            .contains(&format!("request not found: {id}"))
-    {
+    if device && device_unknown_message(refused.message(), id) {
         return device_unknown(alias, id);
     }
     refusal(refused)
+}
+
+/// Whether a Fleet error tells a device no more than "unknown id": the
+/// host's own "request not found", or the Fleet manager refusing a device
+/// decision to a relay that does not take one
+/// ([`crate::fleet::DEVICE_DECISION_REFUSED`]).
+fn device_unknown_message(message: &str, id: &str) -> bool {
+    message.contains(&format!("request not found: {id}"))
+        || message.contains(crate::fleet::DEVICE_DECISION_REFUSED)
 }
 
 async fn close_remote(
@@ -2492,28 +2508,44 @@ async fn close_remote(
     use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
     // A host a device's Close all may not go to reads every listed id as
     // one it does not have, as a host that does would skip it.
+    let unknown = || CloseOutcome {
+        closed: Vec::new(),
+        skipped: close
+            .items
+            .iter()
+            .map(|item| SkippedClose {
+                request_id: item.request_id.clone(),
+                reason: "no such request".into(),
+            })
+            .collect(),
+    };
     if device && !device_host(hosts, alias) {
-        return Ok(CloseOutcome {
-            closed: Vec::new(),
-            skipped: close
-                .items
-                .iter()
-                .map(|item| SkippedClose {
-                    request_id: item.request_id.clone(),
-                    reason: "no such request".into(),
-                })
-                .collect(),
-        });
+        return Ok(unknown());
     }
-    crate::fleet_decisions::close_remote(
+    match crate::fleet_decisions::close_remote(
         fleet_of(state)?,
         hosts,
         alias,
         &close.items,
-        &crate::fleet_decisions::Decider { actor: by, surface },
+        &crate::fleet_decisions::Decider {
+            actor: by,
+            surface,
+            device,
+        },
     )
     .await
-    .map_err(refusal)
+    {
+        // Refused at dispatch: the relay no longer takes a device's.
+        Err(refused)
+            if device
+                && refused
+                    .message()
+                    .contains(crate::fleet::DEVICE_DECISION_REFUSED) =>
+        {
+            Ok(unknown())
+        }
+        other => other.map_err(refusal),
+    }
 }
 
 #[cfg(test)]

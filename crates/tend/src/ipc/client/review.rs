@@ -532,6 +532,7 @@ impl Client {
                 controller: keep.controller.clone(),
                 actor: keep.actor.clone(),
                 surface: keep.surface.clone(),
+                device: keep.device,
             },
         });
         field(&self.call_checked(&req).await?, "decision_keep")
@@ -555,6 +556,7 @@ impl Client {
                 controller: close.controller.clone(),
                 actor: close.actor.clone(),
                 surface: close.surface.clone(),
+                device: close.device,
             },
         });
         field(
@@ -775,6 +777,7 @@ impl Client {
                 controller: seen.controller.clone(),
                 actor: seen.actor.clone(),
                 surface: seen.surface.clone(),
+                device: seen.device,
             },
         });
         field(&self.call_checked(&req).await?, "decision_seen")

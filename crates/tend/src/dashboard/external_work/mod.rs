@@ -435,6 +435,18 @@ pub(in crate::dashboard) fn relay_console() -> Participant {
     })
 }
 
+/// The console a participant's progress notice comes from: its room is the
+/// external one ([`collaboration::EXTERNAL_ROOM_HOST`]), so the notice reads
+/// as an external row ([`collaboration::involves_external`]) and no reader
+/// but the operator gets it, or a count of it, in collaboration history.
+fn notice_console() -> Participant {
+    Participant::console(RoomId {
+        host: collaboration::EXTERNAL_ROOM_HOST.into(),
+        socket: None,
+        window_id: "notices".into(),
+    })
+}
+
 /// The relay's synthetic card sender (never a pane, never a console).
 fn outbound_sender() -> Participant {
     let mut from = relay_console();
@@ -1650,7 +1662,7 @@ impl Relay {
         };
         match self
             .collaboration
-            .create(relay_console(), proposer, notice)
+            .create(notice_console(), proposer, notice)
             .await
         {
             Ok(_) => {

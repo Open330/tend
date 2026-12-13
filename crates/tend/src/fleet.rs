@@ -141,6 +141,9 @@ pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_exte
 /// receipt check only to a host that advertises it, and answers a device as
 /// for an unknown id otherwise.
 pub const FLEET_DEVICE_DECISIONS_CAPABILITY: &str = "fleet_device_decisions_v1";
+/// How a Fleet manager's refusal of a device decision to a relay without
+/// [`FLEET_DEVICE_DECISIONS_CAPABILITY`] begins.
+pub const DEVICE_DECISION_REFUSED: &str = "device decision refused";
 /// Relay capability: [`RelayRequest::DecisionHistory`] takes
 /// `include_closures` and passes it to its host's daemon.
 pub const FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "fleet_decision_history_closures_v1";
@@ -1166,6 +1169,10 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         submission: crate::decision::Submission,
+        /// A paired device's answer: dispatched only to a relay that
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// Run an allowlisted `tend work …` argv on the host and return its exit
     /// code and streams in the `command_*` result fields. See
@@ -1218,6 +1225,11 @@ pub struct FleetDecisionKeep {
     /// The controller's machine name (its Fleet alias, always `local`,
     /// only when the machine has none).
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// Seen sent to the host that holds the FYI. The host's daemon records it
@@ -1232,6 +1244,11 @@ pub struct FleetDecisionSeen {
     pub surface: String,
     /// The controller's machine name.
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// Close all sent to the host that holds the questions. The host's daemon
@@ -1244,6 +1261,11 @@ pub struct FleetCloseUnanswerable {
     pub actor: String,
     pub surface: String,
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// How a [`FleetOperation::ReviewDispose`] ended on the host.

@@ -1681,6 +1681,7 @@ mod tests {
                     actor: "web:owner".into(),
                     surface: "web".into(),
                     controller: "controller".into(),
+                    device: false,
                 },
             },
             Client::new(socket),

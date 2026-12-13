@@ -705,6 +705,7 @@ impl LocalTask {
                 body,
                 generation,
                 submission,
+                ..
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_answer", body.len());
                 self.client
@@ -862,12 +863,6 @@ fn decision_queue_refusal(
         ),
         // A filtered read needs a relay that applies the filter; an older
         // one would answer the whole queue, which is not what was asked for.
-        // A non-acknowledging read needs a relay that does one; an older
-        // one would mark a reply read.
-        FleetOperation::CollaborationGet { peek: true, .. } => (
-            tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY,
-            "read without acknowledging",
-        ),
         FleetOperation::DecisionQueue { external, .. } if !external.is_include() => (
             tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
             "queue without external cards",
@@ -901,6 +896,41 @@ fn decision_queue_refusal(
     }
     Some(format!(
         "host '{alias}' cannot send its decision {what}; upgrade tend on that host"
+    ))
+}
+
+/// A paired device's decision goes only to a relay that advertises
+/// [`tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`] now, at dispatch, so
+/// a relay that reconnected older since the controller last looked never
+/// gets one. The refusal starts with
+/// [`tend::fleet::DEVICE_DECISION_REFUSED`], which a controller answers as
+/// for an unknown id.
+fn device_decision_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let device = match operation {
+        FleetOperation::DecisionSeen { seen } => seen.device,
+        FleetOperation::DecisionKeep { keep } => keep.device,
+        FleetOperation::DecisionCloseUnanswerable { close } => close.device,
+        FleetOperation::DecisionAnswer { device, .. } => *device,
+        // A non-acknowledging read needs a relay that does one; an older
+        // one would mark a reply read.
+        FleetOperation::CollaborationGet { peek, .. } => *peek,
+        _ => false,
+    };
+    if !device
+        || hello
+            .capabilities
+            .iter()
+            .any(|c| c == tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}: host '{alias}' does not take a paired device's decisions",
+        tend::fleet::DEVICE_DECISION_REFUSED
     ))
 }
 
@@ -2226,6 +2256,13 @@ impl HostTask {
                                 )
                             })
                             .or_else(|| {
+                                device_decision_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
                                 review_dispose_refusal(
                                     &self.alias,
                                     &connected.hello,
@@ -2553,7 +2590,7 @@ impl HostTask {
                                 RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
                             }
                         }
-                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission } => {
+                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission, .. } => {
                             audit_operation(&self.alias, "decision_answer", body.len());
                             pending.insert(
                                 id.clone(),
@@ -3491,6 +3528,7 @@ mod tests {
                 actor: "web:owner".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         };
         let close = FleetOperation::DecisionCloseUnanswerable {
@@ -3502,6 +3540,7 @@ mod tests {
                 actor: "web:owner".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         };
         assert!(keep.is_control() && close.is_control());
@@ -3531,6 +3570,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one matrix of gated operations
     fn the_decision_history_reaches_only_relays_that_send_it() {
         let hello = |capabilities: &[&str]| RelayHello {
             fleet_protocol: FLEET_PROTOCOL_VERSION,
@@ -3604,10 +3644,65 @@ mod tests {
             request_id: "req_1".into(),
             peek,
         };
-        let refusal = decision_queue_refusal("remote", &older, &read(true)).unwrap();
-        assert!(refusal.contains("without acknowledging"), "{refusal}");
-        assert!(decision_queue_refusal("remote", &current, &read(true)).is_none());
-        assert!(decision_queue_refusal("remote", &older, &read(false)).is_none());
+        let refusal = device_decision_refusal("remote", &older, &read(true)).unwrap();
+        assert!(
+            refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+            "{refusal}"
+        );
+        assert!(device_decision_refusal("remote", &current, &read(true)).is_none());
+        assert!(device_decision_refusal("remote", &older, &read(false)).is_none());
+        // A device's Seen, Keep, Close all and answer likewise, checked at
+        // dispatch against the relay connected now; the operator's still go.
+        for device in [false, true] {
+            let seen = FleetOperation::DecisionSeen {
+                seen: tend::fleet::FleetDecisionSeen {
+                    id: "req_1".into(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let keep = FleetOperation::DecisionKeep {
+                keep: tend::fleet::FleetDecisionKeep {
+                    id: "req_1".into(),
+                    episode: "e1".into(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let close = FleetOperation::DecisionCloseUnanswerable {
+                close: tend::fleet::FleetCloseUnanswerable {
+                    items: Vec::new(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let answer = FleetOperation::DecisionAnswer {
+                request_id: "req_1".into(),
+                status: tend::collaboration::RequestStatus::Completed,
+                body: "ok".into(),
+                generation: None,
+                submission: tend::decision::Submission {
+                    key: "k".into(),
+                    actor: "a".into(),
+                    by: None,
+                },
+                device,
+            };
+            for operation in [&seen, &keep, &close, &answer] {
+                assert_eq!(
+                    device_decision_refusal("remote", &older, operation).is_some(),
+                    device,
+                    "{operation:?}"
+                );
+                assert!(device_decision_refusal("remote", &current, operation).is_none());
+            }
+        }
         assert!(decision_queue_refusal("remote", &current, &with_closures).is_none());
         assert!(
             !history.is_control(),
@@ -3746,6 +3841,7 @@ mod tests {
             body: "yes".into(),
             generation: Some(0),
             submission: submission.clone(),
+            device: false,
         };
         let mut keyed = dispose.clone();
         if let FleetOperation::ReviewDispose { dispose } = &mut keyed {

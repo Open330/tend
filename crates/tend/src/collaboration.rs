@@ -627,22 +627,61 @@ pub fn involves_external(request: &CollaborationRequest) -> bool {
     })
 }
 
-/// What an agent's prompt is recorded as when it is tend's own wake or
-/// notice about an external participant's work ([`external_wake_prompt`]).
-pub const EXTERNAL_WAKE_RECORD: &str =
-    "[tend] An external participant's assignment has news (read it in tend's mailbox).";
-
 /// Whether `prompt` is tend's own wake or notice about an external
 /// participant's work: a question they posted, their update, their reply.
-/// Those name the assignment, the participant and what they did, so an
-/// agent's `last_prompt` and prompt history keep [`EXTERNAL_WAKE_RECORD`]
-/// instead, and nothing a public reader or a paired device can read (agent
-/// rows, Home's agent lines, a Fleet host's snapshot) carries them.
+/// Those name the assignment, the participant and what they did. The agent
+/// keeps it as typed (pane matching, attribution and delivery receipts read
+/// it), and every response a public reader or a paired device gets leaves
+/// such a `last_prompt` out ([`omit_external_wake`]).
+///
+/// It knows this version's wording and the earlier one: a batched question
+/// nudge without the `[tend]` mark, and a reply from an external endpoint
+/// labelled `unknown@` (no agent kind, no pane), as a snapshot or prompt
+/// history saved before can still hold.
 #[must_use]
 pub fn external_wake_prompt(prompt: &str) -> bool {
     let text = prompt.trim_start();
-    text.starts_with("[tend")
-        && (text.contains("external participant") || text.contains("external assignment"))
+    let line = text.lines().next().unwrap_or("");
+    (text.starts_with("[tend")
+        && (line.contains("external participant") || line.contains("external assignment")))
+        || (line.contains(" external assignments have a new question")
+            && line
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.parse::<usize>().is_ok()))
+        || (text.starts_with("[tend")
+            && line.match_indices("reply from unknown@").any(|(at, m)| {
+                // `unknown@` with no pane after it: an external endpoint.
+                line[at + m.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c == '%' || c.is_alphanumeric()))
+            }))
+}
+
+/// Take `last_prompt` out of a serialized agent row (or every row of an
+/// array, or of an object's `agents`) when it is an external wake prompt
+/// ([`external_wake_prompt`]): the field is left out entirely, with no
+/// marker. For responses read by anyone but the operator.
+pub fn omit_external_wake(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(omit_external_wake),
+        serde_json::Value::Object(row) => {
+            if row
+                .get("last_prompt")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(external_wake_prompt)
+            {
+                row.remove("last_prompt");
+            }
+            for child in row.values_mut() {
+                if child.is_array() || child.is_object() {
+                    omit_external_wake(child);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The SQL form of `NOT` [`involves_external`], over the indexed endpoint

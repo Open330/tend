@@ -400,6 +400,7 @@ async fn over_fleet_the_hosts_own_record_is_read() {
                     body,
                     generation,
                     submission,
+                    ..
                 } => host_store
                     .reply_as_operator(
                         &console,

@@ -119,7 +119,12 @@ pub(super) fn cut(snapshot: &Value) -> Value {
                             agents
                                 .iter()
                                 .filter_map(Value::as_object)
-                                .map(|agent| Value::Object(pick(agent, AGENT_FIELDS)))
+                                .map(|agent| {
+                                    // No external wake prompt reaches a device.
+                                    let mut row = Value::Object(pick(agent, AGENT_FIELDS));
+                                    crate::collaboration::omit_external_wake(&mut row);
+                                    row
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();

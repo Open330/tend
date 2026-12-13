@@ -53,6 +53,12 @@ mod followup;
 #[cfg(test)]
 pub(in crate::dashboard) mod followup_tests;
 mod operate;
+
+/// The device fleet cut, for the dashboard's tests.
+#[cfg(test)]
+pub(crate) fn operate_cut_for_test(snapshot: &serde_json::Value) -> serde_json::Value {
+    operate::cut(snapshot)
+}
 mod push;
 mod refresh;
 mod routes;

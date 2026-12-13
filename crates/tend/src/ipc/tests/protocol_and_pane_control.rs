@@ -1533,6 +1533,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                 actor: "web:someone".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         },
         FleetOperation::DecisionCloseUnanswerable {
@@ -1541,6 +1542,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                 actor: "web:someone".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         },
     ] {
