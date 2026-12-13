@@ -449,7 +449,9 @@ participant (`409` otherwise). Unpairing the device ends the role at once
 `device_paired: false`, until you revoke it with `tend external revoke`,
 which also closes its engagements. Revoking ends only the external role and
 leaves the device paired. A linked call's audit line names the device
-(`credential: "device"`) and the participant. This deliberately joins the two
+(`credential: "device"`) and the participant. As with any device tool, a call
+already admitted when the device is removed may still finish; every later
+call is refused (accepted by the owner). This deliberately joins the two
 roles on one token: a leaked device token now also carries the participant's
 engagements, so link only a device whose scope you would trust with them.
 

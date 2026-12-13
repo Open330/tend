@@ -101,10 +101,11 @@ fn local_node(state: &AppState) -> Option<String> {
 }
 
 async fn list_participants(State(state): State<AppState>) -> Response {
+    // Participants first, then devices: a device linked in between is then
+    // seen as paired, never falsely as removed.
+    let participants = state.external.participants();
     let paired: Vec<String> = state.devices.list().into_iter().map(|d| d.id).collect();
-    let participants: Vec<serde_json::Value> = state
-        .external
-        .participants()
+    let participants: Vec<serde_json::Value> = participants
         .into_iter()
         .map(|p| {
             let device_paired = p.device.as_ref().map(|d| paired.contains(d));
