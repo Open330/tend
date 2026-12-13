@@ -434,7 +434,7 @@ impl LocalTask {
                     "refreshed local revision {revision}"
                 )))
             }
-            FleetOperation::Capture { pane } => {
+            FleetOperation::Capture { pane, .. } => {
                 if self.fleet.capture_policy == FleetCapturePolicy::Never {
                     return Err("fleet capture policy is 'never'".into());
                 }
@@ -950,7 +950,9 @@ fn device_filter_refusal(
     operation: &FleetOperation,
 ) -> Option<String> {
     let device = match operation {
-        FleetOperation::ReviewSubmissionCheck { device, .. } => *device,
+        FleetOperation::ReviewSubmissionCheck { device, .. }
+        | FleetOperation::Capture { device, .. }
+        | FleetOperation::CollaborationGet { device, .. } => *device,
         FleetOperation::DecisionQueue { external, .. } => {
             *external == tend::collaboration::ExternalCards::Hide
         }
@@ -2412,13 +2414,13 @@ impl HostTask {
                             );
                             RelayRequest::Snapshot { request_id: id }
                         }
-                        FleetOperation::Capture { pane } => {
+                        FleetOperation::Capture { pane, device } => {
                             audit_operation(&self.alias, "capture", 0);
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            RelayRequest::Capture { request_id: id, pane }
+                            RelayRequest::Capture { request_id: id, pane, device }
                         }
                         FleetOperation::CaptureWindow { window } => {
                             audit_operation(&self.alias, "capture_window", 0);
@@ -2499,10 +2501,10 @@ impl HostTask {
                             );
                             RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
                         }
-                        FleetOperation::ReviewSubmissionCheck { check, .. } => {
+                        FleetOperation::ReviewSubmissionCheck { check, device } => {
                             audit_operation(&self.alias, "review_submission_check", 0);
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
-                            RelayRequest::ReviewSubmissionCheck { request_id: id, check }
+                            RelayRequest::ReviewSubmissionCheck { request_id: id, check, device }
                         }
                         FleetOperation::StartRecovery { recovery, target } => {
                             if target != connected.hello.node_id {
@@ -2601,7 +2603,7 @@ impl HostTask {
                             );
                             RelayRequest::CollaborationMailbox { request_id: id, pane, operator_only, if_unchanged }
                         }
-                        FleetOperation::CollaborationGet { pane, request_id, peek, .. } => {
+                        FleetOperation::CollaborationGet { pane, request_id, peek, device } => {
                             audit_operation(&self.alias, "collaboration_get", 0);
                             pending.insert(
                                 id.clone(),
@@ -2612,6 +2614,7 @@ impl HostTask {
                                 pane,
                                 collaboration_request_id: request_id,
                                 peek,
+                                device,
                             }
                         }
                         FleetOperation::CollaborationClaim { pane } => {
@@ -3767,6 +3770,16 @@ mod tests {
                     action: older_action(if device { "ios" } else { "web" }),
                 },
                 receipt(device),
+                FleetOperation::Capture {
+                    pane: console.clone(),
+                    device,
+                },
+                FleetOperation::CollaborationGet {
+                    pane: console.clone(),
+                    request_id: "req_1".into(),
+                    peek: true,
+                    device,
+                },
             ]
         };
         for operation in reads(true) {
@@ -3883,7 +3896,10 @@ mod tests {
             pane: pane.clone(),
             keys: vec![tend::fleet::FleetKey::Down, tend::fleet::FleetKey::Enter],
         };
-        let capture = FleetOperation::Capture { pane };
+        let capture = FleetOperation::Capture {
+            pane,
+            device: false,
+        };
         // A relay from before navigation keys advertised send_prompt only.
         let legacy = hello(&["capture", "send_prompt"]);
         let refusal = send_keys_refusal("remote", &legacy, &keys).unwrap();

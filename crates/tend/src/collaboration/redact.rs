@@ -18,17 +18,23 @@ pub const DEVICE_REDACTION_CAPABILITY: &str = "device_redaction_v1";
 /// What an external row's id reads as for a reader other than the operator.
 pub const PLACEHOLDER: &str = "[external]";
 
-/// A shortened text's last word shorter than this is never taken for the
-/// cut-off start of an id (`req`, `dispatch` alone are ordinary words).
+/// A cut-off word shorter than this is never taken for part of an id
+/// (`req`, `dispatch` alone are ordinary words).
 const MIN_PARTIAL: usize = 6;
 
 fn id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
 }
 
-/// Whether `word` (the last word of a text, maybe cut short) is the start of
-/// a known id: long enough, past an id's separator, and a proper prefix.
-fn partial_id<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
+/// Only what a shortened text adds at a cut: blanks and an ellipsis.
+fn cut_filler(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '…' | '.'))
+}
+
+/// Whether `word`, ending a line, is the cut-off start of a known id: long
+/// enough, past an id's separator, and a proper prefix.
+fn partial_prefix<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
     word.len() >= MIN_PARTIAL
         && word[..word.len() - 1].contains(['_', '-'])
         && ids
@@ -36,44 +42,66 @@ fn partial_id<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
             .any(|id| id.len() > word.len() && id.starts_with(word))
 }
 
+/// Whether `word`, starting a line, is the cut-off end of a known id (a
+/// tail cut at the front, a wrapped terminal line): long enough, with a
+/// digit, and a proper suffix.
+fn partial_suffix<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
+    word.len() >= MIN_PARTIAL
+        && word.bytes().any(|b| b.is_ascii_digit())
+        && ids
+            .iter()
+            .any(|id| id.len() > word.len() && id.ends_with(word))
+}
+
 /// `text` with every whole-token occurrence of an id in `ids` replaced by
-/// [`PLACEHOLDER`], and a last word that is the cut-off start of one (a text
-/// shortened inside an id, with or without a trailing `…`/`...`) replaced as
-/// well. `None` when nothing changed.
+/// [`PLACEHOLDER`]; and, at a line's end, a word that is the cut-off start
+/// of one (followed only by blanks or an ellipsis), and at a line's start
+/// a word that is the cut-off end of one (preceded only by those), replaced
+/// as well. `None` when nothing changed.
 #[must_use]
 pub fn redact_text<S: BuildHasher>(text: &str, ids: &HashSet<String, S>) -> Option<String> {
     if ids.is_empty() {
         return None;
     }
-    let body_end = text
-        .strip_suffix('…')
-        .or_else(|| text.strip_suffix("..."))
-        .map_or(text.len(), str::len);
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-    let mut word_start = None;
-    let flush = |out: &mut String, start: usize, end: usize, changed: &mut bool| {
-        let word = &text[start..end];
-        if ids.contains(word) || (end == body_end && partial_id(word, ids)) {
-            out.push_str(PLACEHOLDER);
-            *changed = true;
-        } else {
-            out.push_str(word);
-        }
-    };
+    let mut words = Vec::new();
+    let mut start = None;
     for (at, c) in text.char_indices() {
-        if id_char(c) && at < body_end {
-            word_start.get_or_insert(at);
-            continue;
+        if id_char(c) {
+            start.get_or_insert(at);
+        } else if let Some(from) = start.take() {
+            words.push((from, at));
         }
-        if let Some(start) = word_start.take() {
-            flush(&mut out, start, at, &mut changed);
+    }
+    if let Some(from) = start {
+        words.push((from, text.len()));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut changed = false;
+    // Each word looks only at the gap to its neighbours: linear in `text`.
+    for (index, &(from, to)) in words.iter().enumerate() {
+        let word = &text[from..to];
+        let after = &text[to..words.get(index + 1).map_or(text.len(), |w| w.0)];
+        let ends_line = match after.find('\n') {
+            Some(newline) => cut_filler(&after[..newline]),
+            None => index + 1 == words.len() && cut_filler(after),
+        };
+        let before = &text[index.checked_sub(1).map_or(0, |i| words[i].1)..from];
+        let starts_line = match before.rfind('\n') {
+            Some(newline) => cut_filler(&before[newline + 1..]),
+            None => index == 0 && cut_filler(before),
+        };
+        let hidden = ids.contains(word)
+            || (ends_line && partial_prefix(word, ids))
+            || (starts_line && partial_suffix(word, ids));
+        if hidden {
+            out.push_str(&text[copied..from]);
+            out.push_str(PLACEHOLDER);
+            copied = to;
+            changed = true;
         }
-        out.push(c);
     }
-    if let Some(start) = word_start {
-        flush(&mut out, start, text.len().min(body_end), &mut changed);
-    }
+    out.push_str(&text[copied..]);
     changed.then_some(out)
 }
 
@@ -171,8 +199,33 @@ mod tests {
         // Short or separator-less last words stay.
         assert_eq!(redact_text("look at the req", &ids), None);
         assert_eq!(redact_text("ends with dispatch", &ids), None);
-        // Only the last word counts as cut short.
+        // Only a line's last word counts as cut short at its end.
         assert_eq!(redact_text("dispatch-1f2e then more", &ids), None);
+        // A tail cut at the front, or a wrapped line, leaves an id's end.
+        assert_eq!(
+            redact_text("3fc81ee47e8_36 is waiting", &ids).as_deref(),
+            Some("[external] is waiting")
+        );
+        assert_eq!(
+            redact_text("wait req_18e7f3\nfc81ee47e8_36 now", &ids).as_deref(),
+            Some("wait [external]\n[external] now")
+        );
+        // A line-start word that ends no id, or has no digit, stays.
+        assert_eq!(redact_text("parser is fine", &ids), None);
+    }
+
+    /// The field omission agent records and event frames use reads ids the
+    /// same way: a field cut off inside an id, at either end, is left out.
+    #[test]
+    fn agent_record_fields_cut_inside_an_id_are_left_out() {
+        let ids = ids();
+        let mut row = serde_json::json!({
+            "pending_command": "tend msg wait req_18e7f3fc8…",
+            "last_response": "fc81ee47e8_36 answered",
+            "ai_title": "port the parser",
+        });
+        crate::collaboration::omit_external_mentions(&mut row, &ids);
+        assert_eq!(row, serde_json::json!({"ai_title": "port the parser"}));
     }
 
     #[test]

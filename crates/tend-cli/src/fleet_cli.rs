@@ -602,7 +602,13 @@ pub(crate) async fn run_fleet(
         FleetCommand::Capture { host, pane } => {
             let target = resolve_pane(client, &host, &pane).await?;
             let result = client
-                .fleet_execute(&host, &FleetOperation::Capture { pane: target })
+                .fleet_execute(
+                    &host,
+                    &FleetOperation::Capture {
+                        pane: target,
+                        device: false,
+                    },
+                )
                 .await?;
             if let Some(capture) = result.capture {
                 print!("{capture}");

@@ -1080,7 +1080,7 @@ async fn fleet_with_an_agent() -> (
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let result = match command.operation {
-                FleetOperation::Capture { pane } => {
+                FleetOperation::Capture { pane, .. } => {
                     seen.lock().unwrap().push(pane);
                     let text = (0..1000)
                         .map(|i| format!("line {i}"))

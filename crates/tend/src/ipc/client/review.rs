@@ -12,6 +12,19 @@ fn field<T: serde::de::DeserializeOwned>(
 }
 
 impl Client {
+    /// This host's external row ids
+    /// ([`crate::ipc::RequestBody::ExternalRequestIds`]).
+    pub async fn external_request_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, RuntimeError> {
+        let req =
+            serde_json::json!({ "protocol": PROTOCOL_VERSION, "kind": "external_request_ids" });
+        let resp = self.call_checked(&req).await?;
+        Ok(serde_json::from_value(
+            resp["external_request_ids"].clone(),
+        )?)
+    }
+
     /// Fleet-wide Your turn for the local operator.
     pub async fn home_turn(&self) -> Result<serde_json::Value, RuntimeError> {
         self.read_home_turn(false).await

@@ -1750,7 +1750,13 @@ fn handle_key(
                 let sender = background.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .fleet_execute(&host, &FleetOperation::Capture { pane })
+                        .fleet_execute(
+                            &host,
+                            &FleetOperation::Capture {
+                                pane,
+                                device: false,
+                            },
+                        )
                         .await
                         .map_err(|error| error.to_string());
                     let _ = sender.send(BackgroundResult::PaneCapture(result));

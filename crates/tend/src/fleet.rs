@@ -781,6 +781,12 @@ pub enum RelayRequest {
     Capture {
         request_id: String,
         pane: PaneKey,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CaptureWindow {
         request_id: String,
@@ -843,6 +849,12 @@ pub enum RelayRequest {
     ReviewSubmissionCheck {
         request_id: String,
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         request_id: String,
@@ -929,6 +941,12 @@ pub enum RelayRequest {
         /// As for [`FleetOperation::CollaborationGet`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         peek: bool,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationClaim {
         request_id: String,
@@ -1132,6 +1150,10 @@ pub enum FleetOperation {
     Refresh,
     Capture {
         pane: PaneKey,
+        /// A paired device's capture: redacted at the source host
+        /// ([`FLEET_DEVICE_REDACTION_CAPABILITY`], checked at dispatch).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CaptureWindow {
         window: WindowKey,
@@ -1189,7 +1211,8 @@ pub enum FleetOperation {
         /// A paired device asks: sent only to a relay that leaves external
         /// cards out of its decision reads at the source
         /// ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]), checked by the
-        /// Fleet manager against the relay connected now. Not sent on.
+        /// Fleet manager against the relay connected now; the relay
+        /// redacts the receipt ([`FLEET_DEVICE_REDACTION_CAPABILITY`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,
     },
@@ -1266,7 +1289,8 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         peek: bool,
         /// A paired device's read: dispatched only to a relay that
-        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`]. Not sent on.
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`] and
+        /// [`FLEET_DEVICE_REDACTION_CAPABILITY`], which redacts it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,
     },
@@ -3140,6 +3164,7 @@ mod tests {
             pane: pane.clone(),
             collaboration_request_id: "collab-42".into(),
             peek: false,
+            device: false,
         };
         let encoded = serde_json::to_string(&get).unwrap();
         assert!(encoded.contains("\"kind\":\"collaboration_get\""));

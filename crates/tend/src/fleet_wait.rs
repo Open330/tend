@@ -347,7 +347,10 @@ mod tests {
             runtime
                 .execute(
                     "local",
-                    FleetOperation::Capture { pane },
+                    FleetOperation::Capture {
+                        pane,
+                        device: false,
+                    },
                     Duration::from_secs(10),
                 )
                 .await

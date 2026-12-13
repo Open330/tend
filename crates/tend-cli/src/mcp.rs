@@ -1889,7 +1889,13 @@ async fn call_tool_inner(
             };
             Ok(
                 match client
-                    .fleet_execute(host, &tend::FleetOperation::Capture { pane: target })
+                    .fleet_execute(
+                        host,
+                        &tend::FleetOperation::Capture {
+                            pane: target,
+                            device: false,
+                        },
+                    )
                     .await
                 {
                     Ok(result) => match result.capture {

@@ -811,7 +811,12 @@ for the `ios` surface are answered with every string redacted: each
 whole-token occurrence of one of this host's external row ids (tombstones of
 pruned ones included), or a string's cut-off last word that starts one,
 reads `[external]`. A Fleet relay advertises `fleet_device_redaction_v1`
-only over such a daemon.
+only over such a daemon. Such a daemon also answers
+`{ "kind": "external_request_ids" }` with `external_request_ids` (refused to
+a known agent caller); the relay sends each device read (`device: true` on
+`capture`, `review_submission_check`, `collaboration_get`; hidden queue and
+history; Bulk Older for `ios`) only over a connection whose `hello` lists
+the capability, and redacts the answer with those ids.
 
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:

@@ -578,6 +578,27 @@ async fn review_dispose(
     }
 }
 
+/// This host's external row ids, for its Fleet relay's device reads. Not to
+/// a caller that is a known agent row (an agent never needs the list; the
+/// ids name rows on this host, which the relay already reads in full as the
+/// operator console).
+pub(super) async fn external_request_ids(ctx: &ServerCtx, conn: &mut Conn) -> Response {
+    if caller_is_agent(ctx, conn).await {
+        return Response::err("an agent does not read the external row ids");
+    }
+    let mut ids: Vec<String> = ctx
+        .collaboration
+        .external_request_ids()
+        .await
+        .into_iter()
+        .collect();
+    ids.sort();
+    Response {
+        external_request_ids: Some(ids),
+        ..Response::ok()
+    }
+}
+
 pub(super) async fn resolve_permission(
     ctx: &ServerCtx,
     conn: &mut Conn,

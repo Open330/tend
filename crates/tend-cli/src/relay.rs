@@ -321,8 +321,52 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
+/// A paired device's read: answered only over a daemon that redacts, and
+/// redacted here with that daemon's external row ids.
+fn device_read(request: &RelayRequest) -> bool {
+    match request {
+        RelayRequest::Capture { device, .. }
+        | RelayRequest::ReviewSubmissionCheck { device, .. }
+        | RelayRequest::CollaborationGet { device, .. } => *device,
+        RelayRequest::DecisionQueue { external, .. } => {
+            *external == tend::collaboration::ExternalCards::Hide
+        }
+        RelayRequest::DecisionHistory { hide_external, .. } => *hide_external,
+        RelayRequest::DecisionOlder { action, .. } => {
+            action.surface == tend::collaboration_audit::DEVICE_SURFACE
+        }
+        _ => false,
+    }
+}
+
+/// Answer `request`. A device read ([`device_read`]) goes only over
+/// connections whose own `hello` lists
+/// [`tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY`] (so a
+/// daemon replaced under this relay by one without it is never asked), and
+/// its answer has every string redacted with that daemon's external row
+/// ids, read on such a connection too.
 async fn handle_request(
+    request: RelayRequest,
+    client: Client,
+    backends: Vec<SharedBackend>,
+    revision: Arc<AtomicU64>,
+) -> Result<RelayFrame> {
+    if !device_read(&request) {
+        return Box::pin(answer_request(request, client, backends, revision)).await;
+    }
+    let client = client.requiring(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY);
+    let frame = Box::pin(answer_request(request, client.clone(), backends, revision)).await?;
+    let ids = client
+        .external_request_ids()
+        .await
+        .context("reading this host's external rows for a device read")?;
+    let mut value = serde_json::to_value(&frame)?;
+    tend::collaboration::redact::redact_value(&mut value, &ids);
+    Ok(serde_json::from_value(value)?)
+}
+
+#[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
+async fn answer_request(
     request: RelayRequest,
     client: Client,
     backends: Vec<SharedBackend>,
@@ -340,7 +384,9 @@ async fn handle_request(
             request_id,
             result: Box::new(FleetCommandResult::accepted("pong")),
         }),
-        RelayRequest::Capture { request_id, pane } => {
+        RelayRequest::Capture {
+            request_id, pane, ..
+        } => {
             let backend = exact_backend(&backends, &pane).await?;
             let socket = pane.window.session.endpoint.socket.clone();
             let pane_id = pane.pane_id.clone();
@@ -595,7 +641,9 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
             })
         }
-        RelayRequest::ReviewSubmissionCheck { request_id, check } => {
+        RelayRequest::ReviewSubmissionCheck {
+            request_id, check, ..
+        } => {
             let receipt = client.review_submission_check(&check).await?;
             Ok(RelayFrame::Result {
                 request_id,
@@ -882,6 +930,7 @@ async fn handle_request(
             pane,
             collaboration_request_id,
             peek,
+            ..
         } => {
             let origin = collaboration_origin(&pane, true);
             // The cause stays in the message: a dashboard tells "the host
@@ -1876,6 +1925,147 @@ mod tests {
         assert_eq!(transition.agent.public_omit, None);
         let _ = shutdown.send(());
         handle.await.unwrap();
+    }
+
+    /// A device read is answered only over a connection whose own daemon
+    /// lists the redaction capability, and redacted with that daemon's
+    /// external row ids: a question receipt (a peeked request) whose text
+    /// names an external row reads `[external]` for a device and as written
+    /// for the owner; a daemon on the connection without the capability gets
+    /// no device read at all (nothing past its `hello`).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the redacting daemon, then one without it
+    async fn a_device_read_is_redacted_by_a_daemon_that_says_it_can_on_that_connection() {
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, HumanAction, Participant, RoomId,
+        };
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("redacting.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room.clone()),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = tend::AgentKind::Codex;
+        sender.agent_session_id = "agent".into();
+        sender.pane = "%1".into();
+        let ordinary = mailbox
+            .create(
+                sender,
+                Participant::console(room),
+                tend::collaboration::NewRequest {
+                    body: format!("Can I proceed with {external}?"),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(mailbox.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let get = |device: bool| RelayRequest::CollaborationGet {
+            request_id: "get".into(),
+            pane: pane.clone(),
+            collaboration_request_id: ordinary.clone(),
+            peek: true,
+            device,
+        };
+        let read = |client: Client, request: RelayRequest| {
+            handle_request(request, client, Vec::new(), Arc::new(AtomicU64::new(0)))
+        };
+        let device = read(Client::new(socket.clone()), get(true)).await.unwrap();
+        let text = serde_json::to_string(&device).unwrap();
+        assert!(text.contains("Can I proceed with [external]?"), "{text}");
+        assert!(!text.contains(&external), "{text}");
+        let owner = read(Client::new(socket.clone()), get(false)).await.unwrap();
+        assert!(serde_json::to_string(&owner).unwrap().contains(&external));
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+
+        // A daemon that does not list the capability on its connection (one
+        // swapped in under a relay that advertised it earlier): the device
+        // read fails before its request is sent; the owner's still goes.
+        let old = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&old).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let kind = request["kind"].as_str().unwrap_or_default().to_owned();
+                        let answer = if kind == "hello" {
+                            serde_json::json!({
+                                "ok": true, "capabilities": [],
+                                "protocol": tend::event::PROTOCOL_VERSION,
+                            })
+                        } else {
+                            log.lock().unwrap().push(kind);
+                            serde_json::json!({"ok": false, "error": "no such request"})
+                        };
+                        let mut bytes = serde_json::to_vec(&answer).unwrap();
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let error = read(Client::new(old.clone()), get(true)).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY),
+            "{error:#}"
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        let _ = read(Client::new(old), get(false)).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     /// A paired device's answer, relayed, is refused by the holding daemon

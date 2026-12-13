@@ -1444,56 +1444,146 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     ) && operator_auth(state, headers).is_some()
 }
 
-/// The most a JSON response is read back for redaction. Responses are
-/// bounded well below this; one past it is refused rather than sent as is.
-const REDACTION_BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// Marks a response that is an authorized `ext_*` tool result: an external
+/// participant's own projection (or a linked device acting as it), scoped by
+/// the tool to that participant's engagements and needing their ids. The one
+/// response a non-operator gets without the redactor.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct ScopedExternalResult;
+
+/// The most of a request body read to learn which ids the caller sent: the
+/// routes' own body limit. A larger or unsized body is passed on untouched,
+/// and none of its ids count as sent.
+const ECHO_BODY_LIMIT: usize = CONTROL_BODY_LIMIT_BYTES;
+
+/// The most of a JSON response read back for redaction. A larger one is
+/// refused rather than sent unredacted.
+const REDACTION_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// How many responses are held for redaction at once, so memory stays
+/// bounded across concurrent readers ([`REDACTION_RESPONSE_LIMIT`] each).
+static REDACTION_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
+/// The words the caller sent, as the handlers read them: decoded path
+/// segments, decoded query keys and values, and the strings and keys of a
+/// JSON body (or its text).
+fn sent_words(uri: &axum::http::Uri, body: Option<&[u8]>) -> std::collections::HashSet<String> {
+    fn words(text: &str, into: &mut std::collections::HashSet<String>) {
+        into.extend(
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    fn strings(value: &serde_json::Value, into: &mut std::collections::HashSet<String>) {
+        match value {
+            serde_json::Value::String(text) => words(text, into),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| strings(v, into)),
+            serde_json::Value::Object(fields) => {
+                for (key, field) in fields {
+                    words(key, into);
+                    strings(field, into);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut sent = std::collections::HashSet::new();
+    for segment in uri.path().split('/') {
+        words(
+            &percent_decode(segment).unwrap_or_else(|_| segment.to_owned()),
+            &mut sent,
+        );
+    }
+    if let Some(query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            words(&key, &mut sent);
+            words(&value, &mut sent);
+        }
+    }
+    if let Some(body) = body {
+        match serde_json::from_slice::<serde_json::Value>(body) {
+            Ok(value) => strings(&value, &mut sent),
+            Err(_) => words(&String::from_utf8_lossy(body), &mut sent),
+        }
+    }
+    sent
+}
+
+/// A path segment percent-decoded as axum's `Path` extractor decodes it.
+fn percent_decode(segment: &str) -> Result<String, std::str::Utf8Error> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        match (bytes[at], bytes.get(at + 1), bytes.get(at + 2)) {
+            (b'%', Some(&h), Some(&l)) if hex(h).is_some() && hex(l).is_some() => {
+                out.push(u8::try_from(hex(h).unwrap_or(0) * 16 + hex(l).unwrap_or(0)).unwrap_or(0));
+                at += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&out).map(str::to_owned)
+}
 
 /// For any reader but the operator (a paired device or remote MCP client, a
-/// viewer, a `public_read` visitor, auth-off mode; an external participant
-/// reads its own scoped projection), every JSON response
+/// viewer, a `public_read` visitor, auth-off mode), every JSON response
 /// passes through the one external-id redactor
 /// ([`crate::collaboration::redact`]): any string naming one of this host's
-/// external rows (whole, or cut short at a string's end) reads
-/// `[external]`. The backstop under every per-field rule. Event streams are
-/// not JSON bodies and scrub each frame themselves.
+/// external rows (whole, or cut off at a line's edge) reads `[external]`.
+/// The backstop under every per-field rule. Exempt: the operator, and an
+/// authorized `ext_*` tool result ([`ScopedExternalResult`]). An id the
+/// caller sent itself (as the handler decodes it) comes back as sent, so an
+/// answer about an external row reads exactly as one about an unknown id.
+///
+/// A middleware rather than a JSON responder in every handler: the
+/// non-operator surface spans dozens of handlers across modules (devices,
+/// decisions, Home, remote MCP, sharing, the read API), and a missed one
+/// would leak; here no route can opt out by accident. It is bounded: a
+/// request body is read only when it is sized within the routes' own limit
+/// ([`ECHO_BODY_LIMIT`]), a response only when it is JSON, at most
+/// [`REDACTION_RESPONSE_LIMIT`], with at most a few held at once
+/// ([`REDACTION_SLOTS`]). Event streams (not JSON) are never touched; they
+/// scrub each frame themselves.
 async fn external_redaction_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // The operator reads everything; an external participant's own tools
-    // (`ext_*`) are scoped to its own engagements and need its rows' ids.
-    let exempt = dashboard_details_authorized(&state, req.headers())
-        || state
-            .external
-            .authenticate(
-                req.headers()
-                    .get(header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok()),
-            )
-            .is_some();
-    if exempt {
+    use axum::body::HttpBody;
+    if dashboard_details_authorized(&state, req.headers()) {
         return next.run(req).await;
     }
-    // An id the caller sent itself (in the path, query or body) it already
-    // knows: it comes back as sent, so an answer about an external row reads
-    // exactly as one about an unknown id (no `[external]` to tell them
-    // apart).
     let (request_parts, request_body) = req.into_parts();
-    let Ok(request_bytes) = axum::body::to_bytes(request_body, REDACTION_BODY_LIMIT).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    let small = request_body
+        .size_hint()
+        .exact()
+        .is_some_and(|size| usize::try_from(size).is_ok_and(|size| size <= ECHO_BODY_LIMIT));
+    let (request_body, sent_body) = if small {
+        let Ok(bytes) = axum::body::to_bytes(request_body, ECHO_BODY_LIMIT).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        (Body::from(bytes.clone()), Some(bytes))
+    } else {
+        (request_body, None)
     };
-    let sent = format!(
-        "{} {}",
-        request_parts.uri,
-        String::from_utf8_lossy(&request_bytes)
-    );
+    let sent = sent_words(&request_parts.uri, sent_body.as_deref());
     let response = next
-        .run(Request::from_parts(
-            request_parts,
-            Body::from(request_bytes),
-        ))
+        .run(Request::from_parts(request_parts, request_body))
         .await;
+    if response
+        .extensions()
+        .get::<ScopedExternalResult>()
+        .is_some()
+    {
+        return response;
+    }
     let json = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1502,30 +1592,30 @@ async fn external_redaction_middleware(
     if !json {
         return response;
     }
+    let mut ids = state.collaboration.external_request_ids().await;
+    ids.retain(|id| !sent.contains(id));
+    if ids.is_empty() {
+        return response;
+    }
+    let Ok(_slot) = REDACTION_SLOTS.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, REDACTION_BODY_LIMIT).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, REDACTION_RESPONSE_LIMIT).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let mut ids = state.collaboration.external_request_ids().await;
-    for word in sent.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))) {
-        ids.remove(word);
-    }
-    if ids.is_empty() {
-        return Response::from_parts(parts, Body::from(bytes));
-    }
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        crate::collaboration::redact::redact_value(&mut value, &ids);
+        let Ok(out) = serde_json::to_vec(&value) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        out
+    } else {
         // Not JSON after all: no id may pass in it either.
         let text = String::from_utf8_lossy(&bytes);
-        let redacted = crate::collaboration::redact::redact_text(&text, &ids);
-        parts.headers.remove(header::CONTENT_LENGTH);
-        return Response::from_parts(
-            parts,
-            Body::from(redacted.unwrap_or_else(|| text.into_owned())),
-        );
-    };
-    crate::collaboration::redact::redact_value(&mut value, &ids);
-    let Ok(out) = serde_json::to_vec(&value) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        crate::collaboration::redact::redact_text(&text, &ids)
+            .unwrap_or_else(|| text.into_owned())
+            .into_bytes()
     };
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(out))
@@ -8066,9 +8156,11 @@ mod tests {
             Some(crate::decision_queue::GENERIC_WAITING_MESSAGE)
         );
         assert!(entry.provider_approvals.is_empty(), "{entry:?}");
+        // Classified on the whole line, before it is shortened.
         let entry = waiting(&device, "cut-ext");
-        assert!(
-            !entry.message.as_deref().unwrap().contains(&external[..10]),
+        assert_eq!(
+            entry.message.as_deref(),
+            Some(crate::decision_queue::GENERIC_WAITING_MESSAGE),
             "{entry:?}"
         );
         let entry = waiting(&device, "plain-card");

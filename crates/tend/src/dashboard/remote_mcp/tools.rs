@@ -313,7 +313,22 @@ pub(super) async fn mcp(
             if modern {
                 result["resultType"] = json!("complete");
             }
-            rpc_result(&id, result)
+            // An `ext_*` result answered for an external participant (or a
+            // device acting as its linked one) is that participant's own
+            // scoped projection: it needs its rows' ids, so the redactor
+            // passes it. Nothing else a non-operator gets is passed.
+            let scoped = method == "tools/call"
+                && params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(external_work::tools::is_tool);
+            let mut response = rpc_result(&id, result);
+            if scoped {
+                response
+                    .extensions_mut()
+                    .insert(crate::dashboard::server::ScopedExternalResult);
+            }
+            response
         }
         // A modern server answers an unknown method `404` (a legacy one
         // `200`, as before).

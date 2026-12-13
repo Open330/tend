@@ -396,7 +396,10 @@ async fn capture_for(
     let result = fleet
         .execute(
             host.alias.clone(),
-            FleetOperation::Capture { pane: key },
+            FleetOperation::Capture {
+                pane: key,
+                device: true,
+            },
             CAPTURE_TIMEOUT,
         )
         .await

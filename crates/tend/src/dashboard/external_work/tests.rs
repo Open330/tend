@@ -403,10 +403,17 @@ async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the
     }
     assert!(after.iter().any(|name| name == "ext_events"), "{after:?}");
 
-    // Its ext_* calls act as the linked participant, under its engagements.
-    env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // Its ext_* calls act as the linked participant, under its engagements,
+    // and their results keep its own rows' ids (an `ext_*` result is the
+    // one thing the external-id redactor passes for a device).
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let assignment = env.sent_assignment(&engagement.id).await;
     let (events, is_error) = env.tool(&device, "ext_events", json!({})).await;
     assert!(!is_error, "{events}");
+    assert!(events.to_string().contains(&assignment), "{events}");
+    // The same device's other reads never show it.
+    let (_, queue) = env.get("/api/decisions", &device).await;
+    assert!(!queue.to_string().contains(&assignment), "{queue}");
 
     // A device needs a pairing token: linking is owner-only.
     let (status, _) = env
@@ -2342,6 +2349,28 @@ async fn a_device_cannot_decide_an_external_card_nor_learn_it_exists() {
             "{path}"
         );
     }
+    // The id percent-encoded in the path: the handler decodes and echoes
+    // it, and it still reads exactly as an unknown id does.
+    let encoded = |id: &str| id.replace('-', "%2D").replace('_', "%5F");
+    let (status, response) = env
+        .post(
+            &format!("/api/decisions/requests/{}", encoded(&id)),
+            &device,
+            &json!({"answer": "use main"}),
+        )
+        .await;
+    let (unknown_status, unknown_response) = env
+        .post(
+            &format!("/api/decisions/requests/{}", encoded(&unknown)),
+            &device,
+            &json!({"answer": "use main"}),
+        )
+        .await;
+    assert_eq!(status, unknown_status, "{response} vs {unknown_response}");
+    assert_eq!(
+        response.to_string().replace(&id, "ID"),
+        unknown_response.to_string().replace(&unknown, "ID")
+    );
     let request = env
         .state
         .collaboration
@@ -4276,22 +4305,73 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     config.auth = crate::config::DashboardAuthMode::PublicRead;
     let mut public_state = env.state.clone();
     public_state.config = Arc::new(config);
-    let response = router(public_state)
-        .oneshot(
-            Request::get("/api/collaboration?limit=100")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let text = String::from_utf8(
-        to_bytes(response.into_body(), 1 << 22)
+    let public = router(public_state);
+    // Anonymous, and with the external participant's own token: that token
+    // exempts only its `ext_*` results, never another route.
+    for bearer in [None, Some(token.as_str())] {
+        let mut request = Request::get("/api/collaboration?limit=100");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let response = public
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
             .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(text.contains(&question), "{text}");
-    assert!(!text.contains(&external), "{text}");
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), 1 << 22)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains(&question), "{text}");
+        assert!(!text.contains(&external), "{bearer:?}: {text}");
+    }
+    // A value the handler decodes and reflects (the kind parser's error),
+    // sent percent-encoded: an external id reads back exactly as an unknown
+    // one does, never as `[external]`.
+    let unknown = "req_0123456789abcdef_9";
+    let reflected = |id: &str| {
+        let encoded: String = id
+            .chars()
+            .map(|c| match c {
+                '_' => "%5F".to_owned(),
+                '-' => "%2D".to_owned(),
+                other => other.to_string(),
+            })
+            .collect();
+        let public = public.clone();
+        async move {
+            let response = public
+                .oneshot(
+                    Request::get(format!("/api/collaboration?kind={encoded}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), 1 << 22)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, text)
+        }
+    };
+    let (status, text) = reflected(&external).await;
+    let (unknown_status, unknown_text) = reflected(unknown).await;
+    assert_eq!(status, unknown_status);
+    assert!(
+        text.contains(&external),
+        "the parser reflects what it read: {text}"
+    );
+    assert_eq!(
+        text.replace(&external, "ID"),
+        unknown_text.replace(unknown, "ID")
+    );
 }

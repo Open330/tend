@@ -156,6 +156,11 @@ pub(super) enum RequestBody {
         session_id: String,
         choice: crate::provider_approval::Choice,
     },
+    /// The ids of this host's external rows (tombstones included), for a
+    /// Fleet relay to redact a device read it answers
+    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
+    /// Refused to an agent caller.
+    ExternalRequestIds,
     #[cfg(feature = "dashboard")]
     HomeWhy {
         hosts: Option<Vec<String>>,
@@ -1598,6 +1603,8 @@ pub(super) const STOP_CAPABILITY: &str = "stop";
 #[derive(Debug, Serialize)]
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_request_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_identities: Option<Arc<BTreeMap<String, crate::launch_identity::LaunchIdentity>>>,
     pub ok: bool,
     pub protocol: u32,
@@ -1914,6 +1921,7 @@ impl Response {
             error: None,
             agents: None,
             launch_identities: None,
+            external_request_ids: None,
             agent_locations: None,
             prompts: None,
             health: None,

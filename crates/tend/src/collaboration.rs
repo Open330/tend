@@ -816,7 +816,13 @@ pub fn omit_external_mentions<S: std::hash::BuildHasher>(
     if ids.is_empty() {
         return;
     }
-    let named = |value: &serde_json::Value| value.as_str().is_some_and(|s| mentions_any(s, ids));
+    // Whole ids, and the cut-off start or end of one at a line's edge (a
+    // shortened field), as the one redactor reads them.
+    let named = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|s| redact::redact_text(s, ids).is_some())
+    };
     match value {
         serde_json::Value::Array(items) => {
             items.retain(|item| !named(item));

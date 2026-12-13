@@ -401,20 +401,42 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
     }
 }
 
-pub(crate) fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
-    let asked = agent.awaiting_reply();
-    let message = asked
+/// The whole line a waiting agent's message is shortened from.
+fn message_line(agent: &Agent) -> Option<&str> {
+    agent
+        .awaiting_reply()
         .map(|reply| reply.question.as_str())
         .or(agent.last_notification.as_deref())
         .or(agent.shown_prompt())
         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
-        .map(|line| {
-            let line = line.trim();
-            match line.char_indices().nth(MAX_MESSAGE_CHARS) {
-                Some((cut, _)) => format!("{}…", &line[..cut]),
-                None => line.to_owned(),
-            }
-        });
+        .map(str::trim)
+}
+
+fn shorten_message(line: &str) -> String {
+    match line.char_indices().nth(MAX_MESSAGE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    }
+}
+
+/// A waiting agent's message as a paired device reads it, classified on the
+/// whole line before it is shortened: generic when the line is an external
+/// wake prompt or names an external row, otherwise shortened.
+fn device_message<S: std::hash::BuildHasher>(
+    agent: &Agent,
+    ids: &std::collections::HashSet<String, S>,
+) -> Option<String> {
+    let line = message_line(agent)?;
+    Some(if crate::collaboration::stale_external_text(line, ids) {
+        GENERIC_WAITING_MESSAGE.to_owned()
+    } else {
+        shorten_message(line)
+    })
+}
+
+pub(crate) fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
+    let asked = agent.awaiting_reply();
+    let message = message_line(agent).map(shorten_message);
     let since = if blocking_rank(agent.state).is_some() {
         agent.state_entered_at
     } else {
@@ -560,6 +582,14 @@ pub async fn read_pending_for(
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     if let Some(ids) = &device_ids {
+        // Messages classified on their whole lines, before shortening.
+        for item in &mut queue.items {
+            if let PendingItem::AgentWaiting(entry) = item {
+                if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
+                    entry.message = device_message(agent, ids);
+                }
+            }
+        }
         hide_external_agent_text(&mut queue, ids);
         // Then every text left (a question's body, `decision.needed`, its
         // updates) loses any external row's id, cut short or whole.
