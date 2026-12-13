@@ -36,7 +36,7 @@ enum FleetFeed {
                     title: title,
                     project: agent.cwd?.split(separator: "/").last.map(String.init),
                     state: state(agent, hostOnline: host.online, now: now),
-                    question: (agent.awaitingReply || Self.waits(agent.state)) ? (agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
+                    question: (agent.awaitingReply || Self.waits(agent.state)) ? (agent.awaitingQuestion ?? agent.lastNotification ?? agent.lastResponse?.lastParagraph) : nil,
                     lastPrompt: agent.lastPrompt,
                     lastResponse: agent.lastResponse,
                     lastResponseAt: agent.lastResponseAt ?? (agent.state == "idle" ? agent.stateEnteredAt : nil),

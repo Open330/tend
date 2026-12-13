@@ -2885,14 +2885,59 @@ async fn device_events_after_a_lag_signal_and_look_again() {
             })
             .await;
     }
+    // Last in the flood, an answer.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());
+        })
+        .await;
     let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
     assert!(signal.starts_with("event: changed"), "{signal}");
-    // Looked at again: the clocks alone stay quiet afterwards.
     while frames.next(Duration::from_millis(300)).await.is_ok() {}
+    // Looked at again, answer included: the same answer sent again and
+    // the clocks alone stay quiet afterwards.
     store
-        .mutate_host("mini", |host| host.latency_ms = Some(1))
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());
+            host.latency_ms = Some(1);
+        })
         .await;
     assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_digests_match_the_look_and_stop_with_the_last_stream() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    // What the store sends with a change equals what a stream works out
+    // from the host it reads.
+    let host = store.host_snapshot("mini").await.unwrap();
+    let agents = host.remote.as_ref().unwrap().agents.clone();
+    let mut shell = host.clone();
+    shell.remote = None;
+    assert_eq!(
+        super::events::device_digest(&shell, &agents),
+        super::events::host_digest(Some(&host))
+    );
+
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut updates = store.subscribe();
+    let frames = Frames::new(open_events(&app, Some(&token)).await);
+    store
+        .mutate_host("mini", |host| host.latency_ms = Some(2))
+        .await;
+    let update = updates.recv().await.unwrap();
+    assert_eq!(
+        update.device_digest,
+        Some(super::events::host_digest(Some(&host)))
+    );
+    // The last stream gone: no digest work for nobody.
+    drop(frames);
+    store
+        .mutate_host("mini", |host| host.latency_ms = Some(3))
+        .await;
+    assert_eq!(updates.recv().await.unwrap().device_digest, None);
 }
 
 #[tokio::test]
@@ -2951,7 +2996,7 @@ async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
     let host = store.host_snapshot("mini").await.unwrap();
     let timed = std::time::Instant::now();
     for _ in 0..100 {
-        std::hint::black_box(super::events::fingerprint(Some(&host)));
+        std::hint::black_box(super::events::host_digest(Some(&host)));
     }
     eprintln!(
         "fingerprint of a 50-agent host: {:?} each",

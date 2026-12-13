@@ -1094,7 +1094,9 @@ private final class Marker {}
 /// How often the chat fetches, and how late a change shows, under the
 /// signal streams a busy Fleet makes: the same FleetPacer and gaps the
 /// poller uses, run on a virtual clock (fetches take 0.3 s; the poll timer
-/// is exact).
+/// is exact). A change here is a state that stays until it is shown (a
+/// question waiting, an answer given); one that comes and goes between two
+/// fetches is the server's to signal (see the Rust device_events tests).
 @Suite struct FleetPacingTests {
     struct Outcome {
         var fetchesPerMinute: Double
@@ -1106,26 +1108,29 @@ private final class Marker {}
         var worst: Double { latencies.max() ?? .infinity }
     }
 
-    /// The poller's loop: fetch, wait the gap from its start, then take a
-    /// wake (a signal kept since the fetch started, or the poll timer). A
-    /// fetch finds something when a real change landed since the last one.
+    /// The poller's loop: fetch, decide the wait from what it found, wait
+    /// it from the fetch's start, then take a wake (a signal kept since the
+    /// fetch started, or the poll timer). A fetch finds something when a
+    /// change landed since the last one. `live`: the signal is open.
     static func run(signals: [Double], changes: [Double], until end: Double, pollEvery: Double, paced: Bool, fetch: Double = 0.3) -> Outcome {
+        let live = !signals.isEmpty
         var pacer = FleetPacer()
         var fetches: [Double] = []
         var next = 0
         var t = 0.0
-        var changed = true
+        var waited = Double.infinity
+        var previous = -Double.infinity
         while t < end {
-            let previous = fetches.last ?? -.infinity
             fetches.append(t)
-            if !fetches.isEmpty, fetches.count > 1 { changed = changes.contains { $0 > previous && $0 <= t } }
-            let gap = paced ? pacer.gap : FleetLink.minGap
+            let changed = fetches.count == 1 || changes.contains { $0 > previous && $0 <= t }
+            previous = t
+            let gap = paced ? pacer.gap(waited: waited, changed: changed, live: live) : FleetLink.minGap
             let rested = t + max(gap, fetch)
             while next < signals.count, signals[next] <= t { next += 1 }
             let signal = next < signals.count ? signals[next] : .infinity
             let wake = min(signal, t + pollEvery)
             let at = max(wake, rested)
-            if paced { pacer.woke(after: at - rested, lastFetchChanged: changed) }
+            waited = at - rested
             t = at
         }
         // Every change is shown by a fetch (the run ends well after the last).
@@ -1168,6 +1173,7 @@ private final class Marker {}
             ("new app + new server (live)", Self.run(signals: Self.quiet, changes: Self.changes, until: end, pollEvery: live, paced: true)),
             ("0.7.5 + new server (live)", Self.run(signals: Self.quiet, changes: Self.changes, until: end, pollEvery: live, paced: false)),
             ("no fleet_events, 4 s poll", Self.run(signals: [], changes: Self.changes, until: end, pollEvery: 4, paced: true)),
+            ("no fleet_events, 2 s poll set", Self.run(signals: [], changes: Self.changes, until: end, pollEvery: 2, paced: true)),
             ("window hidden, 15 s poll", Self.run(signals: [], changes: Self.changes, until: end, pollEvery: 15, paced: true)),
         ]
         for (name, outcome) in rows {
@@ -1186,6 +1192,8 @@ private final class Marker {}
         #expect(quiet.fetchesPerMinute < old.fetchesPerMinute / 4)
         #expect(quiet.worst <= FleetLink.minGap + 0.3 + 0.06)
         #expect(rows.allSatisfy { $0.1.latencies.count == Self.changes.count && $0.1.worst.isFinite }, "every change shown")
+        // Polling is never paced: the 2 s setting fetches every 2 s.
+        #expect(abs(rows[7].1.fetchesPerMinute - 30) < 0.5)
     }
 
     @Test func realChangesInARowKeepTheShortWait() {
@@ -1197,25 +1205,18 @@ private final class Marker {}
         #expect(abs(outcome.latencies.last! - 0.3) < 0.01, "after the quiet spell it shows at once")
     }
 
-    @Test func thePacerStretchesOnlyForWakesThatBringNothing() {
+    @Test func thePacerStretchesOnlyForLiveFetchesThatFindNothing() {
         var pacer = FleetPacer()
-        #expect(pacer.gap == 1.5)
-        pacer.woke(after: 0, lastFetchChanged: false)
-        #expect(pacer.gap == 3)
-        pacer.woke(after: 0.5, lastFetchChanged: false)
-        #expect(pacer.gap == 4)
-        pacer.woke(after: 0, lastFetchChanged: false)
-        #expect(pacer.gap == 4, "no slower than the old poll")
-        pacer.woke(after: 0, lastFetchChanged: true)
-        #expect(pacer.gap == 3, "a fetch that found something: one step back")
-        pacer.woke(after: 0, lastFetchChanged: true)
-        #expect(pacer.gap == 1.5)
-        pacer.woke(after: 0, lastFetchChanged: false)
-        pacer.woke(after: 28, lastFetchChanged: false)
-        #expect(pacer.gap == 1.5, "a wake after a quiet spell (the 30 s poll): back too")
-        // Polling without the signal (timer every 4 s): never stretches.
-        for _ in 0..<5 { pacer.woke(after: 4 - 1.5, lastFetchChanged: false) }
-        #expect(pacer.gap == 1.5)
+        #expect(pacer.gap(waited: 0, changed: false, live: true) == 3)
+        #expect(pacer.gap(waited: 0.5, changed: false, live: true) == 4)
+        #expect(pacer.gap(waited: 0, changed: false, live: true) == 4, "no slower than the old poll")
+        #expect(pacer.gap(waited: 0, changed: true, live: true) == 3, "found something: one step back, for this wait")
+        #expect(pacer.gap(waited: 0, changed: true, live: true) == 1.5)
+        _ = pacer.gap(waited: 0, changed: false, live: true)
+        #expect(pacer.gap(waited: 28, changed: false, live: true) == 1.5, "after a quiet spell (the 30 s poll): back")
+        _ = pacer.gap(waited: 0, changed: false, live: true)
+        #expect(pacer.gap(waited: 0, changed: false, live: false) == 1.5, "polling or in the background: never paced")
+        for _ in 0..<5 { #expect(pacer.gap(waited: 0.5, changed: false, live: false) == 1.5) }
     }
 }
 
@@ -1260,6 +1261,24 @@ private final class Marker {}
         }
         #expect(count(store, "Merged #12.") == 1)
         #expect(store.helpers.first?.state != .needsYou)
+    }
+
+    @Test func theQuestionAskedNowWinsOverAnOlderNotification() throws {
+        func asking(_ question: String, at second: Int) throws -> WireFleet {
+            let agent: [String: Any] = ["agent_session_id": "a", "kind": "claude_code", "pane": "%1", "state": "waiting_input", "tmux_session": "w1",
+                                        "last_notification": "Claude needs your permission to use Bash",
+                                        "awaiting_reply": ["question": question, "since": at(second)]]
+            let json: [String: Any] = ["generated_at": at(second), "hosts": [["alias": "h", "state": "online", "remote": ["agents": [agent]]]]]
+            return try JSONDecoder().decode(WireFleet.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        store.applyBenchmarkFleet(try asking("Run the migration?", at: 2))
+        store.applyBenchmarkFleet(try asking("Run the migration?", at: 3))
+        store.applyBenchmarkFleet(try asking("Drop the old table too?", at: 4))
+        #expect(count(store, "Run the migration?") == 1)
+        #expect(count(store, "Drop the old table too?") == 1)
+        #expect(count(store, "Claude needs your permission to use Bash") == 0)
     }
 
 }

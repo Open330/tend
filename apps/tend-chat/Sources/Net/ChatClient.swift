@@ -272,6 +272,9 @@ struct WireAgent: Decodable, Sendable {
     let cwd: String?
     let state: String
     let awaitingReply: Bool
+    /// `awaiting_reply.question`: what it asks now (newer than a
+    /// notification it may still carry from an earlier stop).
+    let awaitingQuestion: String?
     let lastPrompt: String?
     let lastResponse: String?
     let lastNotification: String?
@@ -295,6 +298,10 @@ struct WireAgent: Decodable, Sendable {
         case lastResponseAt = "last_response_at"
     }
 
+    enum AwaitingKeys: String, CodingKey {
+        case question
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         func text(_ key: CodingKeys) -> String? {
@@ -307,6 +314,11 @@ struct WireAgent: Decodable, Sendable {
         cwd = text(.cwd)
         state = try values.decode(String.self, forKey: .state)
         awaitingReply = values.contains(.awaitingReply) && !((try? values.decodeNil(forKey: .awaitingReply)) ?? true)
+        awaitingQuestion = awaitingReply
+            ? (try? values.nestedContainer(keyedBy: AwaitingKeys.self, forKey: .awaitingReply))
+                .flatMap { (try? $0.decodeIfPresent(String.self, forKey: .question)) ?? nil }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            : nil
         lastPrompt = text(.lastPrompt)
         lastResponse = text(.lastResponse)
         lastNotification = text(.lastNotification)

@@ -806,10 +806,11 @@ is served; an older dashboard answers 404 and the app keeps polling.
   carries a host, agent, revision or time.
 - **Source**: the Fleet cache `/api/device/fleet` reads, through its own
   change broadcast; every host insert or visible change is published there.
-  Once a device has opened a stream, every published change carries a
+  While a device stream is open, every published change carries a
   fingerprint of what `/api/device/fleet` answers for that host, without
   the host's `last_seen_at` and each agent's `last_activity_at`, worked
-  out once by the store for all streams. A stream signals an update whose
+  out once by the store for all streams (from a copy of the host's own
+  fields and agents taken under the lock, hashed after it). A stream signals an update whose
   fingerprint differs from the last one it saw for the host (a new host
   included); since each update carries the host as it was then, a state
   that came and went again is signalled too. Updates already in the look
@@ -836,11 +837,12 @@ Tend Chat fetches from one loop per connection: after each fetch it waits
 at least 1.5 s, then for the first of a signal, its poll timer (30 s while
 the signal is live, else its set interval) or the app coming to the front.
 A signal during the fetch or the wait is kept, so the change after it is
-always fetched. While wakes keep coming within 2 s of the wait's end and
-the fetches find nothing new (a dashboard that signals every small
-change), the wait grows to 3 and then 4 s, about as often as the 4 s
-poll; a fetch that finds something steps it back, and a wake after a
-quieter spell brings it back to 1.5 s. On iPhone it closes the stream in
+always fetched. While the signal is live, wakes keep coming within 2 s of
+the wait's end and the fetches find nothing new (a dashboard that signals
+every small change), the wait after each grows to 3 and then 4 s, about
+as often as the 4 s poll; a fetch that finds something steps it back at
+once, and a wake after a quieter spell brings it back to 1.5 s. Polling
+(no signal, or in the background) always waits 1.5 s. On iPhone it closes the stream in
 the background; on a Mac, while no window is visible.
 
 What is signalled, and what only a poll picks up:
@@ -855,10 +857,10 @@ What is signalled, and what only a poll picks up:
   signalled: relay latency, panes and other fields outside the device cut,
   a host's `last_seen_at`, an agent's `last_activity_at` (in a busy Fleet
   these tick nonstop), and the snapshot's `generated_at`, which is new on
-  every read. A poll picks them up. With digests on, a host change costs
-  one fingerprint in the store, whatever the number of streams (about
-  0.2 ms for a host of 50 agents, 0.5 ms with 2 KiB answers each, release
-  build); a store no device has streamed from computes none.
+  every read. A poll picks them up. While a stream is open, a host change
+  costs one fingerprint, whatever the number of streams (about 0.2 ms for
+  a host of 50 agents, 0.3 ms with 2 KiB answers each, release build),
+  outside the hosts lock; with no stream open, none.
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet

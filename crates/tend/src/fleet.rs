@@ -1849,6 +1849,11 @@ pub struct FleetUpdate {
     pub device_digest: Option<u64>,
 }
 
+/// What a device reads of a host, as a fingerprint: from the host without
+/// its remote observation, and its agents.
+pub type DeviceDigest = fn(&FleetHostSnapshot, &[Agent]) -> u64;
+type DeviceView = (FleetHostSnapshot, Vec<Agent>);
+
 /// Advertised when `fleet_snapshot` accepts a `hosts` filter, returns
 /// `fleet_revisions`, and Fleet updates carry `content_revision`.
 pub const FLEET_HOST_REVISIONS_CAPABILITY: &str = "fleet_host_revisions_v1";
@@ -1864,9 +1869,11 @@ pub struct FleetStore {
     /// so they keep increasing across a daemon restart.
     stamps: std::sync::Mutex<ContentStamps>,
     updates: broadcast::Sender<FleetUpdate>,
-    /// Set by the device events stream: each published change carries
-    /// what a device sees of the host, computed once for every listener.
-    device_digest: std::sync::OnceLock<fn(&FleetHostSnapshot) -> u64>,
+    /// Set by the device events stream: while one is open, each published
+    /// change carries what a device sees of the host, worked out once for
+    /// every listener, outside the hosts lock.
+    device_digest: std::sync::OnceLock<DeviceDigest>,
+    device_listeners: std::sync::atomic::AtomicUsize,
 }
 
 struct ContentStamps {
@@ -1906,17 +1913,43 @@ impl FleetStore {
             }),
             updates,
             device_digest: std::sync::OnceLock::new(),
+            device_listeners: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// From now on every published host change carries `digest(host)`
-    /// (a device's view of it); the first call wins.
-    pub fn enable_device_digest(&self, digest: fn(&FleetHostSnapshot) -> u64) {
+    /// A device stream opens: until [`Self::stop_listening_for_devices`],
+    /// every published host change carries `digest` of it (the first
+    /// digest given wins).
+    pub fn listen_for_devices(&self, digest: DeviceDigest) {
         let _ = self.device_digest.set(digest);
+        self.device_listeners
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn device_digest(&self, host: &FleetHostSnapshot) -> Option<u64> {
-        self.device_digest.get().map(|digest| digest(host))
+    pub fn stop_listening_for_devices(&self) {
+        self.device_listeners
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// While a device listens: the host without its remote observation and
+    /// its agents, copied (under the lock) for a digest worked out after it.
+    fn device_view(&self, host: &mut FleetHostSnapshot) -> Option<(DeviceDigest, DeviceView)> {
+        if self
+            .device_listeners
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            return None;
+        }
+        let digest = *self.device_digest.get()?;
+        let remote = host.remote.take();
+        let shell = host.clone();
+        let agents = remote
+            .as_ref()
+            .map(|remote| remote.agents.clone())
+            .unwrap_or_default();
+        host.remote = remote;
+        Some((digest, (shell, agents)))
     }
 
     pub async fn snapshot(&self) -> FleetSnapshot {
@@ -2025,7 +2058,10 @@ impl FleetStore {
         let alias = host.alias.clone();
         let state = host.state;
         let revision = host.remote.as_ref().map(|remote| remote.revision);
-        let device_digest = self.device_digest(&host);
+        let mut host = host;
+        let device_digest = self
+            .device_view(&mut host)
+            .map(|(digest, (shell, agents))| digest(&shell, &agents));
         let mut hosts = self.hosts.write().await;
         hosts.insert(alias.clone(), host);
         let content_revision = self.stamps().bump(&alias);
@@ -2054,9 +2090,12 @@ impl FleetStore {
             resync: false,
             mailbox_revision: None,
             content_revision: Some(self.stamps().bump(alias)),
-            device_digest: self.device_digest(host),
+            device_digest: None,
         };
+        let view = self.device_view(host);
         drop(hosts);
+        let mut update = update;
+        update.device_digest = view.map(|(digest, (shell, agents))| digest(&shell, &agents));
         let _ = self.updates.send(update);
     }
 
@@ -2085,9 +2124,12 @@ impl FleetStore {
             resync: false,
             mailbox_revision: None,
             content_revision: Some(self.stamps().bump(alias)),
-            device_digest: self.device_digest(host),
+            device_digest: None,
         };
+        let view = self.device_view(host);
         drop(hosts);
+        let mut update = update;
+        update.device_digest = view.map(|(digest, (shell, agents))| digest(&shell, &agents));
         let _ = self.updates.send(update);
     }
 

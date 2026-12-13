@@ -46,6 +46,7 @@
 use super::{DeviceAuth, Devices, Scope};
 use crate::dashboard::server::AppState;
 use crate::fleet::{FleetHostSnapshot, FleetStore, FleetUpdate};
+use crate::state::Agent;
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -137,13 +138,19 @@ fn visible(update: &FleetUpdate) -> bool {
 
 /// What a device reads of one host (absent counts too), less the fields
 /// that move on their own: two equal fingerprints answer the same to
-/// `/api/device/fleet` but for timestamps.
-pub(super) fn fingerprint(host: Option<&FleetHostSnapshot>) -> u64 {
+/// `/api/device/fleet` but for timestamps. The host's own fields come from
+/// its whole serialization (its remote observation, if any, is replaced by
+/// `agents`), so the route's field lists decide what counts.
+pub(super) fn fingerprint(host: Option<(&FleetHostSnapshot, &[Agent])>) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let seen = host
-        .and_then(|host| serde_json::to_value(host).ok())
-        .map(|host| super::operate::cut(&json!({ "hosts": [host] })));
+    let seen = host.and_then(|(host, agents)| {
+        let mut host = serde_json::to_value(host).ok()?;
+        let agents = serde_json::to_value(agents).ok()?;
+        host.as_object_mut()?
+            .insert("remote".into(), json!({ "agents": agents }));
+        Some(super::operate::cut(&json!({ "hosts": [host] })))
+    });
     match seen {
         Some(mut seen) => {
             if let Some(host) = seen["hosts"].get_mut(0).and_then(Value::as_object_mut) {
@@ -165,10 +172,21 @@ pub(super) fn fingerprint(host: Option<&FleetHostSnapshot>) -> u64 {
     hasher.finish()
 }
 
-/// [`fingerprint`] of a host that is there: what the store computes for
-/// each published change once a device stream is open.
-pub(super) fn device_digest(host: &FleetHostSnapshot) -> u64 {
-    fingerprint(Some(host))
+/// [`fingerprint`] of a host as the store keeps it.
+pub(super) fn host_digest(host: Option<&FleetHostSnapshot>) -> u64 {
+    fingerprint(host.map(|host| {
+        let agents = host
+            .remote
+            .as_ref()
+            .map_or(&[][..], |remote| remote.agents.as_slice());
+        (host, agents)
+    }))
+}
+
+/// What the store works out for each published change while a device
+/// stream is open.
+pub(super) fn device_digest(host: &FleetHostSnapshot, agents: &[Agent]) -> u64 {
+    fingerprint(Some((host, agents)))
 }
 
 /// When to send a `changed` signal for a change seen at `now`: at once
@@ -200,6 +218,23 @@ struct Watch {
     sent: u64,
     started: bool,
     _slot: Slot,
+    _listening: Listening,
+}
+
+/// The store computes device digests while one of these lives.
+struct Listening(Arc<FleetStore>);
+
+impl Listening {
+    fn start(store: Arc<FleetStore>) -> Self {
+        store.listen_for_devices(device_digest);
+        Self(store)
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.stop_listening_for_devices();
+    }
 }
 
 impl Watch {
@@ -223,7 +258,7 @@ impl Watch {
         let digest = match update.device_digest {
             Some(digest) => digest,
             // Published before the store computed digests: as it is now.
-            None => fingerprint(self.store.host_snapshot(&update.host).await.as_ref()),
+            None => host_digest(self.store.host_snapshot(&update.host).await.as_ref()),
         };
         let seen = self.seen.get(&update.host).copied();
         if seen.is_none_or(|(newest, _)| stamp.is_none_or(|stamp| stamp > newest)) {
@@ -241,7 +276,7 @@ impl Watch {
         for host in &snapshot.hosts {
             let stamp = stamps.get(&host.alias).copied().unwrap_or_default();
             self.seen
-                .insert(host.alias.clone(), (stamp, fingerprint(Some(host))));
+                .insert(host.alias.clone(), (stamp, host_digest(Some(host))));
         }
         self.baseline = self
             .seen
@@ -338,8 +373,9 @@ pub(super) async fn events(
         credential.insert(header::AUTHORIZATION, value.clone());
     }
     let now = Instant::now();
-    // Every change published from now on carries a device's view of it.
-    fleet.store.enable_device_digest(device_digest);
+    // While this stream is open, every change published carries a
+    // device's view of it.
+    let listening = Listening::start(fleet.store.clone());
     let watch = Watch {
         updates: fleet.store.subscribe(),
         store: fleet.store.clone(),
@@ -355,6 +391,7 @@ pub(super) async fn events(
         sent: 0,
         started: false,
         _slot: slot,
+        _listening: listening,
     };
     let frames = stream::unfold(watch, |mut watch| async move {
         let frame = watch.next().await?;

@@ -806,33 +806,33 @@ final class ChatStore {
     /// fetch is always fetched.
     private func run(connection mine: Int, wakes: AsyncStream<Void>) async {
         var pacer = FleetPacer()
-        var changed = await fetchOnce(connection: mine, gap: pacer.gap)
+        await fetchOnce(connection: mine, pacer: &pacer, waited: .infinity)
         var rested = ContinuousClock.now
         for await _ in wakes {
             guard owns(mine) else { return }
-            pacer.woke(after: FleetLink.seconds(ContinuousClock.now - rested), lastFetchChanged: changed)
-            changed = await fetchOnce(connection: mine, gap: pacer.gap)
+            await fetchOnce(connection: mine, pacer: &pacer, waited: FleetLink.seconds(ContinuousClock.now - rested))
             rested = ContinuousClock.now
         }
     }
 
-    /// Whether the fetch changed anything shown.
-    private func fetchOnce(connection mine: Int, gap minimum: Double) async -> Bool {
+    /// `waited`: how long after the last wait the wake came.
+    private func fetchOnce(connection mine: Int, pacer: inout FleetPacer, waited: Double) async {
         // A cancelled loop from an earlier connection must not fetch for
         // this one (it may first run after this one's features arrived).
-        guard owns(mine) else { return true }
+        guard owns(mine) else { return }
         if hasFleetEvents == nil {
             await loadFeatures(connection: mine)
-            guard owns(mine) else { return true }
+            guard owns(mine) else { return }
             startStream(connection: mine)
         }
         let started = ContinuousClock.now
         lastFetch = started
         let changed = await poll(first: !loaded)
-        guard owns(mine) else { return changed }
+        guard owns(mine) else { return }
+        // Decided now, from what this fetch found.
+        let minimum = pacer.gap(waited: waited, changed: changed, live: link == .live)
         let gap = FleetLink.gapLeft(after: started, now: ContinuousClock.now, gap: minimum)
         if gap > 0 { try? await Task.sleep(for: .seconds(gap)) }
-        return changed
     }
 
     /// Wakes the poller when no fetch has started for its poll interval:
