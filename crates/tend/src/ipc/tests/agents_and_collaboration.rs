@@ -3105,18 +3105,23 @@ async fn ipc_home_mutations_refuse_owner_only_external_cards() {
             .await
             .unwrap_err(),
     );
-    refused(
-        client
-            .home_dismiss_seen(&crate::home_board::dismiss::Request::Dismiss {
-                targets: vec![crate::home_board::dismiss::Target {
-                    kind: crate::home_board::dismiss::Kind::Card,
-                    id: authority.clone(),
-                    revision: "r".into(),
-                }],
-            })
-            .await
-            .unwrap_err(),
-    );
+    // Dismiss seen never offers it: naming it keeps it (and would still
+    // dismiss every other row), checked on the board the write reads.
+    let outcome = crate::dashboard::dismiss_seen::run(
+        &state,
+        "owner",
+        false,
+        crate::home_board::dismiss::Request::Dismiss {
+            targets: vec![crate::home_board::dismiss::Target {
+                kind: crate::home_board::dismiss::Kind::Card,
+                id: authority.clone(),
+                revision: "r".into(),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((outcome.dismissed, outcome.kept), (0, 1));
     refused(
         client
             .home_outside(&crate::collaboration::outside::Change {

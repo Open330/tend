@@ -285,13 +285,9 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeDismissSeen { request } => {
             *kind = "home_dismiss_seen";
-            if let crate::home_board::dismiss::Request::Dismiss { targets } = &request {
-                if let Some(error) =
-                    refuse_external_targets(ctx, targets.iter().map(|t| t.id.as_str())).await
-                {
-                    return Ok(Flow::Respond(Response::err(error)));
-                }
-            }
+            // An external card is never a Dismiss seen row (see
+            // `home_board::later::seen::rows`), so naming one keeps it and
+            // still dismisses the rest.
             if let Some(error) = refuse_agent_caller(ctx, conn, "Dismiss seen").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }

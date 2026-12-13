@@ -56,7 +56,9 @@ pub(crate) fn rows(
 ) -> BTreeMap<(Kind, String), Row> {
     let mut rows = BTreeMap::new();
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
-        if card["older"] != true {
+        // An external card is decided on the dashboard, never dismissed
+        // as seen; leaving it out keeps every other row dismissable.
+        if card["older"] != true || crate::home_board::is_owner_only_external_card(card) {
             continue;
         }
         let Some(authority) = card["authority"].as_str() else {

@@ -207,6 +207,7 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         let activity = Activity::read(raw);
         let eligible: HashMap<_, _> = cards(board, "needs_you")
+            .filter(|card| !super::is_owner_only_external_card(card))
             .filter_map(|card| Some((str_of(&card["triage"], "authority")?, card)))
             .collect();
         let mut changes = Vec::new();
@@ -289,6 +290,9 @@ impl Store {
                     || identity(card).is_some_and(|id| public_id(id) == request.id)
             })
             .ok_or("this card is no longer in the queue")?;
+        if super::is_owner_only_external_card(card) {
+            return Err(super::EXTERNAL_CARD_REFUSAL.into());
+        }
         let revision = revision(card);
         if request.revision != revision {
             return Err("this card changed; refresh before choosing Later".into());
@@ -1445,6 +1449,82 @@ mod tests {
             reopened.apply(board, "alice", false, None).await["counts"]["deferred"],
             0
         );
+    }
+
+    /// An owner-only external card, checked on the very board the write
+    /// reads: Later refuses it, a project snooze skips it, and Dismiss seen
+    /// never offers it, so every other Older row still dismisses.
+    #[tokio::test]
+    async fn external_cards_are_never_deferred_snoozed_or_dismissed_as_seen() {
+        let (board, _) = fixture();
+        let store = Store::open(None).unwrap();
+        let mut shown = store.apply(board.clone(), "owner", false, None).await;
+        let older_before = seen_rows(&shown, None).len();
+        assert!(older_before > 0);
+        // The first Older card becomes an external participant's card.
+        let mut target = None;
+        'lanes: for lane in ["needs_you", "fyi"] {
+            let Some(groups) = shown["lanes"][lane]["groups"].as_array_mut() else {
+                continue;
+            };
+            for group in groups {
+                let Some(items) = group["items"].as_array_mut() else {
+                    continue;
+                };
+                for card in items {
+                    if card["older"] == true && card["entry"].is_object() {
+                        card["entry"]["from_session_id"] = json!("external:dots:eng-1");
+                        target = Some(card.clone());
+                        break 'lanes;
+                    }
+                }
+            }
+        }
+        let target = target.expect("an Older question in the fixture");
+        assert!(crate::home_board::is_owner_only_external_card(&target));
+        let id = public_id(identity(&target).unwrap());
+        let rows = seen_rows(&shown, None);
+        assert_eq!(
+            rows.len(),
+            older_before - 1,
+            "only the external card leaves"
+        );
+        assert!(!rows
+            .keys()
+            .any(|(_, key)| *key == id || Some(key.as_str()) == identity(&target)));
+        let error = store
+            .record(
+                &shown,
+                "owner",
+                LaterRequest {
+                    id,
+                    revision: revision(&target),
+                    choice: Some(LaterChoice::Hour),
+                    tomorrow: None,
+                },
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, crate::home_board::EXTERNAL_CARD_REFUSAL);
+        if let Some(authority) = target["triage"]["authority"].as_str() {
+            let receipts = store
+                .snooze(
+                    &shown,
+                    "owner",
+                    vec![Target {
+                        authority: authority.to_owned(),
+                        revision: revision(&target),
+                        project_revision: target["triage"]["project_revision"]
+                            .as_str()
+                            .map(str::to_owned),
+                    }],
+                    &board,
+                )
+                .await
+                .unwrap();
+            assert!(receipts[0].error.is_some(), "a snooze skips it");
+        }
     }
 
     /// Dismiss seen folds Older cards and Unknown agents at the revision

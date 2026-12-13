@@ -152,6 +152,22 @@ fn non_empty<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 /// The first non-blank line, trimmed, at most 160 characters
 /// (`FleetBoard.firstLine`).
+/// A Home card for an owner-only external card (an outbound approval or an
+/// external participant's message): decided only on the dashboard's
+/// decision route, never deferred, snoozed or dismissed as seen.
+pub(crate) fn is_owner_only_external_card(card: &Value) -> bool {
+    card.pointer("/entry/from_session_id")
+        .and_then(Value::as_str)
+        .is_some_and(|from| {
+            from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
+                || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
+        })
+}
+
+/// What a Later, snooze or Dismiss seen naming an external card is told.
+pub(crate) const EXTERNAL_CARD_REFUSAL: &str =
+    "an external participant's card is decided only by the owner on the dashboard's Needs you page";
+
 pub fn first_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     let count = line.chars().count();
