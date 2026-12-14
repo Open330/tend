@@ -210,7 +210,20 @@ impl std::fmt::Debug for HomeSources {
 
 impl HomeSources {
     /// Everything the board needs besides the reviewed marks, read now.
-    pub async fn gather(&self, mut hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+    pub async fn gather(&self, hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+        self.gather_for(hosts, decisions, false).await
+    }
+
+    /// [`Self::gather`] for a paired device's board (`device`): every text a
+    /// line of the board is derived from is classified whole first, so one
+    /// of tend's external wake prompts never reaches a device as its first
+    /// line ([`super::hide_external_wakes`]).
+    pub async fn gather_for(
+        &self,
+        mut hosts: Vec<BoardHost>,
+        decisions: Vec<Value>,
+        device: bool,
+    ) -> BoardInput {
         let now = time::OffsetDateTime::now_utc();
         let runs: Vec<Value> = match &self.pipeline_runs {
             Some(store) => store
@@ -268,7 +281,7 @@ impl HomeSources {
             .flatten()
             .filter_map(|record| serde_json::to_value(record).ok())
             .collect();
-        BoardInput {
+        let mut input = BoardInput {
             hosts,
             runs,
             decisions,
@@ -276,12 +289,16 @@ impl HomeSources {
             swap_ready: self.swap_ready().await,
             reviewed: None,
             backlog,
-            scheduled: Self::scheduled(schedule),
+            scheduled: Self::scheduled(schedule, device),
             now: Some(now),
+        };
+        if device {
+            super::hide_external_wakes(&mut input);
         }
+        input
     }
 
-    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>) -> Vec<Value> {
+    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>, device: bool) -> Vec<Value> {
         use crate::work_queue::{QueueState, QueueTarget};
         use serde_json::json;
 
@@ -290,6 +307,16 @@ impl HomeSources {
             let title = item.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
                 .or_else(|| item.prompt.lines().map(str::trim).find(|line| !line.is_empty()))
                 .unwrap_or(&item.id);
+            // A device's title from an external wake prompt (classified on
+            // the whole prompt, before its first line is taken) is generic.
+            let title = if device
+                && (crate::collaboration::external_wake_prompt(&item.prompt)
+                    || item.title.as_deref().is_some_and(crate::collaboration::external_wake_prompt))
+            {
+                crate::collaboration::redact::PLACEHOLDER
+            } else {
+                title
+            };
             let title: String = title.chars().take(160).collect();
             let (state, project) = match &item.target {
                 QueueTarget::NewWork { request } => ("starting", request.workspace.as_deref()),

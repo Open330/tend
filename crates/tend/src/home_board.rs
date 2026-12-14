@@ -106,6 +106,41 @@ pub struct BoardInput {
     pub now: Option<OffsetDateTime>,
 }
 
+/// A paired device's board input with every text a line of the board is
+/// derived from classified whole, before any first line or cut is taken: an
+/// agent field that is one of tend's external wake prompts (`recap`,
+/// `last_response`, `last_notification`, `last_prompt`...) is left out, so
+/// the line falls back as for an agent without it; any other string that
+/// is one (a pane, a run, a queue entry, a saved task) reads
+/// [`crate::collaboration::redact::PLACEHOLDER`].
+pub fn hide_external_wakes(input: &mut BoardInput) {
+    for host in &mut input.hosts {
+        for agent in &mut host.agents {
+            if let Some(fields) = agent.as_object_mut() {
+                fields.retain(|_, value| {
+                    !value
+                        .as_str()
+                        .is_some_and(crate::collaboration::external_wake_prompt)
+                });
+            }
+            crate::collaboration::hide_external_wake_value(agent);
+        }
+        host.panes
+            .iter_mut()
+            .for_each(crate::collaboration::hide_external_wake_value);
+    }
+    for value in input
+        .runs
+        .iter_mut()
+        .chain(&mut input.decisions)
+        .chain(&mut input.backlog)
+        .chain(&mut input.scheduled)
+        .chain(input.automation.as_mut())
+    {
+        crate::collaboration::hide_external_wake_value(value);
+    }
+}
+
 // ---------------------------------------------------------------- text --
 
 /// Text a client shows: an agent's own words, or a key for words the

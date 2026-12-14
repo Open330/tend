@@ -7568,6 +7568,46 @@ mod tests {
         );
     }
 
+    /// A device's Home board classifies an agent's `recap` and
+    /// `last_response` whole before it takes their first line: a full-format
+    /// wake whose external marker is below its first line never becomes the
+    /// device's headline; the operator's board reads it as before.
+    #[tokio::test]
+    async fn a_device_home_headline_never_takes_the_first_line_of_a_wake() {
+        let wake = "[tend] Update on your delegated work\n@muse (external participant) posted 1 new update(s) on your assignment.";
+        for field in ["recap", "last_response"] {
+            let mut agent = crate::agent_locator::tests::agent("echoing", None);
+            match field {
+                "recap" => agent.recap = Some(wake.into()),
+                _ => agent.last_response = Some(wake.into()),
+            }
+            agent.state = crate::AgentState::Idle;
+            agent.started_at = OffsetDateTime::now_utc();
+            agent.last_activity_at = OffsetDateTime::now_utc();
+            agent.state_entered_at = OffsetDateTime::now_utc();
+            let state = public_read_state("secret");
+            state.store.hydrate(vec![agent]).await;
+            let owner =
+                crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+            assert!(
+                owner.to_string().contains("Update on your delegated work"),
+                "{field}: {owner}"
+            );
+            let (device, _) = crate::dashboard::home::device_raw_board(
+                &state,
+                crate::dashboard::home::DEFAULT_LIMIT,
+                false,
+            )
+            .await;
+            let text = device.to_string();
+            assert!(text.contains("echoing"), "{field}: {device}");
+            assert!(
+                !text.contains("Update on your delegated work") && !text.contains("muse"),
+                "{field}: {device}"
+            );
+        }
+    }
+
     /// An id-free external wake prompt echoed in an agent's other free
     /// text (`last_response`, `recap`) reaches a public `/api/events`
     /// reader neither in the snapshot nor in a transition, as the JSON

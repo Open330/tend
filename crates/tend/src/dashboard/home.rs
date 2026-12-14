@@ -290,7 +290,7 @@ pub(in crate::dashboard) async fn device_raw_board(
     visible
         .iter_mut()
         .for_each(super::external_work::strip_external_from_section);
-    let input = state.home_sources.gather(hosts, visible).await;
+    let input = state.home_sources.gather_for(hosts, visible, true).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     (draft.finish(reviewed.as_ref()), full)

@@ -5005,3 +5005,66 @@ async fn a_sending_rows_receipt_is_not_a_delivery() {
     assert!(!message.contains("sent to"), "{message}");
     assert!(message.contains("not delivered"), "{message}");
 }
+
+/// A store read that fails while recovery counts the budget is no full
+/// budget: the row on its way stays pending (and is sent once the store
+/// reads again), never refused.
+#[tokio::test]
+async fn a_store_read_error_in_the_budget_count_leaves_the_row_pending() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    env.state.outbound.fail_recent_for_test();
+    env.relay().recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sending, "{:?}", pending.note);
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert!(events.events.is_empty());
+}
+
+/// A retry of a proposal whose row is on its way returns that row's
+/// receipt (`sending`) even when the engagement's budget is now full: only
+/// a new proposal meets the budget.
+#[tokio::test]
+async fn a_retry_of_a_sending_proposal_returns_its_receipt_past_a_full_budget() {
+    use crate::collaboration::{ExternalProposal, ExternalProposalKind, NewRequest, TaskContract};
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let proposal = || ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                dispatch_id: Some(dispatch.clone()),
+                body: "Check it".into(),
+                task_contract: Some(
+                    TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let first = env.relay().propose_from_agent(proposal()).await.unwrap();
+    let outbound_id = first["outbound_id"].as_str().unwrap().to_owned();
+    // The budget of three fills while it waits; then it is approved and
+    // interrupted on its way (no sweep runs after).
+    for _ in 0..3 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    mark_dispatching(&env, &outbound_id);
+    let retry = env.relay().propose_from_agent(proposal()).await.unwrap();
+    assert_eq!(retry["outbound_id"], outbound_id.as_str(), "{retry}");
+    assert_eq!(retry["state"], "sending", "{retry}");
+}

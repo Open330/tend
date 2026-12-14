@@ -483,6 +483,24 @@ impl From<collaboration::CollaborationError> for SendFailure {
     }
 }
 
+impl From<String> for SendFailure {
+    fn from(error: String) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<&str> for SendFailure {
+    fn from(error: &str) -> Self {
+        Self::Refused(error.to_owned())
+    }
+}
+
+/// A local store error: transient, so the row is left for the next sweep.
+#[allow(clippy::needless_pass_by_value)] // used as `map_err(pending)`
+fn pending(error: std::io::Error) -> SendFailure {
+    SendFailure::Pending(error.to_string())
+}
+
 /// The refusal of an assignment the mailbox committed already cancelled.
 const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment could be sent";
 
@@ -776,15 +794,17 @@ impl Relay {
     }
 
     /// Open assignments on an engagement (its concurrency budget).
-    async fn open_assignments(&self, engagement_id: &str) -> usize {
-        let Ok(rows) = self.store.recent(now_unix() - FOLLOW_WINDOW) else {
-            return usize::MAX;
-        };
+    /// `Err` when it cannot be told (the outbound store or the mailbox
+    /// failed to read): never a full budget, so approved work is never
+    /// refused for it; a fresh proposal fails with the error instead.
+    async fn open_assignments(&self, engagement_id: &str) -> Result<usize, String> {
+        let rows = self
+            .store
+            .recent(now_unix() - FOLLOW_WINDOW)
+            .map_err(|e| e.to_string())?;
         // A row still on its way takes its slot whether or not the mailbox
         // has it yet (and however old it is).
-        let Ok(sending) = self.store.dispatching() else {
-            return usize::MAX;
-        };
+        let sending = self.store.dispatching().map_err(|e| e.to_string())?;
         let mut open = sending
             .iter()
             .filter(|r| r.engagement_id == engagement_id)
@@ -797,16 +817,14 @@ impl Relay {
             let Some(id) = row.request_id.as_deref() else {
                 continue;
             };
-            if self
-                .collaboration
-                .peek_for(&relay_console(), id)
-                .await
-                .is_ok_and(|request| !request.status.is_terminal())
-            {
-                open += 1;
+            match self.collaboration.peek_for(&relay_console(), id).await {
+                Ok(request) if !request.status.is_terminal() => open += 1,
+                // Closed, or gone from the mailbox: no slot.
+                Ok(_) | Err(collaboration::CollaborationError::NotFound(_)) => {}
+                Err(error) => return Err(error.to_string()),
             }
         }
-        open
+        Ok(open)
     }
 
     /// Why this payload needs the owner, if it does.
@@ -894,6 +912,24 @@ impl Relay {
             &engagement.work_id,
         )?;
         payload.validate(engagement.input_level)?;
+        // A retry carrying a known dispatch id returns the existing proposal's
+        // receipt BEFORE the budget, any card render or size check: its own
+        // row (one still on its way included) is no new proposal, and a
+        // daemon that restarted
+        // with a lower mailbox cap must not refuse a retry whose original card is
+        // still pending. (No dispatch id — the owner CLI — never dedupes here.)
+        if let Some(dispatch_id) = dispatch_id.as_deref() {
+            if let Some(existing) = self
+                .store
+                .by_dispatch(&engagement.participant_id, dispatch_id)
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(receipt(
+                    &existing,
+                    "already on record for this dispatch id (retry reused it)",
+                ));
+            }
+        }
         if let Payload::Answer { request_id, .. } = &payload {
             let request = self
                 .collaboration
@@ -909,7 +945,7 @@ impl Relay {
             if !proposer.console && !request.from.same_session(proposer) {
                 return Err("only the agent that delegated a request answers on it".into());
             }
-        } else if self.open_assignments(&engagement.id).await
+        } else if self.open_assignments(&engagement.id).await?
             >= usize::try_from(engagement.max_concurrent).unwrap_or(0)
         {
             return Err(format!(
@@ -939,22 +975,6 @@ impl Relay {
             approval_reason: reason.clone(),
             card_body: None,
         };
-        // A retry carrying a known dispatch id returns the existing proposal's
-        // receipt BEFORE any card render or size check: a daemon that restarted
-        // with a lower mailbox cap must not refuse a retry whose original card is
-        // still pending. (No dispatch id — the owner CLI — never dedupes here.)
-        if let Some(dispatch_id) = dispatch_id.as_deref() {
-            if let Some(existing) = self
-                .store
-                .by_dispatch(&engagement.participant_id, dispatch_id)
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(receipt(
-                    &existing,
-                    "already on record for this dispatch id (retry reused it)",
-                ));
-            }
-        }
         // Freeze the approval card at insert: render its body ONCE, now, so
         // every later create (foreground nudge or recovery sweep) reuses the
         // exact same body with the same deterministic dispatch id. The mailbox
@@ -1228,7 +1248,7 @@ impl Relay {
     /// unbound row (the `@name` "open an engagement first" flow) opens the
     /// engagement here, under the same send lock, before anything leaves.
     #[allow(clippy::too_many_lines)] // bind-then-send is one atomic path under the lock
-    async fn execute(&self, row: &Row) -> Result<String, String> {
+    async fn execute(&self, row: &Row) -> Result<String, SendFailure> {
         // One send at a time, so the budget check and the dispatch it
         // guards cannot interleave with another send.
         let _sending = SENDING.lock().await;
@@ -1255,18 +1275,20 @@ impl Relay {
         if engagement.workspace_id != row.workspace_id || engagement.work_id != row.work_id {
             return Err("the engagement no longer names this Work".into());
         }
-        let first = !self
-            .store
-            .has_sent(&engagement.id)
-            .map_err(|e| e.to_string())?;
+        // A store or mailbox read that fails is no refusal of approved work:
+        // the row stays as it is for the next sweep.
+        let first = !self.store.has_sent(&engagement.id).map_err(pending)?;
         if row.payload.kind() == "assignment"
-            && self.open_assignments(&engagement.id).await
+            && self
+                .open_assignments(&engagement.id)
+                .await
+                .map_err(SendFailure::Pending)?
                 >= usize::try_from(engagement.max_concurrent).unwrap_or(0)
         {
-            return Err(format!(
+            return Err(SendFailure::Refused(format!(
                 "@{} already has {} open assignments on this engagement (its budget)",
                 row.participant_name, engagement.max_concurrent
-            ));
+            )));
         }
         let request_id = match &row.payload {
             Payload::Assignment { .. } => {
@@ -1285,7 +1307,7 @@ impl Relay {
                         None,
                         now_unix(),
                     )
-                    .map_err(|e| e.to_string())?
+                    .map_err(pending)?
                 {
                     return Err("the row is no longer waiting to be sent".into());
                 }
@@ -1300,12 +1322,12 @@ impl Relay {
                             Some(&error),
                             now_unix(),
                         );
-                        return Err(error);
+                        return Err(SendFailure::Refused(error));
                     }
                     // A transient failure (the mailbox unavailable, a storage
                     // error) may or may not have committed: the row stays
                     // pending for the next sweep, which looks before it sends.
-                    Err(SendFailure::Pending(error)) => return Err(error),
+                    Err(pending) => return Err(pending),
                 }
             }
             Payload::Answer {
@@ -1319,12 +1341,7 @@ impl Relay {
                 // appending a second time, so a crash between the append and
                 // `set_relayed` is recovered by re-running this branch — the
                 // append is idempotent on `answers_seq` with no caller key.
-                if self
-                    .store
-                    .relayed(&row.id)
-                    .map_err(|e| e.to_string())?
-                    .is_none()
-                {
+                if self.store.relayed(&row.id).map_err(pending)?.is_none() {
                     let updated = self
                         .collaboration
                         .external_owner_answer(
@@ -1336,7 +1353,7 @@ impl Relay {
                             engagement_deadline(&engagement),
                         )
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(SendFailure::from)?;
                     // Record the approved answer with the mailbox update sequence
                     // the owner-answer path appended (the one with `answers ==
                     // answers_seq`), and the approved body itself. If the mailbox
@@ -1352,7 +1369,7 @@ impl Relay {
                         .map(|u| u.sequence);
                     self.store
                         .set_relayed(&row.id, request_id, answer_seq, body)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(pending)?;
                 }
                 request_id.clone()
             }
@@ -1380,7 +1397,7 @@ impl Relay {
                     &row.payload.approval_hash(),
                     at,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(pending)?;
             return Ok(request_id);
         }
         self.store
@@ -1392,12 +1409,12 @@ impl Relay {
                 None,
                 at,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(pending)?;
         if first {
             let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
             self.store
                 .fix_inputs(&engagement.id, &keys, at)
-                .map_err(|e| e.to_string())?;
+                .map_err(pending)?;
         }
         // Record this exact payload as approved on the engagement, so a later
         // identical assignment goes without asking again while any change to
@@ -1406,7 +1423,7 @@ impl Relay {
         if matches!(row.payload, Payload::Assignment { .. }) {
             self.store
                 .approve_payload(&engagement.id, &row.payload.approval_hash(), at)
-                .map_err(|e| e.to_string())?;
+                .map_err(pending)?;
         }
         Ok(request_id)
     }
@@ -1496,16 +1513,6 @@ impl Relay {
                 .unwrap_or(false)
     }
 
-    /// Whether `id` is an assignment marked `Sent` ahead of a dispatch that
-    /// has not finished ([`store::DISPATCHING_NOTE`]).
-    fn dispatch_pending(&self, id: &str) -> bool {
-        self.store
-            .get(id)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.state == State::Sending)
-    }
-
     async fn redispatch(&self, row: &Row) -> Result<String, SendFailure> {
         let (proposer, _, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
         let mut stored = None;
@@ -1552,6 +1559,7 @@ impl Relay {
             let others = self
                 .open_assignments(&engagement.id)
                 .await
+                .map_err(SendFailure::Pending)?
                 .saturating_sub(1);
             if others >= usize::try_from(engagement.max_concurrent).unwrap_or(0) {
                 return Err(SendFailure::Refused(format!(
@@ -1731,8 +1739,9 @@ impl Relay {
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
             }
-            Err(_) if self.dispatch_pending(&row.id) => {}
-            Err(error) => {
+            // A transient failure: left as it is for the next sweep.
+            Err(SendFailure::Pending(_)) => {}
+            Err(SendFailure::Refused(error)) => {
                 let _ = self.store.transition(
                     &row.id,
                     State::AwaitingApproval,
@@ -1809,11 +1818,12 @@ impl Relay {
                             done.request_id = Some(request_id);
                             self.audit(&done, "owner", "approved_sent").await;
                         }
-                        Err(_) if self.dispatch_pending(&row.id) => {
-                            // Left pending by a transient failure: the next
-                            // sweep finishes it ([`Self::recover_dispatching`]).
+                        Err(SendFailure::Pending(_)) => {
+                            // A transient failure: the row is left as it is
+                            // (still awaiting, or on its way) and the next
+                            // sweep carries it out ([`Self::recover_dispatching`]).
                         }
-                        Err(error) => {
+                        Err(SendFailure::Refused(error)) => {
                             let _ = self.store.transition(
                                 &row.id,
                                 State::AwaitingApproval,

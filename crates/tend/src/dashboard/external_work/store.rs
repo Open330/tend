@@ -167,6 +167,9 @@ pub(in crate::dashboard) struct Row {
 pub(in crate::dashboard) struct Store {
     connection: Mutex<Connection>,
     _lock: Option<File>,
+    /// Makes [`Self::recent`] fail, for a test of a store read error.
+    #[cfg(test)]
+    fail_recent: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -182,6 +185,8 @@ impl Store {
         Self {
             connection: Mutex::new(connection),
             _lock: None,
+            #[cfg(test)]
+            fail_recent: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -243,6 +248,8 @@ impl Store {
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: Some(lock),
+            #[cfg(test)]
+            fail_recent: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -489,6 +496,13 @@ impl Store {
         Ok(cleared == 1)
     }
 
+    /// Make every later [`Self::recent`] read fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_recent_for_test(&self) {
+        self.fail_recent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The state column as stored, as any build reads it.
     #[cfg(test)]
     pub(in crate::dashboard) fn stored_state_for_test(&self, id: &str) -> String {
@@ -619,6 +633,10 @@ impl Store {
 
     /// Every row newer than `since` (unix seconds), for the owner's view.
     pub(in crate::dashboard) fn recent(&self, since: i64) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
         self.rows("updated_at >= ?1", &since)
     }
 
