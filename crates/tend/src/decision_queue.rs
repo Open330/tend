@@ -69,6 +69,17 @@ fn bounded<T: Serialize>(items: impl Iterator<Item = T>, limit: usize) -> (Vec<T
 }
 const MAX_MESSAGE_CHARS: usize = 240;
 
+/// Daemons that decline one open question for the person over the socket
+/// (`decision_decline`): `tend review decline`.
+pub const DECISION_DECLINE_CAPABILITY: &str = "decision_decline_v1";
+
+/// What `decision_decline` recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclineReceipt {
+    pub request_id: String,
+    pub status: crate::collaboration::RequestStatus,
+}
+
 /// The origin a person's own client (CLI, Tend for Mac) reads the queue
 /// as: the operator console, not any pane's agent.
 #[must_use]

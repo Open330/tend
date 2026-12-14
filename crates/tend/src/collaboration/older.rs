@@ -5,6 +5,9 @@ use time::{Duration, OffsetDateTime};
 
 pub const CAPABILITY: &str = "decision_older_v2";
 pub const MIN_AGE: Duration = Duration::hours(72);
+/// Why Older keeps a question: its asker is still live. Only the person
+/// declining it (`tend review decline`) closes it then.
+pub const ASKER_LIVE: &str = "asker is still live";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {

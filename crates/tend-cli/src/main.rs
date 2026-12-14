@@ -45,6 +45,7 @@ mod peer_cli;
 mod relay;
 mod reload;
 mod review_cmd;
+mod review_decline;
 mod review_evidence;
 mod servers_cmd;
 mod sidebar;

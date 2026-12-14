@@ -409,6 +409,35 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Decline open questions on this host, whether or not their asker is
+    /// still live, as the dashboard's Decline does: each asker gets the
+    /// declined reply, recorded as yours. Prints what it would decline;
+    /// changes nothing without --yes. Only from your own terminal: an agent
+    /// is refused.
+    Decline {
+        /// Request ids, as `tend review queue` prints them. ID@GENERATION,
+        /// as the preview prints it, declines it only if it has not changed
+        /// since.
+        #[arg(
+            value_name = "ID[@GENERATION]",
+            required_unless_present = "older_than",
+            conflicts_with = "older_than"
+        )]
+        ids: Vec<String>,
+        /// Every open question asked longer ago than this (7d, 12h, 30m).
+        /// FYIs and tend's own items are left out.
+        #[arg(long, value_name = "DUR", value_parser = crate::review_decline::parse_age)]
+        older_than: Option<time::Duration>,
+        /// What each asker reads. Default: that you declined it without
+        /// answering and it should not wait for an answer.
+        #[arg(long)]
+        note: Option<String>,
+        /// Decline them. Without it, nothing changes.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Preview Older questions by host and confirm the exact generations.
     CloseOlder {
         /// Print the preview without prompting or changing the queue.
@@ -597,6 +626,19 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
         },
         Action::Seen { id, host, json } => seen(client, host.as_deref(), &id, json).await,
         Action::Close { id, host, json } => close(client, host.as_deref(), &id, json).await,
+        Action::Decline {
+            ids,
+            older_than,
+            note,
+            yes,
+            json,
+        } => {
+            let selection = match older_than {
+                Some(age) => crate::review_decline::Selection::OlderThan(age),
+                None => crate::review_decline::Selection::Ids(ids),
+            };
+            crate::review_decline::run(client, selection, note.as_deref(), yes, json).await
+        }
         Action::CloseOlder {
             preview,
             confirm,
@@ -779,7 +821,43 @@ fn emit_older(outcome: &tend::collaboration::older::Outcome, json: bool) -> Resu
         "{} removed · {} kept · {} unconfirmed",
         outcome.removed, outcome.kept, outcome.unconfirmed
     );
+    if let Some(hint) = live_asker_hint(outcome) {
+        println!("{hint}");
+    }
     Ok(())
+}
+
+/// Older keeps a question whose asker is still live; only the person can
+/// close it then. Say how, so a kept list is not a dead end.
+fn live_asker_hint(outcome: &tend::collaboration::older::Outcome) -> Option<String> {
+    use tend::collaboration::older::{Status, ASKER_LIVE};
+    let live: Vec<String> = outcome
+        .hosts
+        .iter()
+        .flat_map(|host| &host.items)
+        .filter(|receipt| {
+            receipt.status == Status::Kept && receipt.reason.as_deref() == Some(ASKER_LIVE)
+        })
+        .map(|receipt| {
+            tend::fleet::sanitize_terminal_text(&format!(
+                "{}@{}",
+                receipt.item.id, receipt.item.generation
+            ))
+            .replace(['\n', '\r', '\t'], " ")
+        })
+        .collect();
+    if live.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{n} kept because the asker is still live. To close {them} anyway, decline {them} on {its} host \
+         (the asker gets the declined reply):\n  tend review decline {ids}\n  \
+         or every question older than an age: tend review decline --older-than 3d",
+        n = live.len(),
+        them = if live.len() == 1 { "it" } else { "them" },
+        its = if live.len() == 1 { "its" } else { "their" },
+        ids = live.join(" "),
+    ))
 }
 
 /// Decided items, newest first, with tend's own closures from a daemon that
@@ -2137,6 +2215,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(describe_target(&t), "work tend/review @impl");
+    }
+
+    #[test]
+    fn close_older_points_a_live_askers_question_to_decline() {
+        use tend::collaboration::older::{
+            Fence, HostReceipt, Kind, Outcome, Receipt, Status, ASKER_LIVE,
+        };
+        let fence = |id: &str| Fence {
+            id: id.into(),
+            kind: Kind::Question,
+            generation: 4,
+        };
+        let removed = Receipt {
+            status: Status::Removed,
+            ..Receipt::kept(fence("rq_gone"), "")
+        };
+        let outcome = |items| {
+            Outcome::new(vec![HostReceipt {
+                host: "this host".into(),
+                node_id: None,
+                items,
+            }])
+        };
+        assert_eq!(live_asker_hint(&outcome(vec![removed.clone()])), None);
+        let changed = Receipt::kept(fence("rq_changed"), "question changed after it was read");
+        assert_eq!(live_asker_hint(&outcome(vec![changed.clone()])), None);
+        let hint = live_asker_hint(&outcome(vec![
+            removed,
+            changed,
+            Receipt::kept(fence("rq_live"), ASKER_LIVE),
+        ]))
+        .unwrap();
+        assert!(hint.contains("tend review decline rq_live@4\n"), "{hint}");
+        assert!(
+            hint.starts_with("1 kept because the asker is still live"),
+            "{hint}"
+        );
     }
 
     fn gone_entry(id: &str) -> HumanRequestEntry {

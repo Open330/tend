@@ -35,6 +35,8 @@ tend review show rv_…
 tend review queue           # everything waiting on you, in one list
 tend review history         # what was decided: dispositions, answers, tend's closures
 tend review cleanup         # what of tend's own items would close now (--apply closes it)
+tend review decline rq_… [--note "…"]   # what it would decline (--yes declines it)
+tend review decline --older-than 7d     # every open question older than a week
 
 tend review accept   rv_… [--note "…"]
 tend review return   rv_… --note "tests missing"   # sent back for more work
@@ -444,6 +446,29 @@ can be read by retrying the same batch.
 The terminal offers the same preview with `tend review close-older`. Use
 `--preview --json` to save a preview and `--confirm PREVIEW_FILE` to confirm
 the eligible items from it within an hour.
+
+Older keeps a question whose asker is still live (`asker is still live`).
+Only you close one then: decline it, as the dashboard's Decline does.
+`tend review close-older` prints the command with those ids:
+
+```sh
+tend review decline rq_a@2 rq_b@0            # preview: what it would decline
+tend review decline rq_a@2 rq_b@0 --yes --note "Not needed any more."
+tend review decline --older-than 7d          # every open question over a week old
+tend review decline --older-than 7d --yes
+```
+
+Without `--yes` nothing changes; the preview lists each question as
+`ID@GENERATION`. With `--yes` each asker gets `--note`, or the standard
+declined reply, whether or not it is still live. It is recorded as the
+operator console (`decision_decline`, the same reply the dashboard's
+Decline records) and only while the question is still at the generation
+read: one the asker added to since is refused, with nothing recorded, so
+preview it again. A bare id is declined at the generation read in the same
+run. `--older-than` leaves out FYIs (`tend review seen`) and tend's own items
+(`tend review cleanup`). It declines on this host only. A caller in an
+agent's pane or under an agent process is refused, and every decline goes
+in the collaboration audit.
 
 **Stale** offers a triage pass for Your turn cards after seven days without
 asker activity. Set `[review] stale_after_days` to a different positive

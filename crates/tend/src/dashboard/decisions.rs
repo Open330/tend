@@ -1068,16 +1068,13 @@ fn decides_reviews(host: &crate::fleet::FleetHostSnapshot) -> bool {
             .any(|c| c == crate::fleet::FLEET_REVIEW_DISPOSE_CAPABILITY)
 }
 
-/// What a question's asker reads when the person declines it without a
-/// reason. In English: the asking agent reads it, not the person
-/// (Tend for Mac's `FleetDecisions.declinedBody` says the same).
-pub(crate) const DECLINED_WITHOUT_REASON: &str = "The person declined this question from Tend without answering it. Do not wait for an answer to it; ask again only if it still matters.";
+#[cfg(test)]
+pub(crate) use crate::collaboration::DECLINED_WITHOUT_REASON;
 
-/// The reply's body. A reason is optional when declining: the asker
-/// still reads why nothing came (the Mac sends the same words).
+/// The reply's body: a decline's as `tend review decline` sends it.
 fn reply_body(answer: String, declined: bool) -> String {
-    if declined && answer.trim().is_empty() {
-        DECLINED_WITHOUT_REASON.to_owned()
+    if declined {
+        crate::collaboration::declined_reply(answer)
     } else {
         answer
     }
@@ -1329,11 +1326,7 @@ async fn answer_decide(
 /// The console of any room is the operator: the store checks that the
 /// request is addressed to the console at all.
 fn console() -> crate::collaboration::Participant {
-    crate::collaboration::Participant::console(crate::collaboration::RoomId {
-        host: "web".into(),
-        socket: None,
-        window_id: "dashboard".into(),
-    })
+    crate::collaboration::Participant::operator_console()
 }
 
 #[cfg(test)]

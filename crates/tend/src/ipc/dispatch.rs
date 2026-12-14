@@ -339,6 +339,7 @@ fn route<'a>(
         | RequestBody::StartSettled { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionDecline { .. }
         | RequestBody::DecisionSeen { .. }
         | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionKeepOnHost { .. }
