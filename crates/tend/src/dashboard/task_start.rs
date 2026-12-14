@@ -325,10 +325,10 @@ async fn start(
                 "This request key was used for another task.",
             )
         }
-        Ok(Reservation::Busy | Reservation::RateLimited) => {
+        Ok(Reservation::Busy) => {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Too many task starts. Try again later.",
+                "A task is already starting. Try again in a moment.",
             )
         }
         Err(err) => {

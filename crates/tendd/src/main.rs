@@ -349,6 +349,8 @@ async fn run() -> Result<()> {
     let store = Store::shared_with_history(history.clone());
     let collaboration = build_collaboration(&cfg).await?;
     let collaboration_audit = build_collaboration_audit(&cfg);
+    let audit_flush_handle =
+        spawn_collaboration_audit_flush_task(Arc::clone(&collaboration_audit), &shutdown_tx);
     let ask = build_ask(&cfg, config_path.clone(), Some(socket.clone())).await;
     let automation = build_automation(&cfg, config_path.clone());
     let pipeline_runs = PipelineRunStore::load(paths::default_pipeline_run_file())
@@ -730,7 +732,7 @@ async fn run() -> Result<()> {
         .with_backends(backends.clone())
         .with_sessions(sessions)
         .with_collaboration(collaboration)
-        .with_collaboration_audit(collaboration_audit)
+        .with_collaboration_audit(Arc::clone(&collaboration_audit))
         .with_ask(ask)
         .with_agent_directory(agent_directory)
         .with_automation(automation)
@@ -799,6 +801,10 @@ async fn run() -> Result<()> {
     // harmless and also stops the task graph when the IPC server exits on an
     // internal error rather than SIGTERM/SIGINT.
     let _ = shutdown_tx.send(());
+    // IPC has drained: write the console decision reads still being
+    // coalesced, so a clean stop loses none of them.
+    await_shutdown_task("collaboration audit flush", Some(audit_flush_handle)).await;
+    collaboration_audit.flush().await;
     // Swap jobs: take no new one, and give running ones a short moment to
     // reach their end while the runtime and stores they use still exist.
     // Untouched targets are durably deferred even if an active target does
@@ -1014,6 +1020,26 @@ async fn build_collaboration(cfg: &Config) -> Result<Arc<CollaborationStore>> {
     }
 }
 
+/// Writes coalesced console decision reads whose window has closed even when
+/// nothing else is appended (a controller that stopped polling).
+fn spawn_collaboration_audit_flush_task(
+    audit: Arc<CollaborationAuditLog>,
+    shutdown_tx: &broadcast::Sender<()>,
+) -> tokio::task::JoinHandle<()> {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => audit.flush_expired().await,
+                _ = shutdown_rx.recv() => break,
+            }
+        }
+    })
+}
+
 fn build_collaboration_audit(cfg: &Config) -> Arc<CollaborationAuditLog> {
     if cfg.collaboration.enabled {
         let path = cfg
@@ -1034,7 +1060,7 @@ fn build_collaboration_audit(cfg: &Config) -> Arc<CollaborationAuditLog> {
 }
 
 // WS-F: snapshot
-/// Automatic workspace snapshots (`[snapshot]`, on by default every 15
+/// Automatic workspace snapshots (`[snapshot]`, on by default every 5
 /// minutes). The first one waits a full interval: right after a reboot the
 /// multiplexer is empty or half rebuilt, and that is the workspace nobody
 /// wants as the newest snapshot. `tend snapshot --auto` itself skips an
@@ -1058,17 +1084,22 @@ fn spawn_mux_snapshot_task(
                 _ = ticks.tick() => {}
                 _ = shutdown.recv() => break,
             }
-            match control.auto(keep).await {
+            let outcome = control.auto(keep).await;
+            // A server the snapshot could not read is worth a warning even
+            // when another server's snapshot was written.
+            if let Ok(outcome) = &outcome {
+                if let Some(detail) = outcome["message"].as_str().filter(|_| {
+                    outcome["failed"]
+                        .as_array()
+                        .is_some_and(|failed| !failed.is_empty())
+                }) {
+                    tracing::warn!(detail, "automatic snapshot missed a server");
+                }
+            }
+            match outcome {
                 Ok(outcome) if outcome["skipped"].as_bool() == Some(true) => {
                     let reason = outcome["reason"].as_str().unwrap_or("skipped");
-                    if reason == "ambiguous_server" {
-                        tracing::warn!(
-                            detail = outcome["message"].as_str().unwrap_or_default(),
-                            "automatic snapshot skipped"
-                        );
-                    } else {
-                        tracing::debug!(reason, "automatic snapshot skipped");
-                    }
+                    tracing::debug!(reason, "automatic snapshot skipped");
                 }
                 Ok(outcome) => tracing::debug!(
                     id = outcome["id"].as_str().unwrap_or_default(),

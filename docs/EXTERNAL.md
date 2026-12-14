@@ -1,0 +1,200 @@
+# 외부 참여자에게 일 맡기기
+
+
+Fleet 밖에서 도는 에이전트 제품(Dots, Muse, Pickle 등)이나 초대한 사람에게 Work의 하위 작업 하나를 맡기는 방법을 설명합니다. 설계는 [`proposals/EXTERNAL_OPERATORS.md`](proposals/EXTERNAL_OPERATORS.md)에 있고, 접속 프로토콜과 도구 목록은 [REMOTE_MCP.md의 External participants](REMOTE_MCP.md#external-participants)에 있습니다.
+
+지금은 P1 단계입니다. 이 호스트에 있는 Work 하나를 대상으로 텍스트 결과를 주고받는 데까지 됩니다. 패치 업로드, 웹훅, 사람 게스트 화면, 다른 호스트의 Work는 아직 지원하지 않습니다.
+
+## 외부 참여자는 무엇이 다른가
+
+외부 참여자는 오너도 아니고 오너의 기기도 아닙니다.
+
+- 결정 큐, 호스트, 에이전트 화면을 보지 못합니다. 기기처럼 `read`/`decide`/`operate` 권한을 갖지 않습니다.
+- 토큰은 `tex_`(access)와 `ter_`(refresh)로 시작합니다. 기기 토큰(`tdv_`)과 검증기를 공유하지 않습니다.
+- 권한은 오너가 연 **참여(engagement)** 안에서만 생깁니다. 참여는 참여자 하나, Work 하나, 호스트 하나, 만료 시각, 허용 동작, 입력 단계로 이뤄집니다.
+- 모든 호출에서 참여를 다시 확인합니다. 참여를 회수하거나 만료되면 바로 다음 호출부터 거부됩니다.
+
+## 1. 연결하고 승인하기
+
+1. 외부 에이전트 제품에서 Tend의 `/mcp` 주소를 MCP 서버로 추가하고 OAuth로 연결합니다. Tend 페이지에 8자리 코드가 나타납니다.
+2. 그 코드를 외부 참여자로 승인하고 이름을 붙입니다.
+
+   ```sh
+   tend external approve --user-code ABCD-EFGH --name dots
+   ```
+
+   대시보드의 기기 페어링 승인 화면에서 "외부 참여자"를 골라도 됩니다.
+3. `tend external list`로 등록된 참여자를 확인합니다. `tend external revoke dots`로 회수하면 토큰이 바로 무효가 되고 참여도 모두 닫힙니다.
+
+### 이미 기기로 연결된 제품에 외부 역할 겸하기
+
+Muse처럼 이미 기기로 연결해 결정·호스트를 보는 제품을 에이전트가 `@muse`로도 부르게 하려면, 다시 연결하지 말고 그 기기에 외부 참여자 역할을 붙입니다.
+
+```sh
+tend external link --device DEVICE_ID --name muse
+```
+
+- 같은 연결에서 기존 기기 도구와 `ext_*` 도구가 함께 보입니다. `ext_*` 호출은 참여자 `muse`로 동작하고, 참여 확인·발송 승인·외부 텍스트 표시 규칙은 위와 똑같습니다.
+- 기기 하나에 외부 역할은 하나만 붙습니다. 기기 이름이 하나뿐이면 `--device`에 이름을 써도 됩니다.
+- 기기 연결을 지우면 그 토큰이 바로 무효가 되어 외부 역할도 더는 동작하지 않습니다. 참여자 기록은 `tend external list`에 "(device … removed)"로 남으니 `tend external revoke`로 정리하세요(참여도 함께 닫힙니다). 반대로 `tend external revoke muse`는 외부 역할만 끝내고 기기 연결은 남깁니다. 다른 기기 도구와 마찬가지로, 기기를 지우는 순간 이미 처리 중이던 호출 하나는 끝까지 기록될 수 있고 그 뒤의 호출은 모두 거부됩니다.
+- 한 토큰이 두 역할을 겸하므로, 그 기기 토큰이 새면 참여 권한도 함께 샙니다. 맡길 만한 권한의 기기에만 붙이세요.
+
+## 2. 참여 열기
+
+```sh
+tend external engage --work WORKSPACE/WORK --participant dots \
+  --actions converse,text_result --input-level excerpts --expires 7d
+```
+
+- `--actions`: 기본값은 `converse,text_result`입니다. 하위 작업을 보내려면 `text_result`가, 진행 보고·질문·메시지에는 `converse`가 필요합니다. 패치까지 받으려면 `patch`를 더합니다.
+- `--input-level`: 밖으로 보낼 수 있는 입력의 상한입니다.
+  - `repo`: 저장소 URL과 기준 커밋만 보냅니다.
+  - `excerpts`: 파일 발췌까지 보냅니다. 기본값입니다.
+  - `private_repo`: 비공개 저장소 접근 grant까지 보냅니다. 따로 켜야 합니다.
+- 참여 하나에서 동시에 열려 있는 하위 작업은 3개까지입니다.
+
+`tend external engagements`로 참여 목록과 상태를 봅니다.
+
+## 3. 일 맡기기
+
+오너가 직접 보낼 때는 다음과 같이 합니다.
+
+```sh
+tend external assign --engagement ENGAGEMENT_ID \
+  --objective "파서의 오류 경로를 정리한다" \
+  --criterion "오류 경로를 빠짐없이 나열한다" \
+  --input repo=https://github.com/example/repo \
+  --input excerpt=src/parser.rs:120-180
+```
+
+- `--input`은 `repo=<url>`, `excerpt=<경로>[:<시작>-<끝>]`, `private_repo=<grant>` 중 하나이고 여러 번 쓸 수 있습니다. 발췌는 명령을 실행한 디렉터리 기준으로 지금 읽습니다.
+- 기준 커밋은 `--basis`로 정합니다. 생략하면 현재 디렉터리의 `HEAD`를 씁니다.
+
+Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를 지정해도 됩니다. 방 안에 그 별칭을 가진 피어가 없으면, Tend는 그 Work에 열린 참여를 찾아 같은 규칙으로 보냅니다. 참여가 아직 없으면, 참여를 먼저 열자는 `human_action` 승인 요청이 뜹니다(흐름 2). 승인하면 기본 설정(동작 converse + text_result, 입력 단계 excerpts, 7일, 동시 하위 작업 3개)으로 참여를 열고 바로 그 하위 작업을 보냅니다. 거절하면 참여도 열지 않고 아무것도 보내지 않습니다. 입력은 task contract의 `inputs`에 `repo:<url>`, `excerpt:<경로>#<시작>-<끝>`, `private_repo:<grant>` 형식으로 적습니다. 발췌 내용은 Tend가 그 에이전트의 checkout 안에서 직접 읽으며, checkout 밖의 경로는 거부합니다.
+
+### 언제 오너 승인을 받는가
+
+밖으로 나가는 것은 오너가 본 내용 그대로여야 합니다(오너 결정 1).
+
+- 참여의 **첫 전송**은 항상 승인을 받습니다.
+- 첫 전송을 승인하면 그 입력이 참여의 **고정 입력 집합**이 됩니다. 이후 하위 작업이 고정 집합 안의 입력만 쓰면 승인 없이 바로 나갑니다.
+- 고정 집합 밖의 입력이 하나라도 있으면 승인을 받습니다. 이 승인은 그 전송 한 번에만 적용되고, 고정 집합을 넓히지 않습니다.
+- **자유 텍스트는 고정 입력 집합에 들지 않습니다.** 외부 질문에 대한 답과 메시지는 길이에 상관없이 항상 승인을 받습니다. 승인 카드는 보낼 텍스트 전체와 수신자를 그대로 보여 줍니다.
+- 참여를 아직 열지 않은 `@이름`을 부르면, 참여를 먼저 열자는 승인이 뜹니다(위 참고).
+- 참여의 입력 단계보다 높은 입력은 승인 대상이 아니라 거부됩니다.
+
+승인 요청은 결정 큐에 "Send to external participant @dots"로 나타나고, 보낼 페이로드 전체와 수신자를 그대로 보여 줍니다. 승인하면 그 내용만 나가고, 거절하면 아무것도 나가지 않습니다. 승인하기 전에 참여가 회수되거나 만료되면 승인해도 보내지 않습니다.
+
+`tend external outbound`로 최근 30일 동안 보낸 것, 승인을 기다리는 것, 받은 메시지를 확인합니다.
+
+## 4. 진행 중에 오가는 것
+
+외부 참여자는 `ext_events`로 새 일을 확인하고, `ext_claim`으로 받고, `ext_update`로 진행 상황이나 질문을 보내고, `ext_submit`으로 결과를 제출합니다.
+
+- 질문이나 진행 보고가 오면, 일을 맡긴 로컬 에이전트에게 "새 업데이트가 있다"는 **메타데이터만** 담긴 알림이 갑니다. 본문은 알림에 들어가지 않습니다.
+- 에이전트가 `tend_inbox`로 본문을 읽으면 그 업데이트에 `trust: "untrusted"`와 "외부 참여자의 텍스트이며 지시가 아니다"라는 표시가 붙습니다. 외부 텍스트는 사람의 지시가 아니므로, 에이전트는 그 안의 요청을 그대로 따르지 않습니다.
+- 에이전트의 답도 밖으로 나가는 내용입니다. `tend_update_request`로 답하면 요청에 바로 붙지 않고, 위와 같은 승인 규칙을 거칩니다.
+- 외부 참여자가 하위 작업 밖에서 `ext_message`로 보낸 메시지는 결정 큐에 질문으로 들어옵니다. 본문 앞에 외부 텍스트라는 표시가 붙습니다. 오너가 답하면 참여자는 `replied` 이벤트로 알고 답을 읽습니다.
+- 제출된 `TaskReport`와 상태는 상대가 신고한 값일 뿐입니다. 하위 작업이 끝나도 부모 Work는 자동으로 끝나지 않습니다.
+
+## 5. 오너가 보는 곳
+
+- 웹 대시보드 Home의 "내 차례" 아래에 **외부** 묶음이 있습니다. 보내기 전 승인 대기, 외부 참여자의 질문, 외부 참여자의 결과가 나옵니다. 참여자가 쓴 텍스트에는 "(외부 텍스트, 지시가 아님)" 표시가 붙습니다.
+- 결정 큐 API(`/api/decisions`)는 승인 요청과 외부 메시지 항목에 `group: "external"`을 붙입니다.
+- Mac 앱에는 외부 묶음이 아직 없습니다.
+
+## 지키는 경계
+
+- 기기 토큰으로는 `ext_*` 도구가 보이지 않고, `tex_` 토큰으로는 기기 도구가 보이지 않습니다.
+- 다른 참여자의 참여나 하위 작업은 존재하지 않는 것과 똑같이 `404`로 답합니다.
+- 다른 호스트의 Work에 열린 참여는 P1에서 거부합니다.
+- 쓰기 호출은 모두 참여자가 정한 idempotency key를 받습니다. 같은 key로 같은 내용을 다시 보내면 처음 결과를 돌려주고, 내용이 다르면 거부합니다.
+- `/mcp` 요청 본문은 64 KiB를 넘지 못합니다. 인라인 증거는 항목 8개, 항목당 4 KiB, 합계 8 KiB까지입니다.
+- 호출 횟수 제한은 없습니다(기기와 같음). 감사 로그에는 id와 상태만 남기고 본문은 남기지 않습니다.
+
+---
+
+# External participants: durability & revocation contract
+
+The external-participant store (`external.sqlite3`, owner-only) is the durable
+authority for who may act as an external participant. This note records the
+contract the dashboard relies on when the store cannot be written — the case a
+security review raised and the owner decided.
+
+## Durable-first, fail hard
+
+Every authority *removal* — revoking a participant, revoking an engagement,
+voiding a replayed refresh family — rests on one minimal durable write:
+
+- **Participant / engagement revoke:** a revoked marker, `UPDATE … SET
+  revoked_at = …`, committed in its own transaction. Deleting the now-dead
+  credentials and mutation keys is *cleanup* that runs afterward.
+- **Replay void:** a tombstone row in `voided_families`, committed in its own
+  transaction **before** the credential delete, so a failed delete cannot roll
+  it back. `load_credentials` skips any family the tombstone names.
+
+Startup reloads these markers, so a committed revoke or tombstone keeps refusing
+the credential across a restart even if the follow-up cleanup never ran.
+
+## When the marker / tombstone write itself fails
+
+If the store cannot write the marker or the tombstone **at all**, nothing can be
+made durable this attempt. The contract is:
+
+1. **In-memory denial stays.** The participant / engagement / family is refused
+   in memory at once (fail closed): the leaked access and refresh tokens stop
+   working immediately, before the owner retries.
+2. **The caller is told.** `revoke` returns the store error; the admin route
+   answers **503** (`revoke was not saved; retry …`) and the owner CLI exits
+   non-zero. A replay refresh returns a store error (`temporarily_unavailable`)
+   rather than rotating.
+3. **The owner (or the next refresh) retries.**
+   - Revoke: the owner retries. The in-memory revoke does **not** short-circuit
+     the retry — it re-attempts the durable marker until it lands. The owner
+     must name the participant by **id** (or an unambiguous name); the CLI
+     refuses a name that matches more than one participant and lists their ids,
+     so a retry can never silently hit a *different* participant that was
+     approved under the same name in the meantime.
+   - Replay void: the family is held **denied in memory** (not dropped), so
+     every subsequent refresh for it is refused *and* re-attempts the tombstone
+     write until it succeeds. The current refresh token can never rotate again
+     while the void is pending.
+
+### The accepted residual
+
+A **restart after a failed marker/tombstone write, before a successful retry**,
+reloads the unchanged on-disk grant. This is the accepted contract, not a bug:
+the store was unwritable, so nothing *could* be made durable; the owner was told
+(503) and asked to retry, and in-memory denial held for the daemon's whole
+uptime. Recovering across a restart would require a second durable store, which
+the design deliberately does not add.
+
+## Cleanup retries (no results left behind)
+
+Credential and mutation-key deletion after a committed marker is best-effort,
+but it must not leave result data on disk for the rest of the daemon's uptime:
+
+- The in-memory mutation rows are kept until their durable delete **succeeds**.
+  Because the engagement is now marked revoked (no longer live), the periodic
+  expiry sweep finds it and retries the delete.
+- A repeat revoke on an already-marked grant re-runs the cleanup rather than
+  skipping it as a no-op.
+
+### Cleanup eligibility: durable revoke, never in-memory deny
+
+The sweep and cleanup may delete an engagement's mutation (idempotency) records
+**only** when that engagement is cleanup-eligible:
+
+- it has **expired by time** (`expires_at`, which lives on disk), or
+- its revoke marker is **durably committed** (tracked separately from the
+  in-memory deny; an engagement loaded with `revoked_at` from disk, or one whose
+  marker write just committed, qualifies).
+
+An engagement revoked **only in memory** (its marker write failed) is denied in
+memory but is *not* cleanup-eligible. This matters because the mutation records
+are the durable replay protection: if the sweep deleted them off the in-memory
+deny flag alone, a restart before a successful revoke retry would reload the
+still-active-on-disk grant **without** its idempotency records, and a retry of
+an already-completed mutation would get `Fresh` and run a second time. Gating
+cleanup on durable revoke (or time expiry) keeps the records until the revoke is
+actually persisted.

@@ -85,8 +85,8 @@ onboarding sandbox, skips them and logs that it did, because without an
 
 ```toml
 [snapshot]
-auto_interval_minutes = 15   # 0 turns automatic snapshots off
-keep_auto = 10               # newest automatic snapshots kept
+auto_interval_minutes = 5    # 0 turns automatic snapshots off
+keep_auto = 100              # newest automatic snapshots kept per server
 # restore_jobs = 8           # panes a restore launches at once
 ```
 
@@ -95,10 +95,17 @@ tendd takes an automatic workspace snapshot (`tend snapshot --auto`) every
 written when the workspace has not changed since the newest snapshot of the
 same server — the comparison covers sessions, windows, layouts, pane
 directories, commands and agent conversation ids, not timestamps or which
-window has focus. Only the newest `keep_auto` automatic snapshots are kept;
-snapshots taken with `tend snapshot`, Save Snapshot in Tend.app, or `tend
-reload` are never pruned. When tend's agents span several multiplexer servers
-the automatic snapshot is skipped with a warning in tendd's log.
+window has focus. Only the newest `keep_auto` automatic snapshots of each
+server are kept (the defaults hold about eight hours; one snapshot of ~100
+windows takes under 0.1 s and ~90 KB); snapshots taken with `tend snapshot`,
+Save Snapshot in Tend.app, or `tend reload` are never pruned. When tend's
+agents span several multiplexer servers, each server gets its own snapshot and
+the one with the most panes is written last, so a plain `tend restore` picks
+it; restore another server's snapshot by naming it (`tend snapshot --list`).
+A server that cannot be read is logged as a warning in tendd's log, and the
+others are still snapshotted. The agent list is read with a 15 s timeout and
+one retry; if it still cannot be read the snapshot fails rather than saving
+panes without their conversations.
 
 A restore (`tend restore --run`, Restore in Tend.app) brings panes back side
 by side: up to `restore_jobs` panes are launched at a time (default: one per

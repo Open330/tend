@@ -54,11 +54,11 @@ fn normalize_capture(screen: String) -> String {
     };
     let Some(footer) = lines
         .iter()
-        .rposition(|line| line.trim_start().starts_with("Enter"))
+        .rposition(|line| line.trim_start().to_lowercase().starts_with("enter"))
     else {
         return screen;
     };
-    if compact(&lines[footer..].join("")) != "Entertoconfirm·Esctocancel" {
+    if compact(&lines[footer..].join("")).to_lowercase() != "entertoconfirm·esctocancel" {
         return screen;
     }
     let mut end = footer;
@@ -809,6 +809,10 @@ mod tests {
     #[test]
     fn surfaces_only_active_provider_startup_menus() {
         let claude = "Quick safety check\n\n \u{276f} No, exit\n   Yes, I trust this\n   folder\n\n Enter to confirm ·\n Esc to cancel";
+        // Claude Code 2.1.341 lowercased the footer.
+        let claude_lower = claude
+            .replace("Enter to", "enter to")
+            .replace("Esc to", "esc to");
         let codex = " > You are in /tmp/project\n\n  Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue";
         let current_codex = "  Folder access\n  /tmp/project\n\n  Trust this folder? Codex can read, edit, and run files here, subject to your\n  permission settings. Folder settings can run code automatically, even\n  without a model request. Continue only if you trust these files. Your trust\n  decision will be saved.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back";
         let signin = "Welcome to Codex, OpenAI's command-line coding agent\n\n  Choose how you want to use Codex.\n\n> 1. Sign in with ChatGPT\n     Usage included with Plus, Pro, Business, and Enterprise plans\n  2. Sign in with Device Code\n     Sign in from another device with a one-time code\n  3. Sign in another way\n     Use an API key or another provider\n  Press enter to continue";
@@ -816,6 +820,11 @@ mod tests {
             (
                 AgentKind::ClaudeCode,
                 claude,
+                "Claude is asking you to trust this folder",
+            ),
+            (
+                AgentKind::ClaudeCode,
+                claude_lower.as_str(),
                 "Claude is asking you to trust this folder",
             ),
             (

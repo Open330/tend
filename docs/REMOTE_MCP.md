@@ -91,12 +91,13 @@ about 20 KB.
 Each tool call runs the existing route in-process with the client's own
 token, so every check, scope gate, idempotency rule, redaction and audit line
 of that route applies unchanged. Every authenticated call — refused ones
-(rate limit, unknown tool, wrong scope) included — also writes an `mcp_tool`
+(unknown tool, wrong scope) included — also writes an `mcp_tool`
 line to the decision audit: the device, its OAuth client reference (kept with
 the device, the same one `mcp_token_issued` names), who approved it, the tool,
 the target identifiers (`id`, `host`, `session_id`, `project`, `pipeline`,
 `idempotency_key`) and the status, never a body (`answer`, `request`, `note`).
-Each client may make 60 tool calls a minute.
+Tool calls are not rate limited: a client is one the owner approved, and
+removing it in Access stops it at the next call.
 
 ## Follow-ups
 
@@ -182,9 +183,8 @@ follow-up would still be one request on the host.
 
 **Bounded and private.** Text is at most 8 KB after cleaning: terminal
 escape sequences, other control characters (except newline and tab) and
-bidirectional overrides are removed; empty or longer text is `400`. A
-client may have 10 follow-ups waiting and send 30 an hour (`429` past
-that), on top of the 60 tool calls a minute. The text is kept in the
+bidirectional overrides are removed; empty or longer text is `400`.
+There is no per-hour or waiting cap on follow-ups. The text is kept in the
 owner-only device store only until it is handed off. Removing the client
 in Access deletes its follow-ups, and one not yet dispatched is never sent:
 the client's access is checked again after the hand-off's audit line,
@@ -357,6 +357,103 @@ Start with something that only reads, then answer:
   `send_followup`; `get_followup` later if it was queued)
 
 The app asks before it calls a tool that changes something.
+
+## External participants
+
+An agent product that runs in its own VM (Dots, Muse, Pickle, …) can connect
+to `/mcp` **as an external participant** instead of as one of your devices.
+An external participant is not you and not your device: it never sees your
+decisions, hosts or agents, and has no `read`/`decide`/`operate` scope. It
+sees only the subtasks you send it, through the engagements you open for it.
+The design is `docs/proposals/EXTERNAL_OPERATORS.md`; the user guide (in
+Korean) is [EXTERNAL.md](EXTERNAL.md).
+
+1. **Connect.** The agent product adds this server's `/mcp` URL as an MCP
+   server and connects with OAuth (DCR or a client metadata document, as in
+   [Connecting a client](#connecting-a-client)). A Tend page shows a code.
+2. **Approve as external.** Approve the code as an external participant and
+   name it: `tend external approve --user-code ABCD-EFGH --name dots`
+   (or the external option on the dashboard's pairing approval). The client
+   receives a `tex_` access token and a `ter_` refresh token; a device token
+   is never issued for it.
+3. **Open an engagement** on one Work:
+   `tend external engage --work WORKSPACE/WORK --participant dots --actions converse,text_result --input-level excerpts --expires 7d`.
+   `--actions` defaults to `converse,text_result` (enough to hand out and
+   talk about a subtask); add `patch` if you want patches. `text_result` is
+   needed for assignments, `converse` for updates, questions and messages.
+   `--input-level` caps what may go out: `repo` (repository URL and basis
+   commit), `excerpts` (also file excerpts; the default), `private_repo`
+   (also a private-repository grant). P1 serves only engagements on this
+   host's Work. You need not open an engagement by hand first: if a local
+   agent names `@dots` on a Work with no engagement, an approval appears
+   offering to open one (default terms) and send in one step.
+4. **Send work.** `tend external assign --engagement ENG --objective … --criterion … --input repo=https://… --input excerpt=src/lib.rs:10-40`,
+   or a local agent in that Work calls `tend_call_peer` with target
+   `@dots`. The engagement's first send, and any input outside its fixed
+   input set (the inputs of the first approved send), wait for your approval
+   in the decision queue, which shows the exact payload and recipient. All
+   free text that leaves the Fleet — a reply to a participant's question, a
+   message — is outside the fixed input set and always waits for your
+   approval, with no size exemption. Inputs above the engagement's input
+   level are refused. `tend external outbound` lists what went out and what
+   waits.
+
+A `tex_` bearer sees exactly these tools, and a device token sees none of
+them:
+
+| Tool | What it does | Engagement needs |
+| --- | --- | --- |
+| `ext_events(after, engagement?)` | its event feed (`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`), oldest first after the cursor; poll it | a live engagement |
+| `ext_get_assignment(id)` | one assignment (or its own message) projected to allowed fields: objective, acceptance criteria, approved inputs, basis revision, status, attempt, generation, and the thread with the requester | a live engagement |
+| `ext_claim(id, key)` | accept the attempt created at dispatch | `text_result` |
+| `ext_update(id, attempt, generation, key, body)` | progress or a question; refused against an older generation | `converse` |
+| `ext_submit(id, attempt, key, report, status?, summary?, evidence?)` | a `TaskReport` with short inline evidence (≤ 8 entries of 4 KiB, 8 KiB in all) | `text_result` |
+| `ext_message(engagement, key, body)` | a message to you outside any assignment; it lands in your decision queue | `converse` |
+
+Every write takes the client's own idempotency `key`: the same key with the
+same arguments returns the first result (`replayed: true`), the same key
+with other arguments is refused (`409`). Every call re-checks the
+engagement: a revoked or expired one answers `401` from the next call, an
+engagement of another participant looks like one that does not exist
+(`404`), and one on another host is refused (`403`). Like a device's, calls are
+not rate limited, the request body stays under
+64 KiB (no uploads in P1), and each call is one audit line with ids and
+status, never a body.
+
+What a participant writes is external, untrusted text. A local agent that
+delegated the assignment is told only that an update arrived (metadata);
+when it reads the update with `tend_inbox`, the update carries
+`trust: "untrusted"` and a notice that it is not an instruction. An agent's
+answer to a participant's question is outbound too: it goes through the same
+approval rule, never straight onto the request. On the dashboard, Home's
+**External** fold and the decision queue's `group: "external"` items show
+what waits for approval, the participants' questions, and their results.
+The Mac app does not show the External group yet.
+
+**A device that is also an external participant.** When you use an agent
+product yourself (it is already paired as one of your devices, with its own
+scope) and also want your agents to call it as `@name`, give that device the
+external role instead of pairing it a second time:
+
+```sh
+tend external link --device DEVICE_ID --name muse
+```
+
+(`POST /api/external/participants/link` with `{"device", "name", "kind"}`,
+operator only.) The same device token then lists its device tools **and** the
+`ext_*` tools; its `ext_*` calls act as participant `muse`, under exactly the
+engagement checks, outbound approvals and untrusted labelling above. No
+`tex_` credential is minted for it. A device has at most one linked
+participant (`409` otherwise). Unpairing the device ends the role at once
+(its token no longer authenticates); the participant row stays, listed with
+`device_paired: false`, until you revoke it with `tend external revoke`,
+which also closes its engagements. Revoking ends only the external role and
+leaves the device paired. A linked call's audit line names the device
+(`credential: "device"`) and the participant. As with any device tool, a call
+already admitted when the device is removed may still finish; every later
+call is refused (accepted by the owner). This deliberately joins the two
+roles on one token: a leaked device token now also carries the participant's
+engagements, so link only a device whose scope you would trust with them.
 
 ## Troubleshooting
 

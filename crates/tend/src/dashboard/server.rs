@@ -177,6 +177,13 @@ pub struct AppState {
     pub(in crate::dashboard) proof_node: Option<String>,
     /// Paired devices, whose tokens may only decide.
     pub(in crate::dashboard) devices: Arc<super::devices::Devices>,
+    /// External participants: agents and people from outside the Fleet, with
+    /// their own credentials (`tex_`/`ter_`) and engagement-scoped authority
+    /// (`external`). Never device tokens.
+    pub(in crate::dashboard) external: Arc<super::external::External>,
+    /// The outbound relay's rows: what was proposed to external participants,
+    /// what waits for the owner's approval, what went out (`external_work`).
+    pub(in crate::dashboard) outbound: Arc<super::external_work::store::Store>,
     /// The remote MCP OAuth flow's short-lived state (`remote_mcp`).
     pub(in crate::dashboard) remote_mcp: Arc<super::remote_mcp::RemoteMcp>,
     /// The daemon stores Home's board reads besides agents and decisions.
@@ -252,6 +259,8 @@ impl AppState {
             older_receipts: Arc::default(),
             proof_node: None,
             devices: super::devices::Devices::memory(),
+            external: super::external::External::memory(),
+            outbound: Arc::new(super::external_work::store::Store::memory()),
             remote_mcp: Arc::default(),
             home_sources: crate::home_board::HomeSources::default(),
             task_launcher: None,
@@ -452,6 +461,8 @@ pub fn router(state: AppState) -> Router {
     let write_api = super::sharing::admin_routes()
         .merge(super::operator::admin_routes())
         .merge(super::devices::admin_routes())
+        .merge(super::external::external_admin_routes())
+        .merge(super::external_work::routes::admin_routes())
         .route("/api/panes/{pane}/prompt", post(pane_prompt_handler))
         .route("/api/fleet/{host}/command", post(fleet_command_handler))
         .route("/api/panes/{pane}/abort", post(pane_abort_handler))
@@ -665,6 +676,13 @@ pub async fn serve(
     } else {
         super::devices::Devices::memory()
     };
+    // External participants, like devices, exist only with a dashboard token
+    // (the OAuth approval needs one). Without a token nothing is opened.
+    let external = if config.token.is_some() {
+        super::external::External::open(None).await?
+    } else {
+        super::external::External::memory()
+    };
     let mut state = AppState::new(store, config.clone(), pane_cache, sessions)
         .with_collaboration(collaboration)
         .with_backends(backends)
@@ -683,6 +701,10 @@ pub async fn serve(
     state.sharing = sharing;
     state.operator = operator;
     state.devices = devices;
+    state.external = external;
+    // The outbound relay keeps its rows beside the participant store, under
+    // the same rule: durable only with a dashboard token.
+    state.outbound = super::external_work::open_store(config.token.is_some())?;
     state.push = super::push::Push::start(config.push.as_ref());
     // Everything that can fail goes before the sender starts, and the
     // sender stops when `pusher` drops: on shutdown, on an error from
@@ -692,6 +714,11 @@ pub async fn serve(
     let pusher = super::push::spawn(state.clone());
     // Queued follow-ups (`allow_session_followup`) move on their own.
     let followups = super::devices::spawn_followups(state.clone());
+    // Approved outbound sends, external update notices, answered messages.
+    let relay = super::external_work::start(&state);
+    // Sweep expired external engagements' mutation keys on a timer, not only
+    // at startup, so result rows do not linger until the next restart.
+    let external_sweep = state.external.spawn_sweep(Arc::clone(&state.collaboration));
     let app = router(state);
     tracing::info!(addr = %local, "dashboard listening");
     log_access_url(&config, local);
@@ -705,6 +732,8 @@ pub async fn serve(
         .await;
     drop(pusher);
     drop(followups);
+    drop(relay);
+    drop(external_sweep);
     if let Some(link) = &bound_link {
         link.set(None);
     }
@@ -3589,6 +3618,7 @@ mod tests {
             alias: None,
             roles: Vec::new(),
             console: false,
+            external: None,
         }
     }
 
@@ -3633,6 +3663,7 @@ mod tests {
                             links: vec!["https://private.invalid/review".to_string()],
                             withdraw_reply_wakes: Vec::new(),
                             recipient_slot: None,
+                            external_expires_at: None,
                         },
                     )
                     .await
@@ -3671,6 +3702,7 @@ mod tests {
                         links: Vec::new(),
                         withdraw_reply_wakes: Vec::new(),
                         recipient_slot: None,
+                        external_expires_at: None,
                     },
                 )
                 .await

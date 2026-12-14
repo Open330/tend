@@ -5,8 +5,10 @@
 use super::*;
 
 /// The ledger entry an operator's decision call leaves: a read of every
-/// room's human requests goes in like a widened listing; closing tend's own
-/// items in the operator's queue is its own operation.
+/// room's human requests is recorded as `decision_queue`/`decision_history`
+/// with the widened-listing shape (and coalesced by the ledger while it
+/// repeats); closing tend's own items in the operator's queue is its own
+/// operation.
 fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     match body {
         RequestBody::DecisionQueue { origin, limit }
@@ -14,10 +16,12 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
             .as_ref()
             .filter(|origin| origin.console)
             .map(|origin| {
-                let mut context = CollaborationAuditContext::new(
-                    CollaborationAuditOperation::List,
-                    origin.clone(),
-                );
+                let operation = if matches!(body, RequestBody::DecisionQueue { .. }) {
+                    CollaborationAuditOperation::DecisionQueue
+                } else {
+                    CollaborationAuditOperation::DecisionHistory
+                };
+                let mut context = CollaborationAuditContext::new(operation, origin.clone());
                 context.scope = Some(MailboxScope::All);
                 context.read_view = Some(collaboration::CollaborationReadView::Full);
                 context.query_limit = Some(*limit);
@@ -69,6 +73,19 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 );
                 context.scope = Some(MailboxScope::All);
                 context.via_fleet.clone_from(via_fleet);
+                context
+            }),
+        RequestBody::DecisionDecline {
+            origin, request_id, ..
+        } => origin
+            .as_ref()
+            .filter(|origin| origin.console)
+            .map(|origin| {
+                let mut context = CollaborationAuditContext::new(
+                    CollaborationAuditOperation::DecisionDecline,
+                    origin.clone(),
+                );
+                context.request_id = Some(request_id.clone());
                 context
             }),
         RequestBody::SystemAskCleanup {
@@ -213,6 +230,20 @@ pub(super) async fn handle(
             "only the person marks an FYI seen: run this from your own terminal, \
              not from an agent, or use the Mac app or the dashboard",
         )));
+    }
+    // Decline: only the person, as on the dashboard. An agent that could
+    // decline would answer every other agent's question for them.
+    if matches!(body, RequestBody::DecisionDecline { .. }) {
+        if let Some(refused) = Box::pin(refuse_agent_caller(
+            ctx,
+            conn,
+            "only the person declines a question",
+        ))
+        .await
+        {
+            turn.kind = "decision_decline";
+            return Ok(Flow::Respond(Response::err(refused)));
+        }
     }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
@@ -462,7 +493,8 @@ pub(super) async fn handle(
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionSeen { .. }
-        | RequestBody::DecisionCloseUnanswerable { .. }) => {
+        | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionDecline { .. }) => {
             let audit = decision_audit(&body);
             let (name, response) = Box::pin(super::review::decision_response(
                 reviews,

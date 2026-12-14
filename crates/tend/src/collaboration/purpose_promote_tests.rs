@@ -25,6 +25,7 @@ fn agent(pane: &str, session: &str) -> Participant {
         launch_purpose: LaunchPurpose::Primary,
         verified_launch_id: None,
         draining: false,
+        external: None,
     }
 }
 

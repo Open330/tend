@@ -106,8 +106,6 @@ pub(in crate::dashboard) const MAX_LIFETIME: i64 = 90 * 24 * 3600;
 /// `last_seen_at` is written back at most this often per device.
 const TOUCH_INTERVAL: i64 = 3600;
 const MAX_NAME_CHARS: usize = 64;
-/// Starts per device per hour.
-const MAX_STARTS_PER_HOUR: usize = 20;
 /// How long a settled start is kept. An unknown or reserved one is kept
 /// until its device is removed: it may have run, so its key must never run
 /// again.
@@ -221,6 +219,21 @@ pub(in crate::dashboard) struct DeviceAuth {
     pub client: Option<String>,
 }
 
+/// What approving a pending request came to ([`Devices::approve_as`]).
+#[derive(Debug)]
+pub(in crate::dashboard) enum Approval {
+    /// Approved: the request as granted.
+    Approved(RequestView),
+    /// `Principal::External` was asked for a request that is not a remote
+    /// MCP authorization (it carries no client — a phone pairing). Refused
+    /// outright: a non-external request is never silently approved as a
+    /// device when external was asked, so a phone cannot be handed off as an
+    /// "external participant" and quietly become a decide-capable device.
+    NotExternalEligible,
+    /// No pending request with that user code (or it was approved already).
+    Unknown,
+}
+
 /// A pending request as an operator sees it before approving: nothing is
 /// granted by looking.
 #[derive(Debug, Clone, Serialize)]
@@ -230,6 +243,10 @@ pub(in crate::dashboard) struct RequestView {
     pub scope: Scope,
     /// Seconds since the device asked.
     pub age_secs: u64,
+    /// Whether this request may be approved as an external participant: a
+    /// remote MCP authorization (`platform == "mcp"`) may. The approval
+    /// screen offers the external option only then.
+    pub external_eligible: bool,
 }
 
 struct PendingRequest {
@@ -245,6 +262,27 @@ struct PendingRequest {
     approved_by: Option<ApprovedBy>,
     /// [`Device::client`] for the device this request becomes.
     client: Option<String>,
+    /// How the operator approved this request. A remote MCP authorization
+    /// may be approved as an **external participant** instead of a device;
+    /// the approval then carries the participant's name, and the poll mints
+    /// an external credential ([`Poll::External`]) rather than a device.
+    /// Fixed at approval: an external authorization request is a device
+    /// request until the operator chooses external at the approval screen.
+    principal: Principal,
+}
+
+/// Which principal a pending request's approval minted it as. `Device` is
+/// the default (a phone or a remote MCP device token). `External` is chosen
+/// at the approval screen for a remote MCP authorization, with the
+/// participant's name and kind.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(in crate::dashboard) enum Principal {
+    #[default]
+    Device,
+    /// Approved as an external participant: its display name and kind
+    /// (`agent` or `human`). The remote MCP path mints `tex_`/`ter_` tokens
+    /// for it and never a device token.
+    External { name: String, kind: String },
 }
 
 #[derive(Default)]
@@ -282,8 +320,6 @@ pub(in crate::dashboard) enum Reservation {
     Conflict,
     /// This device has a start in flight.
     Busy,
-    /// This device started [`MAX_STARTS_PER_HOUR`] in the last hour.
-    RateLimited,
 }
 
 /// What `POST /auth/devices/token` answers.
@@ -293,6 +329,13 @@ pub(in crate::dashboard) enum Poll {
     Pending,
     /// Approved: the device and its token, issued exactly once.
     Issued(Box<Device>, String),
+    /// Approved as an external participant, not a device: the participant's
+    /// name and kind, for the remote MCP path to mint `tex_`/`ter_` tokens.
+    /// No device is created. Taken once, like [`Poll::Issued`].
+    External {
+        name: String,
+        kind: String,
+    },
     /// Unknown, expired or already issued.
     Invalid,
     /// [`MAX_DEVICES`] are paired.
@@ -571,6 +614,7 @@ impl Devices {
             expires: Instant::now() + REQUEST_TTL,
             approved_by: None,
             client,
+            principal: Principal::Device,
         });
         Some((
             device_code,
@@ -596,32 +640,65 @@ impl Devices {
             platform: request.platform.clone(),
             scope: request.requested,
             age_secs: age.as_secs(),
+            external_eligible: request.client.is_some(),
         })
     }
 
     /// An operator approves the pending request with this user code,
     /// granting `grant` or, if the device asked for less, what it asked:
     /// the device approved and the scope it gets, `None` if no request has
-    /// that code (or it was approved already).
+    /// that code (or it was approved already). A device approval; the route
+    /// uses [`Self::approve_as`] to let the operator choose external.
+    #[cfg(test)]
     pub(in crate::dashboard) fn approve(
         &self,
         user_code: &str,
         by: ApprovedBy,
         grant: Scope,
     ) -> Option<RequestView> {
+        match self.approve_as(user_code, by, grant, Principal::Device) {
+            Approval::Approved(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// [`Self::approve`] choosing the principal. `Principal::External` is
+    /// accepted **only** for a request that carries a client (a remote MCP
+    /// authorization); asked for any other request it is
+    /// [`Approval::NotExternalEligible`] and nothing is approved — a phone
+    /// pairing is never silently turned into a device when external was
+    /// requested.
+    pub(in crate::dashboard) fn approve_as(
+        &self,
+        user_code: &str,
+        by: ApprovedBy,
+        grant: Scope,
+        principal: Principal,
+    ) -> Approval {
         let code = normalize_user_code(user_code);
         let mut registry = self.pruned();
-        let request = registry
+        let Some(request) = registry
             .requests
             .iter_mut()
-            .find(|request| request.user_code == code && request.approved_by.is_none())?;
+            .find(|request| request.user_code == code && request.approved_by.is_none())
+        else {
+            return Approval::Unknown;
+        };
+        // External is only for a remote MCP authorization (it carries a
+        // client). Asked for anything else, refuse outright rather than fall
+        // back to a device (which would be a silent privilege grant).
+        if matches!(principal, Principal::External { .. }) && request.client.is_none() {
+            return Approval::NotExternalEligible;
+        }
         request.granted = grant.min(request.requested);
         request.approved_by = Some(by);
-        Some(RequestView {
+        request.principal = principal;
+        Approval::Approved(RequestView {
             name: request.name.clone(),
             platform: request.platform.clone(),
             scope: request.granted,
             age_secs: 0,
+            external_eligible: request.client.is_some(),
         })
     }
 
@@ -641,13 +718,26 @@ impl Devices {
             if registry.requests[index].approved_by.is_none() {
                 return Poll::Pending;
             }
-            if registry.devices.len() >= MAX_DEVICES {
+            // The device-slot capacity gate applies only to a device approval.
+            // An external approval mints no device and takes no slot, so a full
+            // device table must not block it — otherwise the owner is told to
+            // remove a paired device for a participant that needs none.
+            let is_external = matches!(
+                registry.requests[index].principal,
+                Principal::External { .. }
+            );
+            if !is_external && registry.devices.len() >= MAX_DEVICES {
                 return Poll::Full;
             }
             // Taken under the lock: a token is issued once, even to two
             // polls racing with the same code.
             registry.requests.swap_remove(index)
         };
+        // An external approval mints no device: the remote MCP path takes
+        // these fields and issues a `tex_`/`ter_` credential instead.
+        if let Principal::External { name, kind } = request.principal {
+            return Poll::External { name, kind };
+        }
         let (request_code, request_expires, requested) = (
             request.user_code.clone(),
             request.expires,
@@ -686,6 +776,7 @@ impl Devices {
                 expires: request_expires,
                 approved_by: Some(device.approved_by),
                 client: device.client,
+                principal: Principal::Device,
             });
             return Poll::Storage(error.to_string());
         }
@@ -848,14 +939,12 @@ impl Devices {
                     Reservation::Conflict
                 });
             }
-            let mine = starts.iter().filter(|s| s.device == device);
-            if device != OPERATOR_START_ID && mine.clone().any(|s| s.state == "reserved") {
-                return Ok(Reservation::Busy);
-            }
             if device != OPERATOR_START_ID
-                && mine.filter(|s| at - s.created_at < 3600).count() >= MAX_STARTS_PER_HOUR
+                && starts
+                    .iter()
+                    .any(|s| s.device == device && s.state == "reserved")
             {
-                return Ok(Reservation::RateLimited);
+                return Ok(Reservation::Busy);
             }
         }
         let start = Start {

@@ -368,6 +368,7 @@ impl CollaborationStore {
             .collect();
         for original in snapshot.values().filter(|r| {
             !r.to.console
+                && !r.to.is_external()
                 && r.expects_reply
                 && r.kind != RequestKind::Notice
                 && (!r.status.is_terminal() || r.interruption.is_some())

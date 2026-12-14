@@ -110,7 +110,7 @@ fn mailbox_request(id: &str, session: &str, body: &str) -> CollaborationRequest 
         "room": {"host": "tmux", "window_id": "@1"}, "state": "idle"});
     serde_json::from_value(json!({
         "id": id, "from": console, "to": to, "kind": "task", "work_mode": "execute",
-        "body": body, "expects_reply": false, "status": "queued",
+        "body": body, "expects_reply": true, "status": "queued",
         "created_at": "2026-12-07T00:00:00Z"
     }))
     .unwrap()
@@ -353,8 +353,8 @@ async fn an_idle_session_without_a_question_gets_it_now() {
     assert_eq!(session.as_deref(), Some("s1"), "pinned to that session");
     assert_eq!(request.dispatch_id.as_deref(), out["id"].as_str());
     assert_eq!(request.kind, crate::collaboration::RequestKind::Task);
-    assert!(!request.expects_reply);
-    assert!(request.body.ends_with("also run the linter"));
+    assert!(request.expects_reply);
+    assert!(request.body.contains("also run the linter"));
     drop(host);
 
     assert_eq!(
@@ -643,7 +643,7 @@ async fn long_or_empty_text_is_refused_and_control_sequences_never_reach_the_hos
     let (status, out) = rig.send(&key(), "s1", "ok\u{1b}[2Jgo\u{0}").await;
     assert_eq!(status, StatusCode::OK, "{out}");
     let body = rig.host.lock().unwrap().sends[0].1.body.clone();
-    assert!(body.ends_with("okgo"));
+    assert!(body.contains("okgo"));
     assert!(crate::collaboration::instruction::terminal_safe(&body));
 }
 
@@ -680,7 +680,7 @@ async fn a_queued_follow_up_survives_a_restart() {
     assert!(host.lock().unwrap().sends[0]
         .1
         .body
-        .ends_with("after restart"));
+        .contains("after restart"));
 }
 
 fn device_id(rig: &Rig) -> String {

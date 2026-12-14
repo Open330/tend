@@ -123,13 +123,19 @@ def summarize(audit, sessions, since, repeat_seconds):
             at = timestamp(row.get("at"))
             if at is None or at < since:
                 continue
-            observed_from = min(observed_from, at) if observed_from else at
+            # A coalesced console read stands for `coalesced_reads` calls from
+            # `first_at` to `at`; its byte and elapsed fields are their sums.
+            reads = row.get("coalesced_reads")
+            reads = reads if isinstance(reads, int) and not isinstance(reads, bool) and reads >= 1 else 1
+            first = timestamp(row.get("first_at")) if reads > 1 else None
+            first = first if first is not None and since <= first <= at else at
+            observed_from = min(observed_from, first) if observed_from else first
             observed_to = max(observed_to, at) if observed_to else at
             client = row.get("actor", {}).get("client_kind", "unknown")
             executable = row.get("actor", {}).get("executable")
             executable = executable if isinstance(executable, str) else None
             key = (client, row.get("operation", "unknown"))
-            ipc[key] += 1
+            ipc[key] += reads
             # Split response shapes: a large preview must not hide small badge reads.
             view = row.get("read_view")
             view = next(iter(view), "unknown") if isinstance(view, dict) else view
@@ -144,21 +150,25 @@ def summarize(audit, sessions, since, repeat_seconds):
                 "executable": executable,
                 "view": view, "query_limit": limit, "status": status, "scope": scope, "calls": 0, "response_bytes": 0,
                 "response_bytes_samples": 0, "elapsed_samples": []})
-            shape["calls"] += 1
+            shape["calls"] += reads
             wire, elapsed = row.get("response_bytes"), row.get("elapsed_us")
             if isinstance(wire, int) and not isinstance(wire, bool) and wire >= 0:
                 shape["response_bytes"] += wire
-                shape["response_bytes_samples"] += 1
+                shape["response_bytes_samples"] += reads
             if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed >= 0:
-                shape["elapsed_samples"].append(elapsed)
+                # Per-read timings are not kept for coalesced reads: use their mean.
+                shape["elapsed_samples"].extend([elapsed // reads] * reads)
             for field in ("request_bytes", "response_bytes", "elapsed_us", "message_bytes", "response_body_bytes", "response_body_json_bytes", "response_unique_body_bytes", "response_duplicate_body_bytes", "response_extra_unique_bytes",
                           "response_extra_bytes", "response_structure_bytes", "response_escape_bytes"):
                 value = row.get(field)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     metrics = ipc_metrics[key]
                     metrics[field] += value
-                    metrics[field + "_samples"] += 1
-                    metrics["max_" + field] = max(metrics["max_" + field], value)
+                    metrics[field + "_samples"] += reads
+                    largest = row.get("max_" + field) if reads > 1 else value
+                    if not isinstance(largest, int) or isinstance(largest, bool) or largest < 0:
+                        largest = value // reads  # only the mean is known
+                    metrics["max_" + field] = max(metrics["max_" + field], largest)
             # Paired samples only: old ledger rows cannot supply request framing costs.
             wire, body = row.get("request_bytes"), row.get("message_bytes")
             if isinstance(wire, int) and not isinstance(wire, bool) and isinstance(body, int) and not isinstance(body, bool) and 0 <= body <= wire:
@@ -167,10 +177,10 @@ def summarize(audit, sessions, since, repeat_seconds):
                 metrics["request_extra_bytes"] += wire - body
                 metrics["request_cost_samples"] += 1
             if isinstance(row.get("conditional_unchanged"), bool):
-                ipc_metrics[key]["conditional_samples"] += 1
-                ipc_metrics[key]["conditional_hits"] += int(row["conditional_unchanged"])
+                ipc_metrics[key]["conditional_samples"] += reads
+                ipc_metrics[key]["conditional_hits"] += reads * int(row["conditional_unchanged"])
             if row.get("ok") is False:
-                ipc_failed[key] += 1
+                ipc_failed[key] += reads
     stats = {}
     seen_files = set()
     for path in sessions:

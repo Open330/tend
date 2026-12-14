@@ -90,8 +90,8 @@ pub struct SnapshotArgs {
     #[arg(long, hide = true, conflicts_with = "out")]
     auto: bool,
 
-    /// How many automatic snapshots `--auto` keeps.
-    #[arg(long, hide = true, default_value_t = 10, requires = "auto")]
+    /// How many automatic snapshots `--auto` keeps for each server.
+    #[arg(long, hide = true, default_value_t = tend::config::SnapshotConfig::DEFAULT_KEEP_AUTO, requires = "auto")]
     keep_auto: usize,
 }
 
@@ -396,8 +396,8 @@ pub async fn snapshot_before_upgrade(client: &Client) -> Result<(PathBuf, String
 #[derive(Debug, Serialize)]
 struct SaveOutcome {
     skipped: bool,
-    /// Why an automatic snapshot was not written: `no_server`,
-    /// `ambiguous_server` or `unchanged`.
+    /// Why an automatic snapshot was not written: `no_server` or
+    /// `unchanged`.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     /// The snapshot an unchanged workspace still matches.
@@ -418,6 +418,13 @@ struct SaveOutcome {
     /// Automatic snapshots removed to stay within `--keep-auto`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pruned: Vec<String>,
+    /// When agents span several servers: what the automatic snapshot did
+    /// for each server other than the largest, which this outcome reports.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    others: Vec<SaveOutcome>,
+    /// Servers the automatic snapshot could not read, each with its error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failed: Vec<String>,
 }
 
 impl SaveOutcome {
@@ -435,6 +442,8 @@ impl SaveOutcome {
             summary: Some(plan::summarize(snapshot)),
             summary_line: Some(summary(snapshot)),
             pruned,
+            others: Vec::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -450,46 +459,108 @@ impl SaveOutcome {
             summary: None,
             summary_line: None,
             pruned: Vec::new(),
+            others: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+}
+
+/// How long the automatic snapshot waits for tendd's agent list. The
+/// general 3 s IPC budget is too short for a loaded host, and a snapshot is
+/// worth waiting for: tendd's own save budget is a minute.
+const AUTO_AGENT_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Attempts at the agent list before the automatic snapshot gives up.
+const AUTO_AGENT_LIST_ATTEMPTS: u32 = 2;
+
+/// tendd's agent list for an automatic snapshot, retried once. Failing is
+/// better than going on without it: a snapshot without agents has no
+/// conversations to resume, would count as a change, and would become the
+/// newest snapshot a restore picks.
+async fn auto_agent_list(client: &Client) -> Result<Vec<tend::Agent>> {
+    let mut attempt = 1;
+    loop {
+        match client.snapshot_with_timeout(AUTO_AGENT_LIST_TIMEOUT).await {
+            Ok(agents) => return Ok(agents),
+            Err(error) if attempt >= AUTO_AGENT_LIST_ATTEMPTS => {
+                return Err(anyhow::Error::new(error))
+                    .context("asking tendd which agents to snapshot");
+            }
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 }
 
 /// tendd's periodic snapshot. A workspace nobody changed since the last
 /// snapshot of its server is not written again, and only the newest
-/// `keep` automatic snapshots survive, so the directory stays a short,
-/// useful history rather than a pile of identical copies.
+/// `keep` automatic snapshots of each server survive, so the directory
+/// stays a short, useful history rather than a pile of identical copies.
+///
+/// Agents on several servers get one snapshot per server. The largest
+/// server is written last, so it is the newest snapshot and what a plain
+/// `tend restore` picks; the others are restored by naming them. A server
+/// that cannot be read is reported in `failed` and does not stop the rest.
 async fn auto_snapshot(client: &Client, keep: usize) -> Result<SaveOutcome> {
-    let servers = tracked_servers(client).await?;
-    let endpoint = match servers.len() {
-        0 => return Ok(SaveOutcome::skipped("no_server", None, None)),
-        1 => {
-            let (socket, host) = servers.into_iter().next().expect("one entry");
-            endpoint_for(&host, socket)?
-        }
-        _ => {
-            let message = format!(
-                "agents span several servers ({}); automatic snapshots need one",
-                servers.keys().cloned().collect::<Vec<_>>().join(", ")
-            );
-            return Ok(SaveOutcome::skipped(
-                "ambiguous_server",
-                Some(message),
-                None,
-            ));
-        }
-    };
-    let mut snapshot = capture(client, &endpoint).await?;
-    if snapshot.panes.is_empty() {
+    let agents = auto_agent_list(client).await?;
+    let servers = servers_of(&agents);
+    if servers.is_empty() {
         return Ok(SaveOutcome::skipped("no_server", None, None));
     }
-    snapshot.origin = SnapshotOrigin::Auto;
+    let mut captured = Vec::new();
+    let mut failed = Vec::new();
+    for (socket, host) in servers {
+        let result = match endpoint_for(&host, socket.clone()) {
+            Ok(endpoint) => capture_with(&endpoint, Some(&agents)),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(snapshot) if !snapshot.panes.is_empty() => captured.push(snapshot),
+            Ok(_) => {}
+            Err(error) => failed.push(format!("{socket}: {error:#}")),
+        }
+    }
+    if captured.is_empty() {
+        if failed.is_empty() {
+            return Ok(SaveOutcome::skipped("no_server", None, None));
+        }
+        bail!("no server could be snapshotted: {}", failed.join("; "));
+    }
     let root = store::root()?;
-    let existing = store::entries(&root);
-    if let Some(newest) = store::newest_of_server(&existing, &snapshot) {
+    let mut outcome = save_servers(&root, captured, keep)?;
+    if !failed.is_empty() {
+        outcome.message = Some(format!("not snapshotted: {}", failed.join("; ")));
+    }
+    outcome.failed = failed;
+    Ok(outcome)
+}
+
+/// Save each captured server, smallest first, so the server with the most
+/// panes is the newest snapshot. Reports the largest, with the rest under
+/// `others`.
+fn save_servers(root: &Path, mut captured: Vec<Snapshot>, keep: usize) -> Result<SaveOutcome> {
+    captured.sort_by_key(|snapshot| snapshot.panes.len());
+    let mut outcomes = Vec::new();
+    for mut snapshot in captured {
+        snapshot.origin = SnapshotOrigin::Auto;
+        outcomes.push(save_auto(root, &snapshot, keep)?);
+    }
+    let mut outcome = outcomes.pop().context("no server was captured")?;
+    outcome.others = outcomes;
+    Ok(outcome)
+}
+
+/// Write one server's automatic snapshot unless it matches that server's
+/// newest, then prune that server's automatic snapshots down to `keep`.
+fn save_auto(root: &Path, snapshot: &Snapshot, keep: usize) -> Result<SaveOutcome> {
+    let existing = store::entries(root);
+    if let Some(newest) = store::newest_of_server(&existing, snapshot) {
         if newest
             .snapshot
             .as_ref()
-            .is_ok_and(|previous| store::same_topology(previous, &snapshot))
+            .is_ok_and(|previous| store::same_topology(previous, snapshot))
         {
             return Ok(SaveOutcome::skipped(
                 "unchanged",
@@ -498,13 +569,13 @@ async fn auto_snapshot(client: &Client, keep: usize) -> Result<SaveOutcome> {
             ));
         }
     }
-    let dir = store::unique_dir(&root, time::OffsetDateTime::now_utc().unix_timestamp());
-    let path = write_snapshot(&snapshot, &dir)?;
+    let dir = store::unique_dir(root, time::OffsetDateTime::now_utc().unix_timestamp());
+    let path = write_snapshot(snapshot, &dir)?;
     let mut pruned = Vec::new();
     // The snapshot just written is the newest automatic one, so keeping at
     // least one is what keeps it: `keep_auto = 0` would otherwise delete it
     // and report an id that no longer exists.
-    for entry in store::prunable(&store::entries(&root), keep.max(1)) {
+    for entry in store::prunable_of_server(&store::entries(root), snapshot, keep.max(1)) {
         if crate::subprocess::abandoned() {
             break;
         }
@@ -512,7 +583,7 @@ async fn auto_snapshot(client: &Client, keep: usize) -> Result<SaveOutcome> {
             pruned.push(entry.id.clone());
         }
     }
-    Ok(SaveOutcome::saved(&snapshot, &dir, &path, pruned))
+    Ok(SaveOutcome::saved(snapshot, &dir, &path, pruned))
 }
 
 fn list(json: bool) -> Result<()> {
@@ -981,7 +1052,14 @@ pub async fn reload_multiplexer(client: &Client, args: MultiplexerReloadArgs) ->
 }
 
 /// Read the whole workspace shape off the host, plus what each pane runs.
+/// Without tendd's agent list the shape is still saved, with no agents.
 async fn capture(client: &Client, endpoint: &BackendEndpoint) -> Result<Snapshot> {
+    let agents = client.snapshot().await.ok();
+    capture_with(endpoint, agents.as_deref())
+}
+
+/// [`capture`] with the agent list already read.
+fn capture_with(endpoint: &BackendEndpoint, agents: Option<&[tend::Agent]>) -> Result<Snapshot> {
     let pane_format = format!(
         "#{{session_name}}\t#{{window_index}}\t#{{window_id}}\t#{{pane_index}}\t#{{pane_id}}\t#{{pane_pid}}\t#{{pane_current_path}}{}",
         marks_format(&PANE_MARKS)
@@ -1005,10 +1083,8 @@ async fn capture(client: &Client, endpoint: &BackendEndpoint) -> Result<Snapshot
 
     let socket = pinned(endpoint).socket;
 
-    let agents = client
-        .snapshot()
-        .await
-        .map(|agents| agents_by_pane(&agents, &socket))
+    let agents = agents
+        .map(|agents| agents_by_pane(agents, &socket))
         .unwrap_or_default();
 
     let (mut windows, keep) = fold_window_groups(&windows);
@@ -2440,8 +2516,13 @@ async fn tracked_servers(client: &Client) -> Result<BTreeMap<String, String>> {
         .snapshot()
         .await
         .context("asking tendd which multiplexer its agents are on")?;
+    Ok(servers_of(&agents))
+}
+
+/// The control sockets `agents` live on, each with its host.
+fn servers_of(agents: &[tend::Agent]) -> BTreeMap<String, String> {
     let mut sockets: BTreeMap<String, String> = BTreeMap::new();
-    for agent in &agents {
+    for agent in agents {
         let (Some(pane), Some(socket)) = (agent.pane.as_ref(), agent.tmux_socket.as_ref()) else {
             continue;
         };
@@ -2459,7 +2540,7 @@ async fn tracked_servers(client: &Client) -> Result<BTreeMap<String, String>> {
             sockets.insert(socket, host.to_string());
         }
     }
-    Ok(sockets)
+    sockets
 }
 
 fn endpoint_for(host: &str, socket: String) -> Result<BackendEndpoint> {
@@ -3084,6 +3165,31 @@ mod tests {
             windows: Vec::new(),
             panes,
         }
+    }
+
+    #[test]
+    fn several_servers_each_get_a_snapshot_and_the_largest_is_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let big = snapshot_of(vec![
+            pane("work", "0", "0", Some("claude")),
+            pane("work", "0", "1", Some("codex")),
+        ]);
+        let mut small = snapshot_of(vec![pane("side", "0", "0", Some("claude"))]);
+        small.host = "rmux".into();
+        small.socket = "/tmp/rmux.sock".into();
+        let outcome = save_servers(root.path(), vec![big.clone(), small.clone()], 100).unwrap();
+        assert_eq!(outcome.others.len(), 1);
+        let entries = store::entries(root.path());
+        assert_eq!(entries.len(), 2);
+        // `tend restore` picks the newest: the server with the most panes.
+        let newest = entries[0].snapshot.as_ref().unwrap();
+        assert_eq!(newest.socket, big.socket);
+        assert_eq!(newest.origin, SnapshotOrigin::Auto);
+        assert_eq!(outcome.id.as_deref(), Some(entries[0].id.as_str()));
+        // Nothing changed on either server: nothing more is written.
+        let again = save_servers(root.path(), vec![small, big], 100).unwrap();
+        assert_eq!(again.reason, Some("unchanged"));
+        assert_eq!(store::entries(root.path()).len(), 2);
     }
 
     #[test]

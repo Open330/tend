@@ -263,7 +263,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                     Err(error) => RelayFrame::Error {
                         request_id,
                         code: "request_failed".into(),
-                        message: error.to_string(),
+                        message: relay_error_message(&error),
                     },
                 };
             let _ = tx.send(frame).await;
@@ -1371,8 +1371,24 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     has(needs) && has(DECISION_VIA_FLEET_CAPABILITY)
 }
 
+/// The whole error chain, not only its outer context: the controller reads
+/// the host's own refusal (for example the store's path-overlap message)
+/// from it to tell a definite refusal from a lost answer.
+fn relay_error_message(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_relay_error_keeps_the_hosts_own_reason() {
+        let error = anyhow::anyhow!("execute paths overlap open execute request req_1")
+            .context("sending collaboration request");
+        let message = super::relay_error_message(&error);
+        assert!(message.starts_with("sending collaboration request: "));
+        assert!(message.contains("execute paths overlap open execute request req_1"));
+    }
     use super::*;
     use tend::{BackendEndpoint, SessionKey, WindowKey};
 

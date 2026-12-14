@@ -59,6 +59,11 @@ impl CollaborationStore {
         if input.kind != RequestKind::Review
             || input.user_authorized
             || from.console
+            // An external recipient has no pane and no launch: it claims through
+            // its event feed, never by a pane-local opt-in or a launch mark, and
+            // its operator has no pane to be told to "accept in the recipient's
+            // pane". The protected-review pane/handoff machinery does not apply.
+            || to.is_external()
             || to.accepts_peer_work()
             || self.has_live_pending_worker_grant(to).await
         {

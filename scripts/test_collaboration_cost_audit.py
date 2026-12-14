@@ -55,6 +55,28 @@ class CostAuditTests(unittest.TestCase):
             self.assertTrue(report["audit_available"])
             self.assertEqual(report["ipc"][0]["calls"], 1)
 
+    def test_coalesced_console_reads_count_every_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            base = {"actor": {"client_kind": "unknown"}, "operation": "decision_queue",
+                    "read_view": "full", "query_limit": 500, "scope": "all", "ok": True}
+            coalesced = dict(base, at="2026-10-20T01:05:00Z", first_at="2026-10-20T01:00:00Z",
+                             coalesced_reads=60, response_bytes=6000, max_response_bytes=150,
+                             elapsed_us=600)
+            single = dict(base, at="2026-10-20T01:10:00Z", response_bytes=90, elapsed_us=20)
+            ledger.write_text(json.dumps(coalesced) + "\n" + json.dumps(single) + "\n")
+            since = dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc)
+            report = audit.summarize(ledger, [], since, 300)
+            row = report["ipc"][0]
+            self.assertEqual((row["operation"], row["calls"]), ("decision_queue", 61))
+            self.assertEqual(row["response_bytes"], 6090)
+            self.assertEqual(row["response_bytes_samples"], 61)
+            self.assertEqual(row["max_response_bytes"], 150)
+            self.assertEqual(row["max_elapsed_us"], 20)
+            self.assertEqual(report["observed_from"], "2026-10-20T01:00:00+00:00")
+            shape = report["ipc_shapes"][0]
+            self.assertEqual((shape["calls"], shape["elapsed_us_samples"]), (61, 61))
+
     def test_pairs_provider_formats_and_keeps_ui_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

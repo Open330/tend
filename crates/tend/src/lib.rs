@@ -67,6 +67,7 @@ pub mod decision_queue;
 pub mod discovery;
 pub mod error;
 pub mod event;
+pub mod excerpt;
 pub mod fleet;
 pub mod fleet_decisions;
 mod fleet_wait;

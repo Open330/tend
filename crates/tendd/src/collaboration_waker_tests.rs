@@ -652,6 +652,7 @@ async fn collaboration_waker_reacts_to_mailbox_revision() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -892,6 +893,7 @@ async fn collaboration_waker_delivers_to_a_launched_pane_before_it_registers() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -994,6 +996,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1062,6 +1065,7 @@ async fn full_wake_claims_and_injects_the_structured_request_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1136,6 +1140,7 @@ async fn operator_full_wake_injects_console_requests() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
             Some(CollaborationProvenance {
                 client_kind: CollaborationClientKind::Watch,
@@ -1231,6 +1236,7 @@ async fn operator_full_wake_keeps_agent_requests_in_the_mailbox() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await
@@ -1530,6 +1536,7 @@ async fn full_wake_submits_only_one_request_per_idle_generation() {
                     links: Vec::new(),
                     withdraw_reply_wakes: Vec::new(),
                     recipient_slot: None,
+                    external_expires_at: None,
                 },
             )
             .await
@@ -1685,6 +1692,7 @@ async fn direct_wake_recovers_without_reinjecting_the_request_body() {
                     links: Vec::new(),
                     withdraw_reply_wakes: Vec::new(),
                     recipient_slot: None,
+                    external_expires_at: None,
                 },
             )
             .await
@@ -2058,6 +2066,66 @@ async fn reply_wake_prompt_names_stale_requests() {
     assert!(prompt.contains("3 more will follow."), "{prompt}");
 }
 
+/// Finding 1 (round 5): the external-question nudge must point to the pending
+/// *question's* sequence minus one — NOT the generation at reservation. A
+/// progress update arriving after the question bumps the generation; using the
+/// generation would send the reader past the question, hiding it. The cursor
+/// must stay the question's own sequence minus one.
+#[tokio::test]
+async fn external_question_wake_prompt_points_to_the_question_not_later_progress() {
+    use tend::collaboration::{CollaborationUpdate, Participant};
+    let now = time::OffsetDateTime::now_utc();
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::Codex).await;
+    let panes = vec![collaboration_pane("%1", "0")];
+    let participants = worker_participants(&store.snapshot().await, &panes);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    let mut request = mailbox
+        .create(
+            participants[0].clone(),
+            Participant::external("dots", "eng-1"),
+            NewRequest {
+                body: "b".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    // The question is at sequence 2; a progress update at sequence 3 follows it.
+    // The read cursor must be 1 (question seq - 1), not 2 (generation - 1), so the
+    // question body is printed, not skipped past.
+    for (sequence, question) in [(1u64, false), (2u64, true), (3u64, false)] {
+        request.updates.push(CollaborationUpdate {
+            sequence,
+            author: Participant::external("dots", "eng-1"),
+            body: if question {
+                "which config?"
+            } else {
+                "progress"
+            }
+            .into(),
+            at: now,
+            key: None,
+            question,
+            answers: None,
+        });
+    }
+    let batch = tend::collaboration::ReplyWakeBatch {
+        token: 1,
+        requests: vec![request.clone()],
+        remaining: 0,
+    };
+    let prompt = external_question_wake_prompt(&batch);
+    assert!(
+        prompt.contains(&format!(
+            "tend msg list --request-id {} --after-update 1",
+            request.id
+        )),
+        "the wake cursor is the question's seq-1 even with later progress: {prompt}"
+    );
+}
+
 /// A re-delivery waiting for the pane guard behind another Tend input
 /// re-checks the recipient after it gets the guard: a prompt that input
 /// submitted meanwhile cancels the re-delivery, and nothing is typed.
@@ -2222,6 +2290,7 @@ async fn terminal_reply_wakes_idle_sender_without_injecting_body() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
             Some(CollaborationProvenance {
                 client_kind: CollaborationClientKind::Watch,
@@ -2359,6 +2428,7 @@ async fn a_console_sender_is_woken_for_nothing() {
                 links: Vec::new(),
                 withdraw_reply_wakes: Vec::new(),
                 recipient_slot: None,
+                external_expires_at: None,
             },
         )
         .await

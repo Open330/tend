@@ -840,6 +840,9 @@ export function fromServerBoard(server, { history = null, filter = {}, now = Dat
       result[lane].overdue = visible.filter((unit) => unit.overdue);
       result[lane].waiting = waiting.filter(keepTurn);
       result[lane].account = account.filter(keepTurn);
+      // External participants (outside the Fleet): approvals of what would
+      // go out, their questions, their submitted results.
+      result[lane].external = externalGroup(server?.external);
       // The host's total can include items outside Mine. Only the visible
       // rows establish a count for that scope.
       result[lane].cantAnswer = cantAnswerGroup(all, mine ? [] : sections, filter);
@@ -1043,4 +1046,16 @@ export function historyComplete(history, aliases) {
       .map((host) => host.alias),
   );
   return aliases.every((alias) => whole.has(alias));
+}
+
+// The External group of Your turn, from `/api/home`'s `external`: sends
+/// waiting for the owner's approval, external participants' questions and
+/// messages, and their submitted results. Text in `questions` is the
+/// participant's own (untrusted); the page labels it.
+export function externalGroup(external) {
+  const list = (key) => (Array.isArray(external?.[key]) ? external[key] : []);
+  const pending = list("pending");
+  const questions = list("questions");
+  const results = list("results");
+  return { count: pending.length + questions.length + results.length, pending, questions, results };
 }

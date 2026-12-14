@@ -300,6 +300,22 @@ pub(super) enum RequestBody {
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },
+    /// Decline one open question as the operator console
+    /// (`decision_decline_v1`): what the dashboard's
+    /// `POST /api/decisions/requests/{id}` with `declined` records, for the
+    /// CLI. Its asker gets `note`, or the standard declined reply, whether
+    /// or not it is still live. Recorded only while the question is still
+    /// at `generation`. The console origin is required, and a caller in an
+    /// agent's pane or under an agent process is refused: the person
+    /// declines, an agent does not.
+    DecisionDecline {
+        request_id: String,
+        generation: u64,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+    },
     /// Seen for one of another Fleet host's FYIs, sent from here over Fleet
     /// (`collaboration_fyi_v1`). As for `decision_keep_on_host`.
     DecisionSeenOnHost {
@@ -1206,6 +1222,30 @@ pub(super) enum RequestBody {
     },
     /// Body-free diagnostics over the daemon's cached projections.
     CollaborationHealth,
+    /// Read-only inspection of an external participant's event feed
+    /// (`external_participant_v1`). Owner tooling reads an endpoint's feed over
+    /// the socket. The *mutating* external operations (dispatch/claim/update/
+    /// submit/cancel) are deliberately NOT on the socket: a local process that
+    /// merely declares a console origin could otherwise bypass the owner's
+    /// outbound-approval gate. They live only as the in-process Store API the
+    /// dashboard (stream C) calls after that gate, in the same tendd process.
+    ExternalEvents {
+        origin: CollaborationOrigin,
+        endpoint: collaboration::ExternalEndpoint,
+        #[serde(default)]
+        after: u64,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// A local agent's assignment for an external participant
+    /// (`tend_call_peer @name` when no room peer has that alias): routed to
+    /// the dashboard's outbound relay, which sends it directly or asks the
+    /// owner first (`external_outbound_v1`). Pane origins only.
+    ExternalPropose {
+        origin: CollaborationOrigin,
+        recipient: String,
+        request: Box<NewRequest>,
+    },
     /// Explicit exact-ID operator retirement; no completion or process stop.
     CollaborationRetire {
         origin: CollaborationOrigin,
@@ -1446,6 +1486,9 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
     collaboration::fyi::FYI_CAPABILITY,
+    crate::decision_queue::DECISION_DECLINE_CAPABILITY,
+    collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
+    collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
     crate::work::WORK_VERIFY_CAPABILITY,
     crate::work_complete::CAPABILITY,
@@ -1675,6 +1718,16 @@ pub struct Response {
     pub worker_inventory: Option<collaboration::WorkerInventory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_request: Option<CollaborationRequest>,
+    /// External endpoint event feed, returned by `external_events`. Carries the
+    /// events after the cursor plus the retention/staleness signal, so a reader
+    /// whose cursor fell behind pruning learns it must re-snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_events: Option<collaboration::ExternalFeed>,
+    /// The outbound relay's receipt for an external proposal
+    /// (`external_propose`): its id, and whether it went out or waits for the
+    /// owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_outbound: Option<serde_json::Value>,
     /// Set on the answer to a long poll that tendd cut short to restart:
     /// nothing changed, and the same request may be asked again.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1766,6 +1819,9 @@ pub struct Response {
     /// `collaboration_fyi_v1`: what `decision_seen` recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_seen: Option<Box<collaboration::fyi::SeenOutcome>>,
+    /// `decision_decline_v1`: the question `decision_decline` declined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_decline: Option<Box<crate::decision_queue::DeclineReceipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_claims: Option<Vec<PipelineClaim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1888,6 +1944,8 @@ impl Response {
             swap_accounts: None,
             worker_inventory: None,
             collaboration_request: None,
+            external_events: None,
+            external_outbound: None,
             restarting: None,
             ask_entries: None,
             ask_entry: None,
@@ -1921,6 +1979,7 @@ impl Response {
             decision_keep: None,
             decision_close_unanswerable: None,
             decision_seen: None,
+            decision_decline: None,
             work_records: None,
             work_record: None,
             work_queue: None,
@@ -2151,6 +2210,16 @@ impl Response {
     pub(super) fn with_collaboration_request(request: CollaborationRequest) -> Self {
         let mut r = Self::ok();
         r.collaboration_request = Some(request);
+        r
+    }
+    pub(super) fn with_external_outbound(receipt: serde_json::Value) -> Self {
+        let mut r = Self::ok();
+        r.external_outbound = Some(receipt);
+        r
+    }
+    pub(super) fn with_external_events(feed: collaboration::ExternalFeed) -> Self {
+        let mut r = Self::ok();
+        r.external_events = Some(feed);
         r
     }
     pub(super) fn with_ask_entries(entries: Vec<AskEntry>) -> Self {

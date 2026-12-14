@@ -339,6 +339,7 @@ fn route<'a>(
         | RequestBody::StartSettled { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionDecline { .. }
         | RequestBody::DecisionSeen { .. }
         | RequestBody::DecisionSeenOnHost { .. }
         | RequestBody::DecisionKeepOnHost { .. }
@@ -463,9 +464,9 @@ fn route<'a>(
         | RequestBody::CollaborationExpireSummary { .. }
         | RequestBody::CollaborationRetire { .. }
         | RequestBody::CollaborationCancel { .. }
-        | RequestBody::CollaborationWithdrawReplyWakes { .. }) => {
-            Box::pin(mailbox::handle(ctx, conn, turn, body))
-        }
+        | RequestBody::CollaborationWithdrawReplyWakes { .. }
+        | RequestBody::ExternalEvents { .. }
+        | RequestBody::ExternalPropose { .. }) => Box::pin(mailbox::handle(ctx, conn, turn, body)),
         body @ (RequestBody::ConfigRead { .. }
         | RequestBody::ConfigOrchestrationRead { .. }
         | RequestBody::ConfigOrchestrationWrite { .. }

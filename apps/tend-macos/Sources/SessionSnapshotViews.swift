@@ -206,7 +206,7 @@ struct SessionSnapshotRestoreSheet: View {
                 .foregroundStyle(.secondary)
             Text("No snapshots yet")
                 .font(TendType.section)
-            Text("tendd takes one automatically every 15 minutes when the workspace changes. You can also save one now from Explore \"…\" → Save Snapshot.")
+            Text("tendd takes one automatically every 5 minutes when the workspace changes. You can also save one now from Explore \"…\" → Save Snapshot.")
                 .font(TendType.detail)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

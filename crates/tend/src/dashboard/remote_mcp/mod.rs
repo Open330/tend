@@ -45,8 +45,8 @@
 //! allow_session_followup`): queued for the one named live session and
 //! delivered by its host's collaboration mailbox when that session is idle
 //! (`devices::followup`). Every tool call is an audit line (device, approver,
-//! tool, target and status, never a body), and calls are rate-limited per
-//! device.
+//! tool, target and status, never a body). Calls are not rate limited: a
+//! device is one the owner approved and can remove.
 //!
 //! # Endpoints
 //!
@@ -77,7 +77,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,6 @@ const CODE_TTL: Duration = Duration::from_secs(60);
 /// Registrations accepted per [`REGISTRATION_WINDOW`], from anyone.
 const MAX_REGISTRATIONS: usize = 20;
 const REGISTRATION_WINDOW: Duration = Duration::from_secs(10 * 60);
-/// Tool calls per device per minute.
-const MAX_CALLS_PER_MINUTE: usize = 60;
 /// Authorization requests waiting at once (the device registry caps its
 /// own pending requests too).
 const MAX_PENDING: usize = 16;
@@ -135,6 +133,24 @@ struct Code {
     scope: Scope,
     created_at: i64,
     expires: Instant,
+    /// Set when the authorization was approved as an **external
+    /// participant**, not a device: the approval *intent* (the name and kind
+    /// the owner chose). The participant and its `tex_`/`ter_` credential are
+    /// minted only when the client exchanges this code, so an unexchanged code
+    /// leaves no participant behind — a restart drops the in-memory code and
+    /// nothing durable was written. `token`/`device_id`/`scope` are then
+    /// placeholders (no device exists); the external principal path never
+    /// touches them.
+    external: Option<ExternalCode>,
+}
+
+/// The external approval a one-time code carries: what the owner approved,
+/// pending the client's exchange. `principal=external` is bound here (and in
+/// the credential minted at exchange), so a device token never comes out of
+/// an external code and vice versa. Nothing durable exists until exchange.
+struct ExternalCode {
+    participant_name: String,
+    participant_kind: crate::dashboard::external::ParticipantKind,
 }
 
 #[derive(Default)]
@@ -142,7 +158,14 @@ struct Inner {
     pending: Vec<Pending>,
     codes: Vec<Code>,
     registrations: VecDeque<Instant>,
-    calls: HashMap<String, VecDeque<Instant>>,
+}
+
+/// Devices to remove behind codes no client exchanged. An external code
+/// holds no device and now mints nothing until exchange, so an unexchanged
+/// external code needs no cleanup — dropping it is enough.
+#[derive(Default)]
+struct Pruned {
+    devices: Vec<String>,
 }
 
 /// The OAuth flow's short-lived state. Nothing here outlives a restart: a
@@ -161,21 +184,24 @@ impl RemoteMcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Drop expired requests and codes: the devices behind expired codes,
-    /// which no client ever received, for the caller to remove.
-    fn prune(&self) -> Vec<String> {
+    /// Drop expired requests and codes, handing back the devices behind
+    /// expired codes for the caller to remove — a device minted at approval
+    /// but never exchanged should not linger. An expired external code mints
+    /// nothing (its participant is created only at exchange), so it just
+    /// drops.
+    fn prune(&self) -> Pruned {
         let now = Instant::now();
         let mut inner = self.inner();
         inner.pending.retain(|pending| pending.expires > now);
-        let mut gone = Vec::new();
+        let mut pruned = Pruned::default();
         inner.codes.retain(|code| {
             let keep = code.expires > now;
-            if !keep {
-                gone.push(code.device_id.clone());
+            if !keep && code.external.is_none() {
+                pruned.devices.push(code.device_id.clone());
             }
             keep
         });
-        gone
+        pruned
     }
 
     /// Count one registration; `false` past [`MAX_REGISTRATIONS`].
@@ -193,30 +219,6 @@ impl RemoteMcp {
             return false;
         }
         inner.registrations.push_back(now);
-        true
-    }
-
-    /// Count one tool call by this device; `false` past
-    /// [`MAX_CALLS_PER_MINUTE`].
-    fn allow_call(&self, device: &str) -> bool {
-        let now = Instant::now();
-        let mut inner = self.inner();
-        inner.calls.retain(|_, calls| {
-            calls
-                .back()
-                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
-        });
-        let calls = inner.calls.entry(device.to_owned()).or_default();
-        while calls
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
-        {
-            calls.pop_front();
-        }
-        if calls.len() >= MAX_CALLS_PER_MINUTE {
-            return false;
-        }
-        calls.push_back(now);
         true
     }
 }

@@ -18,10 +18,10 @@ command = ["claude"]
 
 [rules]
 blocked = [
-  '(?m)^[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*Enter to confirm\s*·\s*Esc to cancel\s*\z',
-  '(?m)^[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*Enter to confirm\s*·\s*Esc to cancel\s*\z',
+  '(?m)^[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[Ee]nter to confirm\s*·\s*[Ee]sc to cancel\s*\z',
+  '(?m)^[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[Ee]nter to confirm\s*·\s*[Ee]sc to cancel\s*\z',
   # A permission prompt: the question, its first answer, the footer last.
-  '(?m)^[ \t]*Do you want to [^?]{1,400}\?[ \t]*\n[ \t]*(?:[❯›>][ \t]*)?1\.[ \t]*Yes\b[^\n]*\n(?:[^\n]*\n){0,12}?[ \t]*Esc to cancel\b[^\n]*\s*\z',
+  '(?m)^[ \t]*Do you want to [^?]{1,400}\?[ \t]*\n[ \t]*(?:[❯›>][ \t]*)?1\.[ \t]*Yes\b[^\n]*\n(?:[^\n]*\n){0,12}?[ \t]*[Ee]sc to cancel\b[^\n]*\s*\z',
 ]
 # Working and idle both end on the composer, a rule and the mode footer;
 # while a turn runs the footer says "esc to interrupt" (2.1.335):

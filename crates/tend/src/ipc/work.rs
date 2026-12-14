@@ -194,7 +194,7 @@ impl WorkUpManager {
         }
         let remote = self.remote_for(host.as_deref(), &args).await?;
         let _permit = self.commands.try_acquire().map_err(|_| {
-            format!("at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once")
+            format!("{} at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once; nothing was started", work_control::WORK_COMMAND_SLOTS_FULL)
         })?;
         let limits = WorkCommandLimits::for_args(&args);
         let mut local_args = args.clone();
@@ -229,7 +229,7 @@ impl WorkUpManager {
         let args = request.arguments();
         let remote = self.remote_for(request.host.as_deref(), &args).await?;
         let _permit = self.commands.try_acquire().map_err(|_| {
-            format!("at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once")
+            format!("{} at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once; nothing was started", work_control::WORK_COMMAND_SLOTS_FULL)
         })?;
         match remote {
             Some((host, runner)) => {
@@ -298,7 +298,7 @@ impl WorkUpManager {
         }
         let _permit = self.commands.try_acquire().map_err(|_| {
             TaskStartFailure::message(format!(
-                "at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once"
+                "{} at most {MAX_CONCURRENT_WORK_COMMANDS} work commands may run at once; nothing was started", work_control::WORK_COMMAND_SLOTS_FULL
             ))
         })?;
         let output = crate::task_control::execute_local(&args, &self.socket_path)

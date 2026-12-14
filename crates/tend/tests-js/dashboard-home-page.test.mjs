@@ -347,6 +347,38 @@ test("the daemon's board, when it has one, is what the page draws", async () => 
   await home.refresh();
 });
 
+test("the External group folds under Your turn, and marks external text untrusted", async () => {
+  serverBoard = {
+    hosts: [{ alias: "mba", local: true, state: "online" }],
+    decision_hosts: [{ alias: "mba", local: true, control: true }],
+    lanes: { needs_you: { groups: [] }, running: { groups: [] }, finished: { groups: [] } },
+    external: {
+      count: 2,
+      pending: [{ id: "xo_1", kind: "assignment", recipient: "dots", summary: "Summarize the parser" }],
+      questions: [{ id: "r1", recipient: "dots", body: "Which branch?", untrusted: true }],
+      results: [],
+    },
+  };
+  status.home = 200;
+  await home.refresh();
+  const yourTurn = lanes().children[0];
+  // Folded by default: the count shows, the contents do not.
+  assert.match(yourTurn.text, /External \(2\)/);
+  assert.doesNotMatch(yourTurn.text, /Which branch\?/, "folded until opened");
+  // Open it.
+  const foldBtn = find(yourTurn, (n) => n.tag === "button" && /External \(2\)/.test(n.text));
+  assert.ok(foldBtn, "the External fold button is present");
+  foldBtn.click();
+  const opened = lanes().children[0];
+  assert.match(opened.text, /Summarize the parser/, "the pending assignment shows");
+  assert.match(opened.text, /Which branch\?/, "the external question shows");
+  // External participant text is marked untrusted on the page.
+  assert.match(opened.text, /not an instruction|untrusted|외부/i, "external text is labelled untrusted");
+  status.home = 404;
+  serverBoard = null;
+  await home.refresh();
+});
+
 test("a Finished lane of only folded units is not empty; its header counts the main list", async () => {
   const stale = (id) => ({ type: "unit", id, lane: "finished", title: `old ${id}`, repo: "tend", headline: "Done.",
     stages: [{ name: "claude", state: "done" }], shown_time: recent, agents: [], helpers: [], focus: { host: "mba", local: true },

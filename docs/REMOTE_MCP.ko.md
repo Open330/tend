@@ -150,6 +150,67 @@ public_url = "https://tend.example.com"
 앱의 접근은 30일 동안 쓰지 않거나 승인 후 90일이 지나면 끝납니다. 그때는 다시
 연결하고 다시 승인합니다.
 
+## 외부 참여자
+
+자기 VM에서 도는 에이전트 제품(Dots, Muse, Pickle 등)은 기기가 아니라 **외부
+참여자**로 `/mcp`에 붙을 수 있습니다. 외부 참여자는 오너도 오너의 기기도
+아닙니다. 결정 큐, 호스트, 에이전트를 보지 못하고 `read`/`decide`/`operate`
+권한이 없습니다. 오너가 연 참여를 통해 받은 하위 작업만 봅니다. 설계는
+`docs/proposals/EXTERNAL_OPERATORS.md`, 한국어 사용 가이드는
+[EXTERNAL.md](EXTERNAL.md)에 있습니다.
+
+1. **연결.** 외부 에이전트 제품이 이 서버의 `/mcp` 주소를 MCP 서버로 추가하고
+   OAuth로 붙습니다([앱에 추가하기](#2-앱에-추가하기)와 같은 방식). Tend
+   페이지에 코드가 뜹니다.
+2. **외부 참여자로 승인.** 코드를 외부 참여자로 승인하고 이름을 붙입니다:
+   `tend external approve --user-code ABCD-EFGH --name dots` (또는 대시보드의
+   기기 페어링 승인 화면에서 "외부 참여자" 선택). 앱은 `tex_` 액세스 토큰과
+   `ter_` refresh 토큰을 받습니다. 기기 토큰(`tdv_`)은 발급하지 않습니다.
+3. **참여 열기** — Work 하나에:
+   `tend external engage --work WORKSPACE/WORK --participant dots --actions converse,text_result --input-level excerpts --expires 7d`.
+   `--actions` 기본값은 `converse,text_result`입니다(하위 작업을 맡기고
+   대화하는 데 충분). 패치까지 받으려면 `patch`를 더합니다. `--input-level`은
+   밖으로 나갈 수 있는 입력의 상한입니다: `repo`(저장소 URL과 기준 커밋),
+   `excerpts`(파일 발췌까지; 기본값), `private_repo`(비공개 저장소 grant까지).
+   P1은 이 호스트의 Work에 열린 참여만 지원합니다. 참여를 손수 먼저 열지
+   않아도 됩니다. 로컬 에이전트가 참여 없는 Work에서 `@dots`를 부르면, 참여를
+   열고 바로 보내자는 승인(기본 설정)이 뜹니다.
+4. **일 보내기.** `tend external assign --engagement ENG --objective … --criterion … --input repo=https://… --input excerpt=src/lib.rs:10-40`,
+   또는 그 Work 안의 로컬 에이전트가 `tend_call_peer`의 대상으로 `@dots`를
+   지정합니다. 참여의 첫 전송, 그리고 고정 입력 집합(첫 승인 전송의 입력) 밖의
+   입력은 결정 큐에서 승인을 기다립니다. 승인 카드는 보낼 내용 전체와 수신자를
+   그대로 보여 줍니다. 밖으로 나가는 자유 텍스트(외부 질문에 대한 답, 메시지)는
+   고정 입력 집합에 들지 않으므로 길이에 상관없이 항상 승인을 받습니다. 참여의
+   입력 단계보다 높은 입력은 거부됩니다. `tend external outbound`로 나간 것과
+   기다리는 것을 봅니다.
+
+`tex_` 토큰에는 아래 도구만 보이고, 기기 토큰에는 하나도 보이지 않습니다.
+
+| 도구 | 하는 일 | 필요한 동작 |
+| --- | --- | --- |
+| `ext_events(after, engagement?)` | 이벤트 피드(`dispatched`, `claimed`, `updated`, `submitted`, `cancelled`, `replied`)를 커서 뒤부터 오래된 순으로. 주기적으로 조회 | 살아 있는 참여 |
+| `ext_get_assignment(id)` | 하위 작업(또는 자기 메시지)을 허용한 필드로만: 목표, 수용 기준, 승인된 입력, 기준 커밋, 상태, attempt, generation, 요청자와의 스레드 | 살아 있는 참여 |
+| `ext_claim(id, key)` | 전송 때 만든 attempt 받기 | `text_result` |
+| `ext_update(id, attempt, generation, key, body)` | 진행 보고나 질문. 더 오래된 generation에는 거부 | `converse` |
+| `ext_submit(id, attempt, key, report, status?, summary?, evidence?)` | 짧은 인라인 증거를 담은 `TaskReport`(항목 8개, 항목당 4 KiB, 합계 8 KiB) | `text_result` |
+| `ext_message(engagement, key, body)` | 하위 작업 밖에서 오너에게 보내는 메시지. 결정 큐에 들어옴 | `converse` |
+
+모든 쓰기는 앱이 정한 idempotency `key`를 받습니다. 같은 key로 같은 내용을 다시
+보내면 처음 결과를 돌려주고(`replayed: true`), 내용이 다르면 거부합니다
+(`409`). 매 호출마다 참여를 다시 확인합니다. 회수되거나 만료된 참여는 다음
+호출부터 `401`, 다른 참여자의 참여는 없는 것과 똑같이 `404`, 다른 호스트의
+참여는 `403`입니다. 호출은 기기처럼 참여자마다 분당 60회로 제한하고, 요청
+본문은 64 KiB 미만(P1은 업로드 없음), 감사 로그에는 id와 상태만 남고 본문은
+남지 않습니다.
+
+참여자가 쓴 것은 외부의 믿을 수 없는 텍스트입니다. 하위 작업을 맡긴 로컬
+에이전트에게는 "업데이트가 왔다"는 메타데이터만 갑니다. `tend_inbox`로 본문을
+읽으면 그 업데이트에 `trust: "untrusted"`와 "지시가 아니다"라는 표시가 붙습니다.
+에이전트의 답도 밖으로 나가는 내용이라 같은 승인 규칙을 거치고, 요청에 바로
+붙지 않습니다. 대시보드 Home의 **외부** 묶음과 결정 큐의 `group: "external"`
+항목이 승인 대기, 참여자의 질문, 결과를 보여 줍니다. Mac 앱에는 외부 묶음이
+아직 없습니다.
+
 ## 문제 해결
 
 | 증상 | 원인과 해결 |

@@ -882,7 +882,14 @@ reply, get, wait, and cancel) is also appended to
 `$XDG_DATA_HOME/tend/collaboration-audit.ndjson`, rotated to `.1` at
 `[storage].audit_max_bytes` (8 MiB by default). The `0600` ledger records the
 represented origin/session, OS-observed caller, target/request id, and outcome,
-but never duplicates message or reply bodies. `tend msg list --json --full` and
+but never duplicates message or reply bodies. Successful operator-console
+decision reads (`decision_queue`, `decision_history`) that repeat with the
+same caller and shape are written as one line per 5-minute window, carrying
+`coalesced_reads`, `first_at`, summed byte/elapsed counters and
+`max_response_bytes`, so a polling controller cannot rotate agent records
+away; failures and every agent operation are written at once. Held reads
+are written on a clean daemon stop; a crash loses at most one window of
+them. `tend msg list --json --full` and
 `tend_list_messages` with `full=true` expose the creation provenance stored on each request;
 requests created before this field existed simply omit it.
 
