@@ -611,18 +611,30 @@ pub(crate) fn unit_keys(
                 let bound = json!(["revision", kind, id, host, material]);
                 crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes())
             };
+            let material = card_material(card);
             let mut keys = json!({
                 crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
-                "revision": digest("unit", card_material(card)),
+                "revision": digest("unit", material.clone()),
             });
-            if external_parts.get(id).copied().unwrap_or(false) {
+            // What a device would receive of each copy, after its last
+            // redaction: anything that changes is the operator's part.
+            let copy = shown
+                .get(id)
+                .map(|copy| as_device_receives(card_material(copy)));
+            let external = external_parts.get(id).copied().unwrap_or(false)
+                || as_device_receives(material.clone()).1
+                || copy.as_ref().is_some_and(|(_, changed)| *changed);
+            if external {
                 // The operator's is bound apart: it never equals a device
                 // copy's, whatever the two copies render, so a device's
-                // mark never holds on the operator's board.
-                keys["revision"] = json!(digest("unit-owner", card_material(card)));
-                let copy = shown
-                    .get(id)
-                    .map_or(Value::Null, |copy| card_material(copy));
+                // mark never holds on the operator's board. It covers
+                // what only the operator's copy says too (approvals on
+                // every host it reads).
+                keys["revision"] = json!(digest(
+                    "unit-owner",
+                    json!([material, card[crate::home_board::OWNER_SOURCES]])
+                ));
+                let copy = copy.map_or(Value::Null, |(copy, _)| copy);
                 // Digested as any copy is: a unit whose external part
                 // comes or goes keeps the device revision its device copy
                 // had (that copy rendered the same then as the operator's).
@@ -632,6 +644,26 @@ pub(crate) fn unit_keys(
             Some((id.to_owned(), keys))
         })
         .collect()
+}
+
+/// `material` as a paired device receives it: after the last redaction
+/// every answer to a device goes through (every string that is an external
+/// wake prompt hidden, every id of the external shape redacted), field by
+/// field, and whether that changed anything.
+fn as_device_receives(material: Value) -> (Value, bool) {
+    let mut shown = material.clone();
+    crate::collaboration::hide_external_wake_value(&mut shown);
+    crate::collaboration::redact::redact_value(&mut shown);
+    let changed = shown != material;
+    (shown, changed)
+}
+
+/// Whether `owner` (the operator's rendering) has a unit a device's copy
+/// is needed for ([`unit_keys`]): one the draft says has an external part,
+/// or one whose material a device would receive redacted.
+pub(crate) fn needs_device_copy(owner: &Value, external_parts: &HashMap<String, bool>) -> bool {
+    external_parts.values().any(|part| *part)
+        || board_units(owner).any(|card| as_device_receives(card_material(card)).1)
 }
 
 /// A unit's revision as a paired device's board reads it, beside the
@@ -1851,6 +1883,23 @@ mod tests {
         attach_unit_keys(&mut owner, &keys, false);
         attach_unit_keys(&mut device, &keys, true);
         (owner, device)
+    }
+
+    /// The operator's board needs a device's copy rendered for its keys
+    /// when a unit's card names an external row's id (a device receives it
+    /// redacted), even though no projection rule hid anything; not for an
+    /// ordinary board.
+    #[test]
+    fn a_card_a_device_receives_redacted_needs_its_copy() {
+        let ordinary = one_lane_board(vec![unit_card("agent:h:a", "Waiting")]);
+        assert!(!needs_device_copy(&ordinary, &HashMap::new()));
+        let named = one_lane_board(vec![unit_card(
+            "agent:h:a",
+            "Waiting for xreq_0123456789abcdef_9_x",
+        )]);
+        assert!(needs_device_copy(&named, &HashMap::new()));
+        let parts = HashMap::from([("agent:h:a".to_owned(), true)]);
+        assert!(needs_device_copy(&ordinary, &parts));
     }
 
     /// A unit's keyed revision is bound to its id and host: two units whose

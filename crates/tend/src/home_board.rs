@@ -2144,6 +2144,20 @@ fn turn_unit(
     if let Some(sources) = item[REVISION_SOURCES].as_array_mut() {
         sources.push(json!(["approval", visible]));
     }
+    if !view.device {
+        let count: usize = unit
+            .agents
+            .iter()
+            .chain(&unit.helpers)
+            .filter_map(|&i| {
+                let agent = &agents[i];
+                approvals_seen.get(&(agent.host.alias.as_str(), agent.session()))
+            })
+            .filter_map(|entry| entry["provider_approvals"].as_array())
+            .map(Vec::len)
+            .sum();
+        item[OWNER_SOURCES] = json!(["approvals", count]);
+    }
     if external_ask(unit, agents, waiting) {
         item["external"] = Value::Bool(true);
     }
@@ -2295,6 +2309,12 @@ fn device_headed<'u>(
 /// view words it, which the unit's revision covers with the card.
 pub(crate) const REVISION_SOURCES: &str = "revision_sources";
 
+/// A rendered unit's field on the operator's copy only (server-side, taken
+/// out with [`REVISION_SOURCES`]): what the operator's revision covers
+/// beyond the card, the number of provider approvals on every host whose
+/// queue both boards read, external ones included.
+pub(crate) const OWNER_SOURCES: &str = "owner_sources";
+
 /// Who reads a rendering of the board: its queue sections and agent rows,
 /// for text only. Every unit, its lane, its focus and which cards it holds
 /// come from the board's own input and agents ([`BoardDraft`]), whatever
@@ -2310,7 +2330,7 @@ struct View<'v, 'a> {
 /// What each agent and folded helper of `unit` needs the person for, as
 /// `view` words it from its own rows, and a blocked or failed stage's
 /// line ([`REVISION_SOURCES`]).
-fn revision_sources(unit: &Unit, agents: &[Hosted], view: &View) -> Vec<Value> {
+fn revision_sources(unit: &Unit, view: &View) -> Vec<Value> {
     let words = view.agents;
     // What each agent and folded helper needs the person for, as this view
     // words it from its own rows (server-side, for the unit's revision:
@@ -2320,11 +2340,7 @@ fn revision_sources(unit: &Unit, agents: &[Hosted], view: &View) -> Vec<Value> {
         .chain(&unit.helpers)
         .map(|&i| {
             let shown = &words[i];
-            // Never an external participant's ask on a device's copy,
-            // whatever rows it was worded from.
-            let ask = if view.device && agents[i].hidden {
-                json!("external")
-            } else if shown.status.needs_attention() {
+            let ask = if shown.status.needs_attention() {
                 json!([format!("{:?}", shown.status), question(shown).0])
             } else {
                 Value::Null
@@ -2450,7 +2466,7 @@ fn unit_json(
         Lane::Running => last_change.or(since),
         Lane::Finished => last_turn.or(last_change).or(since),
     };
-    let sources = revision_sources(unit, agents, view);
+    let sources = revision_sources(unit, view);
     let mut out = json!({
         "type": "unit",
         REVISION_SOURCES: sources,
@@ -2865,6 +2881,7 @@ pub(crate) fn strip_revision_sources(board: &mut Value) {
             for item in group["items"].as_array_mut().into_iter().flatten() {
                 if let Some(fields) = item.as_object_mut() {
                     fields.remove(REVISION_SOURCES);
+                    fields.remove(OWNER_SOURCES);
                 }
             }
         }
@@ -3018,24 +3035,38 @@ impl BoardDraft<'_> {
         reviewed: Option<&HashSet<String>>,
         device: &BoardInput,
     ) -> (Value, Value) {
-        let words = text_agents(&self.agents, device);
-        let owner = self.render(
+        (
+            self.owner_copy(reviewed),
+            self.device_copy(reviewed, device),
+        )
+    }
+
+    /// The operator's rendering, the draft kept (for a device's copy
+    /// after: [`Self::device_copy`]).
+    #[must_use]
+    pub fn owner_copy(&self, reviewed: Option<&HashSet<String>>) -> Value {
+        self.render(
             reviewed,
             &View {
                 input: self.input,
                 agents: &self.agents,
                 device: false,
             },
-        );
-        let shown = self.render(
+        )
+    }
+
+    /// A paired device's rendering ([`Self::finish_for_device`]).
+    #[must_use]
+    pub fn device_copy(&self, reviewed: Option<&HashSet<String>>, device: &BoardInput) -> Value {
+        let words = text_agents(&self.agents, device);
+        self.render(
             reviewed,
             &View {
                 input: device,
                 agents: &words,
                 device: true,
             },
-        );
-        (owner, shown)
+        )
     }
 
     #[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
@@ -3345,7 +3376,7 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_keys,
+    attach_unit_keys, cards, needs_device_copy, owner_sample, queue_counts, scope_queue, unit_keys,
 };
 
 /// True when a queue item is one a paired device never receives: the items

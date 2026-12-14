@@ -7201,13 +7201,13 @@ mod tests {
         }
     }
 
-    /// A waiting agent on a Fleet host whose relay filters external cards
-    /// gets its first provider approval (an ordinary one) and nothing else
-    /// changes: the unit's revision changes on both boards, which both
-    /// show it, so the operator's Later on the unit wakes.
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)] // a filtering relay set up, then both boards twice
-    async fn a_first_remote_approval_changes_a_units_revision() {
+    /// A Fleet host whose relay filters external cards, with one agent,
+    /// `lead`, waiting for input (its row `pending_command` when given):
+    /// its queue entry's provider approvals are whatever the returned cell
+    /// holds at each read. The state, router and cell.
+    async fn filtering_fleet_lead(
+        pending_command: Option<&str>,
+    ) -> (AppState, Router, Arc<std::sync::Mutex<Value>>) {
         use crate::collaboration::ExternalCards;
         let remote_rows = crate::state::Store::shared();
         let now = OffsetDateTime::now_utc() - time::Duration::minutes(3);
@@ -7226,6 +7226,7 @@ mod tests {
             .await;
         let mut agents = remote_rows.snapshot().await;
         agents[0].state = crate::AgentState::WaitingInput;
+        agents[0].pending_command = pending_command.map(str::to_owned);
         let mut host = fleet_host("new", "dev");
         host.mode = crate::fleet::HostAccessMode::Control;
         host.state = crate::fleet::FleetHostState::Online;
@@ -7250,8 +7251,8 @@ mod tests {
         let fleet = Arc::new(crate::fleet::FleetStore::new());
         fleet.upsert_host(host).await;
         let (runtime, mut commands) = FleetRuntime::new(fleet);
-        let approving = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let approves = Arc::clone(&approving);
+        let approvals = Arc::new(std::sync::Mutex::new(json!([])));
+        let cell = Arc::clone(&approvals);
         let since = now
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
@@ -7259,21 +7260,19 @@ mod tests {
             while let Some(command) = commands.recv().await {
                 let result = match command.operation {
                     FleetOperation::DecisionQueue { external, .. } => {
-                        let approvals = if approves.load(std::sync::atomic::Ordering::SeqCst) {
-                            json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
-                                "session_id": "lead", "tool": "Bash", "detail": "cargo test"}])
-                        } else {
-                            json!([])
-                        };
                         let items = if external == ExternalCards::Only {
                             json!([])
                         } else {
                             json!([{"kind": "agent_waiting", "session_id": "lead",
                                 "agent_kind": "codex", "pane": "%1", "state": "waiting_input",
-                                "since": since, "provider_approvals": approvals}])
+                                "since": since, "provider_approvals": cell.lock().unwrap().clone()}])
                         };
-                        let queue: crate::decision_queue::PendingQueue =
+                        let mut queue: crate::decision_queue::PendingQueue =
                             serde_json::from_value(json!({"items": items})).unwrap();
+                        // The relay's own device redaction.
+                        if external == ExternalCards::Hide {
+                            crate::decision_queue::hide_external_agent_text(&mut queue);
+                        }
                         Ok(crate::fleet::FleetCommandResult::decision_queue(queue))
                     }
                     FleetOperation::DecisionHistory { .. } => {
@@ -7290,23 +7289,34 @@ mod tests {
             .with_reviews(crate::review::ReviewStore::in_memory())
             .with_fleet(Some(runtime));
         let app = router(state.clone());
+        (state, app, approvals)
+    }
+
+    /// `lead`'s unit in `lane` of `board`.
+    fn lead_card(board: &Value, lane: &str) -> Option<Value> {
+        crate::home_board::cards(board, lane)
+            .find(|card| card["source"]["session_id"] == "lead")
+            .cloned()
+    }
+
+    /// `token`'s Home, built afresh.
+    async fn fresh_home(state: &AppState, app: &Router, token: &str) -> Value {
+        state.home_sources.forget_boards().await;
+        home_as(app, token).await
+    }
+
+    /// A waiting agent on a Fleet host whose relay filters external cards
+    /// gets its first provider approval (an ordinary one) and nothing else
+    /// changes: the unit's revision changes on both boards, which both
+    /// show it, so the operator's Later on the unit wakes.
+    #[tokio::test]
+    async fn a_first_remote_approval_changes_a_units_revision() {
+        let (state, app, approvals) = filtering_fleet_lead(None).await;
         let device = matrix_device(&app, Some("operate")).await;
-        let unit = |board: &Value, lane: &str| {
-            crate::home_board::cards(board, lane)
-                .find(|card| card["source"]["session_id"] == "lead")
-                .cloned()
-        };
-        let read = |token: String| {
-            let (app, sources) = (app.clone(), state.home_sources.clone());
-            async move {
-                sources.forget_boards().await;
-                home_as(&app, &token).await
-            }
-        };
-        let owner = read(MATRIX_TOKEN.into()).await;
-        let owner = unit(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
-        let shown = read(device.clone()).await;
-        let shown = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
         assert_eq!(owner["later_revision"], shown["later_revision"]);
         let request = serde_json::from_value(json!({
             "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
@@ -7315,17 +7325,58 @@ mod tests {
         super::super::home::set_later(&state, "owner", request, false, false)
             .await
             .unwrap();
-        let board = read(MATRIX_TOKEN.into()).await;
-        assert!(unit(&board, "needs_you").is_none(), "{board}");
-        approving.store(true, std::sync::atomic::Ordering::SeqCst);
-        let after = read(MATRIX_TOKEN.into()).await;
-        let after = unit(&after, "needs_you").unwrap_or_else(|| panic!("{after}"));
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        *approvals.lock().unwrap() = json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": "cargo test"}]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
         assert_eq!(after["has_provider_approval"], true, "{after}");
         assert_ne!(after["later_revision"], owner["later_revision"]);
-        let now_shown = read(device.clone()).await;
-        let now_shown = unit(&now_shown, "needs_you").unwrap_or_else(|| panic!("{now_shown}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let now_shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
         assert_eq!(now_shown["has_provider_approval"], true, "{now_shown}");
         assert_eq!(now_shown["later_revision"], after["later_revision"]);
+    }
+
+    /// A unit that already has an external part (its agent's row names an
+    /// external row, on a Fleet host whose relay filters) gets its first
+    /// provider approval, one naming an external row: the operator's Later
+    /// wakes (the operator's revision covers every approval it reads), and
+    /// a device's revision stays the same.
+    #[tokio::test]
+    async fn a_first_hidden_remote_approval_wakes_the_operators_later() {
+        let (state, app, approvals) =
+            filtering_fleet_lead(Some("tend msg wait xreq_0123456789abcdef_9_x")).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_ne!(owner["later_revision"], shown["later_revision"]);
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        let wake = "[tend] a question from an external participant: which repo?";
+        let detail = json!({"command": "echo hi", "description": wake}).to_string();
+        *approvals.lock().unwrap() = json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": detail}]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        let board = fresh_home(&state, &app, &device).await;
+        let now_shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(now_shown["later_revision"], shown["later_revision"]);
+        assert!(
+            now_shown.get("has_provider_approval").is_none(),
+            "{now_shown}"
+        );
     }
 
     async fn older_fixture_relay(

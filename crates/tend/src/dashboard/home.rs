@@ -119,13 +119,13 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let key = unit_key(state).await;
     // A unit with an external part is keyed from each copy as rendered, so
     // the device's copy is rendered too (only then).
-    let (mut board, device) = if parts.values().any(|part| *part) {
+    let mut board = draft.owner_copy(reviewed.as_ref());
+    let device = if home_board::needs_device_copy(&board, &parts) {
         let visible = super::decisions::device_sections(&sections);
         let device_input = device_input(state, &canonical, shown, visible).await;
-        let (board, device) = draft.finish_for_device(reviewed.as_ref(), &device_input);
-        (board, Some(device))
+        Some(draft.device_copy(reviewed.as_ref(), &device_input))
     } else {
-        (draft.finish(reviewed.as_ref()), None)
+        None
     };
     let keys = home_board::unit_keys(&board, device.as_ref(), &parts, &key);
     home_board::attach_unit_keys(&mut board, &keys, false);

@@ -604,7 +604,10 @@ fn a_failed_stage_keeps_a_work_unit_on_a_device_beside_an_external_ask() {
         ..Default::default()
     };
     let owner = draft(&input).finish(None);
-    let (_, device) = draft(&input).finish_for_device(None, &input);
+    // The device's words as a dashboard reads them.
+    let mut shown_input = input.clone();
+    hide_external_wakes(&mut shown_input);
+    let (_, device) = draft(&input).finish_for_device(None, &shown_input);
     let own = &items(&owner, "needs_you")[0];
     assert!(own.get("external").is_none(), "{own}");
     assert!(own.to_string().contains("Should I merge"), "{own}");
@@ -815,6 +818,71 @@ fn a_devices_own_title_moves_its_revision() {
     assert!(external, "{card}");
     let (_, device_after, _, card_after) = unit_revisions(&input("fix the menu"));
     assert_eq!(card["title"], card_after["title"], "the operator's title");
+    assert_ne!(device, device_after);
+}
+
+/// A blocked stage's error names an external row's id (a standalone id
+/// that no external-wake classification catches): a device would receive
+/// it redacted, so the unit has an external part (a device's mark never
+/// hides it from the operator), and a change to only the id changes
+/// nothing a device compares.
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_blocked_line_naming_an_external_row_is_the_operators_part() {
+    let input = |id: &str| BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![agent("i", "%1", "working", "impl", 1)],
+            vec![stamped("%1", "impl")],
+        )],
+        runs: vec![run(
+            json!([{"alias": "impl", "program": "claude"}, {"alias": "review", "program": "codex"}]),
+            json!({"impl": {"alias": "impl", "status": "running"}, "review": {"alias": "review", "status": "blocked", "error": format!("Waiting for {id}")}}),
+        )],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let (owner, device, external, card) = unit_revisions(&input("xreq_0123456789abcdef_9_x"));
+    assert!(external, "{card}");
+    assert_ne!(owner, device);
+    let (owner_after, device_after, _, _) = unit_revisions(&input("xreq_fedcba9876543210_4_x"));
+    assert_eq!(device, device_after);
+    assert_ne!(owner, owner_after);
+}
+
+/// A folded helper's row names an external row's id in a field of its
+/// own (its pending command), and it waits on an ordinary notification:
+/// the unit has an external part, and a new ordinary question from the
+/// helper changes the device's revision (the device reads it), its other
+/// fields keeping their own material.
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_helpers_ordinary_question_moves_a_devices_revision() {
+    let input = |question: &str| {
+        let mut lead = agent("l", "%1", "waiting_input", "build it", 2);
+        lead["last_notification"] = json!("Pick a branch?");
+        let request = json!({"from": {"agent_session_id": "l"}});
+        let mut helper = agent(
+            "h",
+            "%2",
+            "waiting_input",
+            &format!("[tend] Claimed; review.\n--- peer request ---\n{request}\n--- end peer request ---"),
+            1,
+        );
+        helper["pending_command"] = json!("tend msg wait xreq_0123456789abcdef_9_x");
+        helper["last_notification"] = json!(question);
+        BoardInput {
+            hosts: vec![host("mba", true, vec![lead, helper], vec![])],
+            now: Some(now()),
+            ..Default::default()
+        }
+    };
+    let (_, device, external, card) = unit_revisions(&input("Allow the edit?"));
+    assert!(external, "{card}");
+    assert_eq!(card["helpers"][0]["session_id"], "h", "{card}");
+    let (_, device_after, _, card_after) = unit_revisions(&input("Allow the delete?"));
+    assert_eq!(card["headline"], card_after["headline"]);
     assert_ne!(device, device_after);
 }
 
