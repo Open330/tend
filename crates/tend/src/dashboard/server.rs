@@ -1458,10 +1458,18 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 /// Whether `bytes` may hold an external-shaped id or the cut-off end of
-/// one ([`crate::collaboration::redact`]): a quick look before parsing.
+/// one ([`crate::collaboration::redact`]): a quick look before parsing,
+/// never narrower than the redactor. It matches in any letter case (the
+/// redactor finds `XREQ_…` too) and takes any JSON `\u` escape as a
+/// possible one (a letter of an id may be written escaped), so only bytes
+/// the redactor would leave alone skip it.
 fn may_name_external(bytes: &[u8]) -> bool {
-    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
-    has(b"xreq_") || has(b"xdispatch-") || has(b"_x") || has(b"-x")
+    let has = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    };
+    has(b"xreq_") || has(b"xdispatch-") || has(b"_x") || has(b"-x") || has(b"\\u")
 }
 
 /// Marks a response that is an authorized `ext_*` tool result: an external
@@ -3889,6 +3897,33 @@ mod tests {
         assert_eq!(answers[0], answers[1]);
         assert!(answers[0].1.contains("[external]"), "{:?}", answers[0]);
         assert!(!answers[0].1.contains("ID"), "{:?}", answers[0]);
+    }
+
+    /// The quick look before redaction is never narrower than the
+    /// redactor: an id in capitals, inside a larger word, is redacted in a
+    /// public route's echo, and the look itself takes every letter case and
+    /// a JSON escape.
+    #[tokio::test]
+    async fn an_uppercase_external_id_inside_a_word_is_redacted_on_a_public_route() {
+        assert!(may_name_external(b"RESULT-XREQ_0123456789ABCDEF_9_X"));
+        assert!(may_name_external(b"Xdispatch-1F2E"));
+        assert!(may_name_external(br#"{"a":"\u0078req_1_2_x"}"#));
+        assert!(!may_name_external(br#"{"a":"plain text"}"#));
+        let app = router(public_read_state("tok"));
+        let id = "RESULT-XREQ_0123456789ABCDEF_9_X";
+        let response = app
+            .oneshot(
+                Request::get(format!("/api/terminal-sessions/{id}/capture"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("XREQ_"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("xreq_"), "{text}");
+        assert!(text.contains("RESULT-[external]"), "{text}");
     }
 
     /// The slot and the size bound are chosen without regard to what the
