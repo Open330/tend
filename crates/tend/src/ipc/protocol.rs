@@ -1182,7 +1182,7 @@ pub(super) enum RequestBody {
         #[serde(default)]
         view: collaboration::CollaborationReadView,
         /// A paired device's answer, relayed by a Fleet controller
-        /// (`device_decisions_v1`): an external row reads as no such
+        /// (`device_decisions_v2`): an external row reads as no such
         /// request, decided under the transaction lock.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,
@@ -1200,7 +1200,7 @@ pub(super) enum RequestBody {
         generation: Option<u64>,
         submission: crate::decision::Submission,
         /// A paired device's answer, relayed by a Fleet controller
-        /// (`device_decisions_v1`): an external row reads as no such
+        /// (`device_decisions_v2`): an external row reads as no such
         /// request, decided under the transaction lock.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device: bool,

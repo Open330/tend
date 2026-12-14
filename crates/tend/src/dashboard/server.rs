@@ -5066,7 +5066,7 @@ mod tests {
     /// participant's card on a Fleet host read exactly as on an id that host
     /// does not have, which the host says in its own words (an error the
     /// relay passes on). A host whose relay does not advertise
-    /// `fleet_device_decisions_v1` is sent nothing for a device and answers
+    /// `fleet_device_decisions_v2` is sent nothing for a device and answers
     /// every id alike. A host whose snapshot still advertises it but whose
     /// relay no longer does (the Fleet manager refuses the device's command
     /// at dispatch) answers every id alike too. Reads go out without

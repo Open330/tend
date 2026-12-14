@@ -36,7 +36,7 @@ pub const DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "decision_external_filter_
 /// unknown id. A relay advertises
 /// [`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`] only over a daemon
 /// that says this.
-pub const DEVICE_DECISIONS_CAPABILITY: &str = "device_decisions_v1";
+pub const DEVICE_DECISIONS_CAPABILITY: &str = "device_decisions_v2";
 /// A validator for one read of the queue: the SHA-256 of its JSON, so two
 /// reads that would send the same bytes share it, whichever process read
 /// them. `None` only when the queue cannot be serialized.

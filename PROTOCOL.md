@@ -801,12 +801,12 @@ frame.
 `agent_public_view_v1`) writes each transition's `agent` with its own
 `public_omit`: the fields of that exact record a reader other than the
 operator never gets (an external wake prompt, any field naming an id of the
-external shape, `device_redaction_v2` below), computed as the record is
+external shape, `device_redaction_v3` below), computed as the record is
 written from the record alone. `snapshot` takes
 the same flag and writes each agent the same way. A Fleet relay uses both;
 the field is never stored on a row.
 
-`device_redaction_v2` (hello capability): a `decision_queue` with
+`device_redaction_v3` (hello capability): a `decision_queue` with
 `external: "hide"`, a `decision_history` with `hide_external`, and Bulk Older
 for the `ios` surface are answered with every string redacted by shape:
 rows an external participant is part of have ids `xreq_<nanos>_<n>_x` or
@@ -819,7 +819,7 @@ of rows created before this shape (`req_…`) are not rewritten in text. A
 waiting agent's message, a provider approval card and a stored title or
 summary are classified for a device by the same shape (a generic message, a
 card left out), never by which rows exist.
-A Fleet relay advertises `fleet_device_redaction_v2`
+A Fleet relay advertises `fleet_device_redaction_v3`
 only over such a daemon. Such a daemon also takes `device: true` on
 `review_submission_check` (the receipt comes back redacted the same way) and
 on `collaboration_peek` (an external row, a pruned one's id, or any id of
@@ -835,9 +835,15 @@ Bulk Older for `ios`) only over a connection whose `hello` lists the
 capability, as one of those flagged requests: the daemon answers it already
 redacted from its own store, and its external row ids never leave it. A
 device's capture carries the text only, never `capture_raw_base64`. The
-`_v2` names are the first released ones: an unreleased intermediate build
-advertised `device_redaction_v1` / `fleet_device_redaction_v1` without
-redacting receipts at the source, and is treated as without the capability.
+`_v3` names are the first released ones: unreleased intermediate builds
+advertised `device_redaction_v1` / `fleet_device_redaction_v1` (receipts not
+yet redacted at the source) and `device_redaction_v2` /
+`fleet_device_redaction_v2` (before stored text was classified on its whole
+source), and are treated as without the capability. Likewise
+`device_decisions_v2` / `fleet_device_decisions_v2` are the first released
+device-decision names: an intermediate build advertised `device_decisions_v1`
+before every reply variant carried the device flag, and a daemon or relay
+listing only it gets no device write.
 
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:

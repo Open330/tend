@@ -14,7 +14,7 @@
 /// captures) with [`redact_value`], and classifies
 /// waiting agents' messages, provider approval cards and Older titles for a
 /// device ([`crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY`]).
-pub const DEVICE_REDACTION_CAPABILITY: &str = "device_redaction_v2";
+pub const DEVICE_REDACTION_CAPABILITY: &str = "device_redaction_v3";
 
 /// What an external row's id reads as for a reader other than the operator.
 pub const PLACEHOLDER: &str = "[external]";

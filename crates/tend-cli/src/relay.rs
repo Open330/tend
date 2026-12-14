@@ -2238,7 +2238,7 @@ mod tests {
 
         // A daemon that does not list the capability on its connection (one
         // swapped in under a relay that advertised it earlier, here one that
-        // lists only the unreleased `device_redaction_v1`): the device read
+        // lists only the unreleased `device_redaction_v1`/`_v2`): the device read
         // fails before its request is sent; the owner's still goes.
         let old = dir.path().join("old.sock");
         let listener = tokio::net::UnixListener::bind(&old).unwrap();
@@ -2256,7 +2256,8 @@ mod tests {
                         let answer = if kind == "hello" {
                             // An unreleased intermediate build's name.
                             serde_json::json!({
-                                "ok": true, "capabilities": ["device_redaction_v1"],
+                                "ok": true,
+                                "capabilities": ["device_redaction_v1", "device_redaction_v2"],
                                 "protocol": tend::event::PROTOCOL_VERSION,
                             })
                         } else {
@@ -2287,13 +2288,16 @@ mod tests {
     }
 
     /// A device write (Keep, Seen, Close all, an answer or a reply) goes only
-    /// over a connection whose daemon lists `device_decisions_v1`: a daemon
-    /// rolled back under a relay that announced it earlier gets nothing past
-    /// its `hello` (it would ignore the device flag and act as the owner);
-    /// the owner's writes still go.
+    /// over a connection whose daemon lists `device_decisions_v2`, and a
+    /// device read only over one listing `device_redaction_v3`: a daemon
+    /// rolled back under a relay that announced them earlier, here one
+    /// listing only the names unreleased intermediate builds used
+    /// (`device_decisions_v1`, `device_redaction_v1`/`_v2`), gets nothing
+    /// past its `hello` (it would ignore the device flag and act as the
+    /// owner); the owner's writes still go.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // every device write, then the owner's
-    async fn a_device_write_needs_the_device_decisions_capability_on_its_connection() {
+    async fn a_daemon_with_only_old_capability_names_gets_no_device_read_or_write() {
         use tend::collaboration::RequestStatus;
         use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep, FleetDecisionSeen};
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -2312,10 +2316,16 @@ mod tests {
                         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                         let kind = request["kind"].as_str().unwrap_or_default().to_owned();
                         let answer = if kind == "hello" {
-                            // Redacts reads, but predates device decisions.
+                            // Only the names unreleased intermediate builds
+                            // of this change advertised before the
+                            // behaviour was complete.
                             serde_json::json!({
                                 "ok": true,
-                                "capabilities": [tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY],
+                                "capabilities": [
+                                    "device_redaction_v1",
+                                    "device_redaction_v2",
+                                    "device_decisions_v1",
+                                ],
                                 "protocol": tend::event::PROTOCOL_VERSION,
                             })
                         } else {
@@ -2428,6 +2438,25 @@ mod tests {
                 "{error:#}"
             );
         }
+        // A device read there is refused the same way (old redaction names).
+        let error = handle_request(
+            RelayRequest::CollaborationGet {
+                request_id: "g".into(),
+                pane: pane.clone(),
+                collaboration_request_id: "req_1".into(),
+                peek: true,
+                device: true,
+            },
+            Client::new(old.clone()),
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY),
+            "{error:#}"
+        );
         assert!(
             asked.lock().unwrap().is_empty(),
             "{:?}",

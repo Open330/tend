@@ -3792,14 +3792,19 @@ mod tests {
                 },
             ]
         };
-        // An unreleased intermediate build named its redaction `_v1`, with
-        // receipts not yet redacted at the source: treated as without it.
+        // Unreleased intermediate builds of this change advertised
+        // `fleet_device_redaction_v1`/`_v2` and `fleet_device_decisions_v1`
+        // before the behaviour they now name was complete: a relay listing
+        // only those old names is treated as without the capabilities, for
+        // device reads and device writes alike.
         let intermediate = hello(&[
             FLEET_DECISION_QUEUE_CAPABILITY,
             tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
             tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
             tend::fleet::FLEET_DECISION_OLDER_CAPABILITY,
             "fleet_device_redaction_v1",
+            "fleet_device_redaction_v2",
+            "fleet_device_decisions_v1",
         ]);
         for operation in reads(true) {
             for relay in [&filters_only, &intermediate] {
@@ -3868,11 +3873,13 @@ mod tests {
                 device,
             };
             for operation in [&seen, &keep, &close, &answer, &reply] {
-                assert_eq!(
-                    device_decision_refusal("remote", &older, operation).is_some(),
-                    device,
-                    "{operation:?}"
-                );
+                for relay in [&older, &intermediate] {
+                    assert_eq!(
+                        device_decision_refusal("remote", relay, operation).is_some(),
+                        device,
+                        "{operation:?}"
+                    );
+                }
                 assert!(device_decision_refusal("remote", &current, operation).is_none());
             }
         }
