@@ -7055,3 +7055,75 @@ async fn an_owed_announcement_is_published_after_a_crash() {
         .await;
     assert_eq!(updates_after(&feed), 1, "{feed}");
 }
+
+/// The operator's snooze saves as its baseline a sample of the same read it
+/// was checked against, never the board kept for devices: a question that
+/// came after that kept board, and that the operator saw when snoozing,
+/// does not wake the snooze on the next fresh read. No external
+/// participants are involved.
+#[tokio::test]
+async fn an_owner_snooze_never_takes_its_baseline_from_a_kept_device_board() {
+    let env = env().await;
+    let ask = |session: &str, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session.into();
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Choice),
+                expects_reply: true,
+                body: body.into(),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-a", "First?");
+    let first = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    // A device reads Home: its board is kept for the reuse window.
+    let device = device_token(&env).await;
+    let (status, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    // A new ordinary question, which the operator sees before snoozing.
+    let (from, request) = ask("sess-b", "Second?");
+    let second = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert!(owner.to_string().contains(&second), "{owner}");
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let (status, receipts) = env
+        .post(
+            "/api/decisions/triage",
+            TOKEN,
+            &json!({"cards": [card["triage"]], "action": "snooze_project"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert!(receipts[0].get("error").is_none(), "{receipts}");
+    // The next fresh read: nothing new since the operator snoozed.
+    env.state.home_sources.forget_boards().await;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    let snoozed = crate::home_board::cards(&owner, "deferred")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("woken: {owner}"));
+    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert!(crate::home_board::cards(&turn, "deferred").any(|c| c["request_id"] == first));
+}

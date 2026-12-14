@@ -98,11 +98,21 @@ async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
 /// board could not read (an older Fleet host, `needs_update`) is sampled
 /// from the operator's own ordinary cards instead. The sample never waits
 /// for the devices' external counts ([`sample_board`]).
+///
+/// This is the board writes check against (a snooze, a triage batch, a
+/// review mark): its sample is built from this same read, never taken
+/// from the board kept for devices, so a snooze's baseline is exactly what
+/// it was checked against. Reads go through [`shared_board`], which may
+/// reuse that kept board for the sample.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
+    build_board(state, limit, false).await
+}
+
+async fn build_board(state: &AppState, limit: usize, reuse_sample: bool) -> Value {
     let (hosts, decisions, device) = tokio::join!(
         board_hosts(state),
         super::decisions::queue_sections(state, limit),
-        sample_board(state, limit),
+        sample_board(state, limit, reuse_sample),
     );
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
@@ -164,7 +174,7 @@ pub(crate) async fn shared_board(state: &AppState, limit: usize) -> Value {
             return board.clone();
         }
     }
-    let board = board(state, limit).await;
+    let board = build_board(state, limit, true).await;
     if limit == DEFAULT_LIMIT {
         *last = Some((std::time::Instant::now(), board.clone()));
     }
@@ -325,14 +335,15 @@ async fn device_board_with(
     draft.finish(reviewed.as_ref())
 }
 
-/// The device board the operator's snooze sample is taken from: the one
-/// devices were shown in the last [`home_board::BOARD_REUSE`] when there is
-/// one, or one built now without external counts, so the operator's board
-/// never reads a Fleet host's external-only queue or counts this host's
-/// external questions. A device board being built right now (its lock
-/// held across the counting reads) is not waited for either.
-async fn sample_board(state: &AppState, limit: usize) -> Value {
-    if limit == DEFAULT_LIMIT {
+/// The device board the operator's snooze sample is taken from: built now
+/// without external counts, so the operator's board never reads a Fleet
+/// host's external-only queue or counts this host's external questions.
+/// With `reuse` (an operator read, never a write), the one devices were
+/// shown in the last [`home_board::BOARD_REUSE`] when there is one; a
+/// device board being built right now (its lock held across the counting
+/// reads) is not waited for either.
+async fn sample_board(state: &AppState, limit: usize, reuse: bool) -> Value {
+    if reuse && limit == DEFAULT_LIMIT {
         if let Ok(last) = state.home_sources.last_device_board.try_lock() {
             if let Some((at, (board, _))) = last.as_ref() {
                 if at.elapsed() < home_board::BOARD_REUSE {
