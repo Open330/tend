@@ -247,6 +247,8 @@ impl Storage {
             .map_err(io::Error::other)?;
         let rows = statement
             .query_map([], |row| {
+                let (actions, actions_unreadable) = Action::from_stored(&row.get::<_, String>(6)?);
+                let level = row.get::<_, String>(7)?;
                 Ok(Engagement {
                     id: row.get(0)?,
                     participant_id: row.get(1)?,
@@ -254,12 +256,14 @@ impl Storage {
                     workspace_id: row.get(3)?,
                     work_id: row.get(4)?,
                     expires_at: row.get(5)?,
-                    actions: Action::from_stored(&row.get::<_, String>(6)?),
-                    input_level: InputLevel::from_stored(&row.get::<_, String>(7)?),
+                    actions,
+                    input_level: InputLevel::from_stored(&level),
                     max_concurrent: row.get(8)?,
                     storage_bytes: row.get(9)?,
                     created_by: row.get(10)?,
                     revoked_at: row.get(11)?,
+                    actions_unreadable,
+                    input_level_unreadable: InputLevel::parse_public(&level).is_none(),
                 })
             })
             .map_err(io::Error::other)?;

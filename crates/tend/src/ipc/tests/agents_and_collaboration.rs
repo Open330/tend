@@ -2879,3 +2879,73 @@ async fn a_session_pin_reaches_that_session_or_nothing() {
     let _ = stop.send(());
     serving.await.unwrap();
 }
+
+/// A paired device's peek and answer over IPC: every free-text field that
+/// is one of tend's external wake prompts reads the placeholder (as well as
+/// external ids being redacted), the answer's echo included.
+#[tokio::test]
+async fn device_peek_and_reply_hide_external_wake_text() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("device-wake.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    let backend: SharedBackend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![collaboration_test_pane("%1", "0")]);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store)
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket.clone());
+    let origin = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let context = client.collaboration_context(&origin).await.unwrap();
+    let wake = "[tend] a question from an external participant: which repo?";
+    assert!(crate::collaboration::external_wake_prompt(wake));
+    let request = mailbox
+        .create(
+            context.peers[0].clone(),
+            context.current.clone(),
+            collaboration::NewRequest {
+                body: wake.into(),
+                kind: collaboration::RequestKind::Question,
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let placeholder = crate::collaboration::redact::PLACEHOLDER;
+    let peek = client
+        .collaboration_peek_for_device(&origin, &request.id)
+        .await
+        .unwrap();
+    assert_eq!(peek.body, placeholder);
+    let replied = raw_call(
+        &socket,
+        &serde_json::json!({
+            "protocol": crate::ipc::PROTOCOL_VERSION,
+            "kind": "collaboration_reply",
+            "origin": origin,
+            "request_id": request.id,
+            "status": "completed",
+            "body": "[tend] reply for an external participant: use main",
+            "artifacts": [],
+            "device": true,
+        }),
+    )
+    .await;
+    assert_eq!(replied["ok"], true, "{replied}");
+    let text = replied["collaboration_request"].to_string();
+    assert!(!text.contains("external participant"), "{replied}");
+    assert_eq!(replied["collaboration_request"]["body"], placeholder);
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}

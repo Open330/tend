@@ -2852,6 +2852,7 @@ async fn an_answer_with_no_named_sequence_is_still_shown_from_cs_record() {
             1,
             None,
             "the approved answer",
+            false,
         )
         .unwrap();
     let (view, is_error) = env
@@ -6788,4 +6789,269 @@ async fn a_restored_answer_is_announced_to_a_polling_participant() {
         "{feed}"
     );
     assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// An assignment with `inputs` a released build dispatched and marked sent
+/// at `at` without its approval bookkeeping (no fixed set, no hash).
+async fn released_sent_assignment(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    inputs: Value,
+    at: i64,
+) -> String {
+    let (_, receipt) = env.assign(&engagement.id, inputs).await;
+    let id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let row = env.state.outbound.get(&id).unwrap().unwrap();
+    let request_id = env
+        .relay()
+        .dispatch_assignment(&row, engagement)
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&request_id),
+            None,
+            at,
+        )
+        .unwrap());
+    id
+}
+
+/// Two sent rows a released build left without a fixed set, sent in the
+/// same second: which was first is not known, so the repaired set is only
+/// the inputs both share, never the wider one.
+#[tokio::test]
+async fn an_ambiguous_first_send_repairs_to_the_shared_inputs() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let a = json!({"kind": "repo", "url": "https://example.test/a"});
+    let b = json!({"kind": "repo", "url": "https://example.test/b"});
+    let at = super::now_unix();
+    released_sent_assignment(&env, &engagement, json!([a.clone(), b]), at).await;
+    let only_a = released_sent_assignment(&env, &engagement, json!([a]), at).await;
+    let keys: Vec<String> = env
+        .state
+        .outbound
+        .get(&only_a)
+        .unwrap()
+        .unwrap()
+        .payload
+        .inputs()
+        .iter()
+        .map(Input::key)
+        .collect();
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        assert_eq!(
+            env.state.outbound.fixed_inputs(&engagement.id).unwrap(),
+            keys
+        );
+    }
+}
+
+/// A sent row that does not decode holds its engagement's repair: the rest
+/// could share wider inputs than the real first send.
+#[tokio::test]
+async fn an_undecodable_sent_row_holds_the_fixed_set_repair() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = super::now_unix();
+    let broken = released_sent_assignment(
+        &env,
+        &engagement,
+        json!([{"kind": "repo", "url": "https://example.test/a"}]),
+        at,
+    )
+    .await;
+    released_sent_assignment(
+        &env,
+        &engagement,
+        json!([{"kind": "repo", "url": "https://example.test/b"}]),
+        at,
+    )
+    .await;
+    env.state.outbound.corrupt_payload_for_test(&broken);
+    env.relay().process_approvals().await;
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A set fixed empty on purpose is marked as set: a repair never widens it.
+#[tokio::test]
+async fn an_empty_fixed_set_is_never_widened() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let store = &env.state.outbound;
+    store.fix_inputs(&engagement.id, &[], 1).unwrap();
+    store
+        .repair_sent_bookkeeping(
+            &engagement.id,
+            &["repo:https://example.test/a".into()],
+            &[],
+            2,
+        )
+        .unwrap();
+    store
+        .fix_inputs(&engagement.id, &["repo:https://example.test/b".into()], 3)
+        .unwrap();
+    assert!(store.fixed_inputs(&engagement.id).unwrap().is_empty());
+}
+
+/// An approved assignment on an engagement whose stored permissions hold
+/// one this build cannot read (results not among the readable ones) is
+/// left pending and its engagement held, never refused: only a permission
+/// read as a denial refuses.
+#[tokio::test]
+async fn an_unreadable_permission_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let first = approved_assignment(&env, &engagement, "https://example.test/first").await;
+    let second = approved_assignment(&env, &engagement, "https://example.test/second").await;
+    env.state.external.set_unreadable_authority_for_test(
+        &engagement.id,
+        vec![Action::Converse],
+        false,
+    );
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        for id in [&first, &second] {
+            let row = env.state.outbound.get(id).unwrap().unwrap();
+            assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+        }
+    }
+}
+
+/// The same for an input level this build cannot read: the readable
+/// permissions allow the send, but what it may carry is not known.
+#[tokio::test]
+async fn an_unreadable_input_level_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = approved_assignment(&env, &engagement, "https://example.test/first").await;
+    env.state.external.set_unreadable_authority_for_test(
+        &engagement.id,
+        vec![Action::Converse, Action::TextResult, Action::Patch],
+        true,
+    );
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&id).unwrap().unwrap();
+    assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+    let (status, body) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/next"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// A relay record whose body is missing is a storage error, not an empty
+/// answer: a later answer to that question is left pending (not refused as
+/// a conflict) and the engagement's later sends in the sweep wait.
+#[tokio::test]
+async fn a_relay_record_without_its_body_leaves_the_answer_pending() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    env.decide(
+        first["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    env.state.outbound.null_relayed_body_for_test(&id);
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use dev").await;
+    approve_only(&env, &second).await;
+    let later = approved_assignment(&env, &engagement, "https://example.test/later").await;
+    // Swept after the answer (rows created in one second sort by id).
+    env.state
+        .outbound
+        .set_created_at_for_test(&later, super::now_unix() + 60);
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        for row_id in [second["outbound_id"].as_str().unwrap(), later.as_str()] {
+            let row = env.state.outbound.get(row_id).unwrap().unwrap();
+            assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+        }
+    }
+}
+
+/// The daemon stopped after a restored answer's relay record was written
+/// (its announcement marked owed) and before the event was published. The
+/// next sweep publishes it, so a participant that consumed the commit's
+/// event finds the answer; once published it is not announced again.
+#[tokio::test]
+async fn an_owed_announcement_is_published_after_a_crash() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let updated = env
+        .state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    let (feed, is_error) = env.tool(&token, "ext_events", json!({"after": 0})).await;
+    assert!(!is_error, "{feed}");
+    let cursor = feed["next_after"].as_u64().unwrap();
+    let appended = updated
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.answers == Some(question_seq))
+        .map(|u| u.sequence);
+    env.state
+        .outbound
+        .set_relayed(
+            receipt["outbound_id"].as_str().unwrap(),
+            &id,
+            question_seq,
+            appended,
+            "use main",
+            true,
+        )
+        .unwrap();
+    let updates_after = |feed: &Value| {
+        feed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "updated" && event["request_id"] == id.as_str())
+            .count()
+    };
+    env.relay().process_approvals().await;
+    let (feed, _) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert_eq!(updates_after(&feed), 1, "{feed}");
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+    env.relay().process_approvals().await;
+    let (feed, _) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert_eq!(updates_after(&feed), 1, "{feed}");
 }

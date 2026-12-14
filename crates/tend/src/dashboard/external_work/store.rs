@@ -38,7 +38,9 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS notified (request_id TEXT PRIMARY KEY, \
       sequence INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
-      request_id TEXT NOT NULL, sequence INTEGER, body TEXT);";
+      request_id TEXT NOT NULL, sequence INTEGER, body TEXT); \
+    CREATE TABLE IF NOT EXISTS fixed_inputs_set (engagement_id TEXT PRIMARY KEY, \
+      created_at INTEGER NOT NULL);";
 /// Drop every table this store owns, so a version reset starts from a clean
 /// shape (old indexes and columns go with the tables). Run inside the reset
 /// transaction, before [`SCHEMA`].
@@ -46,7 +48,8 @@ const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
     DROP TABLE IF EXISTS fixed_inputs; \
     DROP TABLE IF EXISTS approved_payloads; \
     DROP TABLE IF EXISTS notified; \
-    DROP TABLE IF EXISTS relayed;";
+    DROP TABLE IF EXISTS relayed; \
+    DROP TABLE IF EXISTS fixed_inputs_set;";
 
 /// The note on an approved assignment marked `Sent` before its mailbox
 /// dispatch is confirmed. The mark comes first so that no build, this one or
@@ -512,24 +515,7 @@ impl Store {
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
         if let Some(keys) = fix_keys {
-            let existing: i64 = transaction
-                .query_row(
-                    "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
-                    params![engagement_id],
-                    |row| row.get(0),
-                )
-                .map_err(io::Error::other)?;
-            if existing == 0 {
-                for key in keys {
-                    transaction
-                        .execute(
-                            "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
-                             VALUES (?1, ?2, ?3)",
-                            params![engagement_id, key, at],
-                        )
-                        .map_err(io::Error::other)?;
-                }
-            }
+            fix_set_once(&transaction, engagement_id, keys, at)?;
         }
         transaction
             .execute(
@@ -558,30 +544,13 @@ impl Store {
     pub(in crate::dashboard) fn repair_sent_bookkeeping(
         &self,
         engagement_id: &str,
-        first_keys: &[String],
+        common_keys: &[String],
         payload_hashes: &[String],
         at: i64,
     ) -> io::Result<()> {
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
-        let existing: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
-                params![engagement_id],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if existing == 0 {
-            for key in first_keys {
-                transaction
-                    .execute(
-                        "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
-                         VALUES (?1, ?2, ?3)",
-                        params![engagement_id, key, at],
-                    )
-                    .map_err(io::Error::other)?;
-            }
-        }
+        fix_set_once(&transaction, engagement_id, common_keys, at)?;
         for hash in payload_hashes {
             transaction
                 .execute(
@@ -681,6 +650,17 @@ impl Store {
                     sequence.map(|s| i64::try_from(s).unwrap()),
                     body
                 ],
+            )
+            .unwrap();
+    }
+
+    /// Clear the body of `request_id`'s relay records, as a damaged store.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn null_relayed_body_for_test(&self, request_id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE relayed SET body = NULL WHERE request_id = ?1",
+                params![request_id],
             )
             .unwrap();
     }
@@ -973,24 +953,7 @@ impl Store {
     ) -> io::Result<()> {
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
-        let existing: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
-                params![engagement_id],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if existing == 0 {
-            for key in keys {
-                transaction
-                    .execute(
-                        "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
-                         VALUES (?1, ?2, ?3)",
-                        params![engagement_id, key, at],
-                    )
-                    .map_err(io::Error::other)?;
-            }
-        }
+        fix_set_once(&transaction, engagement_id, keys, at)?;
         transaction.commit().map_err(io::Error::other)
     }
 
@@ -1114,6 +1077,7 @@ impl Store {
         answers_seq: u64,
         sequence: Option<u64>,
         body: &str,
+        announce: bool,
     ) -> io::Result<()> {
         let sequence = sequence.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
         let answers_seq = i64::try_from(answers_seq).unwrap_or(i64::MAX);
@@ -1134,13 +1098,55 @@ impl Store {
         if !known {
             transaction
                 .execute(
-                    "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body, answers_seq) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![row_id, request_id, sequence, body, answers_seq],
+                    "INSERT OR IGNORE INTO relayed \
+                     (row_id, request_id, sequence, body, answers_seq, announce_pending) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![row_id, request_id, sequence, body, answers_seq, announce],
                 )
                 .map_err(io::Error::other)?;
         }
         transaction.commit().map_err(io::Error::other)
+    }
+
+    /// Restored answers whose announcement is still owed: each record's row
+    /// id, request and the row's engagement and participant (the endpoint
+    /// the announcement goes to).
+    pub(in crate::dashboard) fn pending_announcements(
+        &self,
+    ) -> io::Result<Vec<PendingAnnouncement>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT r.row_id, r.request_id, o.engagement_id, o.participant_id \
+                 FROM relayed r JOIN outbound o ON o.id = r.row_id \
+                 WHERE r.announce_pending != 0 ORDER BY r.rowid",
+            )
+            .map_err(io::Error::other)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(PendingAnnouncement {
+                    row: row.get(0)?,
+                    request: row.get(1)?,
+                    engagement: row.get(2)?,
+                    participant: row.get(3)?,
+                })
+            })
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        rows
+    }
+
+    /// The announcement of `row_id`'s record was published (or is no longer
+    /// owed to anyone).
+    pub(in crate::dashboard) fn clear_announcement(&self, row_id: &str) -> io::Result<()> {
+        self.connection()
+            .execute(
+                "UPDATE relayed SET announce_pending = 0 WHERE row_id = ?1",
+                params![row_id],
+            )
+            .map(|_| ())
+            .map_err(io::Error::other)
     }
 
     /// The approved answers C relayed onto `request_id`, each with its mailbox
@@ -1175,6 +1181,49 @@ impl Store {
     }
 }
 
+/// Whether an engagement's fixed input set exists: marked as set (even
+/// empty), or, for one a released build fixed (it keeps no mark), holding
+/// any key. An empty set a released build fixed reads as not set yet.
+fn fixed_set_exists(connection: &Connection, engagement_id: &str) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM fixed_inputs_set WHERE engagement_id = ?1) \
+             OR EXISTS(SELECT 1 FROM fixed_inputs WHERE engagement_id = ?1)",
+            params![engagement_id],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)
+}
+
+/// Fix an engagement's input set to `keys` (possibly none) and mark it set,
+/// unless one exists: a set is never widened.
+fn fix_set_once(
+    connection: &Connection,
+    engagement_id: &str,
+    keys: &[String],
+    at: i64,
+) -> io::Result<()> {
+    if fixed_set_exists(connection, engagement_id)? {
+        return Ok(());
+    }
+    for key in keys {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, key, at],
+            )
+            .map_err(io::Error::other)?;
+    }
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO fixed_inputs_set (engagement_id, created_at) VALUES (?1, ?2)",
+            params![engagement_id, at],
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
 /// An outbound row whose payload does not decode: its id and engagement
 /// (empty for an unbound row), read from their own columns.
 #[derive(Debug, Clone)]
@@ -1189,7 +1238,15 @@ fn relayed_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayedAnswer> {
         sequence: row
             .get::<_, Option<i64>>(0)?
             .and_then(|s| u64::try_from(s).ok()),
-        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        // A record without its body is a damaged record, not an empty
+        // answer: reading it as "" would take any answer for a conflict.
+        body: row.get::<_, Option<String>>(1)?.ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Null,
+                "a relay record without its body".into(),
+            )
+        })?,
         answers_seq: row
             .get::<_, Option<i64>>(2)?
             .and_then(|s| u64::try_from(s).ok()),
@@ -1215,9 +1272,20 @@ fn add_relayed_identity(connection: &Connection) -> io::Result<()> {
     } else {
         "ALTER TABLE relayed ADD COLUMN answers_seq INTEGER;"
     };
+    // A restored answer's announcement still owed to its participant
+    // (written with the record, cleared once published), additive too.
+    let has_announce = connection
+        .prepare("SELECT 1 FROM pragma_table_info('relayed') WHERE name = 'announce_pending'")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(io::Error::other)?;
+    let announce = if has_announce {
+        ""
+    } else {
+        "ALTER TABLE relayed ADD COLUMN announce_pending INTEGER NOT NULL DEFAULT 0;"
+    };
     connection
         .execute_batch(&format!(
-            "BEGIN; {alter} \
+            "BEGIN; {alter} {announce} \
              CREATE UNIQUE INDEX IF NOT EXISTS relayed_answer \
                ON relayed(request_id, answers_seq) WHERE answers_seq IS NOT NULL; \
              UPDATE OR IGNORE relayed SET answers_seq = (SELECT \
@@ -1233,6 +1301,16 @@ fn add_relayed_identity(connection: &Connection) -> io::Result<()> {
 /// row's payload. Over `relayed r LEFT JOIN outbound o ON o.id = r.row_id`.
 const EFFECTIVE_ANSWERS_SEQ: &str = "COALESCE(r.answers_seq, CASE WHEN json_valid(o.payload) \
      THEN json_extract(o.payload, '$.answers_seq') END)";
+
+/// A restored answer's announcement still owed to its participant: the
+/// record's row id, its request, and the row's engagement and participant.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct PendingAnnouncement {
+    pub row: String,
+    pub request: String,
+    pub engagement: String,
+    pub participant: String,
+}
 
 /// One approved answer C relayed onto an external request: its mailbox update
 /// `sequence` when the mailbox named one (`None` when it could not), and the

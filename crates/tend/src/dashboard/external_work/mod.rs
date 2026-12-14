@@ -483,6 +483,15 @@ impl From<collaboration::CollaborationError> for SendFailure {
     }
 }
 
+impl SendFailure {
+    /// The reason, for a caller that reports errors as text.
+    fn into_message(self) -> String {
+        match self {
+            Self::Refused(message) | Self::Pending(message) => message,
+        }
+    }
+}
+
 impl From<String> for SendFailure {
     fn from(error: String) -> Self {
         Self::Refused(error)
@@ -493,6 +502,23 @@ impl From<&str> for SendFailure {
     fn from(error: &str) -> Self {
         Self::Refused(error.to_owned())
     }
+}
+
+/// The input keys every row holds (none if any row is an answer or has
+/// none), sorted.
+fn common_input_keys(rows: &[Row]) -> Vec<String> {
+    let mut rows = rows.iter();
+    let Some(first) = rows.next() else {
+        return Vec::new();
+    };
+    let mut common: std::collections::BTreeSet<String> =
+        first.payload.inputs().iter().map(Input::key).collect();
+    for row in rows {
+        let keys: std::collections::BTreeSet<String> =
+            row.payload.inputs().iter().map(Input::key).collect();
+        common.retain(|key| keys.contains(key));
+    }
+    common.into_iter().collect()
 }
 
 /// A local store error: transient, so the row is left for the next sweep.
@@ -770,7 +796,7 @@ impl Relay {
         action: Action,
         expected_workspace: &str,
         expected_work: &str,
-    ) -> Result<Engagement, String> {
+    ) -> Result<Engagement, SendFailure> {
         let principal = ExternalPrincipal {
             participant_id: participant_id.to_owned(),
             name: participant_name.to_owned(),
@@ -797,30 +823,52 @@ impl Relay {
         let engagement = gate(action)
             .or_else(|error| {
                 if action == Action::TextResult {
-                    gate(Action::Patch)
+                    // An unreadable permission on either side is no denial.
+                    gate(Action::Patch).map_err(|patch| {
+                        if error == super::external::EngagementError::Unreadable {
+                            error
+                        } else {
+                            patch
+                        }
+                    })
                 } else {
                     Err(error)
                 }
             })
             .map_err(|error| match error {
                 super::external::EngagementError::Closed => {
-                    "the engagement is revoked or expired".to_owned()
+                    SendFailure::Refused("the engagement is revoked or expired".to_owned())
                 }
-                super::external::EngagementError::ActionNotAllowed => format!(
-                    "the engagement does not allow {}",
-                    if action == Action::Converse {
-                        "conversation"
-                    } else {
-                        "results"
-                    }
+                super::external::EngagementError::ActionNotAllowed => {
+                    SendFailure::Refused(format!(
+                        "the engagement does not allow {}",
+                        if action == Action::Converse {
+                            "conversation"
+                        } else {
+                            "results"
+                        }
+                    ))
+                }
+                super::external::EngagementError::Unknown => {
+                    SendFailure::Refused("no such engagement".to_owned())
+                }
+                // Only a permission read as a denial refuses.
+                super::external::EngagementError::Unreadable => SendFailure::Pending(
+                    "the engagement's stored permissions cannot be read".to_owned(),
                 ),
-                super::external::EngagementError::Unknown => "no such engagement".to_owned(),
             })?;
+        // The input level gates what may go out: one this build cannot read
+        // neither allows nor refuses anything.
+        if engagement.input_level_unreadable {
+            return Err(SendFailure::Pending(
+                "the engagement's stored input level cannot be read".to_owned(),
+            ));
+        }
         if !is_local(&engagement.host_node, self.local_node.as_deref()) {
-            return Err(format!(
+            return Err(SendFailure::Refused(format!(
                 "the engagement is on host {}; P1 serves only this host's Work",
                 engagement.host_node
-            ));
+            )));
         }
         Ok(engagement)
     }
@@ -979,14 +1027,16 @@ impl Relay {
             Payload::Answer { .. } => Action::Converse,
             Payload::Message { .. } => return Err("a message is inbound".into()),
         };
-        let engagement = self.live_engagement(
-            &engagement.participant_id,
-            participant_name,
-            &engagement.id,
-            action,
-            &engagement.workspace_id,
-            &engagement.work_id,
-        )?;
+        let engagement = self
+            .live_engagement(
+                &engagement.participant_id,
+                participant_name,
+                &engagement.id,
+                action,
+                &engagement.workspace_id,
+                &engagement.work_id,
+            )
+            .map_err(SendFailure::into_message)?;
         payload.validate(engagement.input_level)?;
         // A retry carrying a known dispatch id returns the existing proposal's
         // receipt BEFORE the budget, any card render or size check: its own
@@ -1495,7 +1545,7 @@ impl Relay {
                         .find(|u| u.answers == Some(*answers_seq))
                         .map(|u| u.sequence);
                     self.store
-                        .set_relayed(&row.id, request_id, *answers_seq, answer_seq, body)
+                        .set_relayed(&row.id, request_id, *answers_seq, answer_seq, body, false)
                         .map_err(pending)?;
                 }
                 request_id.clone()
@@ -1609,26 +1659,15 @@ impl Relay {
             // The participant may already have consumed the event of the
             // original append (and moved its cursor past it) while it could
             // not read the answer: a new `Updated` event makes a poller read
-            // the request again. Announced before the record is written, so
-            // a failure in between announces again rather than never.
-            // An unavailable mailbox leaves the row pending; a definitive
-            // answer (the request no longer bound there) is no reason to
-            // refuse an answer that was delivered.
-            if let Err(error) = self
-                .collaboration
-                .external_announce_update(&endpoint, request_id)
-                .await
-            {
-                match SendFailure::from(error) {
-                    pending @ SendFailure::Pending(_) => return Err(pending),
-                    SendFailure::Refused(error) => {
-                        tracing::warn!(%error, request = %request_id, "a restored answer could not be announced");
-                    }
-                }
-            }
+            // the request again. The record is written first, with the
+            // announcement marked owed, so the event never leads to an
+            // answer that cannot be read yet; it is cleared once published,
+            // and a sweep publishes any still owed after a failure or crash
+            // ([`Self::publish_announcements`]).
             self.store
-                .set_relayed(&row.id, request_id, answers_seq, appended, body)
+                .set_relayed(&row.id, request_id, answers_seq, appended, body, true)
                 .map_err(pending)?;
+            self.announce(&row.id, &endpoint, request_id).await;
         }
         let at = now_unix();
         let first = !self.store.has_sent(&row.engagement_id).map_err(pending)?;
@@ -1749,23 +1788,25 @@ impl Relay {
         ) else {
             return;
         };
+        // An engagement with a sent row that does not decode is held: the
+        // shared keys of the rest could be wider than the real set.
         sent.retain(|row| {
             !row.engagement_id.is_empty()
+                && !blocked.blocks(&row.engagement_id)
                 && matches!(
                     row.payload,
                     Payload::Assignment { .. } | Payload::Answer { .. }
                 )
         });
-        sent.sort_by(|a, b| {
-            (a.engagement_id.as_str(), a.updated_at, a.id.as_str()).cmp(&(
-                b.engagement_id.as_str(),
-                b.updated_at,
-                b.id.as_str(),
-            ))
-        });
+        sent.sort_by(|a, b| a.engagement_id.cmp(&b.engagement_id));
         for rows in sent.chunk_by(|a, b| a.engagement_id == b.engagement_id) {
             let engagement_id = &rows[0].engagement_id;
-            let first_keys: Vec<String> = rows[0].payload.inputs().iter().map(Input::key).collect();
+            // Which send was first is not reliably known (second-resolution
+            // timestamps, id tie-breaks), so a set never fixed is repaired to
+            // the keys every sent row shares (an answer shares none): every
+            // send stayed inside the real first set, so this never widens
+            // it, and an input outside it asks the owner again.
+            let common_keys: Vec<String> = common_input_keys(rows);
             let hashes: Vec<String> = rows
                 .iter()
                 .filter(|row| matches!(row.payload, Payload::Assignment { .. }))
@@ -1774,9 +1815,55 @@ impl Relay {
             blocked.hold(
                 engagement_id,
                 "finish a sent row's approval bookkeeping",
-                self.store
-                    .repair_sent_bookkeeping(engagement_id, &first_keys, &hashes, now_unix()),
+                self.store.repair_sent_bookkeeping(
+                    engagement_id,
+                    &common_keys,
+                    &hashes,
+                    now_unix(),
+                ),
             );
+        }
+    }
+
+    /// Publish a restored answer's `Updated` event to its participant and
+    /// clear the record's owed mark. An unavailable mailbox keeps it owed
+    /// for the next sweep; a definitive answer (the request is no longer
+    /// bound to that endpoint) means no one is owed it any more.
+    async fn announce(&self, row_id: &str, endpoint: &Participant, request_id: &str) {
+        match self
+            .collaboration
+            .external_announce_update(endpoint, request_id)
+            .await
+            .map_err(SendFailure::from)
+        {
+            Ok(()) => {}
+            Err(SendFailure::Pending(error)) => {
+                tracing::warn!(%error, request = %request_id, "a restored answer's announcement is still owed");
+                return;
+            }
+            Err(SendFailure::Refused(error)) => {
+                tracing::warn!(%error, request = %request_id, "a restored answer could not be announced");
+            }
+        }
+        if let Err(error) = self.store.clear_announcement(row_id) {
+            // Announced again next sweep: one more event, never none.
+            tracing::warn!(%error, row = %row_id, "a published announcement could not be cleared");
+        }
+    }
+
+    /// Publish every restored answer's announcement still owed (a failure
+    /// or crash after its record was written).
+    async fn publish_announcements(&self) {
+        let owed = match self.store.pending_announcements() {
+            Ok(owed) => owed,
+            Err(error) => {
+                tracing::warn!(%error, "the owed announcements could not be read");
+                return;
+            }
+        };
+        for owed in owed {
+            let endpoint = Participant::external(&owed.participant, &owed.engagement);
+            self.announce(&owed.row, &endpoint, &owed.request).await;
         }
     }
 
@@ -1792,6 +1879,7 @@ impl Relay {
     /// send past the budget.
     async fn reconcile_committed(&self, blocked: &mut Blocked) {
         self.repair_sent_bookkeeping(blocked);
+        self.publish_announcements().await;
         let mut rows = Vec::new();
         for state in [State::AwaitingApproval, State::Refused] {
             if let Some(found) =
@@ -2018,16 +2106,14 @@ impl Relay {
         let request_id = if let Some(found) = self.committed_dispatch(row).await? {
             found
         } else {
-            let engagement = self
-                .live_engagement(
-                    &row.participant_id,
-                    &row.participant_name,
-                    &row.engagement_id,
-                    Action::TextResult,
-                    &row.workspace_id,
-                    &row.work_id,
-                )
-                .map_err(SendFailure::Refused)?;
+            let engagement = self.live_engagement(
+                &row.participant_id,
+                &row.participant_name,
+                &row.engagement_id,
+                Action::TextResult,
+                &row.workspace_id,
+                &row.work_id,
+            )?;
             // The budget, rechecked as the uninterrupted send checks it: this
             // row holds one slot itself, so any more than the budget besides
             // it refuses it, the same way.
@@ -2122,6 +2208,11 @@ impl Relay {
                     &row.workspace_id,
                     &row.work_id,
                 ) {
+                    // An engagement that cannot be read now is no refusal.
+                    let SendFailure::Refused(error) = error else {
+                        blocked.block(&row.engagement_id);
+                        return;
+                    };
                     // The card may already exist in the mailbox (created before a
                     // crash that lost the link). Cancel it FIRST so the owner can
                     // no longer act on an approval that could only fail, THEN mark
@@ -2187,7 +2278,12 @@ impl Relay {
             &row.workspace_id,
             &row.work_id,
         ) {
-            self.refuse_awaiting(row, &error, blocked);
+            match error {
+                SendFailure::Refused(error) => {
+                    self.refuse_awaiting(row, &error, blocked);
+                }
+                SendFailure::Pending(_) => blocked.block(&row.engagement_id),
+            }
             return;
         }
         // Resend the direct send. The mailbox dedupes by dispatch id, so an

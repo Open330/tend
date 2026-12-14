@@ -224,8 +224,21 @@ impl Action {
         names.join(",")
     }
 
-    fn from_stored(value: &str) -> Vec<Action> {
-        value.split(',').filter_map(Self::parse).collect()
+    /// The stored set, strictly: any name this build cannot read is
+    /// reported (`true`) rather than dropped, so an unreadable permission is
+    /// never taken for a denial. An empty value is the empty set.
+    fn from_stored(value: &str) -> (Vec<Action>, bool) {
+        let mut unreadable = false;
+        let actions = value
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| {
+                let action = Self::parse(name);
+                unreadable |= action.is_none();
+                action
+            })
+            .collect();
+        (actions, unreadable)
     }
 }
 
@@ -269,6 +282,15 @@ pub(in crate::dashboard) struct Engagement {
     pub created_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// The stored action set held a name this build cannot read: an action
+    /// missing from `actions` may then be one it allows, so its absence is
+    /// no denial ([`EngagementError::Unreadable`]).
+    #[serde(skip)]
+    pub actions_unreadable: bool,
+    /// The stored input level is one this build cannot read (`input_level`
+    /// holds the display default): nothing is sent or refused on it.
+    #[serde(skip)]
+    pub input_level_unreadable: bool,
 }
 
 impl Engagement {
@@ -312,6 +334,9 @@ pub(in crate::dashboard) enum EngagementError {
     Closed,
     /// Live, but does not allow the action asked for (403).
     ActionNotAllowed,
+    /// The action is not among the ones read, but the stored set held one
+    /// this build cannot read: not a denial, so nothing is refused for it.
+    Unreadable,
 }
 
 /// A recorded mutation key, mirrored in memory and persisted. `result` is
@@ -702,7 +727,11 @@ impl External {
             return Err(EngagementError::Closed);
         }
         if !engagement.actions.contains(&op) {
-            return Err(EngagementError::ActionNotAllowed);
+            return Err(if engagement.actions_unreadable {
+                EngagementError::Unreadable
+            } else {
+                EngagementError::ActionNotAllowed
+            });
         }
         Ok(engagement.clone())
     }
@@ -1659,6 +1688,8 @@ impl External {
             storage_bytes: DEFAULT_STORAGE_BYTES,
             created_by: created_by.to_owned(),
             revoked_at: None,
+            actions_unreadable: false,
+            input_level_unreadable: false,
         };
         if let Some(storage) = self.storage()? {
             storage.insert_engagement(&engagement)?;
@@ -1770,6 +1801,23 @@ impl External {
     pub(in crate::dashboard) fn expire_engagement(&self, id: &str, seconds: i64) {
         if let Some(e) = self.registry().engagements.iter_mut().find(|e| e.id == id) {
             e.expires_at -= seconds;
+        }
+    }
+
+    /// Make an engagement's stored authority read as a newer build's:
+    /// `actions` the readable set, plus one this build cannot read, and an
+    /// unreadable input level when `level_unreadable`.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn set_unreadable_authority_for_test(
+        &self,
+        id: &str,
+        actions: Vec<Action>,
+        level_unreadable: bool,
+    ) {
+        if let Some(e) = self.registry().engagements.iter_mut().find(|e| e.id == id) {
+            e.actions = actions;
+            e.actions_unreadable = true;
+            e.input_level_unreadable = level_unreadable;
         }
     }
 

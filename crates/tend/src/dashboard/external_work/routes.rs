@@ -74,6 +74,12 @@ async fn assign(State(state): State<AppState>, body: Bytes) -> Response {
         .map(|p| p.name)
         .unwrap_or_default();
     let relay = Relay::from_state(&state);
+    if engagement.input_level_unreadable {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this engagement's stored input level cannot be read by this build",
+        );
+    }
     // Level check first: an excerpt input to a repo-level engagement is refused
     // for being above level before any file is read, so the error names the
     // level rather than a missing checkout.

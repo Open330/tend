@@ -209,6 +209,10 @@ fn engagement_error(error: &EngagementError) -> (StatusCode, String) {
             StatusCode::FORBIDDEN,
             "the engagement does not allow this action",
         ),
+        EngagementError::Unreadable => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the engagement's permissions cannot be read now; try again later",
+        ),
     }
 }
 
