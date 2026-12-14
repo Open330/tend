@@ -116,6 +116,8 @@ pub struct BoardInput {
 pub fn hide_external_wakes(input: &mut BoardInput) {
     for host in &mut input.hosts {
         for agent in &mut host.agents {
+            // A wake `last_response` takes the question cut from it along.
+            crate::collaboration::omit_external_wake(agent);
             if let Some(fields) = agent.as_object_mut() {
                 fields.retain(|_, value| {
                     !value
@@ -200,6 +202,41 @@ pub fn first_line(text: &str) -> Option<String> {
 
 fn line_of(value: &Value, key: &str) -> Option<String> {
     str_of(value, key).and_then(first_line)
+}
+
+/// A line derived from a source text (its first line, cut), carrying the
+/// classification of the WHOLE source: whether it was one of tend's
+/// external wake prompts. A derived line alone cannot be classified (a
+/// full-format wake has its marker below the first line), so whatever is
+/// derived for a reader other than the operator, or stored where one may
+/// read it later, takes the flag with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derived {
+    pub text: String,
+    pub external_wake: bool,
+}
+
+impl Derived {
+    /// [`first_line`] of `source`, the whole source classified first.
+    pub fn first_line(source: &str) -> Option<Self> {
+        let external_wake = crate::collaboration::external_wake_prompt(source);
+        first_line(source).map(|text| Self {
+            text,
+            external_wake,
+        })
+    }
+}
+
+fn derived_of(value: &Value, key: &str) -> Option<Derived> {
+    str_of(value, key).and_then(Derived::first_line)
+}
+
+/// Whether an agent's waiting question came from an external wake prompt:
+/// the question itself is one, or the response it was taken from is (the
+/// question is derived from that response's end).
+fn asked_from_wake(agent: &Value, question: &str) -> bool {
+    crate::collaboration::external_wake_prompt(question)
+        || str_of(agent, "last_response").is_some_and(crate::collaboration::external_wake_prompt)
 }
 
 fn parse_time(text: Option<&str>) -> Option<OffsetDateTime> {
@@ -840,30 +877,39 @@ const GENERIC_NOTICES: [&str; 5] = [
     "waiting on askuserquestion",
 ];
 
-/// What the agent asks of the person, in one line.
-fn question(hosted: &Hosted) -> Text {
+/// What the agent asks of the person, in one line, and whether it was
+/// derived from an external wake prompt ([`Derived`]).
+fn question(hosted: &Hosted) -> (Text, bool) {
     if let Status::Asked(question) = &hosted.status {
-        return Text::plain(question.clone());
+        return (
+            Text::plain(question.clone()),
+            asked_from_wake(hosted.agent, question),
+        );
     }
-    if let Some(note) = line_of(hosted.agent, "last_notification") {
-        let lower = note.to_lowercase();
+    if let Some(note) = derived_of(hosted.agent, "last_notification") {
+        let lower = note.text.to_lowercase();
         if GENERIC_NOTICES.iter().any(|g| lower.contains(g)) {
-            return Text::key(if str_of(hosted.agent, "state") == Some("waiting_choice") {
+            let key = if str_of(hosted.agent, "state") == Some("waiting_choice") {
                 "asks_to_choose"
             } else {
                 "waits_for_answer"
-            });
+            };
+            return (Text::key(key), false);
         }
-        return Text::plain(note);
+        return (Text::plain(note.text), note.external_wake);
     }
-    hosted.status.label(hosted.agent)
+    (hosted.status.label(hosted.agent), false)
 }
 
-/// What the agent is doing or did last, in one line.
-fn status_line(hosted: &Hosted) -> Text {
-    line_of(hosted.agent, "recap")
-        .or_else(|| line_of(hosted.agent, "last_response"))
-        .map_or_else(|| hosted.status.label(hosted.agent), Text::Plain)
+/// What the agent is doing or did last, in one line, and whether it was
+/// derived from an external wake prompt ([`Derived`]).
+fn status_line(hosted: &Hosted) -> (Text, bool) {
+    derived_of(hosted.agent, "recap")
+        .or_else(|| derived_of(hosted.agent, "last_response"))
+        .map_or_else(
+            || (hosted.status.label(hosted.agent), false),
+            |line| (Text::Plain(line.text), line.external_wake),
+        )
 }
 
 // ---------------------------------------------------------------- units --
@@ -888,6 +934,9 @@ struct Unit {
     lane: Lane,
     stages: Vec<Stage>,
     headline: Text,
+    /// The title or headline was derived from an external wake prompt
+    /// ([`Derived`]); served as `external_text`.
+    external_text: bool,
     since: Option<OffsetDateTime>,
     agents: Vec<usize>,
     helpers: Vec<usize>,
@@ -1200,25 +1249,30 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     } else {
         active.or((!participants.is_empty()).then_some(0))
     });
-    let headline = if let Some(i) = attention {
+    let (headline, external_text) = if let Some(i) = attention {
         question(participants[i])
     } else if let Some((key, state)) = &blocked {
-        str_of(state, "error").and_then(first_line).map_or_else(
-            || {
-                Text::with(
-                    "stage_is",
-                    vec![
-                        ("stage", Text::plain(key.clone())),
-                        ("status", Text::plain(str_of(state, "status").unwrap_or(""))),
-                    ],
-                )
-            },
-            Text::Plain,
-        )
+        str_of(state, "error")
+            .and_then(Derived::first_line)
+            .map_or_else(
+                || {
+                    (
+                        Text::with(
+                            "stage_is",
+                            vec![
+                                ("stage", Text::plain(key.clone())),
+                                ("status", Text::plain(str_of(state, "status").unwrap_or(""))),
+                            ],
+                        ),
+                        false,
+                    )
+                },
+                |line| (Text::Plain(line.text), line.external_wake),
+            )
     } else if let Some(i) = focus {
         status_line(participants[i])
     } else {
-        Text::key("waiting_for_agents")
+        (Text::key("waiting_for_agents"), false)
     };
     let run_cwd = group.run.and_then(|run| non_empty(run, "cwd"));
     let checkout = run_cwd
@@ -1243,6 +1297,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         lane,
         stages,
         headline,
+        external_text,
         since: focus.and_then(|i| participants[i].time()),
         agents: group.participants.clone(),
         helpers: Vec::new(),
@@ -1268,6 +1323,15 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         kind: Some(hosted.kind().to_owned()),
     };
     let lane = lane_for(std::slice::from_ref(&stage));
+    // The title's source, classified whole before a title is derived.
+    let title_external = non_empty(hosted.agent, "ai_title")
+        .or_else(|| str_of(hosted.agent, "last_prompt"))
+        .is_some_and(crate::collaboration::external_wake_prompt);
+    let (headline, headline_external) = if hosted.status.needs_attention() {
+        question(hosted)
+    } else {
+        status_line(hosted)
+    };
     let title = non_empty(hosted.agent, "ai_title")
         .map(Text::plain)
         .or_else(|| str_of(hosted.agent, "last_prompt").and_then(prompt_title))
@@ -1290,11 +1354,8 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages: vec![stage],
-        headline: if hosted.status.needs_attention() {
-            question(hosted)
-        } else {
-            status_line(hosted)
-        },
+        headline,
+        external_text: title_external || headline_external,
         since: hosted.time(),
         agents: vec![index],
         helpers: Vec::new(),
@@ -1559,10 +1620,12 @@ fn attach(unit: &mut Unit, helpers: &[usize], agents: &[Hosted]) {
             let h = &agents[*i];
             unit.lane = Lane::NeedsYou;
             unit.focus = Some(*i);
+            let (text, external) = question(h);
             unit.headline = Text::with(
                 "owner_says",
-                vec![("owner", Text::plain(h.owner())), ("text", question(h))],
+                vec![("owner", Text::plain(h.owner())), ("text", text)],
             );
+            unit.external_text |= external;
             unit.since = h.time();
             return;
         }
@@ -1575,10 +1638,12 @@ fn attach(unit: &mut Unit, helpers: &[usize], agents: &[Hosted]) {
         if let Some(i) = running {
             let h = &agents[*i];
             unit.lane = Lane::Running;
+            let (text, external) = status_line(h);
             unit.headline = Text::with(
                 "waiting_on",
-                vec![("owner", Text::plain(h.owner())), ("text", status_line(h))],
+                vec![("owner", Text::plain(h.owner())), ("text", text)],
             );
+            unit.external_text |= external;
             unit.since = h.time();
         }
     }
@@ -1963,7 +2028,7 @@ fn unit_json(
             format!("agent:{node}:{}", agent.session())
         }
     });
-    json!({
+    let mut out = json!({
         "type": "unit",
         "needs_account": needs_account,
         "authority": authority,
@@ -1999,7 +2064,14 @@ fn unit_json(
         "reviewed": is_reviewed,
         "requested_by_person": requested,
         "review": review,
-    })
+    });
+    // Present only when set: the title or headline was derived from an
+    // external wake prompt, a flag that travels with the derived text (a
+    // Looks Good record keeps it on its summary).
+    if unit.external_text {
+        out["external_text"] = Value::Bool(true);
+    }
+    out
 }
 
 /// The "asked" digest's length (`FleetBoard.reviewAsked`).

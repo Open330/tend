@@ -5068,3 +5068,91 @@ async fn a_retry_of_a_sending_proposal_returns_its_receipt_past_a_full_budget() 
     assert_eq!(retry["outbound_id"], outbound_id.as_str(), "{retry}");
     assert_eq!(retry["state"], "sending", "{retry}");
 }
+
+/// An approved `@name` proposal opens its engagement once: a pass a stop
+/// interrupted after opening it (before binding the proposal) leaves one
+/// the next pass finds and binds, never a second; and a storage error while
+/// binding keeps the approved row pending, never refused.
+#[tokio::test]
+async fn an_approved_open_engagement_offer_opens_one_engagement_and_survives_a_storage_error() {
+    let open_offer = |env: &Env| {
+        let relay = env.relay();
+        async move {
+            relay
+                .propose_from_agent(ExternalProposal {
+                    from: agent(None),
+                    workspace_id: WS.into(),
+                    work_id: WORK.into(),
+                    kind: ExternalProposalKind::Assign {
+                        recipient: "dots".into(),
+                        request: Box::new(NewRequest {
+                            body: "Read notes".into(),
+                            task_contract: Some(
+                                crate::collaboration::TaskContract::from_input(json!({
+                                    "version": 1, "task_id": "t1", "objective": "Read notes",
+                                    "acceptance_criteria": ["Quote line two"], "inputs": [],
+                                }))
+                                .unwrap(),
+                            ),
+                            ..NewRequest::default()
+                        }),
+                    },
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // Interrupted after opening: the next pass binds the same engagement.
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let receipt = open_offer(&env).await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let key = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+    let first = env
+        .external
+        .open_engagement_once(
+            &key,
+            &pid,
+            "local",
+            WS,
+            WORK,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+            vec![Action::Converse, Action::TextResult],
+            InputLevel::Excerpts,
+            "interrupted pass",
+        )
+        .unwrap()
+        .unwrap();
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let opened: Vec<_> = env
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| e.participant_id == pid)
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!((row.state, row.engagement_id), (State::Sent, first.id));
+
+    // A storage error while binding: pending, not refused.
+    drop(env);
+    let env = self::env().await;
+    env.participant("dots");
+    let receipt = open_offer(&env).await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    env.state.outbound.break_outbound_for_test();
+    let outcome = env.relay().execute(&row).await;
+    assert!(
+        matches!(outcome, Err(super::SendFailure::Pending(_))),
+        "{outcome:?}"
+    );
+}

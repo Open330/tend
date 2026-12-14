@@ -283,13 +283,17 @@ pub const GENERIC_HOME_SUMMARY: &str = "Reviewed in Home";
 pub const GENERIC_SUMMARY: &str = "Result for review";
 
 impl ReviewItem {
-    /// For a paired device: a summary stored (before an upgrade, from an
-    /// agent's raw last prompt) that is one of tend's external wake prompts
-    /// or names an id of the external shape
+    /// For a paired device: a summary recorded with `summary_external` (cut
+    /// from an external wake prompt, [`ReviewStore::record_classified`]), or
+    /// stored (before an upgrade, from an agent's raw last prompt) that is
+    /// one of tend's external wake prompts or names an id of the external
+    /// shape
     /// ([`crate::collaboration::stale_external_text`]) reads as a generic
     /// one instead.
     pub fn hide_external_summary(&mut self) {
-        if crate::collaboration::stale_external_text(&self.summary) {
+        if self.summary_external == Some(true)
+            || crate::collaboration::stale_external_text(&self.summary)
+        {
             let home = self
                 .idempotency_key
                 .as_deref()
@@ -301,6 +305,9 @@ impl ReviewItem {
                 GENERIC_SUMMARY
             });
         }
+        // The flag itself is never shown: a device reads a generic summary
+        // the same whatever made it generic.
+        self.summary_external = None;
     }
 }
 
@@ -321,6 +328,11 @@ pub struct ReviewItem {
     pub patch_incomplete: Option<String>,
     /// What to inspect, in the claimer's words.
     pub summary: String,
+    /// Set when the summary was derived (a first line, cut) from one of
+    /// tend's external wake prompts, which the derived text alone no longer
+    /// shows: a device reads such a summary generic. Set only by tendd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_external: Option<bool>,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
     /// path, a transcript locator). Recorded, never opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -724,6 +736,7 @@ impl ReviewStore {
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,
+            summary_external: false,
         };
         self.with(move |connection| {
             create(
@@ -766,7 +779,11 @@ impl ReviewStore {
         self.with(move |connection| {
             create_turn_result(
                 connection,
-                Filing { new, patch },
+                Filing {
+                    new,
+                    patch,
+                    summary_external: false,
+                },
                 verification,
                 binding,
                 &claim,
@@ -815,6 +832,7 @@ impl ReviewStore {
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,
+            summary_external: false,
         };
         self.with(move |connection| {
             create_superseding(
@@ -980,6 +998,22 @@ impl ReviewStore {
         kind: DispositionKind,
         note: Option<String>,
     ) -> Result<ReviewItem, ReviewError> {
+        self.record_classified(new, kind, note, false).await
+    }
+
+    /// [`Self::record`] with the classification of the text its summary
+    /// was derived from: `summary_external` when that whole text was one of
+    /// tend's external wake prompts (Home's Looks Good on a unit whose line
+    /// came from one). The flag is stored with the record, so a device's
+    /// history and a replay read the summary generic
+    /// ([`ReviewItem::hide_external_summary`]).
+    pub async fn record_classified(
+        &self,
+        new: NewReview,
+        kind: DispositionKind,
+        note: Option<String>,
+        summary_external: bool,
+    ) -> Result<ReviewItem, ReviewError> {
         new.validate()?;
         if new.idempotency_key.is_none() {
             return Err(ReviewError::Invalid(
@@ -992,6 +1026,7 @@ impl ReviewStore {
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,
+            summary_external,
         };
         self.with(move |connection| {
             record(connection, filed, kind, note, OffsetDateTime::now_utc())
@@ -1521,6 +1556,9 @@ fn load(connection: &Connection, id: &str) -> Result<Option<ReviewItem>, ReviewE
 struct Filing {
     new: NewReview,
     patch: Option<crate::review_evidence::filed::FiledPatch>,
+    /// The summary was derived from an external wake prompt
+    /// ([`ReviewItem::summary_external`]).
+    summary_external: bool,
 }
 
 fn accepted_patch(
@@ -1600,7 +1638,11 @@ fn insert(
     binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
-    let Filing { new, patch } = filing;
+    let Filing {
+        new,
+        patch,
+        summary_external,
+    } = filing;
     let target_key = new.target.key();
     let previous: i64 = tx.query_row(
         "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
@@ -1619,6 +1661,7 @@ fn insert(
             crate::review_evidence::DiffStatus::Available { .. } => None,
         }),
         summary: new.summary,
+        summary_external: summary_external.then_some(true),
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
         requested_at: now,
@@ -2064,7 +2107,11 @@ mod tests {
                 new.summary = wake.into();
                 create(
                     connection,
-                    Filing { new, patch: None },
+                    Filing {
+                        new,
+                        patch: None,
+                        summary_external: false,
+                    },
                     None,
                     None,
                     OffsetDateTime::now_utc() - time::Duration::days(4),
@@ -2113,6 +2160,7 @@ mod tests {
                     Filing {
                         new: claim(session("standalone"), None),
                         patch: None,
+                        summary_external: false,
                     },
                     None,
                     None,
@@ -2128,6 +2176,7 @@ mod tests {
                     Filing {
                         new: options,
                         patch: None,
+                        summary_external: false,
                     },
                     None,
                     None,

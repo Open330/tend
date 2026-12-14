@@ -462,11 +462,20 @@ fn shorten_message(line: &str) -> String {
 fn device_message(agent: &Agent) -> Option<String> {
     let line = message_line(agent)?;
     let whole = message_source(agent).unwrap_or(line);
-    Some(if crate::collaboration::stale_external_text(whole) {
-        GENERIC_WAITING_MESSAGE.to_owned()
-    } else {
-        shorten_message(line)
-    })
+    // A waiting question is cut from the end of the agent's last response:
+    // when that whole response was a wake, the question is one too.
+    let asked_from_wake = agent.awaiting_reply().is_some()
+        && agent
+            .last_response
+            .as_deref()
+            .is_some_and(crate::collaboration::external_wake_prompt);
+    Some(
+        if asked_from_wake || crate::collaboration::stale_external_text(whole) {
+            GENERIC_WAITING_MESSAGE.to_owned()
+        } else {
+            shorten_message(line)
+        },
+    )
 }
 
 /// [`agent_entry`] as a paired device reads it ([`device_message`]).
@@ -956,6 +965,7 @@ mod tests {
             verification: None,
             patch_incomplete: None,
             summary: "check".into(),
+            summary_external: None,
             anchor: None,
             idempotency_key: None,
             requested_at: at,
@@ -1189,5 +1199,35 @@ mod tests {
         assert!(!serde_json::to_string(&device)
             .unwrap()
             .contains("Notice from"));
+    }
+    /// A waiting question is cut from the end of the agent's last response:
+    /// when that whole response was a wake, the question (which alone reads
+    /// as ordinary text) is generic on a device; the owner reads it as is.
+    #[test]
+    fn a_question_cut_from_a_wake_response_is_generic_on_a_device() {
+        let mut waiting = agent("w", "idle", "2026-01-01T00:00:00Z");
+        waiting.last_notification = None;
+        waiting.last_prompt = None;
+        waiting.last_response = Some(
+            "[tend:dispatch-secret-1] @muse (external participant) posted an update.\nShould I go on?"
+                .into(),
+        );
+        waiting.awaiting_reply = Some(crate::state::AwaitingReply {
+            question: "Should I go on?".into(),
+            since: waiting.state_entered_at,
+        });
+        assert_eq!(
+            agent_entry(&waiting).message.as_deref(),
+            Some("Should I go on?")
+        );
+        assert_eq!(
+            device_agent_entry(&waiting).message.as_deref(),
+            Some(GENERIC_WAITING_MESSAGE)
+        );
+        waiting.last_response = Some("Done.\nShould I go on?".into());
+        assert_eq!(
+            device_agent_entry(&waiting).message.as_deref(),
+            Some("Should I go on?")
+        );
     }
 }

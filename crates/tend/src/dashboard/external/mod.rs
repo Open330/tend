@@ -1569,7 +1569,75 @@ impl External {
         input_level: InputLevel,
         created_by: &str,
     ) -> std::io::Result<Option<Engagement>> {
+        self.open_engagement_as(
+            new_id("engagement_"),
+            participant_id,
+            host_node,
+            workspace_id,
+            work_id,
+            expires_at,
+            actions,
+            input_level,
+            created_by,
+        )
+    }
+
+    /// [`Self::open_engagement`] once per `key` (an approved proposal's own
+    /// id): the engagement's id is derived from it, and one already opened
+    /// for it (by a pass a stop interrupted before it bound the proposal) is
+    /// returned as it is rather than a second one opened.
+    #[allow(clippy::too_many_arguments)] // the engagement's own terms, as above
+    pub(in crate::dashboard) fn open_engagement_once(
+        &self,
+        key: &uuid::Uuid,
+        participant_id: &str,
+        host_node: &str,
+        workspace_id: &str,
+        work_id: &str,
+        expires_at: i64,
+        actions: Vec<Action>,
+        input_level: InputLevel,
+        created_by: &str,
+    ) -> std::io::Result<Option<Engagement>> {
+        let id = format!("engagement_{}", key.simple());
+        if let Some(existing) = self
+            .registry()
+            .engagements
+            .iter()
+            .find(|e| e.id == id && e.participant_id == participant_id)
+        {
+            return Ok(Some(existing.clone()));
+        }
+        self.open_engagement_as(
+            id,
+            participant_id,
+            host_node,
+            workspace_id,
+            work_id,
+            expires_at,
+            actions,
+            input_level,
+            created_by,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // the engagement's own terms
+    fn open_engagement_as(
+        &self,
+        id: String,
+        participant_id: &str,
+        host_node: &str,
+        workspace_id: &str,
+        work_id: &str,
+        expires_at: i64,
+        actions: Vec<Action>,
+        input_level: InputLevel,
+        created_by: &str,
+    ) -> std::io::Result<Option<Engagement>> {
         let _transition = self.transition();
+        if let Some(existing) = self.registry().engagements.iter().find(|e| e.id == id) {
+            return Ok(Some(existing.clone()));
+        }
         let live = self
             .registry()
             .participants
@@ -1579,7 +1647,7 @@ impl External {
             return Ok(None);
         }
         let engagement = Engagement {
-            id: new_id("engagement_"),
+            id,
             participant_id: participant_id.to_owned(),
             host_node: host_node.to_owned(),
             workspace_id: workspace_id.to_owned(),

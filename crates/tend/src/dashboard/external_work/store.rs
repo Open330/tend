@@ -496,6 +496,14 @@ impl Store {
         Ok(cleared == 1)
     }
 
+    /// Make every later read and write of the outbound rows fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn break_outbound_for_test(&self) {
+        self.connection()
+            .execute_batch("DROP TABLE outbound")
+            .unwrap();
+    }
+
     /// Make every later [`Self::recent`] read fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn fail_recent_for_test(&self) {

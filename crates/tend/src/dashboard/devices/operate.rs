@@ -72,9 +72,13 @@ const AWAITING_FIELDS: &[&str] = &["question", "since"];
 
 /// A selected value: a string capped at [`MAX_TEXT_BYTES`]; an object only
 /// through its own field list (`awaiting_reply`); anything else as is
-/// when it is a scalar, dropped when it is a structure nobody listed.
+/// when it is a scalar, dropped when it is a structure nobody listed. A
+/// string that is one of tend's external wake prompts is classified whole
+/// and dropped before any cap, since a capped copy may no longer show its
+/// marker.
 fn bounded(field: &str, value: &Value) -> Option<Value> {
     match value {
+        Value::String(text) if crate::collaboration::external_wake_prompt(text) => None,
         Value::String(text) if text.len() > MAX_TEXT_BYTES => {
             let mut end = MAX_TEXT_BYTES;
             while !text.is_char_boundary(end) {
@@ -120,10 +124,16 @@ pub(super) fn cut(snapshot: &Value) -> Value {
                                 .iter()
                                 .filter_map(Value::as_object)
                                 .map(|agent| {
-                                    // No external wake prompt reaches a device.
-                                    let mut row = Value::Object(pick(agent, AGENT_FIELDS));
-                                    crate::collaboration::omit_external_wake(&mut row);
-                                    row
+                                    // No external wake prompt reaches a device:
+                                    // the whole row is classified before
+                                    // any field is selected or capped.
+                                    let mut whole = Value::Object(agent.clone());
+                                    crate::collaboration::omit_external_wake(&mut whole);
+                                    let picked = whole
+                                        .as_object()
+                                        .map(|row| pick(row, AGENT_FIELDS))
+                                        .unwrap_or_default();
+                                    Value::Object(picked)
                                 })
                                 .collect()
                         })

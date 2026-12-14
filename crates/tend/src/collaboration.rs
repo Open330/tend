@@ -805,17 +805,25 @@ where
 /// Take `last_prompt` out of a serialized agent row (or every row of an
 /// array, or of an object's `agents`) when it is an external wake prompt
 /// ([`external_wake_prompt`]): the field is left out entirely, with no
-/// marker. For responses read by anyone but the operator.
+/// marker. A `last_response` that is one goes too, and with it
+/// `awaiting_reply`, whose question is cut from that response's end and
+/// so no longer shows where it came from. For responses read by anyone
+/// but the operator.
 pub fn omit_external_wake(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Array(items) => items.iter_mut().for_each(omit_external_wake),
         serde_json::Value::Object(row) => {
-            if row
-                .get("last_prompt")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(external_wake_prompt)
-            {
+            let is_wake = |row: &serde_json::Map<String, serde_json::Value>, key: &str| {
+                row.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(external_wake_prompt)
+            };
+            if is_wake(row, "last_prompt") {
                 row.remove("last_prompt");
+            }
+            if is_wake(row, "last_response") {
+                row.remove("last_response");
+                row.remove("awaiting_reply");
             }
             for child in row.values_mut() {
                 if child.is_array() || child.is_object() {

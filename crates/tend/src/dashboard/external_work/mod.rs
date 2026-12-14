@@ -1208,13 +1208,19 @@ impl Relay {
 
     /// Open an engagement for an unbound row (the `@name` flow) with default
     /// terms on the row's Work, and bind the row to it. Called from `execute`
-    /// under the send lock, after the owner approved. Idempotent: if the row
-    /// was already bound by an earlier pass, that engagement is returned.
-    fn bind_open_engagement(&self, row: &Row) -> Result<Row, String> {
+    /// under the send lock, after the owner approved. Idempotent: the
+    /// engagement is opened once per row (its id derived from the row's), so
+    /// a pass a stop interrupted between opening and binding finds the one it
+    /// opened. A storage error is transient ([`SendFailure::Pending`]): the
+    /// approved row is kept for the next sweep, never refused for it.
+    fn bind_open_engagement(&self, row: &Row) -> Result<Row, SendFailure> {
         let at = now_unix();
+        let key = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_"))
+            .map_err(|e| SendFailure::Refused(e.to_string()))?;
         let engagement = self
             .external
-            .open_engagement(
+            .open_engagement_once(
+                &key,
                 &row.participant_id,
                 self.local_node.as_deref().unwrap_or("local"),
                 &row.workspace_id,
@@ -1224,19 +1230,27 @@ impl Relay {
                 DEFAULT_OPEN_INPUT_LEVEL,
                 "external-outbound (owner-approved @name)",
             )
-            .map_err(|e| e.to_string())?
+            .map_err(pending)?
             .ok_or_else(|| {
-                format!(
+                SendFailure::Refused(format!(
                     "@{} is no longer a live participant; nothing was opened",
                     row.participant_name
-                )
+                ))
             })?;
-        if !self
+        let bound_now = self
             .store
             .set_engagement(&row.id, &engagement.id, at)
-            .map_err(|e| e.to_string())?
-        {
-            return Err("the proposal is no longer waiting to be bound".into());
+            .map_err(pending)?;
+        if !bound_now {
+            // Already bound to this very engagement by an earlier pass.
+            let bound_before = self
+                .store
+                .get(&row.id)
+                .map_err(pending)?
+                .is_some_and(|stored| stored.engagement_id == engagement.id);
+            if !bound_before {
+                return Err("the proposal is no longer waiting to be bound".into());
+            }
         }
         let mut bound = row.clone();
         bound.engagement_id = engagement.id;

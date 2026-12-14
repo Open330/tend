@@ -1180,3 +1180,73 @@ fn a_typed_handover_of_either_id_shape_names_its_pane() {
         None
     );
 }
+
+/// A derived line keeps the classification of the whole text it was taken
+/// from: a full-format wake's first line reads as ordinary text alone.
+#[test]
+fn a_derived_first_line_carries_its_sources_wake_classification() {
+    let wake = format!(
+        "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let derived = Derived::first_line(&wake).unwrap();
+    assert_eq!(derived.text, "[tend] Update on your delegated work");
+    assert!(derived.external_wake);
+    assert!(!crate::collaboration::external_wake_prompt(&derived.text));
+    let plain = Derived::first_line("port the parser\nthen the tests").unwrap();
+    assert_eq!(plain.text, "port the parser");
+    assert!(!plain.external_wake);
+}
+
+/// The owner's board marks a unit whose line came from a wake
+/// (`external_text`, what Looks Good records with its summary); an ordinary
+/// unit has no such field. A device's board inputs lose a waiting question
+/// cut from a wake response along with that response.
+#[test]
+fn a_unit_from_a_wake_is_marked_and_a_device_loses_a_question_cut_from_one() {
+    let wake = format!(
+        "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mini",
+            true,
+            vec![
+                agent("w", "%1", "idle", &wake, 5),
+                agent("p", "%2", "idle", "port the parser", 5),
+            ],
+            vec![pane("%1", "/w/a"), pane("%2", "/w/b")],
+        )],
+        ..Default::default()
+    });
+    let all: Vec<Value> = ["needs_you", "running", "finished"]
+        .iter()
+        .flat_map(|lane| items(&b, lane))
+        .collect();
+    let unit = |session: &str| {
+        all.iter()
+            .find(|u| u["source"]["session_id"] == session)
+            .unwrap_or_else(|| panic!("{session} in {b}"))
+            .clone()
+    };
+    assert_eq!(unit("w")["external_text"], true, "{b}");
+    assert!(unit("p").get("external_text").is_none(), "{b}");
+
+    let mut input = BoardInput {
+        hosts: vec![host(
+            "mini",
+            true,
+            vec![json!({
+                "agent_session_id": "r", "state": "idle", "last_response": wake,
+                "awaiting_reply": {"question": "Should I go on?", "since": at(1)},
+            })],
+            vec![],
+        )],
+        ..Default::default()
+    };
+    hide_external_wakes(&mut input);
+    let agent = &input.hosts[0].agents[0];
+    assert!(agent.get("last_response").is_none(), "{agent}");
+    assert!(agent.get("awaiting_reply").is_none(), "{agent}");
+}

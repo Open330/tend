@@ -516,10 +516,11 @@ pub(super) async fn reviewed_handler(
             if key == body.review_key {
                 match state
                     .reviews
-                    .record(
+                    .record_classified(
                         new_review(&unit, &key, &by),
                         crate::review::DispositionKind::Accepted,
                         None,
+                        unit_text_external(&unit),
                     )
                     .await
                 {
@@ -718,10 +719,11 @@ pub(super) async fn instruction_handler(
             }
             match state
                 .reviews
-                .record(
+                .record_classified(
                     review,
                     crate::review::DispositionKind::Returned,
                     Some(note.clone()),
+                    unit_text_external(unit),
                 )
                 .await
             {
@@ -744,6 +746,13 @@ pub(super) async fn instruction_handler(
         Some((item, key)) => Json(json!({"review": item, "key": key})).into_response(),
         None => refusal(status, &outcome),
     }
+}
+
+/// Whether a board unit's title or headline was derived from an external
+/// wake prompt ([`home_board::Derived`]): a record summarized from it keeps
+/// the flag ([`crate::review::ReviewStore::record_classified`]).
+fn unit_text_external(unit: &Value) -> bool {
+    unit.get("external_text").and_then(Value::as_bool) == Some(true)
 }
 
 /// The review record for a unit: on its Work or its agent's session,

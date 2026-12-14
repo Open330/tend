@@ -10427,6 +10427,113 @@ mod tests {
         );
     }
 
+    /// The owner's Looks Good on a unit whose line is the first line of a
+    /// full-format external wake (its marker below that line): the review
+    /// keeps the classification of the whole prompt, so a device's history
+    /// reads its summary generic and never sees the flag, while the owner
+    /// reads it as stored.
+    #[tokio::test]
+    async fn an_owner_looks_good_on_a_derived_wake_line_reads_generic_on_a_device() {
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let wake = "[tend] Update on your delegated work\n@muse (external participant) posted 1 new update(s) on your assignment.";
+        assert!(crate::collaboration::external_wake_prompt(wake));
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "derived-wake".into(),
+            surface: None,
+            pane: Some("%6".into()),
+            cwd: Some("/w/derived-wake".into()),
+        };
+        let store = &matrix.state.store;
+        store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: wake.into(),
+                at,
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: true,
+                at,
+            })
+            .await;
+        let device = matrix
+            .credentials
+            .iter()
+            .find(|(p, _)| *p == OperateDevice)
+            .map(|(_, h)| h.clone())
+            .unwrap();
+        let operator = vec![(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
+        let unit = owner_board["lanes"]["finished"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+            .find(|unit| unit["source"]["session_id"] == "derived-wake")
+            .unwrap_or_else(|| panic!("unit in {owner_board}"));
+        assert_eq!(unit["external_text"], true, "{unit}");
+        let response = matrix_call(
+            &matrix.app,
+            "POST",
+            "/api/home/reviewed",
+            &operator,
+            Some(json!({"id": unit["id"], "review_key": unit["review_key"]})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let owned = body_json(response).await;
+        let summary = owned["review"]["summary"].as_str().unwrap_or("");
+        assert!(summary.contains("Update on your delegated work"), "{owned}");
+        // The derived summary alone reads as ordinary text: only the flag
+        // carries what it came from.
+        assert!(
+            !crate::collaboration::stale_external_text(summary),
+            "{summary}"
+        );
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        let text = history.to_string();
+        assert!(
+            !text.contains("delegated work") && !text.contains("summary_external"),
+            "{history}"
+        );
+        assert!(
+            text.contains(crate::review::GENERIC_HOME_SUMMARY),
+            "{history}"
+        );
+        let owner_history = body_json(
+            matrix_call(
+                &matrix.app,
+                "GET",
+                "/api/decisions/history",
+                &operator,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            owner_history
+                .to_string()
+                .contains("Update on your delegated work"),
+            "{owner_history}"
+        );
+    }
+
     /// The pages hold no data: everyone gets them, under the same headers.
     /// Home's names serve `home.html` under the strict policy, and so do
     /// `/welcome` (`welcome.html`, the landing) and `/workbench` (the shell,

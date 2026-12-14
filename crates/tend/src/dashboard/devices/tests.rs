@@ -752,6 +752,50 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
     assert!(cut.to_string().len() < 64 * 1024);
 }
 
+/// A wake prompt longer than the 16 KiB cap, whose marker sits past it: the
+/// device fleet classifies every field whole before capping it, so neither
+/// the prompt nor its capped head (which alone would no longer read as a
+/// wake) reaches a device, and a waiting question cut from a wake response
+/// goes with it.
+#[test]
+fn the_device_fleet_classifies_a_wake_before_capping_it() {
+    let wake = format!(
+        "[tend] Update on your delegated work\n{}\n@muse{}1 new update(s) on your assignment.",
+        "x".repeat(20_000),
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    assert!(crate::collaboration::external_wake_prompt(&wake));
+    assert!(!crate::collaboration::external_wake_prompt(
+        &wake[..16 * 1024]
+    ));
+    let full = json!({
+        "generated_at": "2026-11-16T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "state": "online",
+            "remote": {
+                "agents": [
+                    {"agent_session_id": "prompt", "state": "idle", "last_prompt": wake.clone(),
+                     "ai_title": wake.clone()},
+                    {"agent_session_id": "response", "state": "idle", "last_response": wake.clone(),
+                     "awaiting_reply": {"question": "Should I go on?", "since": "t"}},
+                ],
+            },
+        }],
+    });
+    let cut = super::operate::cut(&full);
+    let text = cut.to_string();
+    assert!(
+        !text.contains("delegated work") && !text.contains("muse"),
+        "{text}"
+    );
+    let agents = &cut["hosts"][0]["remote"]["agents"];
+    assert_eq!(agents[0]["agent_session_id"], "prompt");
+    assert!(agents[0].get("last_prompt").is_none() && agents[0].get("ai_title").is_none());
+    assert_eq!(agents[1]["agent_session_id"], "response");
+    assert!(agents[1].get("last_response").is_none());
+    assert!(agents[1].get("awaiting_reply").is_none(), "{text}");
+}
+
 #[tokio::test]
 async fn removal_and_sign_out_end_a_device_at_once() {
     let app = router(state(Some(TOKEN)));
