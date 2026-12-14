@@ -220,8 +220,7 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
             crate::fleet::public_remote_agents(&mut value);
             // Nor any field naming an external row of this host.
             let mut cut = cut(&value);
-            let ids = state.collaboration.external_request_ids().await;
-            crate::collaboration::omit_external_mentions(&mut cut, &ids);
+            crate::collaboration::omit_external_mentions(&mut cut);
             Json(cut).into_response()
         }
         Err(error) => (

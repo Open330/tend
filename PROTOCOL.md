@@ -800,8 +800,9 @@ frame.
 `public_omissions` (optional, default `false`; daemons advertising
 `agent_public_view_v1`) writes each transition's `agent` with its own
 `public_omit`: the fields of that exact record a reader other than the
-operator never gets (an external wake prompt, any field naming one of this
-host's external rows), computed as the record is written. `snapshot` takes
+operator never gets (an external wake prompt, any field naming an id of the
+external shape, `device_redaction_v2` below), computed as the record is
+written from the record alone. `snapshot` takes
 the same flag and writes each agent the same way. A Fleet relay uses both;
 the field is never stored on a row.
 
@@ -814,7 +815,10 @@ starting `xreq_` or `xdispatch-`, or a line's first word that is the cut-off
 end of one (6+ characters ending `_x`/`-x`, with a digit or only lowercase
 hex, `_` and `-` before it), reads `[external]`. The redaction reads the
 text alone, never which rows exist, and no id list crosses the socket; ids
-of rows created before this shape (`req_…`) are not rewritten in text.
+of rows created before this shape (`req_…`) are not rewritten in text. A
+waiting agent's message, a provider approval card and a stored title or
+summary are classified for a device by the same shape (a generic message, a
+card left out), never by which rows exist.
 A Fleet relay advertises `fleet_device_redaction_v2`
 only over such a daemon. Such a daemon also takes `device: true` on
 `review_submission_check` (the receipt comes back redacted the same way) and

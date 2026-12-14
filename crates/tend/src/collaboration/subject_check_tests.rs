@@ -2747,3 +2747,76 @@ async fn outside_recheck_uses_the_chosen_date_thirty_day_limit_or_earlier_deadli
         assert!(!saved.waiting_outside(expected));
     }
 }
+
+/// A recovery item is minted after deciding what it is about: one about an
+/// external participant's work gets an external id, and an ordinary
+/// interruption of the same session opens its own ordinary item rather than
+/// joining it.
+#[tokio::test]
+async fn a_recovery_item_about_external_work_gets_an_external_id() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let recipient = participant("peer", "%2", "default");
+    let parent = store
+        .create(
+            Participant::external("dots", "eng-1"),
+            recipient.clone(),
+            NewRequest {
+                body: "work".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        crate::collaboration::external_id_shape(&parent.id),
+        "{}",
+        parent.id
+    );
+    store.claim_by_id(&recipient, &parent.id).await.unwrap();
+    let console = Participant::console(recipient.room.clone());
+    let ordinary = store
+        .create(
+            console,
+            recipient.clone(),
+            NewRequest {
+                body: "other work".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    store.claim_by_id(&recipient, &ordinary.id).await.unwrap();
+    let mut errored = row("peer", "%2", "default", AgentState::Error, Duration::ZERO).await;
+    errored.rate_limit_scope = None;
+    store
+        .reconcile_peer_interruptions(&[errored.clone()])
+        .await
+        .unwrap();
+    // An external sender is no coordinator who can act: the person is
+    // asked once the interruption has gone unacknowledged for a while.
+    let mut waited = get(&store, &parent.id).await;
+    waited.interruption.as_mut().unwrap().observed_at -= Duration::minutes(3);
+    put(&store, waited).await;
+    store
+        .reconcile_peer_interruptions(&[errored])
+        .await
+        .unwrap();
+    let item = |id: String| {
+        let store = &store;
+        async move {
+            get(store, &id)
+                .await
+                .interruption
+                .and_then(|info| info.action_request_id)
+                .expect("a recovery item")
+        }
+    };
+    let external_item = item(parent.id.clone()).await;
+    let ordinary_item = item(ordinary.id.clone()).await;
+    assert!(
+        crate::collaboration::external_id_shape(&external_item),
+        "{external_item}"
+    );
+    assert!(ordinary_item.starts_with("req_"), "{ordinary_item}");
+    assert_ne!(external_item, ordinary_item);
+}

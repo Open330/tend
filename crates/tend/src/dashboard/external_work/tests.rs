@@ -3980,6 +3980,77 @@ async fn recovery_cancels_a_dangling_card_before_refusing() {
     );
 }
 
+/// The same, for a card committed before external ids had their own shape:
+/// stored as `dispatch-<uuid>`, it is found and cancelled too, never taken
+/// for already gone.
+#[tokio::test]
+async fn recovery_cancels_a_dangling_card_stored_under_the_legacy_shape() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some("Send to @dots? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The card exists in the mailbox (created but the link was lost), with the
+    // row's deterministic card dispatch id.
+    let card = card_request_for(&row);
+    let created = env
+        .state
+        .collaboration
+        .create(super::outbound_sender(), relay_console(), card)
+        .await
+        .unwrap();
+    assert!(!created.status.is_terminal(), "the card starts open");
+    let legacy = format!("dispatch-{}", super::card_dispatch_id(&row.id));
+    env.state
+        .collaboration
+        .rekey_for_test(&created.id, &legacy)
+        .await;
+    // The engagement dies, then recovery runs.
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    // The row is Refused AND the dangling card was cancelled (no longer
+    // actionable).
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &legacy)
+        .await
+        .unwrap();
+    assert!(
+        card.status.is_terminal(),
+        "the dangling approval card must be cancelled, not left actionable: {card:?}"
+    );
+}
+
 /// The approval-card request for a row, built from its frozen body with the
 /// deterministic dispatch id — the same request recovery would create.
 fn card_request_for(row: &super::store::Row) -> crate::collaboration::NewRequest {

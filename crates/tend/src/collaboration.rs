@@ -106,6 +106,9 @@ const UPDATE_HISTORY_MAX_BYTES: usize = 32768;
 /// (and one entry) so a pending question can always be answered.
 const OWNER_ANSWER_MAX_BYTES: usize = 8192;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// External rows count on their own ([`request_id_for`]), so the ordinary
+/// `req_` sequence a reader sees shows no gap for an external row.
+static EXTERNAL_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct CollaborationOptions {
@@ -771,32 +774,15 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
     }
 }
 
-/// Whether `text` names one of `ids` as a whole token: a request id is made
-/// of ASCII letters, digits, `_` and `-` (`req_<hex>_<n>`,
-/// `dispatch-<uuid>`), so `[tend:req_1]` and `request:req_1` name `req_1`,
-/// and `req_10` does not.
+/// Text a paired device must not get: derived from one of tend's external
+/// wake prompts ([`external_wake_prompt`], every wording it has had) or
+/// naming an id of the external shape, whole or cut at a line's edge
+/// ([`redact::redact_text`]). It reads the text alone, never which rows
+/// exist, so a made-up `xreq_…` reads exactly as a real one. Such a stored
+/// title, summary or message is replaced by a generic one on device output.
 #[must_use]
-pub fn mentions_any<S: std::hash::BuildHasher>(
-    text: &str,
-    ids: &std::collections::HashSet<String, S>,
-) -> bool {
-    !ids.is_empty()
-        && text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-            .any(|word| !word.is_empty() && ids.contains(word))
-}
-
-/// Text stored before an upgrade that a paired device must not get: derived
-/// from one of tend's external wake prompts ([`external_wake_prompt`], every
-/// wording it has had) or naming an external row's id ([`mentions_any`]).
-/// Such a stored title or summary is replaced by a generic one on device
-/// output.
-#[must_use]
-pub fn stale_external_text<S: std::hash::BuildHasher>(
-    text: &str,
-    ids: &std::collections::HashSet<String, S>,
-) -> bool {
-    external_wake_prompt(text) || mentions_any(text, ids)
+pub fn stale_external_text(text: &str) -> bool {
+    external_wake_prompt(text) || redact::redact_text(text).is_some()
 }
 
 /// `hello` capability: `snapshot` and `subscribe` take `public_omissions`
@@ -808,35 +794,29 @@ pub const AGENT_PUBLIC_VIEW_CAPABILITY: &str = "agent_public_view_v1";
 
 /// A copy of `agent` carrying, inside the record, the fields of that exact
 /// record a reader other than the operator never gets
-/// ([`public_omissions`] over `ids`).
+/// ([`public_omissions`]).
 #[must_use]
-pub fn with_public_omissions<S: std::hash::BuildHasher>(
-    agent: &crate::state::Agent,
-    ids: &std::collections::HashSet<String, S>,
-) -> crate::state::Agent {
+pub fn with_public_omissions(agent: &crate::state::Agent) -> crate::state::Agent {
     let mut copy = agent.clone();
     copy.public_omit = None;
     // A record that cannot be read whole carries no list: such a reader
     // gets it without free text.
     copy.public_omit = serde_json::to_value(&copy)
         .ok()
-        .map(|value| public_omissions(&value, ids));
+        .map(|value| public_omissions(&value));
     copy
 }
 
 /// The top-level fields of a serialized agent row that a reader other than
 /// the operator never gets: an external wake prompt ([`omit_external_wake`])
-/// and any field whose text names an external row (`ids`,
-/// [`omit_external_mentions`]), a whole field even when only part of it
+/// and any field whose text names an id of the external shape
+/// ([`omit_external_mentions`]), a whole field even when only part of it
 /// names one (`awaiting_reply` whose question names one).
 #[must_use]
-pub fn public_omissions<S: std::hash::BuildHasher>(
-    agent: &serde_json::Value,
-    ids: &std::collections::HashSet<String, S>,
-) -> Vec<String> {
+pub fn public_omissions(agent: &serde_json::Value) -> Vec<String> {
     let mut public = agent.clone();
     omit_external_wake(&mut public);
-    omit_external_mentions(&mut public, ids);
+    omit_external_mentions(&mut public);
     agent
         .as_object()
         .into_iter()
@@ -847,33 +827,30 @@ pub fn public_omissions<S: std::hash::BuildHasher>(
 }
 
 /// Take out of a serialized response, at any depth, every string that names
-/// an external row's id (`ids`, [`CollaborationStore::external_request_ids`]):
-/// an object's field is left out entirely, an array's item dropped. For
-/// agent records read by anyone but the operator: an agent's
-/// `pending_command` (`tend msg wait <id>` after a reply wake), or any other
-/// field that came to hold such an id, never shows it.
-pub fn omit_external_mentions<S: std::hash::BuildHasher>(
-    value: &mut serde_json::Value,
-    ids: &std::collections::HashSet<String, S>,
-) {
-    // This host's known ids, whole or cut off at a line's edge (a shortened
-    // field), and any external-shaped id ([`redact`]).
+/// an id of the external shape, whole or cut at a line's edge
+/// ([`redact::redact_text`]): an object's field is left out entirely, an
+/// array's item dropped. For agent records read by anyone but the operator:
+/// an agent's `pending_command` (`tend msg wait <id>` after a reply wake),
+/// or any other field that came to hold such an id, never shows it. It
+/// reads the text alone, never which rows exist; an id of a row made before
+/// external ids had their own shape (`req_…`) is not recognised in text.
+pub fn omit_external_mentions(value: &mut serde_json::Value) {
     let named = |value: &serde_json::Value| {
         value
             .as_str()
-            .is_some_and(|s| redact::names_known_id(s, ids) || redact::redact_text(s).is_some())
+            .is_some_and(|s| redact::redact_text(s).is_some())
     };
     match value {
         serde_json::Value::Array(items) => {
             items.retain(|item| !named(item));
             for item in items {
-                omit_external_mentions(item, ids);
+                omit_external_mentions(item);
             }
         }
         serde_json::Value::Object(row) => {
             row.retain(|_, field| !named(field));
             for field in row.values_mut() {
-                omit_external_mentions(field, ids);
+                omit_external_mentions(field);
             }
         }
         _ => {}
@@ -4338,15 +4315,28 @@ impl CollaborationStore {
         // Rechecked at the write boundary too: staging awaits after this.
         let external_deadline = input.external_expires_at;
         let now = OffsetDateTime::now_utc();
-        let id = dispatch_request_id(&input, now, new_row_external(&from, &to, input.kind, &body))?;
+        let external_row = new_row_external(&from, &to, input.kind, &body);
+        let id = dispatch_request_id(&input, now, external_row)?;
         {
             let requests = self.requests.read().await;
-            if let Some(existing) = requests.get(&id) {
+            // A dispatch id names one row whatever its shape: the row a
+            // retry finds may be one stored under the other shape (an
+            // external dispatch committed before external ids had their own
+            // shape is `dispatch-<uuid>`).
+            let other_shape = input
+                .dispatch_id
+                .as_deref()
+                .and_then(|dispatch_id| uuid::Uuid::parse_str(dispatch_id).ok())
+                .map(|uuid| dispatch_row_id(&uuid, !external_row));
+            if let Some(existing) = requests
+                .get(&id)
+                .or_else(|| other_shape.as_ref().and_then(|other| requests.get(other)))
+            {
                 let same = dispatch_matches(existing, &from, &to, &input, &body);
                 return if same {
                     Ok(existing.clone())
                 } else {
-                    Err(CollaborationError::DispatchConflict(id))
+                    Err(CollaborationError::DispatchConflict(existing.id.clone()))
                 };
             }
             // A repeated call without its dispatch ID may now see a ready
@@ -4398,6 +4388,19 @@ impl CollaborationStore {
         };
         let supplied_thread_id = normalize_optional_id(input.thread_id).or(inherited_thread);
         let parent_request_id = normalize_optional_id(input.parent_request_id);
+        // A thread id of the external shape is only ever an external row's:
+        // an ordinary row may not name one as its own thread, so no
+        // ordinary row's link (or a filter on it) says whether such a row
+        // exists.
+        if parent_request_id.is_none()
+            && supplied_thread_id.as_deref().is_some_and(external_id_shape)
+            && !new_row_external(&from, &to, input.kind, &body)
+        {
+            return Err(CollaborationError::InvalidDispatch(
+                "only an external participant's row may start a thread of the external shape"
+                    .into(),
+            ));
+        }
         let thread_id = if let Some(parent_request_id) = parent_request_id.as_deref() {
             let requests = self.requests.read().await;
             let parent = requests
@@ -5642,12 +5645,16 @@ impl CollaborationStore {
                 .await;
         }
         // A reader who is not the operator learns no external row's id: a
-        // parent or thread filter on one reads as on an unknown id, and an
-        // ordinary row's link to one (a human escalation under an external
-        // assignment) is left out.
-        let linked = self.external_request_ids().await;
+        // parent or thread filter of the external shape reads as one on an
+        // unknown id whether or not such a row exists (an ordinary row may
+        // not start such a thread, [`Self::create`], and its link under an
+        // external parent is left out), and any other filter runs
+        // as for an unknown id (the external rows themselves are left out
+        // of the query). An ordinary row's link to an external row (a human
+        // escalation under an external assignment, a legacy `req_…` one
+        // included) is left out.
         let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
-        if probes.into_iter().flatten().any(|id| linked.contains(id)) {
+        if probes.into_iter().flatten().any(|id| external_id_shape(id)) {
             return Ok(CollaborationPage {
                 requests: Vec::new(),
                 total: 0,
@@ -5655,22 +5662,19 @@ impl CollaborationStore {
                 next_cursor: None,
             });
         }
+        let linked = self.external_request_ids().await;
+        let hidden = |id: &Option<String>| {
+            id.as_ref()
+                .is_some_and(|id| linked.contains(id) || external_id_shape(id))
+        };
         let mut page = self
             .query_page_locked(caller, mailbox, scope, query, offset)
             .await?;
         for request in &mut page.requests {
-            if request
-                .parent_request_id
-                .as_ref()
-                .is_some_and(|id| linked.contains(id))
-            {
+            if hidden(&request.parent_request_id) {
                 request.parent_request_id = None;
             }
-            if request
-                .thread_id
-                .as_ref()
-                .is_some_and(|id| linked.contains(id))
-            {
+            if hidden(&request.thread_id) {
                 request.thread_id = None;
             }
         }
@@ -7235,6 +7239,20 @@ impl CollaborationStore {
         self.requests.read().await.get(id).cloned()
     }
 
+    /// Store row `from` under the id `to` instead, as a row written before
+    /// ids had their present shape would be (a legacy external
+    /// `dispatch-<uuid>` or `req_…`).
+    #[cfg(test)]
+    pub(crate) async fn rekey_for_test(&self, from: &str, to: &str) {
+        let mut requests = self.requests.write().await;
+        let mut row = requests.remove(from).expect("row to rekey");
+        row.id = to.to_owned();
+        if row.thread_id.as_deref() == Some(from) {
+            row.thread_id = Some(to.to_owned());
+        }
+        requests.insert(to.to_owned(), row);
+    }
+
     /// Total stored rows, for tests that assert a refused write created none.
     #[cfg(test)]
     pub(crate) async fn open_count_for_test(&self) -> usize {
@@ -8406,11 +8424,23 @@ fn next_request_id(now: OffsetDateTime) -> String {
 /// A new row's id: `req_<nanos>_<n>`, or for an external row
 /// `xreq_<nanos>_<n>_x` ([`EXTERNAL_ID_PREFIXES`]).
 fn request_id_for(now: OffsetDateTime, external: bool) -> String {
+    mint_request_id(now, external, &REQUEST_COUNTER, &EXTERNAL_REQUEST_COUNTER)
+}
+
+/// [`request_id_for`] over the given counters: an external row takes the
+/// next of `external_counter` only, an ordinary row of `ordinary` only.
+fn mint_request_id(
+    now: OffsetDateTime,
+    external: bool,
+    ordinary: &AtomicU64,
+    external_counter: &AtomicU64,
+) -> String {
     let nanos = now.unix_timestamp_nanos();
-    let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     if external {
+        let counter = external_counter.fetch_add(1, Ordering::Relaxed);
         format!("xreq_{nanos:x}_{counter:x}_x")
     } else {
+        let counter = ordinary.fetch_add(1, Ordering::Relaxed);
         format!("req_{nanos:x}_{counter:x}")
     }
 }
@@ -13537,49 +13567,20 @@ mod tests {
     /// question too); the rest stay.
     #[test]
     fn public_omissions_name_the_fields_to_leave_out() {
-        let ids: std::collections::HashSet<String> = ["req_ab_1".to_owned()].into();
         let agent = serde_json::json!({
             "agent_session_id": "s1",
             "state": "idle",
             "last_prompt": "[tend:req_zz_9] Completed reply from an external participant is ready.",
-            "pending_command": "tend msg wait req_ab_1",
-            "awaiting_reply": {"question": "reply to [tend:req_ab_1]?"},
-            "last_response": "about req_ab_10, not the external one",
+            "pending_command": "tend msg wait xreq_ab_1_x",
+            "awaiting_reply": {"question": "reply to [tend:xreq_ab_1_x]?"},
+            "last_response": "about req_ab_10, not an external one",
         });
-        let mut omitted = super::public_omissions(&agent, &ids);
+        let mut omitted = super::public_omissions(&agent);
         omitted.sort();
         assert_eq!(
             omitted,
             ["awaiting_reply", "last_prompt", "pending_command"]
         );
-    }
-
-    /// An id is matched as a whole token, whatever surrounds it: brackets,
-    /// a `request:` prefix, quotes; never inside a longer id.
-    #[test]
-    fn mentions_match_whole_request_ids_only() {
-        let ids: std::collections::HashSet<String> =
-            ["req_ab_1".to_owned(), "dispatch-1f2e".to_owned()].into();
-        for text in [
-            "[tend:req_ab_1] ready",
-            "request:req_ab_1",
-            "tend msg wait req_ab_1",
-            "`req_ab_1`",
-            "(req_ab_1)",
-            "dispatch-1f2e: done",
-            "[tend:dispatch-1f2e]",
-        ] {
-            assert!(super::mentions_any(text, &ids), "{text}");
-        }
-        for text in [
-            "req_ab_10",
-            "xreq_ab_1",
-            "req_ab_1x",
-            "dispatch-1f2e9",
-            "req_ab",
-        ] {
-            assert!(!super::mentions_any(text, &ids), "{text}");
-        }
     }
 
     #[tokio::test]

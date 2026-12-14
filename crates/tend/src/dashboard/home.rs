@@ -277,11 +277,10 @@ pub(in crate::dashboard) async fn device_raw_board(
     );
     // A device's agent lines never read an external wake prompt, nor any
     // field naming an external row of this host.
-    let ids = state.collaboration.external_request_ids().await;
     for host in &mut hosts {
         for agent in &mut host.agents {
             crate::collaboration::omit_external_wake(agent);
-            crate::collaboration::omit_external_mentions(agent, &ids);
+            crate::collaboration::omit_external_mentions(agent);
         }
     }
     visible
@@ -540,8 +539,7 @@ pub(super) async fn reviewed_handler(
             // returns that review: a device never reads its summary when it
             // came from an external wake prompt or names an external row.
             if device.is_some() {
-                let ids = state.collaboration.external_request_ids().await;
-                item.hide_external_summary(&ids);
+                item.hide_external_summary();
             }
             Json(json!({"review": item, "review_key": key})).into_response()
         }

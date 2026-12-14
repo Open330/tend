@@ -286,10 +286,10 @@ enum FleetBoard {
         }
         if firstLine.hasPrefix("[") { return nil }
         // Typed by an agent handing over a tend request: only a prompt that
-        // tells the agent to claim it (`tend msg accept req_…` or
+        // tells the agent to claim it (`tend msg accept req_…`/`xreq_…` or
         // `tend_inbox(request_id=…)`) counts, not one that merely mentions
         // a request or a pane.
-        guard firstLine.range(of: #"(tend msg accept|tend_inbox\(request_id=\"?)\s*req_[0-9a-f]{8,}_[0-9a-f]+"#, options: .regularExpression) != nil,
+        guard firstLine.range(of: #"(tend msg accept|tend_inbox\(request_id=\"?)\s*x?req_[0-9a-f]{8,}_[0-9a-f]+"#, options: .regularExpression) != nil,
               let pane = firstLine.range(of: #"(?<![A-Za-z0-9])%[0-9]+(?![0-9A-Fa-f])"#, options: .regularExpression) else { return nil }
         return HelperRequest(sessionID: nil, label: "agent@\(firstLine[pane])", confirmed: false)
     }

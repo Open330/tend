@@ -1345,7 +1345,7 @@ pub fn helper_request(prompt: &str) -> Option<HelperRequest> {
     })
 }
 
-/// `(tend msg accept|tend_inbox(request_id="?)\s*req_<hex8+>_<hex+>` plus a
+/// `(tend msg accept|tend_inbox(request_id="?)\s*x?req_<hex8+>_<hex+>` plus a
 /// pane token `%N` not glued to letters or hex: the pane number.
 fn regex_lite_handover(line: &str) -> Option<String> {
     let accept = [
@@ -1355,7 +1355,10 @@ fn regex_lite_handover(line: &str) -> Option<String> {
     ]
     .iter()
     .find_map(|marker| line.find(marker).map(|at| &line[at + marker.len()..]))?;
-    let id = accept.trim_start().strip_prefix("req_")?;
+    let accept = accept.trim_start();
+    let id = accept
+        .strip_prefix("req_")
+        .or_else(|| accept.strip_prefix("xreq_"))?;
     let (first, rest) = id.split_once('_')?;
     let second: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
     if first.len() < 8 || !first.chars().all(|c| c.is_ascii_hexdigit()) || second.is_empty() {

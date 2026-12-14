@@ -923,13 +923,9 @@ async fn read_auth_middleware(
 ///
 /// Any string in them that names an external row's id (an agent's
 /// `pending_command` after a reply wake, `tend msg wait <id>`) is left out
-/// too ([`crate::collaboration::omit_external_mentions`]), with this host's
-/// external ids read once per response.
-async fn agent_records_json<T: Serialize>(
-    state: &AppState,
-    headers: &HeaderMap,
-    value: &T,
-) -> Response {
+/// too ([`crate::collaboration::omit_external_mentions`], by the external
+/// shape alone).
+fn agent_records_json<T: Serialize>(state: &AppState, headers: &HeaderMap, value: &T) -> Response {
     if dashboard_details_authorized(state, headers) {
         return Json(value).into_response();
     }
@@ -939,8 +935,7 @@ async fn agent_records_json<T: Serialize>(
             // without free text ([`crate::fleet::public_remote_agents`]).
             crate::fleet::public_remote_agents(&mut value);
             crate::collaboration::omit_external_wake(&mut value);
-            let ids = state.collaboration.external_request_ids().await;
-            crate::collaboration::omit_external_mentions(&mut value, &ids);
+            crate::collaboration::omit_external_mentions(&mut value);
             Json(value).into_response()
         }
         Err(error) => (
@@ -1440,7 +1435,9 @@ fn parse_collaboration_cursor(raw: &str) -> Result<CollaborationCursor, String> 
         .ok_or_else(|| "invalid collaboration cursor".to_string())?;
     if id.is_empty()
         || id.len() > COLLABORATION_CURSOR_ID_MAX_BYTES
-        || !(id.starts_with("req_") || id.starts_with("xreq_"))
+        || !["req_", "xreq_", "dispatch-", "xdispatch-"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -1717,32 +1714,34 @@ async fn redact_through(
     Response::from_parts(parts, Body::from(out))
 }
 
-/// Take every external row's id out of a row a reader who is not the
-/// operator gets, whatever field holds it (`parent_request_id`, `thread_id`,
-/// `withdrew_reply_wakes`, `system_ask.covers`, `superseded_by`, a sender
-/// follow's item, ...): an array loses the element, any other field
-/// becomes `null`. The row's own `id` is never one (external rows are not
-/// returned).
+/// Replace every external row's id in a row a reader who is not the
+/// operator gets, whatever field holds it (`parent_request_id`,
+/// `thread_id`, `withdrew_reply_wakes`, `system_ask.covers`,
+/// `superseded_by`, a sender follow's item, ...), by [`PLACEHOLDER`]: a
+/// value of the external shape, real or not, and a stored external row's
+/// legacy (`req_…`) id read alike, in place (an array keeps the element).
+/// The row's own `id` is never one (external rows are not returned).
+///
+/// [`PLACEHOLDER`]: crate::collaboration::redact::PLACEHOLDER
 fn scrub_external_ids(value: &mut serde_json::Value, external: &std::collections::HashSet<String>) {
     use serde_json::Value;
-    let named = |value: &Value| value.as_str().is_some_and(|id| external.contains(id));
     match value {
+        Value::String(text) => {
+            if external.contains(text.as_str()) || crate::collaboration::external_id_shape(text) {
+                crate::collaboration::redact::PLACEHOLDER.clone_into(text);
+            }
+        }
         Value::Array(items) => {
-            items.retain(|item| !named(item));
             for item in items {
                 scrub_external_ids(item, external);
             }
         }
         Value::Object(fields) => {
             for field in fields.values_mut() {
-                if named(field) {
-                    *field = Value::Null;
-                } else {
-                    scrub_external_ids(field, external);
-                }
+                scrub_external_ids(field, external);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -1789,7 +1788,7 @@ async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Re
     let response = AgentsResponse {
         agents: state.store.snapshot().await,
     };
-    agent_records_json(&state, &headers, &response).await
+    agent_records_json(&state, &headers, &response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1821,7 +1820,7 @@ async fn fleet_handler(
         }
     };
     let snapshot = fleet.store.snapshot_selected(selector.as_ref()).await;
-    agent_records_json(&state, &headers, &snapshot).await
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1942,7 +1941,7 @@ async fn works_handler(State(state): State<AppState>, headers: HeaderMap) -> Res
     let records = work_store.records();
     drop(work_store);
     let snapshot = work::build_snapshot(&scan.panes, &agents, &records, scan.fetched_at);
-    agent_records_json(&state, &headers, &snapshot).await
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Serialize)]
@@ -3657,8 +3656,7 @@ async fn events_handler(
     let mut snapshot = serde_json::to_value(&snapshot).unwrap_or_default();
     if redact {
         crate::collaboration::omit_external_wake(&mut snapshot);
-        let ids = state.collaboration.external_request_ids().await;
-        crate::collaboration::omit_external_mentions(&mut snapshot, &ids);
+        crate::collaboration::omit_external_mentions(&mut snapshot);
     }
 
     // Construct the `SubscriberGuard` *first* so the connect bump and
@@ -3677,25 +3675,14 @@ async fn events_handler(
     // We capture the metrics handle so the `move`-d closure can read
     // the current count without needing to hop back to `state`.
     let metrics_for_stream = state.metrics.clone();
-    let collaboration = Arc::clone(&state.collaboration);
-    let live = BroadcastStream::new(rx).then(move |res| {
+    let live = BroadcastStream::new(rx).map(move |res| {
         if res.is_ok() {
             tracing::trace!(
                 subscribers = metrics_for_stream.sse_subscribers(),
                 "sse.transition_broadcast",
             );
         }
-        let collaboration = Arc::clone(&collaboration);
-        async move {
-            // The external ids as of this frame, so a row made external
-            // after the stream opened is left out too.
-            let ids = if redact {
-                collaboration.external_request_ids().await
-            } else {
-                std::collections::HashSet::new()
-            };
-            map_transition_recv_to_sse(res, redact, &ids)
-        }
+        map_transition_recv_to_sse(res, redact)
     });
 
     // `SubscriberGuard` decrements on stream drop — handles browser
@@ -3727,14 +3714,13 @@ async fn events_handler(
 pub(crate) fn map_transition_recv_to_sse(
     res: Result<Transition, BroadcastStreamRecvError>,
     redact: bool,
-    external_ids: &std::collections::HashSet<String>,
 ) -> SseEvent {
     match res {
         Ok(t) => {
             let mut value = serde_json::to_value(&t).unwrap_or_default();
             if redact {
                 crate::collaboration::omit_external_wake(&mut value);
-                crate::collaboration::omit_external_mentions(&mut value, external_ids);
+                crate::collaboration::omit_external_mentions(&mut value);
             }
             SseEvent::default()
                 .event("transition")
@@ -3802,6 +3788,54 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// The owner's next page starts after its last row whatever that row's
+    /// id shape: `req_`, `xreq_`, `dispatch-` and `xdispatch-` cursors read
+    /// back; anything else is refused.
+    #[test]
+    fn a_cursor_reads_back_for_every_row_id_shape() {
+        let uuid = "2843585f-9b23-40c9-8b7d-f129aadf6974";
+        for id in [
+            "req_18e7f3fc81ee47e8_36".to_owned(),
+            "xreq_18e7f3fc81ee47e8_36_x".to_owned(),
+            format!("dispatch-{uuid}"),
+            format!("xdispatch-{uuid}-x"),
+        ] {
+            let cursor = super::parse_collaboration_cursor(&format!("1700000000000000000:{id}"))
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(cursor.id, id);
+        }
+        assert!(super::parse_collaboration_cursor("1700000000000000000:yreq_1_2").is_err());
+    }
+
+    /// A stored external row's id in a link (a legacy `req_…` one
+    /// included) and a value of the external shape that names no row read
+    /// alike, as the placeholder in place: never `null` for one and
+    /// `[external]` for the other.
+    #[test]
+    fn a_stored_external_link_and_a_same_shape_miss_read_alike() {
+        let external: std::collections::HashSet<String> = [
+            "req_00000000feedface_1".to_owned(),
+            "xreq_00000000feedface_2_x".to_owned(),
+        ]
+        .into();
+        let mut value = serde_json::json!({
+            "thread_id": "xreq_00000000feedface_2_x",
+            "parent_request_id": "xreq_0123456789abcdef_9_x",
+            "superseded_by": "req_00000000feedface_1",
+            "system_ask": {"covers": ["req_00000000feedface_1", "xreq_0123456789abcdef_8_x", "req_1_2"]},
+        });
+        super::scrub_external_ids(&mut value, &external);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "thread_id": "[external]",
+                "parent_request_id": "[external]",
+                "superseded_by": "[external]",
+                "system_ask": {"covers": ["[external]", "[external]", "req_1_2"]},
+            })
+        );
+    }
+
     #[test]
     fn recovery_decisions_and_progress_are_redacted() {
         let mut value = serde_json::json!({"interruption":{"reason":"error","decision":{"body":"private choice"}},"updates":[{"sequence":1,"body":"private progress"}]});
@@ -7773,7 +7807,7 @@ mod tests {
         // A Fleet host's review never goes back to a device.
         let mut remote = json!({"review": {"id": "rv_1", "summary": "plain"},
             "host": "mini", "receipt": {"state": "recorded"}});
-        crate::dashboard::decisions::device_review_body(&state, &mut remote, true).await;
+        crate::dashboard::decisions::device_review_body(&mut remote, true);
         assert!(remote.get("review").is_none(), "{remote}");
         assert_eq!(remote["receipt"]["state"], "recorded");
     }
@@ -7880,13 +7914,12 @@ mod tests {
             first.contains("reading") && !first.contains(external.as_str()),
             "{first}"
         );
-        let ids = collaboration.external_request_ids().await;
         let transition = Transition {
             from: crate::AgentState::Idle,
             to: crate::AgentState::Working,
             agent: Arc::new(reading.clone()),
         };
-        let frame = map_transition_recv_to_sse(Ok(transition), true, &ids);
+        let frame = map_transition_recv_to_sse(Ok(transition), true);
         let frame = format!("{frame:?}");
         assert!(!frame.contains(external.as_str()), "{frame}");
 
@@ -11159,7 +11192,7 @@ mod tests {
             .await
             .expect("stream should yield the buffered Transition")
             .expect("Ok(Transition), not Lagged");
-        let sse = map_transition_recv_to_sse(Ok(next), false, &std::collections::HashSet::new());
+        let sse = map_transition_recv_to_sse(Ok(next), false);
 
         // To assert the on-the-wire shape (event-type tag + JSON payload),
         // hand the encoded `SseEvent` to `Sse::new` and consume the resulting
@@ -11285,7 +11318,7 @@ mod tests {
             matches!(next, Err(BroadcastStreamRecvError::Lagged(_))),
             "expected Lagged after overflowing capacity-2 channel with 5 sends, got {next:?}",
         );
-        let lagged_sse = map_transition_recv_to_sse(next, false, &std::collections::HashSet::new());
+        let lagged_sse = map_transition_recv_to_sse(next, false);
         // axum's `Event` Debug renders the on-the-wire SSE bytes
         // (e.g. `event: lagged\ndata: 3\n\n`), so a substring match on the
         // formatted Debug output asserts the encoded event-type tag.
@@ -11309,8 +11342,7 @@ mod tests {
             recovered.is_ok(),
             "post-lag poll should yield a regular Transition: {recovered:?}",
         );
-        let ok_sse =
-            map_transition_recv_to_sse(recovered, false, &std::collections::HashSet::new());
+        let ok_sse = map_transition_recv_to_sse(recovered, false);
         let ok_dbg = format!("{ok_sse:?}");
         assert!(
             ok_dbg.contains("transition"),

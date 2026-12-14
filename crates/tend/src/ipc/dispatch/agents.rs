@@ -283,10 +283,9 @@ async fn snapshot(
         };
         // Each record carries its own list, computed from that record.
         let agents = if public_omissions {
-            let ids = ctx.collaboration.external_request_ids().await;
             agents
                 .iter()
-                .map(|agent| crate::collaboration::with_public_omissions(agent, &ids))
+                .map(crate::collaboration::with_public_omissions)
                 .collect()
         } else {
             agents

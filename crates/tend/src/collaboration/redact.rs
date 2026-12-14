@@ -8,9 +8,6 @@
 //! external row (a question's `decision.needed`, an answer, a summary, a
 //! waiting agent's message) never shows the id, whatever field holds it.
 
-use std::collections::HashSet;
-use std::hash::BuildHasher;
-
 /// `hello` capability: the daemon redacts every device read it answers
 /// (decision queue with `external: hide`, history with `hide_external`,
 /// Bulk Older for the `ios` surface, review and question receipts, pane
@@ -34,82 +31,6 @@ fn id_char(c: char) -> bool {
 fn cut_filler(text: &str) -> bool {
     text.chars()
         .all(|c| c.is_whitespace() || matches!(c, '…' | '.'))
-}
-
-/// Whether `word`, ending a line, is the cut-off start of a known id: long
-/// enough, past an id's separator, and a proper prefix.
-fn partial_prefix<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
-    word.len() >= MIN_PARTIAL
-        && word[..word.len() - 1].contains(['_', '-'])
-        && ids
-            .iter()
-            .any(|id| id.len() > word.len() && id.starts_with(word))
-}
-
-/// Whether `word`, starting a line, is the cut-off end of a known id (a
-/// tail cut at the front, a wrapped terminal line): long enough, with a
-/// digit, and a proper suffix.
-fn partial_suffix<S: BuildHasher>(word: &str, ids: &HashSet<String, S>) -> bool {
-    word.len() >= MIN_PARTIAL
-        && word.bytes().any(|b| b.is_ascii_digit())
-        && ids
-            .iter()
-            .any(|id| id.len() > word.len() && id.ends_with(word))
-}
-
-/// Whether `text` names one of `ids`, whole or cut off at a line's edge:
-/// the row-level reading agent records and event frames use to leave a
-/// field out ([`crate::collaboration::omit_external_mentions`]). Not used
-/// to rewrite any answer: that is [`redact_text`], by shape alone.
-#[must_use]
-pub fn names_known_id<S: BuildHasher>(text: &str, ids: &HashSet<String, S>) -> bool {
-    known_id_redaction(text, ids).is_some()
-}
-
-fn known_id_redaction<S: BuildHasher>(text: &str, ids: &HashSet<String, S>) -> Option<String> {
-    if ids.is_empty() {
-        return None;
-    }
-    let mut words = Vec::new();
-    let mut start = None;
-    for (at, c) in text.char_indices() {
-        if id_char(c) {
-            start.get_or_insert(at);
-        } else if let Some(from) = start.take() {
-            words.push((from, at));
-        }
-    }
-    if let Some(from) = start {
-        words.push((from, text.len()));
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut changed = false;
-    // Each word looks only at the gap to its neighbours: linear in `text`.
-    for (index, &(from, to)) in words.iter().enumerate() {
-        let word = &text[from..to];
-        let after = &text[to..words.get(index + 1).map_or(text.len(), |w| w.0)];
-        let ends_line = match after.find('\n') {
-            Some(newline) => cut_filler(&after[..newline]),
-            None => index + 1 == words.len() && cut_filler(after),
-        };
-        let before = &text[index.checked_sub(1).map_or(0, |i| words[i].1)..from];
-        let starts_line = match before.rfind('\n') {
-            Some(newline) => cut_filler(&before[newline + 1..]),
-            None => index == 0 && cut_filler(before),
-        };
-        let hidden = ids.contains(word)
-            || (ends_line && partial_prefix(word, ids))
-            || (starts_line && partial_suffix(word, ids));
-        if hidden {
-            out.push_str(&text[copied..from]);
-            out.push_str(PLACEHOLDER);
-            copied = to;
-            changed = true;
-        }
-    }
-    out.push_str(&text[copied..]);
-    changed.then_some(out)
 }
 
 /// Whether `word` has an external row id's shape, whole or as its
@@ -223,13 +144,6 @@ where
 mod tests {
     use super::*;
 
-    fn ids() -> HashSet<String> {
-        ["req_18e7f3fc81ee47e8_36", "dispatch-1f2e3d4c"]
-            .into_iter()
-            .map(String::from)
-            .collect()
-    }
-
     #[test]
     fn external_shaped_ids_become_the_placeholder_wherever_they_are() {
         assert_eq!(
@@ -280,20 +194,26 @@ mod tests {
         assert_eq!(redact_text("prefix_x is fine"), None);
     }
 
-    /// The field omission agent records and event frames use reads this
-    /// host's known ids (a field cut off inside one, at either end, is left
-    /// out) as well as the external shape.
+    /// The field omission agent records and event frames use reads the
+    /// external shape alone (a field cut inside an id at either edge too);
+    /// an ordinary or legacy `req_` id in a field leaves it in.
     #[test]
     fn agent_record_fields_naming_an_external_row_are_left_out() {
-        let ids = ids();
         let mut row = serde_json::json!({
-            "pending_command": "tend msg wait req_18e7f3fc8…",
-            "last_response": "fc81ee47e8_36 answered",
+            "pending_command": "tend msg wait xreq_18e7f3fc8…",
+            "last_response": "fc81ee47e8_36_x answered",
             "last_prompt": "about xreq_1_2_x",
             "ai_title": "port the parser",
+            "legacy": "tend msg wait req_18e7f3fc81ee47e8_36",
         });
-        crate::collaboration::omit_external_mentions(&mut row, &ids);
-        assert_eq!(row, serde_json::json!({"ai_title": "port the parser"}));
+        crate::collaboration::omit_external_mentions(&mut row);
+        assert_eq!(
+            row,
+            serde_json::json!({
+                "ai_title": "port the parser",
+                "legacy": "tend msg wait req_18e7f3fc81ee47e8_36",
+            })
+        );
     }
 
     #[test]

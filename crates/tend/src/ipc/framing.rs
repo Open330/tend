@@ -198,10 +198,9 @@ pub(super) async fn stream_transitions(
             recv = rx.recv() => match recv {
                 Ok(mut t) => {
                     // The list is computed from this exact record, as it is
-                    // written, with the external rows known now.
-                    if let Some(collaboration) = &public_view {
-                        let ids = collaboration.external_request_ids().await;
-                        t.agent = Arc::new(crate::collaboration::with_public_omissions(&t.agent, &ids));
+                    // written, by the external shape alone.
+                    if public_view.is_some() {
+                        t.agent = Arc::new(crate::collaboration::with_public_omissions(&t.agent));
                     }
                     let bytes = encode_line(&t, protocol)?;
                     if writer.write_all(&bytes).await.is_err() {

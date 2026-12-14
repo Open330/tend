@@ -250,24 +250,15 @@ pub(crate) async fn on_host(
     // A paired device's preview never shows a stored text that is an external
     // wake prompt or names an external row (a result summary recorded from a
     // wake before an upgrade): classified here, where the rows are.
-    let device = (action.surface == crate::collaboration_audit::DEVICE_SURFACE)
-        .then_some(collaboration.external_request_ids().await);
+    let device = action.surface == crate::collaboration_audit::DEVICE_SURFACE;
     let mut receipts = Vec::with_capacity(action.items.len());
     for item in action.items {
         if item.kind == Kind::Result {
-            receipts.push(
-                review_result(
-                    reviews,
-                    item,
-                    action.confirm,
-                    &action.actor,
-                    device.as_ref(),
-                )
-                .await,
-            );
+            receipts
+                .push(review_result(reviews, item, action.confirm, &action.actor, device).await);
         } else if let Some(mut receipt) = answers.next() {
-            if let (Some(ids), Some(title)) = (&device, receipt.title.as_mut()) {
-                if super::stale_external_text(title, ids) {
+            if let (true, Some(title)) = (device, receipt.title.as_mut()) {
+                if super::stale_external_text(title) {
                     title.clear();
                     title.push_str(GENERIC_QUESTION_TITLE);
                 }
@@ -277,7 +268,7 @@ pub(crate) async fn on_host(
     }
     // Every title left loses any external row's id, whole or cut short by
     // the title's length limit.
-    if device.is_some() {
+    if device {
         for receipt in &mut receipts {
             for text in receipt.title.iter_mut().chain(receipt.reason.iter_mut()) {
                 if let Some(redacted) = super::redact::redact_text(text) {
@@ -294,7 +285,7 @@ async fn review_result(
     item: Fence,
     confirm: bool,
     actor: &str,
-    device: Option<&std::collections::HashSet<String>>,
+    device: bool,
 ) -> Receipt {
     use crate::review::{ActorKind, DispositionKind, ReviewActor};
     let mut result = match reviews.get(item.id.clone()).await {
@@ -305,8 +296,8 @@ async fn review_result(
         return Receipt::kept(item, "result changed after it was read");
     }
     // Only the title read: the disposition below is the stored item's.
-    if let Some(ids) = device {
-        result.hide_external_summary(ids);
+    if device {
+        result.hide_external_summary();
     }
     if !is_old(result.requested_at, OffsetDateTime::now_utc()) || !non_blocking_result(&result) {
         return Receipt::kept(

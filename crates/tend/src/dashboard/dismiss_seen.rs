@@ -69,12 +69,11 @@ pub(crate) async fn run(
     // external wake prompt) or naming an external row reads, for a device,
     // as the generic one: an agent's session id, else none.
     if device {
-        let ids = state.collaboration.external_request_ids().await;
         for item in &mut outcome.items {
             if item
                 .title
                 .as_deref()
-                .is_some_and(|title| crate::collaboration::stale_external_text(title, &ids))
+                .is_some_and(crate::collaboration::stale_external_text)
             {
                 item.title = (item.target.kind == crate::home_board::dismiss::Kind::Agent)
                     .then(|| item.target.id.clone());

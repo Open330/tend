@@ -3233,3 +3233,183 @@ async fn external_rows_get_external_ids_and_a_device_peek_redacts_by_shape() {
         assert_eq!(refused, unknown);
     }
 }
+
+/// A dispatch id names one row whatever its id's shape: a retry of an
+/// external dispatch committed before external ids had their own shape
+/// (stored as `dispatch-<uuid>`) finds that row instead of making a second.
+#[tokio::test]
+async fn a_retried_dispatch_finds_its_row_stored_under_the_legacy_shape() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let mut input = dispatch_input();
+    input.dispatch_id = Some(uuid.clone());
+    let first = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(first.id, format!("xdispatch-{uuid}-x"));
+    let legacy = format!("dispatch-{uuid}");
+    store.rekey_for_test(&first.id, &legacy).await;
+    let retry = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(retry.id, legacy);
+    assert!(
+        store.row_for_test(&first.id).await.is_none(),
+        "no second row"
+    );
+    // A different body under the same dispatch id is a conflict naming
+    // the stored row.
+    input.body = "another body".into();
+    let conflict = store
+        .external_dispatch(pane("%1", "owner"), endpoint, input, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&conflict, CollaborationError::DispatchConflict(id) if *id == legacy),
+        "{conflict:?}"
+    );
+}
+
+/// External rows count on their own: minting external ids never advances
+/// the ordinary sequence, so ordinary ids show no gap for them.
+#[test]
+fn external_ids_take_their_own_counter() {
+    use std::sync::atomic::AtomicU64;
+    let ordinary = AtomicU64::new(1);
+    let external = AtomicU64::new(1);
+    let now = OffsetDateTime::now_utc();
+    let nanos = now.unix_timestamp_nanos();
+    let first = super::mint_request_id(now, false, &ordinary, &external);
+    for _ in 0..3 {
+        assert!(super::mint_request_id(now, true, &ordinary, &external).starts_with("xreq_"));
+    }
+    let second = super::mint_request_id(now, false, &ordinary, &external);
+    assert_eq!(first, format!("req_{nanos:x}_1"));
+    assert_eq!(second, format!("req_{nanos:x}_2"));
+    assert_eq!(
+        super::mint_request_id(now, true, &ordinary, &external),
+        format!("xreq_{nanos:x}_4_x")
+    );
+}
+
+/// For a reader other than the operator, a parent or thread filter of the
+/// external shape reads alike whether or not such a row exists, a legacy
+/// external row's (`req_…`) id reads as an unknown id does, and an ordinary
+/// row may not start a thread of the external shape.
+#[tokio::test]
+async fn filters_on_external_ids_read_as_on_unknown_ones() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let console = Participant::console(pane("%1", "owner").room);
+    let real = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            console.clone(),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(external_id_shape(&real), "{real}");
+    let legacy_row = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            console.clone(),
+            "and which branch?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let legacy = "req_00000000feedface_1".to_owned();
+    store.rekey_for_test(&legacy_row, &legacy).await;
+    let page_for = |thread: String| {
+        let store = &store;
+        let console = console.clone();
+        async move {
+            let query = CollaborationQuery {
+                thread_id: Some(thread),
+                hide_external: true,
+                ..CollaborationQuery::default()
+            };
+            let page = store
+                .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                .await
+                .unwrap();
+            (page.total, page.requests.len(), page.has_more)
+        }
+    };
+    let made_up = "xreq_0123456789abcdef_9_x".to_owned();
+    assert_eq!(page_for(real.clone()).await, page_for(made_up).await);
+    assert_eq!(
+        page_for(legacy.clone()).await,
+        page_for("req_00000000deadbeef_1".into()).await
+    );
+    // An ordinary row cannot claim a thread of the external shape.
+    let refused = store
+        .create(
+            pane("%1", "owner"),
+            pane("%2", "peer"),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "hi".into(),
+                thread_id: Some(real),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CollaborationError::InvalidDispatch(_)),
+        "{refused:?}"
+    );
+}
+
+/// A paired device's waiting message and provider approval cards are
+/// classified by the text alone: a real external row's id and a made-up one
+/// of the same shape give the same generic message and the same omitted
+/// card; a legacy `req_…` id is not recognised (the documented residual).
+#[tokio::test]
+async fn device_text_naming_a_real_or_made_up_external_id_reads_alike() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let real = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(pane("%1", "owner").room),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let made_up = "xreq_0123456789abcdef_9_x";
+    let card = |detail: String| crate::provider_approval::Card {
+        id: uuid::Uuid::nil(),
+        session_id: "s1".into(),
+        tool: "Bash".into(),
+        detail,
+    };
+    for template in ["tend msg wait ID", "reply to [tend:ID] now", "ID"] {
+        let named = template.replace("ID", &real);
+        let guessed = template.replace("ID", made_up);
+        assert!(super::stale_external_text(&named), "{named}");
+        assert!(super::stale_external_text(&guessed), "{guessed}");
+        assert!(crate::provider_approval::names_external(&card(named)));
+        assert!(crate::provider_approval::names_external(&card(guessed)));
+    }
+    assert!(!super::stale_external_text(
+        "tend msg wait req_0123456789abcdef_9"
+    ));
+    assert!(!crate::provider_approval::names_external(&card(
+        "tend msg wait req_0123456789abcdef_9".into()
+    )));
+}

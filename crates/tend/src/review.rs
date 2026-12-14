@@ -285,14 +285,11 @@ pub const GENERIC_SUMMARY: &str = "Result for review";
 impl ReviewItem {
     /// For a paired device: a summary stored (before an upgrade, from an
     /// agent's raw last prompt) that is one of tend's external wake prompts
-    /// or names an external row's id
+    /// or names an id of the external shape
     /// ([`crate::collaboration::stale_external_text`]) reads as a generic
     /// one instead.
-    pub fn hide_external_summary<S: std::hash::BuildHasher>(
-        &mut self,
-        ids: &std::collections::HashSet<String, S>,
-    ) {
-        if crate::collaboration::stale_external_text(&self.summary, ids) {
+    pub fn hide_external_summary(&mut self) {
+        if crate::collaboration::stale_external_text(&self.summary) {
             let home = self
                 .idempotency_key
                 .as_deref()

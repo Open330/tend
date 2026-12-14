@@ -421,13 +421,10 @@ fn shorten_message(line: &str) -> String {
 
 /// A waiting agent's message as a paired device reads it, classified on the
 /// whole line before it is shortened: generic when the line is an external
-/// wake prompt or names an external row, otherwise shortened.
-fn device_message<S: std::hash::BuildHasher>(
-    agent: &Agent,
-    ids: &std::collections::HashSet<String, S>,
-) -> Option<String> {
+/// wake prompt or names an id of the external shape, otherwise shortened.
+fn device_message(agent: &Agent) -> Option<String> {
     let line = message_line(agent)?;
-    Some(if crate::collaboration::stale_external_text(line, ids) {
+    Some(if crate::collaboration::stale_external_text(line) {
         GENERIC_WAITING_MESSAGE.to_owned()
     } else {
         shorten_message(line)
@@ -525,13 +522,9 @@ pub async fn read_pending_for(
     // and no waiting agents.
     let only = external == ExternalCards::Only;
     let agents = if only { &[] } else { agents };
-    // A paired device's queue: stored and live text classified against this
-    // host's external rows.
-    let device_ids = if external == ExternalCards::Hide {
-        Some(collaboration.external_request_ids().await)
-    } else {
-        None
-    };
+    // A paired device's queue: stored and live text classified by the
+    // external shape alone.
+    let device = external == ExternalCards::Hide;
     let page = if only {
         Ok(crate::review::ReviewPage::default())
     } else {
@@ -547,10 +540,10 @@ pub async fn read_pending_for(
     let reviews = match page {
         Ok(mut page) => {
             truncated |= page.has_more;
-            if let Some(ids) = &device_ids {
+            if device {
                 page.items
                     .iter_mut()
-                    .for_each(|item| item.hide_external_summary(ids));
+                    .for_each(crate::review::ReviewItem::hide_external_summary);
             }
             page.items
         }
@@ -581,16 +574,16 @@ pub async fn read_pending_for(
     }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
-    if let Some(ids) = &device_ids {
+    if device {
         // Messages classified on their whole lines, before shortening.
         for item in &mut queue.items {
             if let PendingItem::AgentWaiting(entry) = item {
                 if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
-                    entry.message = device_message(agent, ids);
+                    entry.message = device_message(agent);
                 }
             }
         }
-        hide_external_agent_text(&mut queue, ids);
+        hide_external_agent_text(&mut queue);
         // Then every text left (a question's body, `decision.needed`, its
         // updates) loses any external row's id, cut short or whole.
         crate::collaboration::redact::redact_typed(&mut queue);
@@ -603,29 +596,27 @@ pub async fn read_pending_for(
 pub const GENERIC_WAITING_MESSAGE: &str = crate::provider_approval::OPEN_AGENT;
 
 /// For a paired device: a waiting agent's message that is an external wake
-/// prompt or names one of this host's external rows (`ids`,
-/// [`crate::collaboration::stale_external_text`]) reads as a generic one, and
+/// prompt or names an id of the external shape
+/// ([`crate::collaboration::stale_external_text`], the text alone, never
+/// which rows exist) reads as a generic one, and
 /// a provider approval card whose tool or input does is left out (the device
 /// never decides it, and an Allow on a hidden input would be blind: such a
 /// request is answered in the agent, [`crate::provider_approval::OPEN_AGENT`]).
-pub fn hide_external_agent_text<S: std::hash::BuildHasher>(
-    queue: &mut PendingQueue,
-    ids: &std::collections::HashSet<String, S>,
-) {
+pub fn hide_external_agent_text(queue: &mut PendingQueue) {
     use crate::collaboration::stale_external_text;
     for item in &mut queue.items {
         let PendingItem::AgentWaiting(entry) = item else {
             continue;
         };
         if let Some(message) = entry.message.as_mut() {
-            if stale_external_text(message, ids) {
+            if stale_external_text(message) {
                 message.clear();
                 message.push_str(GENERIC_WAITING_MESSAGE);
             }
         }
         entry
             .provider_approvals
-            .retain(|card| !crate::provider_approval::names_external(card, ids));
+            .retain(|card| !crate::provider_approval::names_external(card));
     }
 }
 
@@ -680,20 +671,15 @@ pub async fn read_history_for(
     } else {
         Vec::new()
     };
-    let device_ids = if hide_external {
-        Some(collaboration.external_request_ids().await)
-    } else {
-        None
-    };
     let decided = match reviews.decided(limit).await {
         Ok(mut page) => {
             truncated |= page.has_more;
             // A summary stored from an external wake prompt (before an
             // upgrade) or naming an external row never reaches a device.
-            if let Some(ids) = &device_ids {
+            if hide_external {
                 page.items
                     .iter_mut()
-                    .for_each(|item| item.hide_external_summary(ids));
+                    .for_each(crate::review::ReviewItem::hide_external_summary);
             }
             page.items
         }

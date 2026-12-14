@@ -1185,7 +1185,7 @@ async fn review_decide(
         None => review_local(&state, &id, &decision, note, &by, mine).await,
     };
     if device {
-        device_review_body(&state, &mut body, remote.is_some()).await;
+        device_review_body(&mut body, remote.is_some());
     }
     audit(
         state.decision_audit.as_ref(),
@@ -1206,11 +1206,7 @@ async fn review_decide(
 /// receipt says how it ended); this host's has a summary stored from an
 /// external wake prompt or naming an external row replaced by a generic one
 /// ([`crate::review::ReviewItem::hide_external_summary`]).
-pub(in crate::dashboard) async fn device_review_body(
-    state: &AppState,
-    body: &mut serde_json::Value,
-    remote: bool,
-) {
+pub(in crate::dashboard) fn device_review_body(body: &mut serde_json::Value, remote: bool) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
@@ -1222,8 +1218,7 @@ pub(in crate::dashboard) async fn device_review_body(
         return;
     };
     if let Ok(mut item) = serde_json::from_value::<crate::review::ReviewItem>(review.clone()) {
-        let ids = state.collaboration.external_request_ids().await;
-        item.hide_external_summary(&ids);
+        item.hide_external_summary();
         if let Ok(value) = serde_json::to_value(item) {
             *review = value;
         }
@@ -1669,13 +1664,7 @@ pub(super) async fn provider_permission_handler(
     // A card a paired device never gets is never its to decide: such a
     // request is answered in the agent.
     let external = if device.is_some() {
-        match provider_approval::card(id) {
-            Some(card) => {
-                let ids = state.collaboration.external_request_ids().await;
-                provider_approval::names_external(&card, &ids)
-            }
-            None => false,
-        }
+        provider_approval::card(id).is_some_and(|card| provider_approval::names_external(&card))
     } else {
         false
     };

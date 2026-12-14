@@ -1330,23 +1330,31 @@ impl Relay {
     /// so that is `false` like any other failure, and the caller leaves the
     /// row for the next sweep instead of Refusing behind a card that may live.
     async fn cancel_dangling_card(&self, row: &Row) -> bool {
-        // The card is an external row (sent by the outbound relay).
-        let request_id = crate::collaboration::dispatch_row_id(&card_dispatch_id(&row.id), true);
-        match self
-            .collaboration
-            .cancel_for(&outbound_sender(), &request_id)
-            .await
-        {
-            Ok(_)
-            | Err(
-                collaboration::CollaborationError::NotFound(_)
-                | collaboration::CollaborationError::AlreadyTerminal(_),
-            ) => true,
-            Err(error) => {
-                tracing::warn!(%error, row = %row.id, "cancelling a dangling approval card failed; leaving the row for the next sweep");
-                false
+        // The card is an external row (sent by the outbound relay): stored
+        // as `xdispatch-<uuid>-x`, or as `dispatch-<uuid>` when committed
+        // before external ids had their own shape. Both are tried; only
+        // when neither is left actionable is the row free to be Refused.
+        let dispatch_id = card_dispatch_id(&row.id);
+        let mut gone = true;
+        for external in [true, false] {
+            let request_id = crate::collaboration::dispatch_row_id(&dispatch_id, external);
+            match self
+                .collaboration
+                .cancel_for(&outbound_sender(), &request_id)
+                .await
+            {
+                Ok(_)
+                | Err(
+                    collaboration::CollaborationError::NotFound(_)
+                    | collaboration::CollaborationError::AlreadyTerminal(_),
+                ) => {}
+                Err(error) => {
+                    tracing::warn!(%error, row = %row.id, "cancelling a dangling approval card failed; leaving the row for the next sweep");
+                    gone = false;
+                }
             }
         }
+        gone
     }
 
     /// Recover ANY row left `AwaitingApproval` with no linked approval card,

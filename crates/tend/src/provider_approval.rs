@@ -125,15 +125,13 @@ pub(crate) fn for_agent(agent: &Agent) -> Vec<Card> {
 }
 
 /// Whether `card`'s tool or input is one of tend's external wake prompts or
-/// names one of this host's external rows (`ids`,
-/// [`crate::collaboration::stale_external_text`]): a card a paired device
-/// never gets or decides.
-pub fn names_external<S: std::hash::BuildHasher>(
-    card: &Card,
-    ids: &std::collections::HashSet<String, S>,
-) -> bool {
-    crate::collaboration::stale_external_text(&card.tool, ids)
-        || crate::collaboration::stale_external_text(&card.detail, ids)
+/// names an id of the external shape
+/// ([`crate::collaboration::stale_external_text`], the text alone, never
+/// which rows exist): a card a paired device never gets or decides.
+#[must_use]
+pub fn names_external(card: &Card) -> bool {
+    crate::collaboration::stale_external_text(&card.tool)
+        || crate::collaboration::stale_external_text(&card.detail)
 }
 
 /// The pending card `id`, while it can still be answered.
