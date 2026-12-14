@@ -110,9 +110,10 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    let attention = draft.attention();
     let mut board = draft.finish(reviewed.as_ref());
     if let Some(key) = state.reviews.card_key().await {
-        let keys = home_board::unit_keys(&board, &key);
+        let keys = home_board::unit_keys(&board, &attention, &key);
         home_board::attach_unit_keys(&mut board, &keys);
     }
     board["snooze_sample"] = home_board::owner_sample(&board);
@@ -361,9 +362,10 @@ async fn device_board_with(
     let canonical = inputs.pop().expect("the board's input");
     let draft = home_board::draft(&canonical);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    let attention = draft.attention();
     let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
     if let Some(key) = state.reviews.card_key().await {
-        let keys = home_board::unit_keys(&owner, &key);
+        let keys = home_board::unit_keys(&owner, &attention, &key);
         home_board::attach_unit_keys(&mut board, &keys);
     }
     board

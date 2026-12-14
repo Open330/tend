@@ -1860,21 +1860,22 @@ async fn the_badge_counts_exactly_device_homes_your_turn() {
     }
 }
 
-/// A unit whose headline is a question cut from an external wake response
-/// stays on device Home when a helper folded into it independently needs
-/// ordinary input: it is headed and focused on that helper, never reads the
-/// external question, and the badge counts it as device Home does. The
-/// operator's board shows it as an ordinary unit (not external).
-#[tokio::test]
-#[allow(clippy::too_many_lines)] // two agents set up event by event, then three readers
-async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
-    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
-    let fake = Fake::start().await;
-    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
-    let operate = pair_operate(&h.app).await;
-    register(&h.app, &operate, PHONE_B, "production", false).await;
-    tick(&h, 0).await;
-    let at = time::OffsetDateTime::now_utc();
+/// An agent, `asked-from-wake`, idle after a response that is one of
+/// tend's external wake prompts ending in `question`: it waits for a reply
+/// only external participants' update asked for.
+async fn wake_asked_lead(state: &AppState, question: &str) {
+    wake_asked_lead_at(state, question, time::OffsetDateTime::now_utc(), true).await;
+}
+
+/// [`wake_asked_lead`] at `at`; with `start`, from its start, else only
+/// its turn ending again.
+async fn wake_asked_lead_at(
+    state: &AppState,
+    question: &str,
+    at: time::OffsetDateTime,
+    start: bool,
+) {
+    use crate::event::{AgentEvent, AgentId, AgentKind};
     let lead = AgentId {
         tmux_socket: None,
         kind: AgentKind::Codex,
@@ -1883,26 +1884,29 @@ async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
         pane: Some("%31".into()),
         cwd: Some("/w/asked".into()),
     };
-    h.state
-        .store
-        .apply(&AgentEvent::Started {
-            id: lead.clone(),
-            at,
-        })
-        .await;
-    h.state
-        .store
-        .apply(&AgentEvent::PromptSubmitted {
-            id: lead.clone(),
-            prompt: "check the branch".into(),
-            at,
-        })
-        .await;
+    if start {
+        state
+            .store
+            .apply(&AgentEvent::Started {
+                id: lead.clone(),
+                at,
+            })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: lead.clone(),
+                prompt: "check the branch".into(),
+                at,
+            })
+            .await;
+    }
     let wake = format!(
-        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\n{question}",
         crate::collaboration::EXTERNAL_NOTICE_MARK
     );
-    h.state
+    assert!(crate::collaboration::external_wake_prompt(&wake));
+    state
         .store
         .apply(&AgentEvent::TurnStopped {
             id: lead,
@@ -1913,6 +1917,13 @@ async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
             at,
         })
         .await;
+}
+
+/// A helper, `helper`, claimed by `asked-from-wake` (folded into its unit)
+/// and waiting for ordinary input: `message`.
+async fn ordinary_helper(state: &AppState, message: &str) {
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    let at = time::OffsetDateTime::now_utc();
     let helper = AgentId {
         tmux_socket: None,
         kind: AgentKind::ClaudeCode,
@@ -1921,59 +1932,217 @@ async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
         pane: Some("%32".into()),
         cwd: Some("/w/asked".into()),
     };
-    h.state
+    if !state
         .store
-        .apply(&AgentEvent::Started {
-            id: helper.clone(),
-            at,
-        })
-        .await;
-    let request = json!({"from": {"agent_session_id": "asked-from-wake"}});
-    h.state
-        .store
-        .apply(&AgentEvent::PromptSubmitted {
-            id: helper.clone(),
-            prompt: format!(
-                "[tend] Claimed; review.\n--- peer request ---\n{request}\n--- end peer request ---"
-            ),
-            at,
-        })
-        .await;
-    h.state
+        .snapshot()
+        .await
+        .iter()
+        .any(|agent| agent.session_id == "helper")
+    {
+        state
+            .store
+            .apply(&AgentEvent::Started {
+                id: helper.clone(),
+                at,
+            })
+            .await;
+        let request = json!({"from": {"agent_session_id": "asked-from-wake"}});
+        state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: helper.clone(),
+                prompt: format!(
+                    "[tend] Claimed; review.\n--- peer request ---\n{request}\n--- end peer request ---"
+                ),
+                at,
+            })
+            .await;
+    }
+    state
         .store
         .apply(&AgentEvent::NotificationFired {
             id: helper,
             level: NotificationLevel::NeedsInput,
-            message: "Allow the edit?".into(),
+            message: message.into(),
             at,
         })
         .await;
-    let unit = |home: &Value| -> Value {
-        home["lanes"]["needs_you"]["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
-            .find(|card| card["source"]["session_id"] == "asked-from-wake")
-            .unwrap_or_else(|| panic!("{home}"))
-    };
+}
+
+/// The unit of `asked-from-wake` in a board's Your turn.
+fn lead_unit(home: &Value) -> Value {
+    home["lanes"]["needs_you"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+        .find(|card| card["source"]["session_id"] == "asked-from-wake")
+        .unwrap_or_else(|| panic!("{home}"))
+}
+
+/// A unit whose headline is a question cut from an external wake response
+/// stays on device Home when a helper folded into it independently needs
+/// ordinary input: it is headed and shown focused on that helper, never
+/// reads the external question, and the badge counts it as device Home
+/// does. The operator's board shows it as an ordinary unit (not external),
+/// with the same authority (the lead's) on both boards.
+#[tokio::test]
+async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    register(&h.app, &operate, PHONE_B, "production", false).await;
+    tick(&h, 0).await;
+    wake_asked_lead(&h.state, "Should I merge it now?").await;
+    ordinary_helper(&h.state, "Allow the edit?").await;
     let (status, home) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
     assert_eq!(status, StatusCode::OK, "{home}");
     assert!(!home.to_string().contains("Should I merge"), "{home}");
-    let shown = unit(&home);
+    let shown = lead_unit(&home);
     assert_eq!(shown["helpers"][0]["session_id"], "helper", "{shown}");
     assert_eq!(shown["focus"]["session_id"], "helper", "{shown}");
     assert!(shown.get("external").is_none(), "{shown}");
     assert_eq!(home["counts"]["your_turn"], 1, "{home}");
     let (status, owner) = call(&h.app, "GET", "/api/home", Some(TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{owner}");
-    let own = unit(&owner);
+    let own = lead_unit(&owner);
     assert!(own.get("external").is_none(), "{own}");
     assert_eq!(own["later_revision"], shown["later_revision"]);
+    assert_eq!(own["authority"], shown["authority"]);
     tick(&h, 15).await;
     let sent = fake.take();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].body["aps"]["badge"], 1);
+}
+
+/// A Later mark set on a device's copy of a mixed unit (an external wake
+/// question with an ordinary helper) holds on the operator's board too,
+/// and reading either view again wakes nothing: the unit's authority is
+/// its own on every view, whatever focus a view shows.
+#[tokio::test]
+async fn a_later_mark_on_a_mixed_unit_holds_across_views() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    wake_asked_lead(&h.state, "Should I merge it now?").await;
+    ordinary_helper(&h.state, "Allow the edit?").await;
+    let (_, home) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
+    let shown = lead_unit(&home);
+    let request = serde_json::from_value(json!({
+        "id": shown["authority"], "revision": shown["later_revision"], "choice": "until_change",
+    }))
+    .unwrap();
+    crate::dashboard::home::set_later(&h.state, "owner", request, false, true)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        for (path, token) in [("/api/home", TOKEN), ("/api/device/home", operate.as_str())] {
+            h.state.home_sources.forget_boards().await;
+            let (status, board) = call(&h.app, "GET", path, Some(token), None).await;
+            assert_eq!(status, StatusCode::OK, "{board}");
+            assert_eq!(board["counts"]["your_turn"], 0, "{path}: {board}");
+            assert_eq!(board["lanes"]["deferred"]["count"], 1, "{path}: {board}");
+        }
+    }
+}
+
+/// The helper of a mixed unit asks something new without its state, the
+/// lead's headline, last turn, approvals or stages changing: the unit's
+/// keyed revision changes on both views alike (a Later mark does not keep
+/// the new question hidden). A new external wake question alone changes
+/// nothing a device is shown, its revision included.
+#[tokio::test]
+async fn a_helpers_new_question_changes_a_mixed_units_revision_on_both_views() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    let at = time::OffsetDateTime::now_utc();
+    wake_asked_lead_at(&h.state, "Should I merge it now?", at, true).await;
+    ordinary_helper(&h.state, "Allow the edit?").await;
+    let read = || async {
+        h.state.home_sources.forget_boards().await;
+        let (_, owner) = call(&h.app, "GET", "/api/home", Some(TOKEN), None).await;
+        let (_, device) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
+        (lead_unit(&owner), lead_unit(&device))
+    };
+    let (owner, device) = read().await;
+    assert_eq!(owner["later_revision"], device["later_revision"]);
+    ordinary_helper(&h.state, "Allow the delete?").await;
+    let (changed_owner, changed_device) = read().await;
+    assert_ne!(changed_owner["later_revision"], owner["later_revision"]);
+    assert_eq!(
+        changed_device["later_revision"],
+        changed_owner["later_revision"]
+    );
+    assert!(
+        changed_device.to_string().contains("Allow the delete"),
+        "{changed_device}"
+    );
+    // Only the external part changes.
+    wake_asked_lead_at(&h.state, "Should I rebase it now?", at, false).await;
+    let (external_owner, external_device) = read().await;
+    assert!(
+        external_owner.to_string().contains("rebase"),
+        "{external_owner}"
+    );
+    assert!(
+        !external_device.to_string().contains("rebase"),
+        "{external_device}"
+    );
+    assert_eq!(external_device, changed_device);
+}
+
+/// An agent only external participants need (its question cut from an
+/// external wake prompt, nothing ordinary in it) takes no slot of a
+/// device's queue page, so an ordinary review stays on it, and raises no
+/// device alert.
+#[tokio::test]
+async fn an_external_only_wait_takes_no_device_slot_and_raises_no_alert() {
+    use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    register(&h.app, &operate, PHONE_B, "production", false).await;
+    tick(&h, 0).await;
+    wake_asked_lead(&h.state, "Should I merge it now?").await;
+    tick(&h, 15).await;
+    assert!(fake.take().is_empty());
+    let review = h
+        .state
+        .reviews
+        .create(NewReview {
+            target: ReviewTarget::Work {
+                workspace: "ws".into(),
+                work: "w1".into(),
+                alias: None,
+                pipeline_generation: None,
+            },
+            summary: "Check the parser change".into(),
+            anchor: None,
+            idempotency_key: None,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let agents = h.state.store.snapshot().await;
+    let page = crate::decision_queue::read_pending_for(
+        &h.state.reviews,
+        &h.state.collaboration,
+        &agents,
+        1,
+        true,
+        crate::collaboration::ExternalCards::Hide,
+    )
+    .await;
+    let page = serde_json::to_value(&page).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["items"][0]["id"], review.as_str(), "{page}");
+    assert!(!page.to_string().contains("asked-from-wake"), "{page}");
 }
 
 /// An `operate` device paired over HTTP; its bearer token.

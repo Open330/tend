@@ -582,6 +582,28 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
     }
 }
 
+/// Whether an agent needs the person only for external participants: it
+/// is idle, waiting for a reply to a question cut from one of tend's
+/// external wake prompts (the question or the response it was cut from is
+/// one), in no blocking state, with no provider approval that names
+/// nothing external. Home's own rule for a unit only external participants
+/// need, for one agent (a folded helper that needs ordinary input is its
+/// own entry).
+pub fn waits_only_for_external(agent: &Agent) -> bool {
+    use crate::collaboration::external_wake_prompt;
+    blocking_rank(agent.state).is_none()
+        && agent.awaiting_reply().is_some_and(|asked| {
+            external_wake_prompt(&asked.question)
+                || agent
+                    .last_response
+                    .as_deref()
+                    .is_some_and(external_wake_prompt)
+        })
+        && crate::provider_approval::for_agent(agent)
+            .iter()
+            .all(crate::provider_approval::names_external)
+}
+
 /// The whole line a waiting agent's message is shortened from: for the
 /// owner as it always was, the last prompt included; a paired device reads
 /// it through [`device_message`].
@@ -774,6 +796,20 @@ async fn read_pending_views(
     // A paired device's queue: stored and live text classified by the
     // external shape alone.
     let device = external == ExternalCards::Hide;
+    // Without external cards: an agent waiting only for external
+    // participants is one too (it takes no page slot and makes no alert),
+    // as Home leaves out a unit only they need.
+    let ordinary: Vec<Agent>;
+    let agents = if device {
+        ordinary = agents
+            .iter()
+            .filter(|agent| !waits_only_for_external(agent))
+            .cloned()
+            .collect();
+        &ordinary[..]
+    } else {
+        agents
+    };
     let page = if only {
         Ok(crate::review::ReviewPage::default())
     } else {

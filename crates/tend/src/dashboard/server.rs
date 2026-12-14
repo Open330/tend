@@ -5596,9 +5596,9 @@ mod tests {
 
     /// The operator's Home board reads a filtering Fleet host once for
     /// which ordinary cards it holds (without external cards, so they take
-    /// no page slot) and its plain queue for the operator's words and
-    /// external cards (no external-only read), and it never waits for a
-    /// device board being built.
+    /// no page slot), its plain queue for the operator's words, and once
+    /// for its external cards (whose cut or failure it reports apart), and
+    /// it never waits for a device board being built.
     #[tokio::test]
     async fn the_operator_board_reads_only_its_own_queue() {
         use crate::collaboration::ExternalCards;
@@ -5648,9 +5648,13 @@ mod tests {
             1,
             "{reads:?}"
         );
-        assert!(
-            reads.iter().all(|read| *read != ExternalCards::Only),
-            "the operator's board made another read: {reads:?}"
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|read| **read == ExternalCards::Only)
+                .count(),
+            1,
+            "{reads:?}"
         );
 
         // A device board build in flight (its cache lock held) is not
@@ -5672,6 +5676,20 @@ mod tests {
     /// operator's whole reads always work. Returns the state, its router,
     /// the host's store and the flag.
     async fn owner_snooze_fleet_fixture() -> (
+        AppState,
+        Router,
+        Arc<CollaborationStore>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        fleet_fixture_failing(false).await
+    }
+
+    /// [`owner_snooze_fleet_fixture`]; with `plain`, the flag times out the
+    /// operator's plain and external-only reads instead, the
+    /// device-filtered one always working.
+    async fn fleet_fixture_failing(
+        plain: bool,
+    ) -> (
         AppState,
         Router,
         Arc<CollaborationStore>,
@@ -5704,7 +5722,7 @@ mod tests {
             while let Some(command) = commands.recv().await {
                 let result = match command.operation {
                     FleetOperation::DecisionQueue { limit, external } => {
-                        if external == ExternalCards::Hide
+                        if (external == ExternalCards::Hide) != plain
                             && failing.load(std::sync::atomic::Ordering::SeqCst)
                         {
                             Err("timed out".to_owned())
@@ -5732,7 +5750,9 @@ mod tests {
                 let _ = command.reply.send(result);
             }
         });
-        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime));
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
         let app = router(state.clone());
         (state, app, remote, timing_out)
     }
@@ -5887,6 +5907,124 @@ mod tests {
         assert!(shown.to_string().contains(asked.as_str()), "{shown}");
         assert!(
             !shown.to_string().contains("xreq_18e7f3fc81ee47e8_36_x"),
+            "{shown}"
+        );
+    }
+
+    /// The operator's external cards are cut or cannot be read: its board
+    /// says so for that host (`external_truncated`, `external_unavailable`,
+    /// and its counts are partial), apart from what its ordinary cards
+    /// covered, which a snooze compares; a device's copy shows neither.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two setups, each read from both boards
+    async fn the_operator_board_says_when_its_external_cards_are_incomplete() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let host = |board: &Value, alias: &str| -> Value {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == alias || (alias.is_empty() && host["local"] == true))
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        // 100 external questions on this host and no ordinary card: whole;
+        // a 101st: cut.
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let outside = |n: usize| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                let mut from = console();
+                from.console = false;
+                from.agent_session_id = format!("external:p1:e{n}");
+                from.pane = "%7".into();
+                collaboration
+                    .create(
+                        from,
+                        console(),
+                        NewRequest {
+                            human_action: Some(HumanAction::Choice),
+                            expects_reply: true,
+                            body: format!("Outside {n}?"),
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        for n in 0..100 {
+            outside(n).await;
+        }
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_collaboration(Arc::clone(&collaboration))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let whole = owner_get(&app, "/api/home").await;
+        assert!(
+            host(&whole, "").get("external_truncated").is_none(),
+            "{whole}"
+        );
+        assert_eq!(
+            whole["counts"]["coverage"], "complete",
+            "{}",
+            whole["decision_hosts"]
+        );
+        outside(100).await;
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        let here = host(&owner, "");
+        assert_eq!(here["external_truncated"], true, "{here}");
+        assert_ne!(here["truncated"], true, "{here}");
+        assert_eq!(
+            owner["counts"]["coverage"], "partial",
+            "{}",
+            owner["counts"]
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(!shown.to_string().contains("external_truncated"), "{shown}");
+        assert!(
+            !shown.to_string().contains("external_unavailable"),
+            "{shown}"
+        );
+
+        // A Fleet host whose filtered read works and whose plain and
+        // external-only reads fail.
+        let (state, app, remote, failing) = fleet_fixture_failing(true).await;
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        assert_eq!(
+            owner["counts"]["coverage"], "complete",
+            "{}",
+            owner["decision_hosts"]
+        );
+        owner_snooze(&app, &owner, &asked).await;
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = owner_get(&app, "/api/home?limit=98").await;
+        let new = host(&failed, "new");
+        assert!(
+            new["external_unavailable"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.is_empty()),
+            "{new}"
+        );
+        assert!(
+            new["unavailable"].as_array().is_none_or(Vec::is_empty),
+            "{new}"
+        );
+        assert_eq!(
+            failed["counts"]["coverage"], "partial",
+            "{}",
+            failed["counts"]
+        );
+        still_snoozed(&failed, &asked);
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(
+            !shown.to_string().contains("external_unavailable"),
             "{shown}"
         );
     }

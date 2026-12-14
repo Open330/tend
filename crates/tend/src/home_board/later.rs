@@ -576,7 +576,17 @@ fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
 /// revision that board shows ([`shown_revision`]), for a mark saved before
 /// units carried keys. Both come from the same card, so a mark never moves
 /// to a different state of the unit.
-pub(crate) fn unit_keys(canonical: &Value, key: &[u8; 32]) -> HashMap<String, Value> {
+///
+/// `attention`: per unit id, every source in it that needs the person
+/// ([`crate::home_board::BoardDraft::attention`]: each of its agents' and
+/// folded helpers' attention status and text, and their provider
+/// approvals), in the material too, so a helper's replaced question changes
+/// the revision even when the headline does not.
+pub(crate) fn unit_keys(
+    canonical: &Value,
+    attention: &HashMap<String, Value>,
+    key: &[u8; 32],
+) -> HashMap<String, Value> {
     board_units(canonical)
         .filter_map(|card| {
             let id = card["id"].as_str()?;
@@ -584,7 +594,8 @@ pub(crate) fn unit_keys(canonical: &Value, key: &[u8; 32]) -> HashMap<String, Va
                 .as_str()
                 .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
                 .unwrap_or("");
-            let bound = json!(["revision", "unit", id, host, unit_material(card)]);
+            let sources = attention.get(id).cloned().unwrap_or(Value::Null);
+            let bound = json!(["revision", "unit", id, host, keyed_material(card), sources]);
             Some((
                 id.to_owned(),
                 json!({
@@ -620,6 +631,19 @@ fn unit_material(card: &Value) -> Value {
         card["provider_approvals"],
         card["stages"],
     ])
+}
+
+/// [`unit_material`] for the keyed revision: a headline derived from an
+/// external wake prompt (`external_text`) counts as no headline, so text
+/// only external participants changed never changes what a device is shown
+/// (its revision included); every ordinary source still does
+/// ([`unit_keys`]'s `attention`).
+fn keyed_material(card: &Value) -> Value {
+    let mut material = unit_material(card);
+    if card["external_text"] == true {
+        material[3] = Value::Null;
+    }
+    material
 }
 
 /// The revision taken from the card's fields as this board shows them:
@@ -1704,7 +1728,7 @@ mod tests {
     fn keyed_unit_boards(owner_items: Vec<Value>, device_items: Vec<Value>) -> (Value, Value) {
         let mut owner = one_lane_board(owner_items);
         let mut device = one_lane_board(device_items);
-        let keys = unit_keys(&owner, &[9; 32]);
+        let keys = unit_keys(&owner, &HashMap::new(), &[9; 32]);
         attach_unit_keys(&mut owner, &keys);
         attach_unit_keys(&mut device, &keys);
         (owner, device)

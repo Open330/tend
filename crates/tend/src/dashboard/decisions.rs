@@ -442,10 +442,10 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 /// - this host: [`crate::decision_queue::read_pending_both`], and an
 ///   external-only read;
 /// - a Fleet host whose relay filters: its read without external cards (in
-///   a device's words, as its relay redacts them), and the operator's plain
+///   a device's words, as its relay redacts them), the operator's plain
 ///   read ([`refilled`]) for the operator's words of the same items (an
-///   item it lacks keeps the device's words; its keys are the same) and the
-///   external cards;
+///   item it lacks keeps the device's words; its keys are the same), and an
+///   external-only read for the external cards;
 /// - any other Fleet host: the operator's plain read alone, on a page of
 ///   `limit` cards besides external ones ([`refilled`]), marked
 ///   `device_unreadable` (a device's copy shows only that it needs an
@@ -481,7 +481,7 @@ pub(in crate::dashboard) async fn board_sections(
                         section["device_unreadable"] = json!(true);
                         return section;
                     }
-                    let (held, plain) = tokio::join!(
+                    let (held, plain, external) = tokio::join!(
                         remote_queue_section(
                             state,
                             fleet,
@@ -496,8 +496,17 @@ pub(in crate::dashboard) async fn board_sections(
                             n,
                             ExternalCards::Include,
                         )),
+                        remote_queue_section(
+                            state,
+                            fleet,
+                            host.clone(),
+                            limit,
+                            ExternalCards::Only
+                        ),
                     );
-                    with_operator_words(held, &plain)
+                    let mut section = with_operator_words(held, &plain);
+                    add_external_cards(&mut section, &external);
+                    section
                 },
             ))
             .await;
@@ -592,12 +601,16 @@ fn with_operator_words(
             item["device_view"] = shown;
         }
     }
-    add_external_cards(&mut held, plain);
     held
 }
 
 /// `from`'s external cards appended to `section`'s items (the operator's
-/// only; [`device_sections`] leaves them out).
+/// only; [`device_sections`] leaves them out), and whether that read was
+/// whole: `external_truncated` when it was cut, `external_unavailable` with
+/// what kept it out when it failed. They tell the operator's board its
+/// external cards are incomplete, apart from `truncated` and `unavailable`,
+/// which say what the ordinary cards' read covered (and what a snooze
+/// compares).
 fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value) {
     let external: Vec<serde_json::Value> = from
         .pointer("/queue/items")
@@ -607,6 +620,24 @@ fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value)
         .filter(|item| super::external_work::is_external_item(item))
         .cloned()
         .collect();
+    if from.pointer("/queue/truncated") == Some(&json!(true)) {
+        section["external_truncated"] = json!(true);
+    }
+    let unavailable: Vec<serde_json::Value> = ["/unavailable", "/queue/unavailable"]
+        .iter()
+        .filter_map(|at| from.pointer(at).and_then(serde_json::Value::as_array))
+        .flatten()
+        .cloned()
+        .collect();
+    let failed =
+        unavailable.is_empty() && !from.get("queue").is_some_and(serde_json::Value::is_object);
+    if !unavailable.is_empty() || failed {
+        section["external_unavailable"] = if failed {
+            json!(["external cards could not be read"])
+        } else {
+            json!(unavailable)
+        };
+    }
     if let Some(items) = section
         .pointer_mut("/queue/items")
         .and_then(serde_json::Value::as_array_mut)
@@ -661,6 +692,10 @@ pub(in crate::dashboard) fn device_sections(
                 });
             }
             let mut section = section.clone();
+            if let Some(fields) = section.as_object_mut() {
+                fields.remove("external_truncated");
+                fields.remove("external_unavailable");
+            }
             if let Some(items) = section
                 .pointer_mut("/queue/items")
                 .and_then(serde_json::Value::as_array_mut)

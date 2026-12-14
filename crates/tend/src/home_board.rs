@@ -1089,6 +1089,9 @@ struct Unit {
     agents: Vec<usize>,
     helpers: Vec<usize>,
     focus: Option<usize>,
+    /// The agent a view shows as the focus when it is not `focus`
+    /// ([`device_headed`]): display only, never the unit's authority.
+    shown_focus: Option<usize>,
     handled_limit: bool,
     revision: String,
     last_change: Option<OffsetDateTime>,
@@ -1447,6 +1450,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
+        shown_focus: None,
     }
 }
 
@@ -1488,6 +1492,7 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
+        shown_focus: None,
     }
 }
 
@@ -2049,8 +2054,9 @@ fn turn_unit(
     if external_ask(unit, agents, waiting) {
         item["external"] = Value::Bool(true);
     }
+    let shown_focus = unit.shown_focus.or(unit.focus).map(|i| &agents[i]);
     if let Some(entry) =
-        focus.and_then(|agent| shown.get(&(agent.host.alias.as_str(), agent.session())))
+        shown_focus.and_then(|agent| shown.get(&(agent.host.alias.as_str(), agent.session())))
     {
         item["scoped_waiting"] = (*entry).clone();
     }
@@ -2160,8 +2166,8 @@ fn external_ask(unit: &Unit, agents: &[Hosted], waiting: &HashMap<(&str, &str), 
 
 /// A unit as a paired device's Your turn shows it: when its headline is a
 /// question cut from an external wake prompt but something ordinary in it
-/// needs the person too, headed and focused on that ordinary source (its
-/// id, lane, place and keys unchanged); `None` when only external
+/// needs the person too, headed and shown focused on that ordinary source
+/// (its id, authority, lane, place and keys unchanged); `None` when only external
 /// participants need it; as it is otherwise.
 fn device_headed<'u>(
     unit: &'u Unit,
@@ -2173,7 +2179,7 @@ fn device_headed<'u>(
     }
     let i = ordinary_ask(unit, agents, waiting)?;
     let mut shown = unit.clone();
-    shown.focus = Some(i);
+    shown.shown_focus = Some(i);
     shown.headline = LineSource::OwnerSays(i);
     shown.replaced = None;
     Some(std::borrow::Cow::Owned(shown))
@@ -2243,9 +2249,10 @@ fn unit_json(
     } else {
         Value::Null
     };
+    // The focus a view shows; the unit's authority is always its own.
+    let shown_focus = unit.shown_focus.or(unit.focus);
     let needs_account = unit.lane == Lane::NeedsYou
-        && unit
-            .focus
+        && shown_focus
             .is_some_and(|i| matches!(agents[i].status, Status::Limited { covered: false }));
     let authority = unit.focus.map(|i| {
         let agent = &agents[i];
@@ -2276,7 +2283,7 @@ fn unit_json(
         "shown_time": format_time(shown),
         "agents": unit.agents.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
         "helpers": unit.helpers.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
-        "focus": unit.focus.map(|i| words[i].reference()),
+        "focus": shown_focus.map(|i| words[i].reference()),
         "host_aliases": host_aliases,
         "agent_kinds": kinds,
         "handled_limit": unit.handled_limit,
@@ -2487,7 +2494,12 @@ fn counts_json(
     // whole, for every kind: a missing section, a missing queue, a kind not
     // covered, a cut list or any reason it could not be read is partial.
     let read_whole = |section: &Value| {
-        section.get("queue").is_some_and(Value::is_object)
+        section.get("external_truncated") != Some(&Value::Bool(true))
+            && section
+                .get("external_unavailable")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && section.get("queue").is_some_and(Value::is_object)
             && section.pointer("/queue/truncated").and_then(Value::as_bool) != Some(true)
             && section
                 .get("unavailable")
@@ -2735,6 +2747,49 @@ impl BoardDraft<'_> {
             .iter()
             .filter(|unit| unit.lane == Lane::Finished)
             .map(|unit| review_key(&unit.id, &unit.revision))
+            .collect()
+    }
+
+    /// Per unit id, every source in it that needs the person, for its
+    /// keyed revision ([`unit_keys`]): each of its agents and folded
+    /// helpers whose status needs attention, with that status and its text
+    /// (a question, a notification; one cut from an external wake prompt
+    /// without its text), and every one's provider approvals from this
+    /// board's own waiting cards (any host's, hidden ones included: they
+    /// only go into the keyed digest).
+    #[must_use]
+    pub fn attention(&self) -> HashMap<String, Value> {
+        let waiting = waiting_entries(self.input);
+        self.units
+            .iter()
+            .map(|unit| {
+                let sources: Vec<Value> = unit
+                    .agents
+                    .iter()
+                    .chain(&unit.helpers)
+                    .map(|i| &self.agents[*i])
+                    .map(|agent| {
+                        let approvals = waiting
+                            .get(&(agent.host.alias.as_str(), agent.session()))
+                            .map_or(Value::Null, |entry| entry["provider_approvals"].clone());
+                        // A question cut from an external wake prompt
+                        // counts as one, without its text (see
+                        // `keyed_material`).
+                        let status = agent.status.needs_attention().then(|| {
+                            if wake_asked(agent) {
+                                json!("asked from an external wake")
+                            } else {
+                                json!([
+                                    format!("{:?}", agent.status),
+                                    str_of(agent.agent, "last_notification"),
+                                ])
+                            }
+                        });
+                        json!([agent.host.alias, agent.session(), status, approvals])
+                    })
+                    .collect();
+                (unit.id.clone(), Value::Array(sources))
+            })
             .collect()
     }
 
@@ -3129,6 +3184,13 @@ mod parity;
 fn decision_host(section: &Value, mut host: Value) -> Value {
     if section.get("needs_update") == Some(&Value::Bool(true)) {
         host["needs_update"] = Value::Bool(true);
+    }
+    // The operator's only, when set: its external cards were cut or could
+    // not be read, apart from what its ordinary cards' read covered.
+    for field in ["external_truncated", "external_unavailable"] {
+        if let Some(value) = section.get(field) {
+            host[field] = value.clone();
+        }
     }
     host
 }
