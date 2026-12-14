@@ -1054,7 +1054,16 @@ async fn collaboration_reply(
                 // A paired device's answer, relayed: an external row is no
                 // such request, decided under the lock.
                 collaboration
-                    .reply_for_device(&current, &request_id, status, body, report, None, None)
+                    .reply_for_device(
+                        &current,
+                        &request_id,
+                        status,
+                        body,
+                        report,
+                        None,
+                        None,
+                        None,
+                    )
                     .await
             } else {
                 collaboration
@@ -1123,6 +1132,7 @@ async fn collaboration_reply_submitted(
                     &request_id,
                     status,
                     body,
+                    None,
                     None,
                     generation,
                     Some(submission),

@@ -3187,6 +3187,31 @@ fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
         })
 }
 
+/// Whether a searched field may hold a word of the external shape (an
+/// `xreq_`/`xdispatch-` id, or an `_x`/`-x` tail; case ignored): for a
+/// reader who is not the operator such a field is matched as the
+/// placeholder alone ([`redact::PLACEHOLDER`]), never by what it holds, so
+/// neither a match nor a total confirms text the response masks. Broader
+/// than the redactor on purpose (it is also written in SQL,
+/// [`masked_search_field_sql`]): a field it catches that is not masked is
+/// only harder to find, by its own visible content, never by what exists.
+fn may_hold_external(field: &str) -> bool {
+    let field = field.to_ascii_lowercase();
+    ["xreq_", "xdispatch-", "_x", "-x"]
+        .iter()
+        .any(|marker| field.contains(marker))
+}
+
+/// [`may_hold_external`] over a SQL text expression.
+fn masked_search_field_sql(expr: &str) -> String {
+    format!(
+        "CASE WHEN instr(lower({expr}), 'xreq_') > 0 OR instr(lower({expr}), 'xdispatch-') > 0 \
+         OR instr(lower({expr}), '_x') > 0 OR instr(lower({expr}), '-x') > 0 \
+         THEN '{placeholder}' ELSE {expr} END",
+        placeholder = redact::PLACEHOLDER,
+    )
+}
+
 fn collaboration_search_text(
     request: &CollaborationRequest,
     bodies: bool,
@@ -3205,6 +3230,13 @@ fn collaboration_search_text(
             value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_string)
+        })
+        .map(|field| {
+            if hide_external && may_hold_external(&field) {
+                redact::PLACEHOLDER.to_owned()
+            } else {
+                field
+            }
         })
         .collect::<Vec<_>>();
     if bodies {
@@ -3234,6 +3266,13 @@ fn append_search_query_filters(
     if let Some(search) = &query.search {
         let mut fields = searched_paths(query.hide_external)
             .map(|path| format!("COALESCE(CAST(json_extract(payload, '{path}') AS TEXT), '')"))
+            .map(|field| {
+                if query.hide_external {
+                    masked_search_field_sql(&field)
+                } else {
+                    field
+                }
+            })
             .collect::<Vec<_>>();
         if query.search_bodies {
             fields.extend(
@@ -5043,9 +5082,11 @@ impl CollaborationStore {
     }
 
     /// A paired device's answer through the operator console: as
-    /// [`Self::reply_as_operator`] (or a plain reply without a key), and an
-    /// external row reads as [`CollaborationError::NotFound`], decided on
-    /// the row under the transaction lock.
+    /// [`Self::reply_as_operator`] (or a plain reply without a key, or an
+    /// explicit approval decision), and an external row reads as
+    /// [`CollaborationError::NotFound`], decided on the row under the
+    /// transaction lock: a card that became external after the route's
+    /// check is never closed by a device.
     #[allow(clippy::too_many_arguments)]
     pub async fn reply_for_device(
         &self,
@@ -5054,6 +5095,7 @@ impl CollaborationStore {
         status: RequestStatus,
         body: String,
         report: Option<TaskReport>,
+        approval: Option<OperatorApproval>,
         generation: Option<u64>,
         submission: Option<crate::decision::Submission>,
     ) -> Result<CollaborationRequest, CollaborationError> {
@@ -5062,6 +5104,11 @@ impl CollaborationStore {
                 request_id.to_string(),
             ));
         }
+        let status = match approval.as_ref().map(|approval| approval.decision) {
+            Some(ApprovalDecision::Approved) => RequestStatus::Completed,
+            Some(ApprovalDecision::Declined) => RequestStatus::Declined,
+            None => status,
+        };
         Box::pin(self.reply_with_provenance(
             caller,
             request_id,
@@ -5069,7 +5116,7 @@ impl CollaborationStore {
             body,
             Vec::new(),
             report,
-            None,
+            approval,
             OperatorGuard {
                 generation,
                 submission,
@@ -5079,6 +5126,23 @@ impl CollaborationStore {
             None,
         ))
         .await
+    }
+
+    /// The checks every reply's body passes before its request is looked
+    /// up: not empty once trimmed, within the message size. A route that
+    /// turns a request away without reaching the store runs them first, so
+    /// a hidden request and an unknown one answer a bad body alike.
+    pub fn check_reply_body(&self, body: &str) -> Result<(), CollaborationError> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(CollaborationError::EmptyMessage);
+        }
+        if body.len() > self.opts.max_message_bytes {
+            return Err(CollaborationError::MessageTooLarge(
+                self.opts.max_message_bytes,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn recover_start(
@@ -5153,14 +5217,7 @@ impl CollaborationStore {
         // A refusal without a reason is no more useful than an empty
         // completion, so this holds for every terminal status.
         let body = body.trim().to_string();
-        if body.is_empty() {
-            return Err(CollaborationError::EmptyMessage);
-        }
-        if body.len() > self.opts.max_message_bytes {
-            return Err(CollaborationError::MessageTooLarge(
-                self.opts.max_message_bytes,
-            ));
-        }
+        self.check_reply_body(&body)?;
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
         if staged
@@ -5655,8 +5712,22 @@ impl CollaborationStore {
         // row made before external ids had their own shape (`req_…`,
         // `dispatch-…`) is hidden itself, but a link to it or a filter on
         // its id reads as for any ordinary id.
+        // Likewise an exact filter whose value may hold a word of the
+        // external shape: such a field is masked in the response, so the
+        // filter matches nothing rather than confirm it
+        // ([`may_hold_external`]).
         let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
-        if probes.into_iter().flatten().any(|id| external_id_shape(id)) {
+        let exact = [
+            query.request_id.as_ref(),
+            query.workspace_id.as_ref(),
+            query.work_id.as_ref(),
+        ];
+        if probes.into_iter().flatten().any(|id| external_id_shape(id))
+            || exact
+                .into_iter()
+                .flatten()
+                .any(|value| may_hold_external(value))
+        {
             return Ok(CollaborationPage {
                 requests: Vec::new(),
                 total: 0,

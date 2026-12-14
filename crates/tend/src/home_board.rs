@@ -145,13 +145,6 @@ fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-/// An agent row's `last_prompt` as text a title or summary may come from:
-/// none when it is an external wake prompt
-/// ([`crate::collaboration::shown_prompt`]).
-fn shown_prompt(agent: &Value) -> Option<&str> {
-    crate::collaboration::shown_prompt(str_of(agent, "last_prompt"))
-}
-
 /// A field's text when it holds something besides whitespace.
 fn non_empty<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     str_of(value, key).map(str::trim).filter(|s| !s.is_empty())
@@ -1242,7 +1235,7 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
     let lane = lane_for(std::slice::from_ref(&stage));
     let title = non_empty(hosted.agent, "ai_title")
         .map(Text::plain)
-        .or_else(|| shown_prompt(hosted.agent).and_then(prompt_title))
+        .or_else(|| str_of(hosted.agent, "last_prompt").and_then(prompt_title))
         .unwrap_or_else(|| {
             Text::with(
                 "kind_on_host",
@@ -1988,10 +1981,7 @@ fn review_detail(unit: &Unit, agents: &[Hosted]) -> Value {
     let Some(agent) = unit.focus.map(|i| agents[i].agent) else {
         return Value::Null;
     };
-    let asked = shown_prompt(agent)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|text| digest(text, REVIEW_ASKED_CHARS));
+    let asked = non_empty(agent, "last_prompt").and_then(|text| digest(text, REVIEW_ASKED_CHARS));
     let (result, result_cut) = non_empty(agent, "last_response")
         .or_else(|| non_empty(agent, "recap"))
         .map_or((None, false), |text| {

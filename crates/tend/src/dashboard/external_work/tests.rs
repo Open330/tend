@@ -2479,6 +2479,14 @@ async fn a_device_cannot_decide_an_external_card_nor_learn_it_exists() {
                 format!("/api/decisions/requests/{id}"),
                 json!({"answer": "use main", "approval": "approved"}),
             ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "  "}),
+            ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "x".repeat(70 * 1024)}),
+            ),
             ("/api/decisions/seen".to_owned(), json!({"request_id": id})),
             (
                 "/api/decisions/keep".to_owned(),
@@ -4611,4 +4619,73 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     assert!(!text.contains(&external), "{text}");
     assert!(text.contains("[external]"), "{text}");
     assert_eq!(text, unknown_text);
+}
+
+/// A paired device's explicit approval decision is guarded at the write,
+/// like its plain answer: a card that is external by the time the reply
+/// commits (here, one the route never checked) reads as an unknown id and
+/// stays open.
+#[tokio::test]
+async fn a_device_approval_decision_never_closes_an_external_card() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/repo"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let card = receipt["approval_request_id"].as_str().unwrap().to_owned();
+    for decision in [ApprovalDecision::Approved, ApprovalDecision::Declined] {
+        let refused = env
+            .state
+            .collaboration
+            .reply_for_device(
+                &crate::dashboard::decisions::console_for_test(),
+                &card,
+                crate::collaboration::RequestStatus::Completed,
+                "Recorded.".into(),
+                None,
+                Some(OperatorApproval {
+                    decision,
+                    recorded_by: "device:phone".into(),
+                    credential: ApprovalCredential::PairedDevice,
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, crate::collaboration::CollaborationError::NotFound(id) if *id == card),
+            "{refused:?}"
+        );
+    }
+    // The route's own write path, past its visibility check (as when the
+    // card turned external after it): an approval decision from a device
+    // reads as an unknown id there too.
+    for decision in [ApprovalDecision::Approved, ApprovalDecision::Declined] {
+        let (status, body) = crate::dashboard::decisions::answer_local_for_test(
+            &env.state,
+            &card,
+            Some(OperatorApproval {
+                decision,
+                recorded_by: "device:phone".into(),
+                credential: ApprovalCredential::PairedDevice,
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let open = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &card)
+        .await
+        .unwrap();
+    assert!(!open.status.is_terminal(), "{open:?}");
 }

@@ -1810,7 +1810,18 @@ async fn answer_decide(
         )
         .await
     } else if hidden {
-        failure(StatusCode::NOT_FOUND, E::NotFound(id.clone()).to_string())
+        // The body is checked first, as the store checks it before looking
+        // the request up: a bad body reads alike for a hidden card and an
+        // unknown id.
+        let checked = if mine.is_some_and(|submission| !submission.valid()) {
+            Err(E::InvalidOperatorApproval(id.clone()))
+        } else {
+            state.collaboration.check_reply_body(&answer.answer)
+        };
+        match checked {
+            Err(e) => failure(StatusCode::BAD_REQUEST, e.to_string()),
+            Ok(()) => failure(StatusCode::NOT_FOUND, E::NotFound(id.clone()).to_string()),
+        }
     } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
         // A "did not start" item's answers start an agent or change the
         // task: only an operator, or a device allowed to operate.
@@ -1861,6 +1872,27 @@ pub(super) fn console_for_test() -> crate::collaboration::Participant {
     console()
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::dashboard) async fn answer_local_for_test(
+    state: &AppState,
+    id: &str,
+    approval: Option<crate::collaboration::OperatorApproval>,
+    device: bool,
+) -> (StatusCode, serde_json::Value) {
+    answer_local(
+        state,
+        id,
+        crate::collaboration::RequestStatus::Completed,
+        "Recorded.".into(),
+        approval,
+        None,
+        None,
+        device,
+    )
+    .await
+}
+
 /// A question asked on this host, answered in its store. A key or a
 /// generation is checked in the reply's own transaction, and so is a paired
 /// device's: a card that became external since it was read is no such
@@ -1877,7 +1909,10 @@ async fn answer_local(
     device: bool,
 ) -> (StatusCode, serde_json::Value) {
     let console = console();
-    let result = if device && approval.is_none() {
+    // A paired device's answer, an explicit approval decision included, is
+    // guarded at the write: a card that became external since the route's
+    // check reads as an unknown id and stays open.
+    let result = if device {
         state
             .collaboration
             .reply_for_device(
@@ -1886,6 +1921,7 @@ async fn answer_local(
                 status,
                 answer,
                 None,
+                approval,
                 generation,
                 mine.cloned(),
             )

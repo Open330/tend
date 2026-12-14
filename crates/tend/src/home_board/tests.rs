@@ -1127,28 +1127,29 @@ fn folds_only_a_unique_question_from_the_exact_pane_episode() {
     assert_eq!(build(vec![ask, independent]).len(), 3);
 }
 
-/// A finished agent's title and review detail never come from tend's
-/// external wake prompt (what "Looks Good" saves as its summary and returns
-/// to a device); an ordinary prompt still titles it.
+/// The owner's board titles a finished agent from its last prompt as it
+/// always has, tend's external wake prompt included; a paired device's
+/// board is built from agent rows without such a prompt
+/// ([`crate::collaboration::omit_external_wake`],
+/// `dashboard::home::device_raw_board`), so its title and review detail
+/// never come from one. An ordinary prompt titles both.
 #[test]
 fn titles_and_review_details_never_come_from_an_external_wake() {
     let wake = "[tend] 2 external assignments have a new question from @muse (dispatch-secret-1).";
-    for (prompt, shown) in [(wake, false), ("port the parser", true)] {
-        let b = board(BoardInput {
-            hosts: vec![host(
-                "here",
-                true,
-                vec![agent("a", "%1", "idle", prompt, 30)],
-                vec![pane("%1", "/repo")],
-            )],
-            ..BoardInput::default()
-        });
-        let text = b["lanes"].to_string();
-        assert_eq!(text.contains("port the parser"), shown, "{text}");
-        assert!(
-            !text.contains("secret-1") && !text.contains("muse"),
-            "{text}"
-        );
+    for (prompt, external) in [(wake, true), ("port the parser", false)] {
+        for device in [false, true] {
+            let mut row = agent("a", "%1", "idle", prompt, 30);
+            if device {
+                crate::collaboration::omit_external_wake(&mut row);
+            }
+            let b = board(BoardInput {
+                hosts: vec![host("here", true, vec![row], vec![pane("%1", "/repo")])],
+                ..BoardInput::default()
+            });
+            let text = b["lanes"].to_string();
+            let shown = !external || !device;
+            assert_eq!(text.contains(prompt), shown, "device {device}: {text}");
+        }
     }
 }
 

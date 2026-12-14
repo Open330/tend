@@ -3534,3 +3534,80 @@ async fn legacy_external_links_and_filters_read_as_ordinary_ones() {
         .iter()
         .all(|r| r.parent_request_id.as_deref() != Some(modern.as_str())));
 }
+
+/// For a reader who is not the operator, a search or an exact work /
+/// workspace filter never confirms a field the response masks: an ordinary
+/// row whose work id has the external shape is matched by neither a piece
+/// of that value nor the value itself, exactly as for a made-up one, in
+/// the stored (SQLite) and in-memory mailbox alike; the operator still
+/// finds it.
+#[tokio::test]
+async fn public_search_and_filters_never_confirm_a_masked_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = CollaborationStore::load(CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let memory = CollaborationStore::in_memory(CollaborationOptions::default());
+    let masked = "xreq_0123456789abcdef_9_x";
+    let made_up = "xreq_fedcba9876543210_9_x";
+    for store in [&stored, &memory] {
+        let owner = pane("%1", "owner");
+        let console = Participant::console(owner.room.clone());
+        store
+            .create(
+                owner,
+                pane("%2", "peer"),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    work_id: Some(masked.into()),
+                    workspace_id: Some("ws-visible".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let total = |query: CollaborationQuery| {
+            let console = console.clone();
+            async move {
+                let page = store
+                    .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                    .await
+                    .unwrap();
+                (page.total, page.requests.len(), page.has_more)
+            }
+        };
+        let public = |search: Option<&str>, work: Option<&str>| CollaborationQuery {
+            search: search.map(str::to_owned),
+            work_id: work.map(str::to_owned),
+            hide_external: true,
+            ..CollaborationQuery::default()
+        };
+        for (real, guess) in [
+            (Some("0123456789abcdef"), Some("fedcba9876543210")),
+            (Some(masked), Some(made_up)),
+        ] {
+            assert_eq!(
+                total(public(real, None)).await,
+                total(public(guess, None)).await
+            );
+            assert_eq!(total(public(real, None)).await.0, 0);
+        }
+        assert_eq!(total(public(None, Some(masked))).await.0, 0);
+        assert_eq!(
+            total(public(None, Some(masked))).await,
+            total(public(None, Some(made_up))).await
+        );
+        // The rest of the row is still found, and the operator finds all.
+        assert_eq!(total(public(Some("ws-visible"), None)).await.0, 1);
+        let operator = CollaborationQuery {
+            search: Some("0123456789abcdef".into()),
+            ..CollaborationQuery::default()
+        };
+        assert_eq!(total(operator).await.0, 1);
+    }
+}

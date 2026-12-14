@@ -7585,9 +7585,9 @@ mod tests {
         state.store.hydrate(vec![agent.clone(), noticed]).await;
         let owner_board =
             crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
-        // No title or summary comes from such a prompt, for the operator
-        // either.
-        assert!(!owner_board.to_string().contains("muse"), "{owner_board}");
+        // The owner's board titles it from the prompt as it always has; a
+        // device's never does.
+        assert!(owner_board.to_string().contains("muse"), "{owner_board}");
         let (board, _) = crate::dashboard::home::device_raw_board(
             &state,
             crate::dashboard::home::DEFAULT_LIMIT,
