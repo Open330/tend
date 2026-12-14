@@ -170,6 +170,9 @@ pub(in crate::dashboard) struct Store {
     /// Makes [`Self::recent`] fail, for a test of a store read error.
     #[cfg(test)]
     fail_recent: std::sync::atomic::AtomicBool,
+    /// How many next budget reads ([`Self::sending_assignment_ids`]) fail.
+    #[cfg(test)]
+    fail_budget_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Store {
@@ -179,6 +182,7 @@ impl Store {
         connection
             .execute_batch(SCHEMA)
             .expect("the outbound schema applies");
+        add_relayed_identity(&connection).expect("the relay identity applies");
         connection
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .expect("stamp the schema version");
@@ -187,6 +191,8 @@ impl Store {
             _lock: None,
             #[cfg(test)]
             fail_recent: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -242,6 +248,7 @@ impl Store {
             format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
         };
         connection.execute_batch(&batch).map_err(io::Error::other)?;
+        add_relayed_identity(&connection)?;
         connection
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(io::Error::other)?;
@@ -250,6 +257,8 @@ impl Store {
             _lock: Some(lock),
             #[cfg(test)]
             fail_recent: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -448,7 +457,8 @@ impl Store {
         engagement_id: &str,
     ) -> io::Result<Vec<String>> {
         #[cfg(test)]
-        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) || self.take_budget_failure()
+        {
             return Err(io::Error::other("injected read failure"));
         }
         let connection = self.connection();
@@ -541,6 +551,69 @@ impl Store {
             .execute(
                 "UPDATE outbound SET updated_at = ?2 WHERE id = ?1",
                 params![id, at],
+            )
+            .unwrap();
+    }
+
+    /// Whether this budget read is one made to fail (and counts it).
+    #[cfg(test)]
+    fn take_budget_failure(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.fail_budget_reads.load(SeqCst);
+        left > 0
+            && self
+                .fail_budget_reads
+                .compare_exchange(left, left - 1, SeqCst, SeqCst)
+                .is_ok()
+    }
+
+    /// Make the next `count` budget reads fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_budget_reads_for_test(&self, count: usize) {
+        self.fail_budget_reads
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Give the relay table the shape a released build created.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn downgrade_relayed_for_test(&self) {
+        self.connection()
+            .execute_batch(
+                "DROP INDEX relayed_answer; ALTER TABLE relayed DROP COLUMN answers_seq;",
+            )
+            .unwrap();
+    }
+
+    /// A relay record's stored answer identity column.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn stored_answers_seq_for_test(&self, row_id: &str) -> Option<i64> {
+        self.connection()
+            .query_row(
+                "SELECT answers_seq FROM relayed WHERE row_id = ?1",
+                params![row_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A relay record as a released build writes it: no answer identity.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn insert_released_relayed_for_test(
+        &self,
+        row_id: &str,
+        request_id: &str,
+        sequence: Option<u64>,
+        body: &str,
+    ) {
+        self.connection()
+            .execute(
+                "INSERT INTO relayed (row_id, request_id, sequence, body) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    row_id,
+                    request_id,
+                    sequence.map(|s| i64::try_from(s).unwrap()),
+                    body
+                ],
             )
             .unwrap();
     }
@@ -855,49 +928,88 @@ impl Store {
             .map_err(io::Error::other)
     }
 
-    /// Whether an approved answer row was already relayed (so a crash-retry does
-    /// not relay it twice). `Some` once recorded, regardless of whether a mailbox
-    /// sequence could be named.
+    /// The relay record row `row_id` wrote, if it was the row that recorded
+    /// its answer (the send paths look a record up by its mailbox answer
+    /// identity instead, [`Self::relayed_answer_to`]).
+    #[cfg(test)]
     pub(in crate::dashboard) fn relayed(&self, row_id: &str) -> io::Result<Option<RelayedAnswer>> {
         self.connection()
             .query_row(
-                "SELECT sequence, body FROM relayed WHERE row_id = ?1",
+                "SELECT sequence, body, answers_seq FROM relayed WHERE row_id = ?1",
                 params![row_id],
-                |row| {
-                    Ok(RelayedAnswer {
-                        sequence: row
-                            .get::<_, Option<i64>>(0)?
-                            .and_then(|s| u64::try_from(s).ok()),
-                        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    })
-                },
+                relayed_answer,
             )
             .optional()
             .map_err(io::Error::other)
     }
 
-    /// Record that an approved answer `row_id` was relayed onto `request_id`. C
-    /// stores the approved body itself (so the external projection serves the
-    /// exact approved text without searching mailbox history) and the answer's
-    /// own update `sequence` when the mailbox could name it — `None` when it
-    /// could not (e.g. the answer aged out of history before this recorded): the
-    /// answer still counts as delivered, never re-sent.
+    /// The relay record of the answer to question `answers_seq` on
+    /// `request_id` (the mailbox answer identity), whichever row recorded it.
+    pub(in crate::dashboard) fn relayed_answer_to(
+        &self,
+        request_id: &str,
+        answers_seq: u64,
+    ) -> io::Result<Option<RelayedAnswer>> {
+        let answers_seq = i64::try_from(answers_seq).unwrap_or(i64::MAX);
+        self.connection()
+            .query_row(
+                &format!(
+                    "SELECT r.sequence, r.body, {EFFECTIVE_ANSWERS_SEQ} FROM relayed r \
+                     LEFT JOIN outbound o ON o.id = r.row_id \
+                     WHERE r.request_id = ?1 AND {EFFECTIVE_ANSWERS_SEQ} = ?2 \
+                     ORDER BY r.rowid LIMIT 1"
+                ),
+                params![request_id, answers_seq],
+                relayed_answer,
+            )
+            .optional()
+            .map_err(io::Error::other)
+    }
+
+    /// Record that an approved answer `row_id` was relayed onto `request_id`,
+    /// answering question `answers_seq`. C stores the approved body itself
+    /// (so the external projection serves the exact approved text without
+    /// searching mailbox history) and the answer's own update `sequence`
+    /// when the mailbox could name it — `None` when it could not (e.g. the
+    /// answer aged out of history before this recorded): the answer still
+    /// counts as delivered, never re-sent. One record per mailbox answer
+    /// identity `(request_id, answers_seq)`: another row's identical answer
+    /// (proposals carry no dedupe key) adds none, checked in the same
+    /// transaction and held by a unique index.
     pub(in crate::dashboard) fn set_relayed(
         &self,
         row_id: &str,
         request_id: &str,
+        answers_seq: u64,
         sequence: Option<u64>,
         body: &str,
     ) -> io::Result<()> {
         let sequence = sequence.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
-        self.connection()
-            .execute(
-                "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![row_id, request_id, sequence, body],
+        let answers_seq = i64::try_from(answers_seq).unwrap_or(i64::MAX);
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let known = transaction
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM relayed r LEFT JOIN outbound o ON o.id = r.row_id \
+                     WHERE r.request_id = ?1 AND {EFFECTIVE_ANSWERS_SEQ} = ?2 LIMIT 1"
+                ),
+                params![request_id, answers_seq],
+                |_| Ok(()),
             )
-            .map(|_| ())
-            .map_err(io::Error::other)
+            .optional()
+            .map_err(io::Error::other)?
+            .is_some();
+        if !known {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body, answers_seq) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![row_id, request_id, sequence, body, answers_seq],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)
     }
 
     /// The approved answers C relayed onto `request_id`, each with its mailbox
@@ -910,23 +1022,78 @@ impl Store {
     ) -> io::Result<Vec<RelayedAnswer>> {
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT sequence, body FROM relayed WHERE request_id = ?1 ORDER BY sequence")
+            .prepare(&format!(
+                "SELECT r.sequence, r.body, {EFFECTIVE_ANSWERS_SEQ} FROM relayed r \
+                 LEFT JOIN outbound o ON o.id = r.row_id \
+                 WHERE r.request_id = ?1 ORDER BY r.sequence IS NULL, r.sequence, r.rowid"
+            ))
             .map_err(io::Error::other)?;
-        let answers = statement
-            .query_map(params![request_id], |row| {
-                Ok(RelayedAnswer {
-                    sequence: row
-                        .get::<_, Option<i64>>(0)?
-                        .and_then(|s| u64::try_from(s).ok()),
-                    body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                })
-            })
+        let rows: Vec<RelayedAnswer> = statement
+            .query_map(params![request_id], relayed_answer)
             .map_err(io::Error::other)?
             .filter_map(Result::ok)
             .collect();
-        Ok(answers)
+        // One answer per mailbox answer identity, even for duplicates
+        // recorded before the identity was kept (the first, preferring one
+        // with a mailbox sequence, stands for it).
+        let mut seen = std::collections::HashSet::new();
+        Ok(rows
+            .into_iter()
+            .filter(|answer| answer.answers_seq.is_none_or(|seq| seen.insert(seq)))
+            .collect())
     }
 }
+
+/// One relay record from `sequence, body, answers_seq` columns.
+fn relayed_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayedAnswer> {
+    Ok(RelayedAnswer {
+        sequence: row
+            .get::<_, Option<i64>>(0)?
+            .and_then(|s| u64::try_from(s).ok()),
+        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        answers_seq: row
+            .get::<_, Option<i64>>(2)?
+            .and_then(|s| u64::try_from(s).ok()),
+    })
+}
+
+/// Give the relay records the mailbox answer identity, `answers_seq` (with
+/// `request_id`, the key the mailbox dedupes an owner answer on), as an
+/// additive change within this schema version: a released build reads and
+/// writes the table by named columns, so it keeps working beside the new
+/// column (its records leave it empty), and the rows it wrote are kept. Each
+/// record without one takes its row's `answers_seq`; a record that would
+/// repeat an identity another already has keeps it empty and is matched by
+/// its row's payload ([`EFFECTIVE_ANSWERS_SEQ`]), so a duplicate written
+/// before is still recognised.
+fn add_relayed_identity(connection: &Connection) -> io::Result<()> {
+    let has_column = connection
+        .prepare("SELECT 1 FROM pragma_table_info('relayed') WHERE name = 'answers_seq'")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(io::Error::other)?;
+    let alter = if has_column {
+        ""
+    } else {
+        "ALTER TABLE relayed ADD COLUMN answers_seq INTEGER;"
+    };
+    connection
+        .execute_batch(&format!(
+            "BEGIN; {alter} \
+             CREATE UNIQUE INDEX IF NOT EXISTS relayed_answer \
+               ON relayed(request_id, answers_seq) WHERE answers_seq IS NOT NULL; \
+             UPDATE OR IGNORE relayed SET answers_seq = (SELECT \
+               CASE WHEN json_valid(o.payload) THEN json_extract(o.payload, '$.answers_seq') END \
+               FROM outbound o WHERE o.id = relayed.row_id) WHERE answers_seq IS NULL; \
+             COMMIT;"
+        ))
+        .map_err(io::Error::other)
+}
+
+/// A relay record's answer identity: its own `answers_seq`, or for one
+/// written without it (a released build's, or a duplicate kept empty) its
+/// row's payload. Over `relayed r LEFT JOIN outbound o ON o.id = r.row_id`.
+const EFFECTIVE_ANSWERS_SEQ: &str = "COALESCE(r.answers_seq, CASE WHEN json_valid(o.payload) \
+     THEN json_extract(o.payload, '$.answers_seq') END)";
 
 /// One approved answer C relayed onto an external request: its mailbox update
 /// `sequence` when the mailbox named one (`None` when it could not), and the
@@ -935,4 +1102,7 @@ impl Store {
 pub(in crate::dashboard) struct RelayedAnswer {
     pub sequence: Option<u64>,
     pub body: String,
+    /// The question it answers (the mailbox answer identity with the
+    /// request), when known.
+    pub answers_seq: Option<u64>,
 }

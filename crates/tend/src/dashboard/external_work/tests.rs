@@ -2849,6 +2849,7 @@ async fn an_answer_with_no_named_sequence_is_still_shown_from_cs_record() {
         .set_relayed(
             &format!("xo_{}", uuid::Uuid::new_v4().simple()),
             &id,
+            1,
             None,
             "the approved answer",
         )
@@ -6140,4 +6141,314 @@ async fn a_rebound_sender_still_matches_its_dispatch_in_recovery() {
     let after = env.state.outbound.get(&row.id).unwrap().unwrap();
     assert_eq!(after.state, State::Sent, "{after:?}");
     assert_eq!(after.request_id.as_deref(), Some(id.as_str()));
+}
+
+/// A sent assignment the participant asked a question on: its id and the
+/// question's sequence.
+async fn asked_assignment(
+    env: &Env,
+    token: &str,
+    engagement: &crate::dashboard::external::Engagement,
+) -> (String, u64) {
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    (id, question_seq)
+}
+
+/// The requester answers in a participant's view of `id`.
+async fn requester_answers(env: &Env, token: &str, id: &str) -> Vec<String> {
+    let (view, is_error) = env
+        .tool(token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    view["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["from"] == "requester")
+        .map(|item| item["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Propose the owner's answer `body` to question `answers_seq` on `id`.
+async fn propose_answer(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    id: &str,
+    answers_seq: u64,
+    body: &str,
+) -> Value {
+    env.relay()
+        .propose(
+            &relay_console(),
+            engagement,
+            "dots",
+            Payload::Answer {
+                request_id: id.to_owned(),
+                body: body.into(),
+                answers_seq,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+/// A released build could commit the owner's answer to the mailbox, fail
+/// to record it as relayed, and mark the row refused. The participant is
+/// served answers from the relay record only, so the sweep restores it from
+/// the mailbox's durable answer key and marks the row sent.
+#[tokio::test]
+async fn a_released_builds_refused_answer_is_restored_from_the_mailbox() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &outbound_id,
+            State::AwaitingApproval,
+            State::Refused,
+            None,
+            Some("storage error"),
+            0,
+        )
+        .unwrap());
+    assert!(requester_answers(&env, &token, &id).await.is_empty());
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// Two identical answer proposals (different rows: answers carry no dedupe
+/// key) are one mailbox answer and one relay record, shown once; a record a
+/// released build wrote for a duplicate (no identity, its sequence aged
+/// out) is recognised by its row's payload and shown once too.
+#[tokio::test]
+async fn an_answer_proposed_twice_is_relayed_and_shown_once() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    assert_ne!(first["outbound_id"], second["outbound_id"]);
+    for receipt in [&first, &second] {
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        let row = env
+            .state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, State::Sent, "{row:?}");
+    }
+    assert!(env
+        .state
+        .outbound
+        .relayed(second["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .is_none());
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+    // A released build's record for the duplicate row, without the
+    // identity and without a mailbox sequence.
+    env.state.outbound.insert_released_relayed_for_test(
+        second["outbound_id"].as_str().unwrap(),
+        &id,
+        None,
+        "use main",
+    );
+    assert_eq!(env.state.outbound.relayed_answers(&id).unwrap().len(), 1);
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// A store a released build wrote (no answer identity on its relay
+/// records, two records for one answer) gains the identity on open: the
+/// first record takes its row's `answers_seq`, the duplicate stays empty and
+/// is still recognised, so the answer is served once.
+#[tokio::test]
+async fn the_relay_identity_is_added_to_a_released_store_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbound.sqlite");
+    let request_id = "xdispatch-00000000-0000-0000-0000-000000000001-x";
+    let rows: Vec<String> = (0..2)
+        .map(|_| format!("xo_{}", uuid::Uuid::new_v4().simple()))
+        .collect();
+    {
+        let store = super::store::Store::open(&path).unwrap();
+        for id in &rows {
+            store
+                .insert(&super::store::Row {
+                    id: id.clone(),
+                    engagement_id: "e1".into(),
+                    participant_id: "p1".into(),
+                    participant_name: "dots".into(),
+                    proposer: serde_json::to_string(&relay_console()).unwrap(),
+                    workspace_id: WS.into(),
+                    work_id: WORK.into(),
+                    payload: Payload::Answer {
+                        request_id: request_id.into(),
+                        body: "use main".into(),
+                        answers_seq: 4,
+                    },
+                    state: State::Sent,
+                    approval_request_id: None,
+                    request_id: Some(request_id.into()),
+                    note: None,
+                    created_at: 1,
+                    updated_at: 1,
+                    dispatch_id: None,
+                    approval_reason: None,
+                    card_body: None,
+                })
+                .unwrap();
+        }
+        store.downgrade_relayed_for_test();
+        store.insert_released_relayed_for_test(&rows[0], request_id, Some(5), "use main");
+        store.insert_released_relayed_for_test(&rows[1], request_id, None, "use main");
+    }
+    let store = super::store::Store::open(&path).unwrap();
+    let answers = store.relayed_answers(request_id).unwrap();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].sequence, Some(5));
+    assert_eq!(answers[0].answers_seq, Some(4));
+    assert!(store.relayed_answer_to(request_id, 4).unwrap().is_some());
+    assert_eq!(store.stored_answers_seq_for_test(&rows[0]), Some(4));
+    assert_eq!(store.stored_answers_seq_for_test(&rows[1]), None);
+}
+
+/// Two approvals on one engagement, the first one's budget read failing:
+/// nothing new goes out for that engagement in this sweep (the second is
+/// held too, never sent past a budget that could not be told); the next
+/// sweep sends both.
+#[tokio::test]
+async fn a_pending_budget_read_holds_the_engagements_later_sends_in_the_sweep() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let mut receipts = Vec::new();
+    for url in ["https://example.test/one", "https://example.test/two"] {
+        let (_, receipt) = env
+            .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+            .await;
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        env.state
+            .collaboration
+            .reply_with_operator_approval(
+                &relay_console(),
+                receipt["approval_request_id"].as_str().unwrap(),
+                "Recorded.".into(),
+                OperatorApproval {
+                    decision: ApprovalDecision::Approved,
+                    recorded_by: "owner".into(),
+                    credential: ApprovalCredential::OperatorToken,
+                },
+            )
+            .await
+            .unwrap();
+        receipts.push(receipt);
+    }
+    let states = |env: &Env| {
+        receipts
+            .iter()
+            .map(|receipt| {
+                env.state
+                    .outbound
+                    .get(receipt["outbound_id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .state
+            })
+            .collect::<Vec<_>>()
+    };
+    env.state.outbound.fail_budget_reads_for_test(1);
+    env.relay().process_approvals().await;
+    assert_eq!(
+        states(&env),
+        [State::AwaitingApproval, State::AwaitingApproval]
+    );
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+    env.relay().process_approvals().await;
+    assert_eq!(states(&env), [State::Sent, State::Sent]);
+}
+
+/// The participant's projection itself serves one answer per mailbox answer
+/// identity, whatever records it is handed.
+#[tokio::test]
+async fn the_projection_shows_one_answer_per_identity() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let row = env.state.outbound.by_request(&id).unwrap().unwrap();
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    let answer = |sequence| super::store::RelayedAnswer {
+        sequence,
+        body: "use main".into(),
+        answers_seq: Some(4),
+    };
+    let view = super::tools::projection(
+        &row,
+        &engagement,
+        &request,
+        &[answer(Some(5)), answer(None)],
+    );
+    let answers = view["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["from"] == "requester")
+        .count();
+    assert_eq!(answers, 1, "{view}");
 }

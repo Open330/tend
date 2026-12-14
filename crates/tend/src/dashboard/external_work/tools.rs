@@ -319,7 +319,7 @@ async fn locate(
 
 /// What an external participant may see of a request: allowed fields only,
 /// never mailbox internals (participants, paths, provenance, other requests).
-fn projection(
+pub(super) fn projection(
     row: &super::store::Row,
     engagement: &Engagement,
     request: &CollaborationRequest,
@@ -348,7 +348,12 @@ fn projection(
     // Approved answers from C's record. Those with a sequence carry it (so the
     // participant can order them against their own updates); those without are
     // appended. The body is always C's approved text.
+    // One per mailbox answer identity (the store dedupes too).
+    let mut answered = std::collections::HashSet::new();
     for answer in relayed {
+        if answer.answers_seq.is_some_and(|seq| !answered.insert(seq)) {
+            continue;
+        }
         let mut item = json!({ "from": "requester", "body": answer.body });
         if let Some(seq) = answer.sequence {
             item["seq"] = json!(seq);
