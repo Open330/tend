@@ -67,8 +67,9 @@ struct ChatHome: View {
             )
             .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
         } detail: {
-            // The room keeps a readable width: a narrower window stops
-            // there rather than squeezing it (the list keeps its own).
+            // The room keeps a readable width, with the side panel beside
+            // it when open: a narrower window stops there rather than
+            // squeezing it (the list keeps its own).
             Group {
                 if let current {
                     RoomScreen(
@@ -88,7 +89,7 @@ struct ChatHome: View {
                 }
             }
             #if os(macOS)
-            .navigationSplitViewColumnWidth(min: 420, ideal: 680)
+            .navigationSplitViewColumnWidth(min: inspecting == nil ? 420 : 760, ideal: inspecting == nil ? 680 : 1020)
             #endif
         }
         .navigationSplitViewStyle(.balanced)
