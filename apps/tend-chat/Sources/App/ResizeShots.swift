@@ -3,8 +3,10 @@
 // person dragging its edge would, and writes a PNG after each step, named
 // with the width asked and the width the window took.
 // RESIZE_STEPS: widths and `toggle` (open or close the side panel), comma
-// separated; the window opens at the first width. Default
-// "1100,700,480,900,toggle,1200". RESIZE_INSPECT=1: open with the panel.
+// separated, and `hN` for a height of N; the window opens at the first
+// width. Default "1100,700,480,900,toggle,1200". RESIZE_INSPECT=1: open
+// with the panel. RESIZE_ONSCREEN=1: the window sits on screen, all but
+// transparent and letting clicks through (AppKit lists draw only there).
 #if os(macOS)
 import AppKit
 import SwiftUI
@@ -27,18 +29,41 @@ enum ResizeShots {
             let store = ChatStore(prefs: .ephemeral(), archive: nil)
             store.startDemo()
             try? await Task.sleep(for: .seconds(3))
+            // The room list alone at its narrowest and usual widths (in the
+            // window its rows do not show in a picture).
+            for width in [250.0, 300.0] {
+                let list = ListAlone().environment(store).environment(\.blobFinish, store.prefs.finish).tint(Theme.accent)
+                let hosting = NSHostingView(rootView: list.frame(width: width, height: 640))
+                hosting.frame = CGRect(x: 0, y: 0, width: width, height: 640)
+                let alone = NSWindow(contentRect: CGRect(x: -30_000, y: -30_000, width: width, height: 640),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+                alone.contentView = hosting
+                alone.orderFrontRegardless()
+                try? await Task.sleep(for: .seconds(1.5))
+                hosting.layoutSubtreeIfNeeded()
+                if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                    let name = "list-\(Int(width)).png"
+                    try? rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: name))
+                    print("wrote \(name)")
+                }
+                alone.orderOut(nil)
+            }
             let home = ChatHome(inspecting: inspecting)
                 .environment(store)
                 .environment(\.blobFinish, store.prefs.finish)
                 .tint(Theme.accent)
             let hosting = NSHostingView(rootView: home)
             hosting.sceneBridgingOptions = [.toolbars, .title]
-            let window = NSWindow(contentRect: CGRect(x: -30_000, y: -30_000, width: first, height: 700),
+            let onScreen = environment["RESIZE_ONSCREEN"] == "1"
+            let origin: CGFloat = onScreen ? 60 : -30_000
+            let window = NSWindow(contentRect: CGRect(x: origin, y: origin, width: first, height: 700),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                   backing: .buffered, defer: false)
             window.toolbarStyle = .unified
             window.contentView = hosting
             window.ignoresMouseEvents = true
+            if onScreen { window.alphaValue = 0.01 }
             window.orderFrontRegardless()
             try? await Task.sleep(for: .seconds(2))
             for (index, step) in steps.enumerated() {
@@ -47,6 +72,13 @@ enum ResizeShots {
                     NotificationCenter.default.post(name: togglePanel, object: nil)
                     try? await Task.sleep(for: .seconds(1.5))
                     name = "\(index + 1)-toggle"
+                } else if step.hasPrefix("h"), let height = Double(step.dropFirst()) {
+                    var frame = window.frame
+                    frame.origin.y += frame.height - height
+                    frame.size.height = height
+                    window.setFrame(frame, display: true)
+                    try? await Task.sleep(for: .seconds(1))
+                    name = "\(index + 1)-h\(Int(height))"
                 } else if let width = Double(step) {
                     // A drag keeps pulling while the window holds still; how
                     // long it held is printed (a stall a person would feel).
@@ -65,11 +97,23 @@ enum ResizeShots {
                 } else {
                     continue
                 }
-                snap(window, folder: folder, name: "\(name) (actual \(Int(window.frame.width))).png")
+                snap(window, folder: folder, name: "\(name) (actual \(Int(window.frame.width))x\(Int(window.frame.height))).png")
             }
             exit(0)
         }
         NSApplication.shared.run()
+    }
+
+    private struct ListAlone: View {
+        @State private var selection: String? = ChatHome.tend
+        @State private var query = ""
+        @State private var onComputer: String?
+        @FocusState private var searching: Bool
+
+        var body: some View {
+            RoomList(selection: $selection, query: $query, onComputer: $onComputer, searching: $searching,
+                     open: { _ in }, inspect: { _ in }, showSettings: {}, showPairing: {})
+        }
     }
 
     private static func snap(_ window: NSWindow, folder: URL, name: String) {
@@ -78,8 +122,24 @@ enum ResizeShots {
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: name))
-            print("wrote \(name) least=\(Int(window.minSize.width))")
+            print("wrote \(name) least=\(Int(window.minSize.width))\(lists(in: view))")
         }
+    }
+
+    /// The window's lists (the room list): rows and how wide they show, as
+    /// a check where the picture leaves them out (cacheDisplay skips them).
+    private static func lists(in view: NSView) -> String {
+        var found: [String] = []
+        func walk(_ view: NSView) {
+            if let table = view as? NSTableView, !table.isHiddenOrHasHiddenAncestor {
+                let visible = table.rows(in: table.visibleRect)
+                let width = Int(table.enclosingScrollView?.frame.width ?? table.frame.width)
+                found.append("list \(table.numberOfRows) rows, \(visible.length) in view, \(width) pt wide")
+            }
+            view.subviews.forEach(walk)
+        }
+        walk(view)
+        return found.isEmpty ? " no list shown" : " " + found.joined(separator: "; ")
     }
 }
 #endif

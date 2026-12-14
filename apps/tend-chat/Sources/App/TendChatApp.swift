@@ -12,13 +12,15 @@ struct TendChatApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .environment(store)
-                .tendPreferences(store.prefs)
-                .task {
-                    Notifier.start { [store] helper in store.openRequest = helper }
-                    if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
-                }
+            #if os(iOS)
+            if IPadShots.asked {
+                IPadShotsRunner()
+            } else {
+                home
+            }
+            #else
+            home
+            #endif
         }
         .commands { RoomCommands() }
         #if os(macOS)
@@ -31,6 +33,18 @@ struct TendChatApp: App {
                 .tendPreferences(store.prefs)
         }
         #endif
+    }
+}
+
+extension TendChatApp {
+    private var home: some View {
+        RootView()
+            .environment(store)
+            .tendPreferences(store.prefs)
+            .task {
+                Notifier.start { [store] helper in store.openRequest = helper }
+                if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
+            }
     }
 }
 

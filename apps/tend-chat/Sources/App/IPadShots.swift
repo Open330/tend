@@ -1,0 +1,75 @@
+// `--render-ipad` (iOS, launched in a simulator): draws the real home (the
+// demo) at iPad widths, full screen down to Split View and Stage Manager
+// sizes, with the size class each width gets, with and without the side
+// panel, and writes PNGs to Documents/ipad-shots, then prints
+// "ipad-shots done". For checking layouts where no person looks; see
+// PERFORMANCE.md.
+#if os(iOS)
+import SwiftUI
+import UIKit
+
+@MainActor
+enum IPadShots {
+    static var asked: Bool { CommandLine.arguments.contains("--render-ipad") }
+
+    struct Shape {
+        let name: String
+        let size: CGSize
+        let regular: Bool
+        let panel: Bool
+    }
+
+    /// iPad Pro 13" sizes: full screen, Split View 2/3, 1/2 and 1/3 in
+    /// landscape, and a Stage Manager window.
+    static let shapes: [Shape] = [
+        Shape(name: "full-landscape", size: CGSize(width: 1376, height: 1032), regular: true, panel: false),
+        Shape(name: "full-portrait", size: CGSize(width: 1032, height: 1376), regular: true, panel: false),
+        Shape(name: "split-two-thirds", size: CGSize(width: 904, height: 1032), regular: true, panel: false),
+        Shape(name: "split-half", size: CGSize(width: 678, height: 1032), regular: true, panel: false),
+        Shape(name: "stage-small", size: CGSize(width: 600, height: 800), regular: true, panel: false),
+        Shape(name: "split-third", size: CGSize(width: 375, height: 1032), regular: false, panel: false),
+        Shape(name: "full-portrait-panel", size: CGSize(width: 1032, height: 1376), regular: true, panel: true),
+        Shape(name: "split-half-panel", size: CGSize(width: 678, height: 1032), regular: true, panel: true),
+    ]
+
+    static func run(in scene: UIWindowScene) async {
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appending(path: "ipad-shots")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        try? await Task.sleep(for: .seconds(3))
+        for shape in shapes {
+            let home = ChatHome(inspecting: shape.panel ? .computers : nil)
+                .environment(store)
+                .tendPreferences(store.prefs)
+                .tint(Theme.accent)
+            let host = UIHostingController(rootView: home)
+            host.traitOverrides.horizontalSizeClass = shape.regular ? .regular : .compact
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: shape.size)
+            window.rootViewController = host
+            window.isHidden = false
+            try? await Task.sleep(for: .seconds(2.5))
+            host.view.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                _ = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let name = "\(shape.name)-\(Int(shape.size.width))x\(Int(shape.size.height)).png"
+            try? image.pngData()?.write(to: folder.appending(path: name))
+            print("wrote \(name)")
+            window.isHidden = true
+        }
+        print("ipad-shots done")
+    }
+}
+
+/// Stands in for the app while `--render-ipad` runs.
+struct IPadShotsRunner: View {
+    var body: some View {
+        Color.clear.task {
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            if let scene { await IPadShots.run(in: scene) } else { print("ipad-shots: no window scene") }
+        }
+    }
+}
+#endif
