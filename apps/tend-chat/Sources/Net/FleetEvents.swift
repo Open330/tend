@@ -182,13 +182,14 @@ enum FleetLink: Equatable, Sendable {
 /// How long the poller waits after a fetch before the next one. While the
 /// live signal is open, signals that keep coming without anything new (a
 /// dashboard that signals every small change) would have it fetch every
-/// 1.5 s for nothing; each such fetch stretches the wait after it (1.5, 3,
-/// then 4 s, no slower than the old 4 s poll). A fetch that found
+/// 1.5 s for nothing; each such fetch stretches the wait after it (1.5,
+/// 2.5, then 3 s: about half the fetches, an answer shown about 1.5 s
+/// later; measured against such a dashboard, PERFORMANCE.md). A fetch that found
 /// something steps it back one at once (a run of real changes is soon at
 /// 1.5 s again), and a wake after a quiet spell brings it straight back.
 /// Without the live signal (polling, or in the background) it stays 1.5 s.
 struct FleetPacer: Equatable, Sendable {
-    static let gaps: [Double] = [FleetLink.minGap, 3, 4]
+    static let gaps: [Double] = [FleetLink.minGap, 2.5, 3]
     /// A wake this long after the last wait ended is not part of a stream.
     static let quiet: Double = 2
 

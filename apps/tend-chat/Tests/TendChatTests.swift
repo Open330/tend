@@ -1183,12 +1183,12 @@ private final class Marker {}
         let old = rows[0].1, pacedNoisy = rows[1].1, pacedSparse = rows[3].1, quiet = rows[4].1, polling = rows[6].1
         // The model reproduces what jiun-mbp showed: a fetch every 1.5-2 s.
         #expect((30...41).contains(old.fetchesPerMinute))
-        // Against today's dashboard: about the old 4 s poll's fetches, and
-        // a change never later than one poll.
-        #expect(pacedNoisy.fetchesPerMinute <= polling.fetchesPerMinute + 2)
-        #expect(pacedNoisy.worst <= 4.3 + 0.01)
-        #expect(pacedSparse.fetchesPerMinute <= polling.fetchesPerMinute + 2)
-        #expect(pacedSparse.worst <= 4.3 + 0.01)
+        // Against today's dashboard: about half the fetches, and a change
+        // never later than the longest wait and a fetch.
+        #expect(pacedNoisy.fetchesPerMinute <= old.fetchesPerMinute * 0.6)
+        #expect(pacedNoisy.worst <= 3.3 + 0.01)
+        #expect(pacedSparse.fetchesPerMinute <= old.fetchesPerMinute * 0.6)
+        #expect(pacedSparse.worst <= 3.3 + 0.01)
         // With the new dashboard: a fraction of the fetches, shown at once.
         #expect(quiet.fetchesPerMinute < old.fetchesPerMinute / 4)
         #expect(quiet.worst <= FleetLink.minGap + 0.3 + 0.06)
@@ -1208,10 +1208,10 @@ private final class Marker {}
 
     @Test func thePacerStretchesOnlyForLiveFetchesThatFindNothing() {
         var pacer = FleetPacer()
-        #expect(pacer.gap(waited: 0, changed: false, live: true) == 3)
-        #expect(pacer.gap(waited: 0.5, changed: false, live: true) == 4)
-        #expect(pacer.gap(waited: 0, changed: false, live: true) == 4, "no slower than the old poll")
-        #expect(pacer.gap(waited: 0, changed: true, live: true) == 3, "found something: one step back, for this wait")
+        #expect(pacer.gap(waited: 0, changed: false, live: true) == 2.5)
+        #expect(pacer.gap(waited: 0.5, changed: false, live: true) == 3)
+        #expect(pacer.gap(waited: 0, changed: false, live: true) == 3, "no longer than 3 s")
+        #expect(pacer.gap(waited: 0, changed: true, live: true) == 2.5, "found something: one step back, for this wait")
         #expect(pacer.gap(waited: 0, changed: true, live: true) == 1.5)
         _ = pacer.gap(waited: 0, changed: false, live: true)
         #expect(pacer.gap(waited: 28, changed: false, live: true) == 1.5, "after a quiet spell (the 30 s poll): back")

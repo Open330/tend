@@ -839,8 +839,8 @@ the signal is live, else its set interval) or the app coming to the front.
 A signal during the fetch or the wait is kept, so the change after it is
 always fetched. While the signal is live, wakes keep coming within 2 s of
 the wait's end and the fetches find nothing new (a dashboard that signals
-every small change), the wait after each grows to 3 and then 4 s, about
-as often as the 4 s poll; a fetch that finds something steps it back at
+every small change), the wait after each grows to 2.5 and then 3 s, about
+half the fetches of a 1.5 s wait; a fetch that finds something steps it back at
 once, and a wake after a quieter spell brings it back to 1.5 s. Polling
 (no signal, or in the background) always waits 1.5 s. On iPhone it closes the stream in
 the background; on a Mac, while no window is visible.

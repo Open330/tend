@@ -27,12 +27,10 @@ struct ChatHome: View {
     @State private var onComputer: String?
     @FocusState private var searching: Bool
     @State private var inspecting: Inspect?
-    #if os(macOS)
     /// The list was folded away because the window got too narrow for it
     /// beside the room: it comes back when the window is wide again.
     @State private var listFolded = false
     @State private var windowWidth: CGFloat = 0
-    #endif
     @State private var showPairing = false
     @State private var showSettings = false
 
@@ -105,7 +103,8 @@ struct ChatHome: View {
             inspectingBinding.wrappedValue = inspecting == nil ? .computers : nil
         }
         #endif
-        #if os(macOS)
+        // On iPad too: a narrow Stage Manager window or Split View keeps
+        // the room readable the same way.
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
             // The first look counts as narrowing: a window restored too
             // narrow for the list folds it at once.
@@ -114,7 +113,6 @@ struct ChatHome: View {
             fold(narrowing: narrowing)
         }
         .onChange(of: columns) { _, now in if now != .detailOnly { listFolded = false } }
-        #endif
         #if os(iOS)
         .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
         #endif
@@ -207,9 +205,25 @@ struct ChatHome: View {
         searching = true
     }
 
-    #if os(macOS)
-    /// The least the room keeps: its own, and the side panel's when open.
-    private var roomMin: CGFloat { inspecting == nil ? 420 : 760 }
+    /// The least the room keeps: its own, and on a Mac the side panel's
+    /// when open (on iPad the system lays the panel over a narrow room).
+    private var roomMin: CGFloat {
+        #if os(macOS)
+        inspecting == nil ? 420 : 760
+        #else
+        380
+        #endif
+    }
+
+    /// The list's own width as it is laid out (iPad's floating sidebar is
+    /// wider than the Mac's least).
+    private var listWidth: CGFloat {
+        #if os(macOS)
+        250
+        #else
+        320
+        #endif
+    }
 
     /// Folds the list away as the window narrows past what the list and
     /// the room need side by side (a little before, so the drag goes on
@@ -217,7 +231,9 @@ struct ChatHome: View {
     /// if it was folded here, as the window widens again. Only a narrowing
     /// folds: a list the person shows in a narrow window stays.
     private func fold(narrowing: Bool) {
-        let both = 250 + roomMin
+        // On a phone (or a compact iPad window) the list is a page of its own.
+        guard !compact else { return }
+        let both = listWidth + roomMin
         if narrowing, columns != .detailOnly, windowWidth > 0, windowWidth < both + 40 {
             unanimated { columns = .detailOnly }
             listFolded = true
@@ -234,7 +250,6 @@ struct ChatHome: View {
         transaction.disablesAnimations = true
         withTransaction(transaction, change)
     }
-    #endif
 
     private func toggle(_ item: Inspect) {
         withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspect(inspecting == item ? nil : item) }

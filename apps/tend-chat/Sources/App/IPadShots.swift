@@ -49,7 +49,8 @@ enum IPadShots {
             window.frame = CGRect(origin: .zero, size: shape.size)
             window.rootViewController = host
             window.isHidden = false
-            try? await Task.sleep(for: .seconds(2.5))
+            // Long enough for the room's own fade-ins (the answer buttons).
+            try? await Task.sleep(for: .seconds(5))
             host.view.layoutIfNeeded()
             let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
                 _ = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
