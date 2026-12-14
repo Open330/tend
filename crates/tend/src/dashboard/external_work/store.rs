@@ -54,7 +54,8 @@ const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
 /// dispatches the same approved row twice after a stop between the two
 /// writes: a row in this state is `Sent` to every build, and this build
 /// dispatches it again at its next sweep (the mailbox dedupes it by its
-/// dispatch id), then clears the note.
+/// dispatch id), then clears the note. This build reads such a row as
+/// [`State::Sending`], never as `Sent`.
 pub(in crate::dashboard) const DISPATCHING_NOTE: &str = "dispatching";
 
 /// Where a proposal is.
@@ -65,6 +66,12 @@ pub(in crate::dashboard) enum State {
     AwaitingApproval,
     /// Sent to the participant (directly, or after approval).
     Sent,
+    /// Approved and on its way, not yet confirmed in the mailbox: stored as
+    /// `sent` with [`DISPATCHING_NOTE`] (so no build sends it twice), read
+    /// by this one as not sent. It takes a slot of the engagement's
+    /// concurrency budget, is no prior send for the first-send rules, and
+    /// its receipt says it has not been delivered yet.
+    Sending,
     /// The owner declined (or the card closed unanswered).
     Declined,
     /// The approval card became terminal with no owner decision (it was
@@ -81,7 +88,7 @@ impl State {
     fn as_str(self) -> &'static str {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
-            Self::Sent => "sent",
+            Self::Sent | Self::Sending => "sent",
             Self::Declined => "declined",
             Self::Expired => "expired",
             Self::Refused => "refused",
@@ -89,9 +96,10 @@ impl State {
         }
     }
 
-    fn parse(value: &str) -> Self {
+    fn parse(value: &str, note: Option<&str>) -> Self {
         match value {
             "awaiting_approval" => Self::AwaitingApproval,
+            "sent" if note == Some(DISPATCHING_NOTE) => Self::Sending,
             "sent" => Self::Sent,
             "declined" => Self::Declined,
             "expired" => Self::Expired,
@@ -105,6 +113,7 @@ impl State {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Sent => "sent",
+            Self::Sending => "sending",
             Self::Declined => "declined",
             Self::Expired => "expired",
             Self::Refused => "refused",
@@ -354,8 +363,23 @@ impl Store {
         self.connection()
             .execute(
                 "UPDATE outbound SET state = ?3, request_id = COALESCE(?4, request_id), \
-                 note = COALESCE(?5, note), updated_at = ?6 WHERE id = ?1 AND state = ?2",
-                params![id, from.as_str(), to.as_str(), request_id, note, at],
+                 note = CASE WHEN ?8 THEN ?7 WHEN ?9 THEN ?5 ELSE COALESCE(?5, note) END, \
+                 updated_at = ?6 WHERE id = ?1 AND state = ?2 AND \
+                 (CASE WHEN ?10 THEN note IS ?7 ELSE note IS NOT ?7 END)",
+                params![
+                    id,
+                    from.as_str(),
+                    to.as_str(),
+                    request_id,
+                    note,
+                    at,
+                    DISPATCHING_NOTE,
+                    // Into `Sending`: the note is the mark itself.
+                    to == State::Sending,
+                    // Out of `Sending`: the mark goes (the given note or none).
+                    from == State::Sending,
+                    from == State::Sending,
+                ],
             )
             .map(|changed| changed == 1)
             .map_err(io::Error::other)
@@ -465,6 +489,18 @@ impl Store {
         Ok(cleared == 1)
     }
 
+    /// The state column as stored, as any build reads it.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn stored_state_for_test(&self, id: &str) -> String {
+        self.connection()
+            .query_row(
+                "SELECT state FROM outbound WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     /// Make every later write of an approved payload fail, for a test of
     /// what a failure inside [`Self::confirm_dispatch`] leaves behind.
     #[cfg(test)]
@@ -510,7 +546,10 @@ impl Store {
                             body: String::new(),
                             answers_seq: 0,
                         },
-                        state: State::parse(&row.get::<_, String>(8)?),
+                        state: State::parse(
+                            &row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(11)?.as_deref(),
+                        ),
                         approval_request_id: row.get(9)?,
                         request_id: row.get(10)?,
                         note: row.get(11)?,
@@ -551,8 +590,14 @@ impl Store {
             .pop())
     }
 
+    /// The rows in `state` as this build reads it (`Sent` and `Sending`
+    /// share their stored value; the note tells them apart).
     pub(in crate::dashboard) fn in_state(&self, state: State) -> io::Result<Vec<Row>> {
-        self.rows("state = ?1", &state.as_str())
+        Ok(self
+            .rows("state = ?1", &state.as_str())?
+            .into_iter()
+            .filter(|row| row.state == state)
+            .collect())
     }
 
     /// The existing proposal for `(participant_id, dispatch_id)`, if any — the
@@ -579,22 +624,13 @@ impl Store {
 
     /// Whether this engagement has sent anything yet: its first send always
     /// needs the owner.
+    /// Only a confirmed send counts: a row still [`State::Sending`] is not one.
     pub(in crate::dashboard) fn has_sent(&self, engagement_id: &str) -> io::Result<bool> {
-        self.has_sent_besides(engagement_id, "")
-    }
-
-    /// [`Self::has_sent`], not counting the row `except` (one marked `Sent`
-    /// ahead of its dispatch, [`Self::dispatching`]).
-    pub(in crate::dashboard) fn has_sent_besides(
-        &self,
-        engagement_id: &str,
-        except: &str,
-    ) -> io::Result<bool> {
         self.connection()
             .query_row(
                 "SELECT COUNT(*) FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
-                 AND kind IN ('assignment', 'answer') AND id != ?2",
-                params![engagement_id, except],
+                 AND note IS NOT ?2 AND kind IN ('assignment', 'answer')",
+                params![engagement_id, DISPATCHING_NOTE],
                 |row| row.get::<_, i64>(0),
             )
             .map(|count| count > 0)

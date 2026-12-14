@@ -591,6 +591,12 @@ fn receipt_for(row: &Row) -> Result<Value, String> {
         State::Sent if row.request_id.is_some() => {
             Ok(receipt(row, "sent to the external participant"))
         }
+        // Approved, but the mailbox write is not confirmed (it failed for a
+        // while, or is under way): not delivered, and the relay retries it.
+        State::Sending => Ok(receipt(
+            row,
+            "approved and queued for the relay; not delivered yet (it retries)",
+        )),
         State::AwaitingApproval if row.approval_request_id.is_some() => Ok(receipt(
             row,
             &format!(
@@ -774,7 +780,15 @@ impl Relay {
         let Ok(rows) = self.store.recent(now_unix() - FOLLOW_WINDOW) else {
             return usize::MAX;
         };
-        let mut open = 0;
+        // A row still on its way takes its slot whether or not the mailbox
+        // has it yet (and however old it is).
+        let Ok(sending) = self.store.dispatching() else {
+            return usize::MAX;
+        };
+        let mut open = sending
+            .iter()
+            .filter(|r| r.engagement_id == engagement_id)
+            .count();
         for row in rows.iter().filter(|r| {
             r.engagement_id == engagement_id
                 && r.state == State::Sent
@@ -1266,9 +1280,9 @@ impl Relay {
                     .transition(
                         &row.id,
                         State::AwaitingApproval,
-                        State::Sent,
+                        State::Sending,
                         Some(&minted),
-                        Some(store::DISPATCHING_NOTE),
+                        None,
                         now_unix(),
                     )
                     .map_err(|e| e.to_string())?
@@ -1280,7 +1294,7 @@ impl Relay {
                     Err(SendFailure::Refused(error)) => {
                         let _ = self.store.transition(
                             &row.id,
-                            State::Sent,
+                            State::Sending,
                             State::Refused,
                             None,
                             Some(&error),
@@ -1449,7 +1463,7 @@ impl Relay {
                 Err(SendFailure::Refused(error)) => {
                     let _ = self.store.transition(
                         &row.id,
-                        State::Sent,
+                        State::Sending,
                         State::Refused,
                         None,
                         Some(&error),
@@ -1485,9 +1499,11 @@ impl Relay {
     /// Whether `id` is an assignment marked `Sent` ahead of a dispatch that
     /// has not finished ([`store::DISPATCHING_NOTE`]).
     fn dispatch_pending(&self, id: &str) -> bool {
-        self.store.get(id).ok().flatten().is_some_and(|row| {
-            row.state == State::Sent && row.note.as_deref() == Some(store::DISPATCHING_NOTE)
-        })
+        self.store
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.state == State::Sending)
     }
 
     async fn redispatch(&self, row: &Row) -> Result<String, SendFailure> {
@@ -1530,11 +1546,25 @@ impl Relay {
                     &row.work_id,
                 )
                 .map_err(SendFailure::Refused)?;
+            // The budget, rechecked as the uninterrupted send checks it: this
+            // row holds one slot itself, so any more than the budget besides
+            // it refuses it, the same way.
+            let others = self
+                .open_assignments(&engagement.id)
+                .await
+                .saturating_sub(1);
+            if others >= usize::try_from(engagement.max_concurrent).unwrap_or(0) {
+                return Err(SendFailure::Refused(format!(
+                    "@{} already has {} open assignments on this engagement (its budget)",
+                    row.participant_name, engagement.max_concurrent
+                )));
+            }
             self.dispatch_assignment(row, &engagement).await?
         };
+        // Confirmed sends only: another row still on its way is none.
         let first = !self
             .store
-            .has_sent_besides(&row.engagement_id, &row.id)
+            .has_sent(&row.engagement_id)
             .map_err(|e| SendFailure::Pending(e.to_string()))?;
         self.store
             .confirm_dispatch(
@@ -1718,7 +1748,7 @@ impl Relay {
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
-        self.recover_dispatching().await;
+        Box::pin(self.recover_dispatching()).await;
         let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
             return;
         };

@@ -3689,8 +3689,7 @@ async fn events_handler(
     let redact = !dashboard_details_authorized(&state, &headers);
     let mut snapshot = serde_json::to_value(&snapshot).unwrap_or_default();
     if redact {
-        crate::collaboration::omit_external_wake(&mut snapshot);
-        crate::collaboration::omit_external_mentions(&mut snapshot);
+        redact_event_frame(&mut snapshot);
     }
 
     // Construct the `SubscriberGuard` *first* so the connect bump and
@@ -3741,6 +3740,20 @@ async fn events_handler(
     Sse::new(combined).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
 }
 
+/// An `/api/events` frame (the snapshot or a transition) as anyone but the
+/// operator reads it, the same as a JSON response through
+/// [`external_redaction_middleware`] (which an event stream never passes):
+/// an agent's `last_prompt` that is a wake prompt left out, a field naming
+/// an external row left out, then any other string that is one of tend's
+/// external wake prompts (`last_response`, a recap...) reading `[external]`
+/// and any external id redacted.
+fn redact_event_frame(value: &mut serde_json::Value) {
+    crate::collaboration::omit_external_wake(value);
+    crate::collaboration::omit_external_mentions(value);
+    crate::collaboration::hide_external_wake_value(value);
+    crate::collaboration::redact::redact_value(value);
+}
+
 /// Map a single `BroadcastStream` poll result into the SSE event emitted on
 /// the wire. Extracted from [`events_handler`] so tests can drive both
 /// branches — `Ok(Transition)` and `Err(Lagged)` — without spinning up a
@@ -3753,8 +3766,7 @@ pub(crate) fn map_transition_recv_to_sse(
         Ok(t) => {
             let mut value = serde_json::to_value(&t).unwrap_or_default();
             if redact {
-                crate::collaboration::omit_external_wake(&mut value);
-                crate::collaboration::omit_external_mentions(&mut value);
+                redact_event_frame(&mut value);
             }
             SseEvent::default()
                 .event("transition")
@@ -7554,6 +7566,58 @@ mod tests {
                 .as_u64()
                 .is_some_and(|total| total > 0)
         );
+    }
+
+    /// An id-free external wake prompt echoed in an agent's other free
+    /// text (`last_response`, `recap`) reaches a public `/api/events`
+    /// reader neither in the snapshot nor in a transition, as the JSON
+    /// routes hide it; the operator's frames carry it.
+    #[tokio::test]
+    async fn event_frames_hide_an_external_wake_in_any_agent_field() {
+        let wake = "[tend] Notice from console: @muse (external participant) posted an update";
+        let mut agent = crate::agent_locator::tests::agent("echoing", None);
+        agent.last_response = Some(wake.into());
+        agent.recap = Some(wake.into());
+        agent.state = crate::AgentState::Working;
+        agent.started_at = OffsetDateTime::now_utc();
+        agent.last_activity_at = OffsetDateTime::now_utc();
+        agent.state_entered_at = OffsetDateTime::now_utc();
+        let state = public_read_state("secret");
+        state.store.hydrate(vec![agent.clone()]).await;
+        let app = router(state.clone());
+        for (auth, hidden) in [(None, true), (Some("Bearer secret"), false)] {
+            let mut builder = Request::builder().uri("/api/events");
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let mut body = response.into_body().into_data_stream();
+            let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let first = String::from_utf8_lossy(&first);
+            assert!(first.contains("echoing"), "{first}");
+            assert_eq!(!first.contains("@muse"), hidden, "{first}");
+        }
+        let transition = |redact: bool| {
+            let frame = map_transition_recv_to_sse(
+                Ok(Transition {
+                    from: crate::AgentState::Idle,
+                    to: crate::AgentState::Working,
+                    agent: Arc::new(agent.clone()),
+                }),
+                redact,
+            );
+            format!("{frame:?}")
+        };
+        assert!(!transition(true).contains("@muse"), "{}", transition(true));
+        assert!(transition(false).contains("@muse"));
     }
 
     /// An agent whose last prompt is tend's wake about an external

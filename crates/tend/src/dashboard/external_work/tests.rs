@@ -4701,9 +4701,9 @@ fn mark_dispatching(env: &Env, outbound_id: &str) -> super::store::Row {
         .transition(
             &row.id,
             State::AwaitingApproval,
-            State::Sent,
+            State::Sending,
             Some(&crate::collaboration::dispatch_row_id(&uuid, true)),
-            Some(super::store::DISPATCHING_NOTE),
+            None,
             1,
         )
         .unwrap());
@@ -4744,9 +4744,14 @@ async fn an_assignment_interrupted_around_its_dispatch_is_sent_exactly_once() {
                 .len()
         };
         assert_eq!(events().await, usize::from(already_dispatched));
-        // What a released build reads: a sent row, nothing left to send.
+        // What a released build reads: a sent row, nothing left to send;
+        // this build reads it as on its way, not sent.
         let stuck = env.state.outbound.get(&outbound_id).unwrap().unwrap();
-        assert_eq!(stuck.state, State::Sent);
+        assert_eq!(stuck.state, State::Sending);
+        assert_eq!(
+            env.state.outbound.stored_state_for_test(&outbound_id),
+            "sent"
+        );
         assert!(env
             .state
             .outbound
@@ -4806,11 +4811,7 @@ async fn a_mailbox_outage_leaves_an_interrupted_assignment_pending() {
     });
     down.recover_dispatching().await;
     let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
-    assert_eq!(pending.state, State::Sent);
-    assert_eq!(
-        pending.note.as_deref(),
-        Some(super::store::DISPATCHING_NOTE)
-    );
+    assert_eq!(pending.state, State::Sending);
     env.relay().process_approvals().await;
     let events = env
         .state
@@ -4877,11 +4878,7 @@ async fn a_failed_approval_record_leaves_the_assignment_pending_with_nothing_fix
     env.state.outbound.break_approved_payloads_for_test();
     env.relay().recover_dispatching().await;
     let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
-    assert_eq!(pending.state, State::Sent);
-    assert_eq!(
-        pending.note.as_deref(),
-        Some(super::store::DISPATCHING_NOTE)
-    );
+    assert_eq!(pending.state, State::Sending);
     assert!(env
         .state
         .outbound
@@ -4918,4 +4915,93 @@ fn only_a_definitive_mailbox_answer_refuses_a_send() {
             SendFailure::Refused(_)
         ));
     }
+}
+
+/// A row still on its way is not sent: it takes a slot of the engagement's
+/// concurrency budget at once (a new assignment past it is refused), and
+/// recovery rechecks the budget before it sends one again, refusing it as
+/// the uninterrupted send would when the others fill the budget.
+#[tokio::test]
+async fn a_sending_row_holds_a_budget_slot_and_recovery_rechecks_the_budget() {
+    let other = json!([{"kind": "repo", "url": "https://example.test/other"}]);
+    // Two sent and one on its way fill the budget of three.
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    for _ in 0..2 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    let (status, receipt) = env.assign(&engagement.id, other.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    mark_dispatching(&env, receipt["outbound_id"].as_str().unwrap());
+    let (status, reply) = env.assign(&engagement.id, json!([])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("budget"),
+        "{reply}"
+    );
+
+    // Approved before three others filled the budget, interrupted, then
+    // recovered: refused, nothing more sent.
+    drop(env);
+    let env = self::env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, receipt) = env.assign(&engagement.id, other).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let late = receipt["outbound_id"].as_str().unwrap().to_owned();
+    for _ in 0..3 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    mark_dispatching(&env, &late);
+    env.relay().recover_dispatching().await;
+    let row = env.state.outbound.get(&late).unwrap().unwrap();
+    assert_eq!(row.state, State::Refused, "{:?}", row.note);
+    assert!(row.note.unwrap_or_default().contains("budget"));
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.events.len(), 3);
+}
+
+/// Only a confirmed send is a prior send: two rows on their way on a fresh
+/// engagement do not count each other, so the first one recovery confirms
+/// fixes the engagement's inputs.
+#[tokio::test]
+async fn rows_on_their_way_are_no_prior_send_for_the_first_send_rules() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    for url in ["https://example.test/repo", "https://example.test/other"] {
+        let (status, receipt) = env
+            .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        mark_dispatching(&env, receipt["outbound_id"].as_str().unwrap());
+    }
+    assert!(!env.state.outbound.has_sent(&engagement.id).unwrap());
+    env.relay().recover_dispatching().await;
+    assert!(!env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A row on its way never reads as delivered: its receipt says it is
+/// queued and not delivered yet, with the state `sending`.
+#[tokio::test]
+async fn a_sending_rows_receipt_is_not_a_delivery() {
+    let env = env().await;
+    let (row, _) = pending_assignment(&env).await;
+    let row = env.state.outbound.get(&row.id).unwrap().unwrap();
+    let receipt = super::receipt_for(&row).unwrap();
+    assert_eq!(receipt["state"], "sending", "{receipt}");
+    let message = receipt["message"].as_str().unwrap();
+    assert!(!message.contains("sent to"), "{message}");
+    assert!(message.contains("not delivered"), "{message}");
 }

@@ -8679,7 +8679,7 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dashboard"))]
 impl CollaborationStore {
     /// Close a stored row in memory as `Cancelled` with this retirement
     /// evidence, as the mailbox itself does (a dispatch committed past its
