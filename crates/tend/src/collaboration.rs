@@ -1090,6 +1090,18 @@ impl Participant {
         }
     }
 
+    /// The operator console as a person's answer from the dashboard, or a
+    /// decline from `tend review decline`, is recorded: one sender for
+    /// both, so a question declined either way reads the same.
+    #[must_use]
+    pub fn operator_console() -> Self {
+        Self::console(RoomId {
+            host: "web".into(),
+            socket: None,
+            window_id: "dashboard".into(),
+        })
+    }
+
     /// A mailbox endpoint for one external participant's engagement. It is not
     /// a pane and not the console: `external` carries its identity, the room is
     /// the fixed off-tmux [`EXTERNAL_ROOM_HOST`], and the session id lives in
@@ -1216,6 +1228,22 @@ pub enum WorkMode {
     #[default]
     ReadOnly,
     Execute,
+}
+
+/// What a question's asker reads when the person declines it without a
+/// reason. In English: the asking agent reads it, not the person
+/// (Tend for Mac's `FleetDecisions.declinedBody` says the same).
+pub const DECLINED_WITHOUT_REASON: &str = "The person declined this question from Tend without answering it. Do not wait for an answer to it; ask again only if it still matters.";
+
+/// A decline's reply body. A reason is optional when declining: the asker
+/// still reads why nothing came (the Mac sends the same words).
+#[must_use]
+pub fn declined_reply(reason: String) -> String {
+    if reason.trim().is_empty() {
+        DECLINED_WITHOUT_REASON.to_owned()
+    } else {
+        reason
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -5200,6 +5228,29 @@ impl CollaborationStore {
                 device: true,
                 ..OperatorGuard::default()
             },
+            None,
+        ))
+        .await
+    }
+
+    /// The person declines `request_id` as the operator console, as the
+    /// dashboard's decline records it (`decision_decline`): its asker gets
+    /// `note`, or [`DECLINED_WITHOUT_REASON`] for none, whether or not it is
+    /// still live. Only while the question is still at `generation`; a
+    /// newer one is [`CollaborationError::Changed`] with nothing recorded.
+    pub async fn decline_as_operator(
+        &self,
+        request_id: &str,
+        generation: u64,
+        note: Option<String>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        Box::pin(self.reply_as_operator(
+            &Participant::operator_console(),
+            request_id,
+            RequestStatus::Declined,
+            declined_reply(note.unwrap_or_default()),
+            None,
+            Some(generation),
             None,
         ))
         .await

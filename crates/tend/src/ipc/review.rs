@@ -171,15 +171,44 @@ pub(super) async fn decision_response(
             ("decision_seen", response)
         }
         body @ (RequestBody::DecisionKeep { .. }
-        | RequestBody::DecisionCloseUnanswerable { .. }) => {
+        | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionDecline { .. }) => {
             Box::pin(subject_response(collaboration, store, body)).await
         }
         _ => ("decision", Response::err("not a decision request")),
     }
 }
 
-/// Serve `decision_keep` and `decision_close_unanswerable`
-/// (`subject_check.rs`): operator-console actions, like the cleanup.
+/// Serve `decision_decline`: the person declines one open question as the
+/// operator console, as the dashboard's Decline records it. The
+/// agent-caller check is the dispatcher's, before this.
+async fn decline_response(
+    collaboration: &crate::collaboration::CollaborationStore,
+    origin: Option<&crate::collaboration::CollaborationOrigin>,
+    request_id: &str,
+    generation: u64,
+    note: Option<String>,
+) -> Response {
+    if let Some(refused) = operator_only(origin) {
+        return Response::err(refused.to_string());
+    }
+    match collaboration
+        .decline_as_operator(request_id, generation, note)
+        .await
+    {
+        Ok(request) => Response {
+            decision_decline: Some(Box::new(crate::decision_queue::DeclineReceipt {
+                request_id: request.id,
+                status: request.status,
+            })),
+            ..Response::ok()
+        },
+        Err(error) => Response::err(error.to_string()),
+    }
+}
+
+/// Serve `decision_keep`, `decision_close_unanswerable` (`subject_check.rs`)
+/// and `decision_decline`: operator-console actions, like the cleanup.
 async fn subject_response(
     collaboration: &crate::collaboration::CollaborationStore,
     store: &super::SharedStore,
@@ -235,6 +264,22 @@ async fn subject_response(
             };
             ("decision_close_unanswerable", response)
         }
+        RequestBody::DecisionDecline {
+            request_id,
+            generation,
+            note,
+            origin,
+        } => (
+            "decision_decline",
+            Box::pin(decline_response(
+                collaboration,
+                origin.as_ref(),
+                &request_id,
+                generation,
+                note,
+            ))
+            .await,
+        ),
         _ => ("decision", Response::err("not a decision request")),
     }
 }

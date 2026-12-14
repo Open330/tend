@@ -329,6 +329,22 @@ pub(super) enum RequestBody {
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },
+    /// Decline one open question as the operator console
+    /// (`decision_decline_v1`): what the dashboard's
+    /// `POST /api/decisions/requests/{id}` with `declined` records, for the
+    /// CLI. Its asker gets `note`, or the standard declined reply, whether
+    /// or not it is still live. Recorded only while the question is still
+    /// at `generation`. The console origin is required, and a caller in an
+    /// agent's pane or under an agent process is refused: the person
+    /// declines, an agent does not.
+    DecisionDecline {
+        request_id: String,
+        generation: u64,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        origin: Option<collaboration::CollaborationOrigin>,
+    },
     /// Seen for one of another Fleet host's FYIs, sent from here over Fleet
     /// (`collaboration_fyi_v1`). As for `decision_keep_on_host`.
     DecisionSeenOnHost {
@@ -1525,6 +1541,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::subject_check::DECISION_VIA_FLEET_CAPABILITY,
     collaboration::subject_check::DECISION_ON_HOST_CAPABILITY,
     collaboration::fyi::FYI_CAPABILITY,
+    crate::decision_queue::DECISION_DECLINE_CAPABILITY,
     collaboration::EXTERNAL_PARTICIPANT_CAPABILITY,
     collaboration::EXTERNAL_OUTBOUND_CAPABILITY,
     crate::work::WORK_BACKLOG_CAPABILITY,
@@ -1857,6 +1874,9 @@ pub struct Response {
     /// `collaboration_fyi_v1`: what `decision_seen` recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_seen: Option<Box<collaboration::fyi::SeenOutcome>>,
+    /// `decision_decline_v1`: the question `decision_decline` declined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_decline: Option<Box<crate::decision_queue::DeclineReceipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pipeline_claims: Option<Vec<PipelineClaim>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2014,6 +2034,7 @@ impl Response {
             decision_keep: None,
             decision_close_unanswerable: None,
             decision_seen: None,
+            decision_decline: None,
             work_records: None,
             work_record: None,
             work_queue: None,

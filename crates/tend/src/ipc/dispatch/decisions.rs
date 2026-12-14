@@ -75,6 +75,19 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 context.via_fleet.clone_from(via_fleet);
                 context
             }),
+        RequestBody::DecisionDecline {
+            origin, request_id, ..
+        } => origin
+            .as_ref()
+            .filter(|origin| origin.console)
+            .map(|origin| {
+                let mut context = CollaborationAuditContext::new(
+                    CollaborationAuditOperation::DecisionDecline,
+                    origin.clone(),
+                );
+                context.request_id = Some(request_id.clone());
+                context
+            }),
         RequestBody::SystemAskCleanup {
             apply: true,
             origin,
@@ -217,6 +230,20 @@ pub(super) async fn handle(
             "only the person marks an FYI seen: run this from your own terminal, \
              not from an agent, or use the Mac app or the dashboard",
         )));
+    }
+    // Decline: only the person, as on the dashboard. An agent that could
+    // decline would answer every other agent's question for them.
+    if matches!(body, RequestBody::DecisionDecline { .. }) {
+        if let Some(refused) = Box::pin(refuse_agent_caller(
+            ctx,
+            conn,
+            "only the person declines a question",
+        ))
+        .await
+        {
+            turn.kind = "decision_decline";
+            return Ok(Flow::Respond(Response::err(refused)));
+        }
     }
     let store = &ctx.store;
     let collaboration = &ctx.collaboration;
@@ -471,7 +498,8 @@ pub(super) async fn handle(
         | RequestBody::SystemAskCleanup { .. }
         | RequestBody::DecisionKeep { .. }
         | RequestBody::DecisionSeen { .. }
-        | RequestBody::DecisionCloseUnanswerable { .. }) => {
+        | RequestBody::DecisionCloseUnanswerable { .. }
+        | RequestBody::DecisionDecline { .. }) => {
             let audit = decision_audit(&body);
             let (name, response) = Box::pin(super::review::decision_response(
                 reviews,
