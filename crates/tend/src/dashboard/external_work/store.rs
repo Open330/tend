@@ -496,6 +496,17 @@ impl Store {
         Ok(cleared == 1)
     }
 
+    /// Move a row's creation time, for a sweep-order test.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn set_created_at_for_test(&self, id: &str, at: i64) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET created_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+    }
+
     /// Make every later read and write of the outbound rows fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn break_outbound_for_test(&self) {

@@ -1587,6 +1587,31 @@ impl Relay {
         }
     }
 
+    /// Every awaiting assignment row whose dispatch the mailbox already holds
+    /// and matches ([`Self::committed_dispatch`]: a released build wrote it
+    /// before marking the row sent) is finished as sent at the start of a
+    /// sweep, before any budget is counted, so a new send never goes past
+    /// the budget beside an interrupted one. Rows on their way are
+    /// reconciled by [`Self::recover_dispatching`] right after, before any
+    /// new send too. A row whose dispatch is not there, or that is refused
+    /// or cannot be read now, is left for the sweep's ordinary handling.
+    async fn reconcile_committed(&self) {
+        let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
+            return;
+        };
+        for row in rows.iter().filter(|row| {
+            matches!(row.payload, Payload::Assignment { .. }) && !row.engagement_id.is_empty()
+        }) {
+            let _sending = SENDING.lock().await;
+            if let Ok(Some(request_id)) = self.finish_committed_dispatch(row).await {
+                let mut done = row.clone();
+                done.state = State::Sent;
+                done.request_id = Some(request_id);
+                self.audit(&done, "recovery", "sent_recovered").await;
+            }
+        }
+    }
+
     /// Record a resent direct send as `Sent`; an assignment already is, by
     /// its own send. Whether this call is the one that did.
     fn mark_direct_sent(&self, row: &Row, request_id: &str) -> bool {
@@ -1613,13 +1638,26 @@ impl Relay {
     /// uninterrupted send refuses it); one closed after it was delivered is
     /// a send that happened. A lookup error leaves the row pending.
     async fn committed_dispatch(&self, row: &Row) -> Result<Option<String>, SendFailure> {
-        let (proposer, _, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
+        let (proposer, request, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
+        let to = Participant::external(&row.participant_id, &row.engagement_id);
         for id in [
             collaboration::dispatch_row_id(&uuid, true),
             collaboration::dispatch_row_id(&uuid, false),
         ] {
             match self.collaboration.peek_for(&proposer, &id).await {
                 Ok(found) => {
+                    // Only this very dispatch counts: a different request
+                    // under the id is never taken for a send. It is refused
+                    // with the reason, as a retried dispatch meeting it is
+                    // (a dispatch conflict); nothing is sent.
+                    if !collaboration::CollaborationStore::is_external_dispatch_of(
+                        &found, &proposer, &to, &request,
+                    ) {
+                        return Err(SendFailure::Refused(format!(
+                            "the mailbox holds a different request under this assignment's dispatch id ({}); nothing was sent",
+                            found.id
+                        )));
+                    }
                     if found.status.is_terminal()
                         && found.retirement.as_ref().is_some_and(|retirement| {
                             retirement.evidence == collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE
@@ -1929,6 +1967,9 @@ impl Relay {
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
+        // Reconciled first, so the budget every send below checks counts
+        // what the mailbox already holds.
+        Box::pin(self.reconcile_committed()).await;
         Box::pin(self.recover_dispatching()).await;
         let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
             return;

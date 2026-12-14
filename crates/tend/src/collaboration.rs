@@ -6081,6 +6081,26 @@ impl CollaborationStore {
     /// always empty. The created attempt is the one `external_claim` accepts.
     /// A pane `from` keeps its reply-wake and sees the endpoint's updates on
     /// the request thread (external updates never wake; the metadata is read).
+    /// Whether `existing` is the external dispatch of `input` from `from`
+    /// to `endpoint`: the same identity check a retried dispatch with that
+    /// dispatch id gets ([`Self::external_dispatch`]: sender, recipient,
+    /// contract, body and every other field), so a row found under the id
+    /// is taken for this dispatch only when it is this dispatch.
+    #[must_use]
+    pub fn is_external_dispatch_of(
+        existing: &CollaborationRequest,
+        from: &Participant,
+        endpoint: &Participant,
+        input: &NewRequest,
+    ) -> bool {
+        let mut input = input.clone();
+        // As `external_dispatch` normalizes it before the commit.
+        input.paths.clear();
+        input.allow_path_overlap = false;
+        let body = input.body.trim().to_string();
+        dispatch_matches(existing, from, endpoint, &input, &body)
+    }
+
     pub async fn external_dispatch(
         &self,
         from: Participant,

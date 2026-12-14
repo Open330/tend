@@ -5500,3 +5500,159 @@ async fn a_released_builds_interrupted_direct_send_is_finished_after_the_upgrade
     assert_eq!(after.state, State::Sent, "{after:?}");
     assert_eq!(after.request_id.as_deref(), Some(legacy.as_str()));
 }
+
+/// At the default budget of 3: two confirmed assignments, one a released
+/// build already dispatched (as `dispatch-<uuid>`) before marking its row
+/// sent, and a new approval proposed before it. The sweep reconciles the
+/// interrupted one first, so the new one is refused for the budget instead
+/// of making four open assignments.
+#[tokio::test]
+async fn an_interrupted_legacy_dispatch_holds_its_budget_slot_after_the_upgrade() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    assert_eq!(
+        engagement.max_concurrent,
+        crate::dashboard::external::DEFAULT_MAX_CONCURRENT
+    );
+    assert_eq!(engagement.max_concurrent, 3);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let awaiting = |url: &'static str| {
+        let (env, engagement) = (&env, engagement.clone());
+        async move {
+            let (status, receipt) = env
+                .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+            receipt
+        }
+    };
+    let new = awaiting("https://example.test/new").await;
+    let legacy = awaiting("https://example.test/legacy").await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    // The released build dispatched the legacy one after its approval and
+    // stopped before marking it sent.
+    let legacy_row = row_of(&legacy);
+    let current = env
+        .relay()
+        .dispatch_assignment(&legacy_row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(legacy_row.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy_id)
+        .await;
+    // The new proposal is older, so an ordinary sweep reaches it first.
+    let new_row = row_of(&new);
+    env.state
+        .outbound
+        .set_created_at_for_test(&legacy_row.id, new_row.created_at + 10);
+    for receipt in [&legacy, &new] {
+        env.state
+            .collaboration
+            .reply_with_operator_approval(
+                &relay_console(),
+                receipt["approval_request_id"].as_str().unwrap(),
+                "Recorded.".into(),
+                OperatorApproval {
+                    decision: ApprovalDecision::Approved,
+                    recorded_by: "owner".into(),
+                    credential: ApprovalCredential::OperatorToken,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    env.relay().process_approvals().await;
+    let legacy_after = row_of(&legacy);
+    assert_eq!(legacy_after.state, State::Sent, "{legacy_after:?}");
+    assert_eq!(legacy_after.request_id.as_deref(), Some(legacy_id.as_str()));
+    let new_after = row_of(&new);
+    assert_eq!(new_after.state, State::Refused, "{new_after:?}");
+    assert!(
+        new_after.note.as_deref().unwrap_or("").contains("budget"),
+        "{new_after:?}"
+    );
+    let sent = env
+        .state
+        .outbound
+        .in_state(State::Sent)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.engagement_id == engagement.id)
+        .count();
+    assert_eq!(sent, 3);
+}
+
+/// A request found under an assignment's dispatch id that is not that
+/// assignment (another sender, recipient or payload) is never taken for its
+/// send: the row is refused with the reason and nothing is sent.
+#[tokio::test]
+async fn a_different_request_under_the_dispatch_id_is_never_taken_for_the_send() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/mine"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let (_, other) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/other"}]),
+        )
+        .await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let mine = row_of(&receipt);
+    // Another assignment's request, stored under this one's legacy id.
+    let stray = env
+        .relay()
+        .dispatch_assignment(&row_of(&other), &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(mine.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&stray, &legacy_id)
+        .await;
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let after = row_of(&receipt);
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    assert!(
+        after
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different request"),
+        "{after:?}"
+    );
+    let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(matches!(
+        env.state.collaboration.peek_for(&agent(None), &fresh).await,
+        Err(crate::collaboration::CollaborationError::NotFound(_))
+    ));
+}
