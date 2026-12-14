@@ -1089,9 +1089,9 @@ struct Unit {
     agents: Vec<usize>,
     helpers: Vec<usize>,
     focus: Option<usize>,
-    /// The agent a view shows as the focus when it is not `focus`
-    /// ([`device_headed`]): display only, never the unit's authority.
-    shown_focus: Option<usize>,
+    /// The focus a view shows ([`device_headed`]): display only, never the
+    /// unit's authority.
+    shown_focus: ShownFocus,
     /// A blocked or failed stage of its run, with the agent on it (if
     /// any): an ordinary source the person is needed for, whatever its
     /// agents ask ([`ordinary_ask`]).
@@ -1104,6 +1104,27 @@ struct Unit {
     orphan_helper: bool,
     probable_helper: bool,
     empty_session: bool,
+}
+
+/// Which focus a view shows of a unit ([`Unit::shown_focus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShownFocus {
+    /// Its own focus.
+    Own,
+    /// Another of its agents.
+    Agent(usize),
+    /// No session at all.
+    Nobody,
+}
+
+impl ShownFocus {
+    fn of(self, own: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Own => own,
+            Self::Agent(i) => Some(i),
+            Self::Nobody => None,
+        }
+    }
 }
 
 impl Unit {
@@ -1464,7 +1485,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
-        shown_focus: None,
+        shown_focus: ShownFocus::Own,
         blocked: blocked_line,
     }
 }
@@ -1507,7 +1528,7 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
-        shown_focus: None,
+        shown_focus: ShownFocus::Own,
         blocked: None,
     }
 }
@@ -2070,7 +2091,7 @@ fn turn_unit(
     if external_ask(unit, agents, waiting) {
         item["external"] = Value::Bool(true);
     }
-    let shown_focus = unit.shown_focus.or(unit.focus).map(|i| &agents[i]);
+    let shown_focus = unit.shown_focus.of(unit.focus).map(|i| &agents[i]);
     if let Some(entry) =
         shown_focus.and_then(|agent| shown.get(&(agent.host.alias.as_str(), agent.session())))
     {
@@ -2197,13 +2218,15 @@ fn device_headed<'u>(
     }
     let mut shown = unit.clone();
     if let Some(i) = ordinary_ask(unit, agents, waiting) {
-        shown.shown_focus = Some(i);
+        shown.shown_focus = ShownFocus::Agent(i);
         shown.headline = LineSource::OwnerSays(i);
     } else {
         // A blocked or failed stage, which needs the person whatever the
         // agents ask.
         let (line, on) = unit.blocked.clone()?;
-        shown.shown_focus = on;
+        // The stage's own agent, else no session at all: never the
+        // agent external participants asked.
+        shown.shown_focus = on.map_or(ShownFocus::Nobody, ShownFocus::Agent);
         shown.headline = line;
     }
     shown.replaced = None;
@@ -2275,7 +2298,7 @@ fn unit_json(
         Value::Null
     };
     // The focus a view shows; the unit's authority is always its own.
-    let shown_focus = unit.shown_focus.or(unit.focus);
+    let shown_focus = unit.shown_focus.of(unit.focus);
     let needs_account = unit.lane == Lane::NeedsYou
         && shown_focus
             .is_some_and(|i| matches!(agents[i].status, Status::Limited { covered: false }));
@@ -2824,7 +2847,36 @@ impl BoardDraft<'_> {
                         json!([agent.host.alias, agent.session(), status, approvals])
                     })
                     .collect();
-                (unit.id.clone(), Value::Array(sources))
+                // A blocked or failed stage as it reads (its error included).
+                let blocked = unit
+                    .blocked
+                    .as_ref()
+                    .map_or(Value::Null, |(line, _)| json!(format!("{line:?}")));
+                // What only external participants asked: each wake question
+                // and the response it was cut from (the operator's
+                // revision only, [`unit_keys`]).
+                let external: Vec<Value> = unit
+                    .agents
+                    .iter()
+                    .chain(&unit.helpers)
+                    .map(|i| &self.agents[*i])
+                    .filter(|agent| wake_asked(agent))
+                    .map(|agent| {
+                        json!([
+                            agent.host.alias,
+                            agent.session(),
+                            format!("{:?}", agent.status),
+                            str_of(agent.agent, "last_response"),
+                        ])
+                    })
+                    .collect();
+                (
+                    unit.id.clone(),
+                    json!({
+                        "ordinary": [sources, blocked],
+                        "external": (!external.is_empty()).then_some(external),
+                    }),
+                )
             })
             .collect()
     }

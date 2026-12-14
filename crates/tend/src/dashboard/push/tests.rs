@@ -2007,7 +2007,9 @@ async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
     assert_eq!(status, StatusCode::OK, "{owner}");
     let own = lead_unit(&owner);
     assert!(own.get("external").is_none(), "{own}");
-    assert_eq!(own["later_revision"], shown["later_revision"]);
+    // The operator's revision covers the external question too; a
+    // device's never does.
+    assert_ne!(own["later_revision"], shown["later_revision"]);
     assert_eq!(own["authority"], shown["authority"]);
     tick(&h, 15).await;
     let sent = fake.take();
@@ -2015,18 +2017,29 @@ async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
     assert_eq!(sent[0].body["aps"]["badge"], 1);
 }
 
-/// A Later mark set on a device's copy of a mixed unit (an external wake
-/// question with an ordinary helper) holds on the operator's board too,
-/// and reading either view again wakes nothing: the unit's authority is
-/// its own on every view, whatever focus a view shows.
+/// A Later mark covers what the board it was set on showed. Set on a
+/// device's copy of a mixed unit (an external wake question with an
+/// ordinary helper), it hides the unit on devices only: the operator still
+/// has the external question in Your turn. Set by the operator, it hides
+/// the unit on both boards. Reading either board again, over and over,
+/// wakes nothing; the unit's authority is the same on both.
 #[tokio::test]
-async fn a_later_mark_on_a_mixed_unit_holds_across_views() {
+async fn a_device_later_mark_never_hides_a_mixed_units_external_part() {
     let fake = Fake::start().await;
     let h = harness(push_on(&fake, &[Environment::Production], false)).await;
     let operate = pair_operate(&h.app).await;
     wake_asked_lead(&h.state, "Should I merge it now?").await;
     ordinary_helper(&h.state, "Allow the edit?").await;
-    let (_, home) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
+    let read = |path: &'static str, token: String| {
+        let h = &h;
+        async move {
+            h.state.home_sources.forget_boards().await;
+            let (status, board) = call(&h.app, "GET", path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{board}");
+            board
+        }
+    };
+    let home = read("/api/device/home", operate.clone()).await;
     let shown = lead_unit(&home);
     let request = serde_json::from_value(json!({
         "id": shown["authority"], "revision": shown["later_revision"], "choice": "until_change",
@@ -2036,21 +2049,42 @@ async fn a_later_mark_on_a_mixed_unit_holds_across_views() {
         .await
         .unwrap();
     for _ in 0..2 {
+        let device = read("/api/device/home", operate.clone()).await;
+        assert_eq!(device["counts"]["your_turn"], 0, "{device}");
+        assert_eq!(device["lanes"]["deferred"]["count"], 1, "{device}");
+        let owner = read("/api/home", TOKEN.to_owned()).await;
+        assert_eq!(owner["counts"]["your_turn"], 1, "{owner}");
+        let own = lead_unit(&owner);
+        assert!(own.to_string().contains("Should I merge"), "{own}");
+        assert_eq!(own["authority"], shown["authority"]);
+    }
+    // The operator's own mark hides it on both.
+    let owner = read("/api/home", TOKEN.to_owned()).await;
+    let own = lead_unit(&owner);
+    let request = serde_json::from_value(json!({
+        "id": own["authority"], "revision": own["later_revision"], "choice": "until_change",
+    }))
+    .unwrap();
+    crate::dashboard::home::set_later(&h.state, "owner", request, false, false)
+        .await
+        .unwrap();
+    for _ in 0..2 {
         for (path, token) in [("/api/home", TOKEN), ("/api/device/home", operate.as_str())] {
-            h.state.home_sources.forget_boards().await;
-            let (status, board) = call(&h.app, "GET", path, Some(token), None).await;
-            assert_eq!(status, StatusCode::OK, "{board}");
+            let board = read(path, token.to_owned()).await;
             assert_eq!(board["counts"]["your_turn"], 0, "{path}: {board}");
             assert_eq!(board["lanes"]["deferred"]["count"], 1, "{path}: {board}");
+            assert!(!board.to_string().contains("owner_revision"), "{board}");
+            assert!(!board.to_string().contains("device_revision"), "{board}");
         }
     }
 }
 
 /// The helper of a mixed unit asks something new without its state, the
 /// lead's headline, last turn, approvals or stages changing: the unit's
-/// keyed revision changes on both views alike (a Later mark does not keep
-/// the new question hidden). A new external wake question alone changes
-/// nothing a device is shown, its revision included.
+/// keyed revision changes on both views (a Later mark does not keep the
+/// new question hidden). A new external wake question alone changes
+/// nothing a device is shown, its revision included, and changes the
+/// operator's revision.
 #[tokio::test]
 async fn a_helpers_new_question_changes_a_mixed_units_revision_on_both_views() {
     let fake = Fake::start().await;
@@ -2066,14 +2100,10 @@ async fn a_helpers_new_question_changes_a_mixed_units_revision_on_both_views() {
         (lead_unit(&owner), lead_unit(&device))
     };
     let (owner, device) = read().await;
-    assert_eq!(owner["later_revision"], device["later_revision"]);
     ordinary_helper(&h.state, "Allow the delete?").await;
     let (changed_owner, changed_device) = read().await;
     assert_ne!(changed_owner["later_revision"], owner["later_revision"]);
-    assert_eq!(
-        changed_device["later_revision"],
-        changed_owner["later_revision"]
-    );
+    assert_ne!(changed_device["later_revision"], device["later_revision"]);
     assert!(
         changed_device.to_string().contains("Allow the delete"),
         "{changed_device}"
@@ -2090,6 +2120,10 @@ async fn a_helpers_new_question_changes_a_mixed_units_revision_on_both_views() {
         "{external_device}"
     );
     assert_eq!(external_device, changed_device);
+    assert_ne!(
+        external_owner["later_revision"],
+        changed_owner["later_revision"]
+    );
 }
 
 /// An agent only external participants need (its question cut from an

@@ -444,7 +444,8 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 /// - a Fleet host whose relay filters: its read without external cards (in
 ///   a device's words, as its relay redacts them), the operator's plain
 ///   read ([`refilled`]) for the operator's words of the same items (an
-///   item it lacks keeps the device's words; its keys are the same), and an
+///   item it lacks, or has in another generation, keeps the device's
+///   words; its keys are the held read's), and an
 ///   external-only read for the external cards;
 /// - any other Fleet host: the operator's plain read alone, on a page of
 ///   `limit` cards besides external ones ([`refilled`]), marked
@@ -595,7 +596,16 @@ fn with_operator_words(
     {
         for item in items.iter_mut() {
             let shown = item.clone();
-            if let Some(own) = item_identity(item).and_then(|id| words.get(&id)) {
+            // Only the same generation of the card (the same keys): one
+            // changed between the two reads keeps the device's words on
+            // both boards, never two generations' keys.
+            if let Some(own) = item_identity(item)
+                .and_then(|id| words.get(&id))
+                .filter(|own| {
+                    own.pointer("/card_keys/revision") == item.pointer("/card_keys/revision")
+                        && own.pointer("/card_keys/updates") == item.pointer("/card_keys/updates")
+                })
+            {
                 *item = (*own).clone();
             }
             item["device_view"] = shown;

@@ -594,28 +594,92 @@ pub(crate) fn unit_keys(
                 .as_str()
                 .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
                 .unwrap_or("");
-            let sources = attention.get(id).cloned().unwrap_or(Value::Null);
-            let bound = json!(["revision", "unit", id, host, keyed_material(card), sources]);
-            Some((
-                id.to_owned(),
-                json!({
-                    "revision": crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes()),
-                    crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
-                }),
-            ))
+            let sources = attention.get(id);
+            let ordinary = sources.map_or(Value::Null, |s| s["ordinary"].clone());
+            let bound = json!(["revision", "unit", id, host, keyed_material(card), ordinary]);
+            let device = crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes());
+            // What only external participants asked: the operator's
+            // revision covers it too; a device's never does.
+            let external = sources.map_or(Value::Null, |s| s["external"].clone());
+            let headline = if card["external_text"] == true {
+                card["headline"].clone()
+            } else {
+                Value::Null
+            };
+            let full = if external.is_null() && headline.is_null() {
+                device.clone()
+            } else {
+                let bound = json!([
+                    "revision",
+                    "unit-owner",
+                    id,
+                    host,
+                    device,
+                    external,
+                    headline
+                ]);
+                crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes())
+            };
+            let mut keys = json!({
+                "revision": full,
+                crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
+            });
+            if full != device {
+                keys[DEVICE_REVISION_FIELD] = json!(device);
+            }
+            Some((id.to_owned(), keys))
         })
         .collect()
 }
 
+/// A unit's revision as a paired device's board reads it, beside the
+/// operator's `revision` when the two differ (only external participants
+/// asked part of it): what a device's mark is set against.
+const DEVICE_REVISION_FIELD: &str = "device_revision";
+/// On a device's copy of such a unit, the operator's revision: a mark the
+/// operator set there hides it on the device too. Server-side only (taken
+/// out with `legacy_revision` before any reader gets the card).
+const OWNER_REVISION_FIELD: &str = "owner_revision";
+
 /// Put on every work and agent unit of `board` its keys from
 /// [`unit_keys`]; a unit with none there keeps none, and compares by the
-/// revision its own board shows.
-pub(crate) fn attach_unit_keys(board: &mut Value, keys: &HashMap<String, Value>) {
+/// revision its own board shows. A device's board (`device`) gets the
+/// device's revision as its `revision`, with the operator's beside it when
+/// they differ.
+pub(crate) fn attach_unit_keys(board: &mut Value, keys: &HashMap<String, Value>, device: bool) {
     for card in unit_cards_mut(board) {
         if let Some(keys) = card["id"].as_str().and_then(|id| keys.get(id)) {
-            card["card_keys"] = keys.clone();
+            let mut keys = keys.clone();
+            if device {
+                if let Some(shown) = keys
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove(DEVICE_REVISION_FIELD))
+                {
+                    let owner = std::mem::replace(&mut keys["revision"], shown);
+                    keys[OWNER_REVISION_FIELD] = owner;
+                }
+            }
+            card["card_keys"] = keys;
         }
     }
+}
+
+/// The revision a mark set by the operator holds for this card: on a
+/// device's copy of a unit only external participants asked part of, the
+/// operator's ([`OWNER_REVISION_FIELD`]); its revision otherwise.
+fn owner_revision(card: &Value) -> String {
+    card_keys(card)
+        .and_then(|keys| keys[OWNER_REVISION_FIELD].as_str())
+        .map_or_else(|| revision(card), str::to_owned)
+}
+
+/// The revision both boards share for a card, which a snooze compares: a
+/// device's (an operator's copy carries it as [`DEVICE_REVISION_FIELD`]
+/// when it differs), so switching boards never reads as a change.
+pub(super) fn shared_revision(card: &Value) -> String {
+    card_keys(card)
+        .and_then(|keys| keys[DEVICE_REVISION_FIELD].as_str())
+        .map_or_else(|| revision(card), str::to_owned)
 }
 
 /// What a work or agent unit's revision covers, as it always has: its
@@ -658,8 +722,14 @@ fn shown_revision(card: &Value) -> String {
 /// Whether a mark saved at `marked` still holds for `card`: its revision,
 /// or the one a mark saved before cards carried keys holds
 /// ([`legacy_revision`]), until a read moves it ([`rekey_marks`]).
+///
+/// A mark covers what the board it was set on showed: one set on a
+/// device's copy of a unit only external participants asked part of holds
+/// that device revision, so it hides the unit on devices only; the
+/// operator's mark holds the operator's revision, which a device's copy
+/// carries too ([`owner_revision`]), so it hides the unit everywhere.
 fn holds(marked: &str, card: &Value) -> bool {
-    marked == revision(card) || marked == legacy_revision(card)
+    marked == revision(card) || marked == owner_revision(card) || marked == legacy_revision(card)
 }
 
 /// Marks saved before cards carried keys (Later and Dismiss seen) move to
@@ -669,9 +739,16 @@ fn holds(marked: &str, card: &Value) -> bool {
 fn rekey_marks(marks: &mut Marks, board: &Value) -> bool {
     let mut changed = false;
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
-        let Some(keyed) = card_keys(card).and_then(|keys| keys["revision"].as_str()) else {
+        if card_keys(card)
+            .and_then(|keys| keys["revision"].as_str())
+            .is_none()
+        {
             continue;
-        };
+        }
+        // A mark from before keys was set on what the operator's board
+        // showed: it moves to the operator's revision, from any board.
+        let keyed = owner_revision(card);
+        let keyed = keyed.as_str();
         let Some(id) = identity(card) else {
             continue;
         };
@@ -1058,6 +1135,14 @@ fn apply_projection(
     let dismissed_count = dismissed.len();
     board["lanes"]["dismissed"] = lane(dismissed, dismissed_count);
     board["dismissed_agents"] = seen::agents(marks);
+    // A unit's other revision was read to decide its marks above; no
+    // reader gets it, in any lane.
+    for card in unit_cards_mut(board) {
+        if let Some(keys) = card.get_mut("card_keys").and_then(Value::as_object_mut) {
+            keys.remove(DEVICE_REVISION_FIELD);
+            keys.remove(OWNER_REVISION_FIELD);
+        }
+    }
 }
 
 /// Wire projection for local Home clients, the fleet status table,
@@ -1729,8 +1814,8 @@ mod tests {
         let mut owner = one_lane_board(owner_items);
         let mut device = one_lane_board(device_items);
         let keys = unit_keys(&owner, &HashMap::new(), &[9; 32]);
-        attach_unit_keys(&mut owner, &keys);
-        attach_unit_keys(&mut device, &keys);
+        attach_unit_keys(&mut owner, &keys, false);
+        attach_unit_keys(&mut device, &keys, true);
         (owner, device)
     }
 

@@ -608,8 +608,50 @@ fn a_failed_stage_keeps_a_work_unit_on_a_device_beside_an_external_ask() {
     let shown = items(&device, "needs_you");
     assert_eq!(shown.len(), 1, "{device}");
     assert_eq!(shown[0]["headline"], "review crashed", "{}", shown[0]);
+    // Nobody is on the failed stage: no session, never the asker's.
+    assert!(shown[0]["focus"].is_null(), "{}", shown[0]);
+    assert_eq!(own["focus"]["session_id"], "i", "{own}");
     assert!(!device.to_string().contains("Should I merge"), "{device}");
     assert_eq!(device["counts"]["your_turn"], 1);
+}
+
+/// The failed stage that heads a mixed Work unit on a device fails anew
+/// with another error: the unit's keyed revision changes on both boards,
+/// so a Later mark never hides the new failure.
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_new_stage_failure_changes_a_mixed_units_revision_on_both_boards() {
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let keyed = |error: &str| {
+        let mut asker = agent("i", "%1", "idle", "impl", 1);
+        asker["last_response"] = json!(wake);
+        asker["awaiting_reply"] = json!({"question": "Should I merge it now?"});
+        let input = BoardInput {
+            hosts: vec![host("mba", true, vec![asker], vec![stamped("%1", "impl")])],
+            runs: vec![run(
+                json!([{"alias": "impl", "program": "claude"}, {"alias": "review", "program": "codex"}]),
+                json!({"impl": {"alias": "impl", "status": "running"}, "review": {"alias": "review", "status": "failed", "error": error}}),
+            )],
+            now: Some(now()),
+            ..Default::default()
+        };
+        let draft = draft(&input);
+        let attention = draft.attention();
+        let (mut owner, mut device) = draft.finish_for_device(None, &input);
+        let keys = unit_keys(&owner, &attention, &[7; 32]);
+        attach_unit_keys(&mut owner, &keys, false);
+        attach_unit_keys(&mut device, &keys, true);
+        let revision =
+            |board: &Value| items(board, "needs_you")[0]["card_keys"]["revision"].clone();
+        (revision(&owner), revision(&device))
+    };
+    let (owner, device) = keyed("review crashed");
+    let (owner_after, device_after) = keyed("review timed out");
+    assert_ne!(owner, owner_after);
+    assert_ne!(device, device_after);
 }
 
 #[test]

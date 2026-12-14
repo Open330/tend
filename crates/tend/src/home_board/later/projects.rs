@@ -1,7 +1,5 @@
 //! Activity that can put a decision back in the operator's hands. Running output is deliberately absent.
-use super::{
-    cards, identity, incomplete_decision_host, legacy_revision, public_id, revision, str_of,
-};
+use super::{cards, identity, incomplete_decision_host, legacy_revision, public_id, str_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -146,7 +144,8 @@ fn card_event(card: &Value) -> (String, Option<String>) {
     let updates = keys
         .and_then(|keys| keys.get("updates"))
         .unwrap_or(&card["entry"]["updates"]);
-    let event = public_id(&json!([identity(card), revision(card), updates]).to_string());
+    let event =
+        public_id(&json!([identity(card), super::shared_revision(card), updates]).to_string());
     let shown = keys.and_then(|_| {
         let shown = public_id(
             &json!([
@@ -551,8 +550,8 @@ mod tests {
         let (mut owner, mut device) = draft.finish_for_device(None, &input);
         // Keyed as the dashboard keys both boards, from the operator's.
         let keys = super::super::unit_keys(&owner, &attention, &[9; 32]);
-        super::super::attach_unit_keys(&mut owner, &keys);
-        super::super::attach_unit_keys(&mut device, &keys);
+        super::super::attach_unit_keys(&mut owner, &keys, false);
+        super::super::attach_unit_keys(&mut device, &keys, true);
         let unit = |board: &Value| {
             cards(board, "needs_you")
                 .find(|card| card["id"] == "work:tend/w")

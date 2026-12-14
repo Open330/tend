@@ -1634,6 +1634,11 @@ fn strip_legacy_revisions(value: &mut serde_json::Value) {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+                // A unit's other revision (the operator's on a device's
+                // copy, the device's on the operator's): read before any
+                // answer, never part of one.
+                keys.remove("owner_revision");
+                keys.remove("device_revision");
             }
             fields.values_mut().for_each(strip_legacy_revisions);
         }
@@ -6027,6 +6032,82 @@ mod tests {
             !shown.to_string().contains("external_unavailable"),
             "{shown}"
         );
+    }
+
+    /// A filtering Fleet host's question changes between the read that
+    /// decides the board's cards and the operator's plain read: the two
+    /// generations are never mixed. The card keeps the held read's words and
+    /// keys on both boards (same `later_revision`), and the operator's
+    /// board never shows the other generation's text.
+    #[tokio::test]
+    async fn a_card_changed_between_two_fleet_reads_is_never_mixed() {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        let mut queue = crate::decision_queue::read_pending_for(
+                            &reviews,
+                            &store,
+                            &[],
+                            limit,
+                            true,
+                            external,
+                        )
+                        .await;
+                        // The plain read sees the question's next generation.
+                        if external == ExternalCards::Include {
+                            let mut value = serde_json::to_value(&queue).unwrap();
+                            for item in value["items"].as_array_mut().unwrap() {
+                                item["body"] = json!("Merge it now, or rebase first?");
+                                item["card_keys"]["revision"] = json!("next-generation");
+                            }
+                            queue = serde_json::from_value(value).unwrap();
+                        }
+                        Ok(FleetCommandResult::decision_queue(queue))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let card = |board: &Value| -> Value {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| {
+                    card["entry"]["request_id"] == asked.as_str()
+                        || card["request_id"] == asked.as_str()
+                })
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let owner = card(&owner_get(&app, "/api/home").await);
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = card(&home_as(&app, &device).await);
+        assert!(!owner.to_string().contains("rebase first"), "{owner}");
+        assert_eq!(owner["later_revision"], shown["later_revision"]);
+        assert_ne!(owner["later_revision"], "next-generation");
     }
 
     /// 500 older external questions ahead of 100 ordinary ones on this
