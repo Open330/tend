@@ -1207,7 +1207,8 @@ async fn review_decide(
 /// Fleet host, whose external rows this host cannot tell, is left out (the
 /// receipt says how it ended); this host's has a summary stored from an
 /// external wake prompt or naming an external row replaced by a generic one
-/// ([`crate::review::ReviewItem::hide_external_summary`]).
+/// ([`crate::review::ReviewItem::hide_external_summary`]), and every other
+/// string of it that is a wake prompt reading `[external]` (ids redacted).
 pub(in crate::dashboard) fn device_review_body(body: &mut serde_json::Value, remote: bool) {
     let Some(object) = body.as_object_mut() else {
         return;
@@ -1221,7 +1222,13 @@ pub(in crate::dashboard) fn device_review_body(body: &mut serde_json::Value, rem
     };
     if let Ok(mut item) = serde_json::from_value::<crate::review::ReviewItem>(review.clone()) {
         item.hide_external_summary();
-        if let Ok(value) = serde_json::to_value(item) {
+        if let Ok(mut value) = serde_json::to_value(item) {
+            // Every other string of the stored review (its decision's
+            // needed, options and recommendation, a disposition note...)
+            // as any device read gets it: a wake prompt generic, an
+            // external id redacted.
+            crate::collaboration::hide_external_wake_value(&mut value);
+            crate::collaboration::redact::redact_value(&mut value);
             *review = value;
         }
     } else {

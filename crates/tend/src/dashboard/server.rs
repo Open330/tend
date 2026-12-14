@@ -1472,6 +1472,16 @@ fn may_name_external(bytes: &[u8]) -> bool {
     has(b"xreq_") || has(b"xdispatch-") || has(b"_x") || has(b"-x") || has(b"\\u")
 }
 
+/// Whether `bytes` may hold one of tend's external wake prompts
+/// ([`crate::collaboration::external_wake_prompt`]): a quick look before
+/// parsing, never narrower than the classifier. Every wake it knows starts
+/// with `[tend` or names "external assignments have a new question"; a JSON
+/// `\u` escape is taken as a possible one (a letter may be written escaped).
+fn may_hold_external_wake(bytes: &[u8]) -> bool {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    has(b"[tend") || has(b"external assignments have a new question") || has(b"\\u")
+}
+
 /// Marks a response that is an authorized `ext_*` tool result: an external
 /// participant's own projection (or a linked device acting as it), scoped by
 /// the tool to that participant's engagements and needing their ids. The one
@@ -1697,10 +1707,14 @@ async fn redact_through(
     };
     // Nothing shaped like an external id, nor like the end of one: sent as
     // it is. The test reads the answer alone.
-    if !may_name_external(&bytes) {
+    if !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
         return Response::from_parts(parts, Body::from(bytes));
     }
     let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        // Any string that is one of tend's external wake prompts, in any
+        // response (a decision write's echoed review, answer, receipt...),
+        // classified whole before ids are redacted inside it.
+        crate::collaboration::hide_external_wake_value(&mut value);
         crate::collaboration::redact::redact_value(&mut value);
         let Ok(out) = serde_json::to_vec(&value) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -1709,6 +1723,15 @@ async fn redact_through(
     } else {
         // Not JSON after all: no id may pass in it either.
         let text = String::from_utf8_lossy(&bytes);
+        if crate::collaboration::external_wake_prompt(&text) {
+            return Response::from_parts(
+                {
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts
+                },
+                Body::from(crate::collaboration::redact::PLACEHOLDER),
+            );
+        }
         crate::collaboration::redact::redact_text(&text)
             .unwrap_or_else(|| text.into_owned())
             .into_bytes()
@@ -3930,6 +3953,53 @@ mod tests {
         assert!(!text.contains("XREQ_"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("xreq_"), "{text}");
         assert!(text.contains("RESULT-[external]"), "{text}");
+    }
+
+    /// Every non-operator JSON response passes the one wake rule too: any
+    /// string that is one of tend's external wake prompts reads
+    /// `[external]` whatever route returns it (a decision write's echo
+    /// included), and the quick look before parsing is never narrower than
+    /// the classifier. The operator reads it as it is.
+    #[tokio::test]
+    async fn any_non_operator_response_hides_an_external_wake_prompt() {
+        let wake = "[tend] Notice from console: @muse (external participant) posted an update";
+        assert!(may_hold_external_wake(wake.as_bytes()));
+        assert!(may_hold_external_wake(br#"{"a":"\u005btend] x"}"#));
+        assert!(may_hold_external_wake(
+            b"3 external assignments have a new question"
+        ));
+        assert!(!may_hold_external_wake(br#"{"a":"plain text"}"#));
+        let state = public_read_state("tok");
+        let app = Router::new()
+            .route(
+                "/echo",
+                axum::routing::get(move || async move {
+                    axum::Json(json!({"review": {"note": wake}, "plain": "kept"}))
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                external_redaction_middleware,
+            ));
+        for (auth, hidden) in [(None, true), (Some("Bearer tok"), false)] {
+            let mut request = Request::get("/echo");
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["plain"], "kept");
+            if hidden {
+                assert_eq!(value["review"]["note"], "[external]", "{value}");
+            } else {
+                assert_eq!(value["review"]["note"], wake, "{value}");
+            }
+        }
     }
 
     /// The slot and the size bound are chosen without regard to what the
@@ -7783,7 +7853,16 @@ mod tests {
         use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
         let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.";
         let reviews = ReviewStore::in_memory();
-        let file = |session: &str| {
+        // A legacy wake in each of the review decision's free-text fields.
+        let field_wake =
+            "[tend] Notice from console: @muse (external participant) posted an update";
+        let asks = crate::decision::Decision {
+            needed: Some(field_wake.into()),
+            options: vec![field_wake.into()],
+            recommendation: Some(field_wake.into()),
+            ..crate::decision::Decision::default()
+        };
+        let file = |session: &str, decision: Option<crate::decision::Decision>| {
             let reviews = reviews.clone();
             let session = session.to_owned();
             async move {
@@ -7800,14 +7879,18 @@ mod tests {
                             kind: ActorKind::Agent,
                             label: None,
                         },
-                        decision: None,
+                        decision,
                     })
                     .await
                     .unwrap()
                     .id
             }
         };
-        let (for_device, for_owner) = (file("s1").await, file("s2").await);
+        let (for_device, for_owner) = (file("s1", None).await, file("s2", None).await);
+        let (asks_device, asks_owner) = (
+            file("s3", Some(asks.clone())).await,
+            file("s4", Some(asks)).await,
+        );
         let state = state_with_token(MATRIX_TOKEN).with_reviews(reviews);
         let app = router(state.clone());
         let device = matrix_device(&app, Some("decide")).await;
@@ -7838,6 +7921,21 @@ mod tests {
         assert!(!answer.to_string().contains("secret-1"), "{answer}");
         let answer = decide(for_owner, format!("Bearer {MATRIX_TOKEN}")).await;
         assert_eq!(answer["review"]["summary"], wake, "{answer}");
+        // The decision's needed, options and recommendation too: generic
+        // for the device, as stored for the operator.
+        let answer = decide(asks_device, format!("Bearer {device}")).await;
+        assert!(!answer.to_string().contains("@muse"), "{answer}");
+        assert_eq!(
+            answer["review"]["decision"]["needed"],
+            crate::collaboration::redact::PLACEHOLDER,
+            "{answer}"
+        );
+        let mut answer = decide(asks_owner, format!("Bearer {MATRIX_TOKEN}")).await;
+        assert_eq!(answer["review"]["decision"]["recommendation"], field_wake);
+        // The device's own shaping, apart from the response backstop.
+        crate::dashboard::decisions::device_review_body(&mut answer, false);
+        assert!(!answer.to_string().contains("@muse"), "{answer}");
+        assert!(!answer.to_string().contains("secret-1"), "{answer}");
 
         // A Fleet host's review never goes back to a device.
         let mut remote = json!({"review": {"id": "rv_1", "summary": "plain"},

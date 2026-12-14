@@ -4778,3 +4778,144 @@ async fn an_assignment_interrupted_around_its_dispatch_is_sent_exactly_once() {
         assert_eq!(events().await, 2);
     }
 }
+
+/// An approved assignment left pending around its dispatch, with its
+/// engagement, for the recovery tests below.
+async fn pending_assignment(env: &Env) -> (super::store::Row, Engagement) {
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+    let (status, receipt) = env.assign(&engagement.id, repo).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let row = mark_dispatching(env, receipt["outbound_id"].as_str().unwrap());
+    (row, engagement)
+}
+
+/// A mailbox outage during recovery never refuses an assignment that may
+/// already have shipped: a failed lookup (and a send that fails the same
+/// way) leaves the row pending, and a later pass with the mailbox back
+/// finishes it exactly once.
+#[tokio::test]
+async fn a_mailbox_outage_leaves_an_interrupted_assignment_pending() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    let mut down = env.relay();
+    down.collaboration = CollaborationStore::in_memory(CollaborationOptions {
+        enabled: false,
+        ..CollaborationOptions::default()
+    });
+    down.recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sent);
+    assert_eq!(
+        pending.note.as_deref(),
+        Some(super::store::DISPATCHING_NOTE)
+    );
+    env.relay().process_approvals().await;
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.events.len(), 1);
+    let done = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!((done.state, done.note), (State::Sent, None));
+}
+
+/// Recovery reaches the uninterrupted send's outcome for a row the mailbox
+/// holds closed: committed already cancelled at the engagement's deadline,
+/// the row is refused (and nothing is remembered as approved), as the send
+/// itself would have been; closed after it was delivered (a revoke), it is
+/// a send that happened and is confirmed.
+#[tokio::test]
+async fn recovery_refuses_an_assignment_cancelled_at_its_commit_and_confirms_a_later_close() {
+    for (evidence, refused) in [
+        (crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE, true),
+        ("engagement revoked", false),
+    ] {
+        let env = env().await;
+        let (row, engagement) = pending_assignment(&env).await;
+        let id = env
+            .relay()
+            .dispatch_assignment(&row, &engagement)
+            .await
+            .unwrap();
+        env.state
+            .collaboration
+            .cancel_in_memory_for_test(&id, evidence)
+            .await;
+        env.relay().recover_dispatching().await;
+        let done = env.state.outbound.get(&row.id).unwrap().unwrap();
+        let approved = env
+            .state
+            .outbound
+            .payload_approved(&engagement.id, &row.payload.approval_hash())
+            .unwrap();
+        if refused {
+            assert_eq!(done.state, State::Refused, "{evidence}");
+            assert!(!approved);
+        } else {
+            assert_eq!((done.state, done.note), (State::Sent, None), "{evidence}");
+            assert!(approved);
+        }
+    }
+}
+
+/// The pending mark is cleared only with the approval bookkeeping, in one
+/// transaction: when recording the approved payload fails, the inputs are
+/// not fixed and the row is still pending (recoverable), never cleared with
+/// its bookkeeping lost.
+#[tokio::test]
+async fn a_failed_approval_record_leaves_the_assignment_pending_with_nothing_fixed() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    env.relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    env.state.outbound.break_approved_payloads_for_test();
+    env.relay().recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sent);
+    assert_eq!(
+        pending.note.as_deref(),
+        Some(super::store::DISPATCHING_NOTE)
+    );
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A mailbox or storage outage is a pending send, never a refusal; only a
+/// definitive answer (the endpoint closed or expired, a bad request)
+/// refuses the row.
+#[test]
+fn only_a_definitive_mailbox_answer_refuses_a_send() {
+    use super::SendFailure;
+    use crate::collaboration::CollaborationError as E;
+    for transient in [
+        E::Disabled,
+        E::Unavailable("down".into()),
+        E::Persistence(std::io::Error::other("disk")),
+        E::UnsupportedSchema(99),
+    ] {
+        assert!(
+            matches!(SendFailure::from(transient), SendFailure::Pending(_)),
+            "transient"
+        );
+    }
+    for definitive in [
+        E::EndpointExpired("e".into()),
+        E::EndpointClosed("e".into()),
+        E::InvalidDispatch("bad".into()),
+    ] {
+        assert!(matches!(
+            SendFailure::from(definitive),
+            SendFailure::Refused(_)
+        ));
+    }
+}

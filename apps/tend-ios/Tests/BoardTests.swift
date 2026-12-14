@@ -26,7 +26,7 @@ final class BoardTests: XCTestCase {
     /// External participants' cards never reach a device; tendd sends only
     /// how many wait per host, and an older tendd (no field, or null) reads 0.
     func testExternalWaitingIsACountThatDefaultsToZero() throws {
-        let home = try board(#"{"decision_hosts":[{"alias":"a","local":true,"external_waiting":2},{"alias":"b","external_waiting":null},{"alias":"c"}],"lanes":{}}"#)
+        let home = try board(#"{"decision_hosts":[{"alias":"a","local":true,"external_waiting":2},{"alias":"b","external_waiting":null},{"alias":"c"}],"lanes":{"needs_you":{"groups":[]}}}"#)
         XCTAssertEqual(home.decisionHosts.map(\.externalWaiting), [2, 0, 0])
         struct Hosts: Decodable { let hosts: [HostQueue] }
         let queue = #"{"hosts":[{"alias":"a","local":true,"control":true,"external_waiting":3,"queue":{"items":[]}},{"alias":"b","queue":{"items":[]}}]}"#

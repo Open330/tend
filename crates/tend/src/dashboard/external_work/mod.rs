@@ -458,6 +458,34 @@ fn outbound_sender() -> Participant {
     from
 }
 
+/// Why an assignment's send did not finish: a definitive refusal (the
+/// engagement closed or expired, the request invalid; the row is refused)
+/// or a transient failure (the mailbox unavailable or disabled, a storage
+/// error; it may or may not have committed, so the row stays pending).
+#[derive(Debug)]
+enum SendFailure {
+    Refused(String),
+    Pending(String),
+}
+
+impl From<collaboration::CollaborationError> for SendFailure {
+    fn from(error: collaboration::CollaborationError) -> Self {
+        use collaboration::CollaborationError as E;
+        match error {
+            E::Unavailable(_)
+            | E::Disabled
+            | E::Persistence(_)
+            | E::InvalidSnapshot(_)
+            | E::Database(_)
+            | E::UnsupportedSchema(_) => Self::Pending(error.to_string()),
+            other => Self::Refused(other.to_string()),
+        }
+    }
+}
+
+/// The refusal of an assignment the mailbox committed already cancelled.
+const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment could be sent";
+
 /// The mailbox request an approved assignment row is dispatched as: its
 /// proposer, the request (its dispatch id the row's own uuid) and that uuid.
 fn assignment_request(row: &Row) -> Result<(Participant, NewRequest, uuid::Uuid), String> {
@@ -1248,13 +1276,8 @@ impl Relay {
                     return Err("the row is no longer waiting to be sent".into());
                 }
                 match self.dispatch_assignment(row, &engagement).await {
-                    Ok(id) => {
-                        // A failed clear leaves the row for the next sweep,
-                        // which finds it dispatched and clears it then.
-                        let _ = self.store.finish_dispatch(&row.id, &id, now_unix());
-                        id
-                    }
-                    Err(error) => {
+                    Ok(id) => id,
+                    Err(SendFailure::Refused(error)) => {
                         let _ = self.store.transition(
                             &row.id,
                             State::Sent,
@@ -1265,6 +1288,10 @@ impl Relay {
                         );
                         return Err(error);
                     }
+                    // A transient failure (the mailbox unavailable, a storage
+                    // error) may or may not have committed: the row stays
+                    // pending for the next sweep, which looks before it sends.
+                    Err(SendFailure::Pending(error)) => return Err(error),
                 }
             }
             Payload::Answer {
@@ -1318,6 +1345,30 @@ impl Relay {
             Payload::Message { .. } => return Err("a message is inbound".into()),
         };
         let at = now_unix();
+        if matches!(row.payload, Payload::Assignment { .. }) {
+            // The approval bookkeeping and the pending mark's clear in one
+            // transaction: a stop anywhere before it leaves the row pending
+            // (and recoverable), never cleared with the bookkeeping lost.
+            self.store
+                .confirm_dispatch(
+                    &row.id,
+                    &request_id,
+                    &engagement.id,
+                    first
+                        .then(|| {
+                            row.payload
+                                .inputs()
+                                .iter()
+                                .map(Input::key)
+                                .collect::<Vec<_>>()
+                        })
+                        .as_deref(),
+                    &row.payload.approval_hash(),
+                    at,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(request_id);
+        }
         self.store
             .transition(
                 &row.id,
@@ -1356,8 +1407,8 @@ impl Relay {
         &self,
         row: &Row,
         engagement: &Engagement,
-    ) -> Result<String, String> {
-        let (proposer, request, _) = assignment_request(row)?;
+    ) -> Result<String, SendFailure> {
+        let (proposer, request, _) = assignment_request(row).map_err(SendFailure::Refused)?;
         let dispatched = Box::pin(self.collaboration.external_dispatch(
             proposer,
             endpoint(engagement),
@@ -1365,19 +1416,24 @@ impl Relay {
             engagement_deadline(engagement),
         ))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(SendFailure::from)?;
         if dispatched.status.is_terminal() {
-            return Err("the engagement expired before the assignment could be sent".into());
+            return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
         }
         Ok(dispatched.id)
     }
 
     /// Finish the assignments marked `Sent` ahead of their dispatch
-    /// ([`store::DISPATCHING_NOTE`]) that a stop interrupted: one already in
-    /// the mailbox (under either id shape) is confirmed as it is; one that is
-    /// not is dispatched now under the same dispatch id, or refused if that
-    /// fails. Either way the first send fixes the engagement's inputs and the
-    /// payload is remembered as approved, as [`Self::execute`] does.
+    /// ([`store::DISPATCHING_NOTE`]) that a stop interrupted, reaching the
+    /// outcome the uninterrupted send would have: one the mailbox holds
+    /// (under either id shape) is confirmed, unless it was committed already
+    /// cancelled at the engagement's deadline (refused, as the send would
+    /// have been); one the mailbox affirmatively does not hold is sent now
+    /// under the same dispatch id if the engagement is still live. A lookup,
+    /// storage or mailbox outage leaves the row pending for a later pass:
+    /// only a definitive refusal refuses it. A confirmed first send fixes
+    /// the engagement's inputs and the payload is remembered as approved,
+    /// in the same transaction that clears the mark.
     pub(in crate::dashboard) async fn recover_dispatching(&self) {
         let Ok(rows) = self.store.dispatching() else {
             return;
@@ -1390,7 +1446,7 @@ impl Relay {
                     done.request_id = Some(request_id);
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
-                Err(error) => {
+                Err(SendFailure::Refused(error)) => {
                     let _ = self.store.transition(
                         &row.id,
                         State::Sent,
@@ -1402,50 +1458,102 @@ impl Relay {
                     done.state = State::Refused;
                     self.audit(&done, "recovery", "approved_refused").await;
                 }
+                Err(SendFailure::Pending(error)) => {
+                    tracing::warn!(%error, row = %row.id, "an interrupted assignment could not be finished; leaving it pending for the next sweep");
+                }
             }
         }
     }
 
-    async fn redispatch(&self, row: &Row) -> Result<String, String> {
-        let (proposer, _, uuid) = assignment_request(row)?;
+    /// Record a resent direct send as `Sent`; an assignment already is, by
+    /// its own send. Whether this call is the one that did.
+    fn mark_direct_sent(&self, row: &Row, request_id: &str) -> bool {
+        matches!(row.payload, Payload::Assignment { .. })
+            || self
+                .store
+                .transition(
+                    &row.id,
+                    State::AwaitingApproval,
+                    State::Sent,
+                    Some(request_id),
+                    None,
+                    now_unix(),
+                )
+                .unwrap_or(false)
+    }
+
+    /// Whether `id` is an assignment marked `Sent` ahead of a dispatch that
+    /// has not finished ([`store::DISPATCHING_NOTE`]).
+    fn dispatch_pending(&self, id: &str) -> bool {
+        self.store.get(id).ok().flatten().is_some_and(|row| {
+            row.state == State::Sent && row.note.as_deref() == Some(store::DISPATCHING_NOTE)
+        })
+    }
+
+    async fn redispatch(&self, row: &Row) -> Result<String, SendFailure> {
+        let (proposer, _, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
         let mut stored = None;
         for id in [
             collaboration::dispatch_row_id(&uuid, true),
             collaboration::dispatch_row_id(&uuid, false),
         ] {
-            if let Ok(found) = self.collaboration.peek_for(&proposer, &id).await {
-                stored = Some(found.id);
-                break;
+            match self.collaboration.peek_for(&proposer, &id).await {
+                Ok(found) => {
+                    stored = Some(found);
+                    break;
+                }
+                // Only an affirmative "not there" may lead to a send.
+                Err(collaboration::CollaborationError::NotFound(_)) => {}
+                Err(error) => return Err(SendFailure::Pending(error.to_string())),
             }
         }
-        let request_id = if let Some(id) = stored {
-            id
+        let request_id = if let Some(found) = stored {
+            // Committed already cancelled because the deadline passed at
+            // the commit: the uninterrupted send refuses that. A row closed
+            // after it was delivered is a send that happened.
+            if found.status.is_terminal()
+                && found.retirement.as_ref().is_some_and(|retirement| {
+                    retirement.evidence == collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE
+                })
+            {
+                return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
+            }
+            found.id
         } else {
             let engagement = self
-                .external
-                .engagements()
-                .into_iter()
-                .find(|e| e.id == row.engagement_id && e.participant_id == row.participant_id)
-                .ok_or_else(|| "the engagement no longer exists".to_owned())?;
+                .live_engagement(
+                    &row.participant_id,
+                    &row.participant_name,
+                    &row.engagement_id,
+                    Action::TextResult,
+                    &row.workspace_id,
+                    &row.work_id,
+                )
+                .map_err(SendFailure::Refused)?;
             self.dispatch_assignment(row, &engagement).await?
         };
-        let at = now_unix();
         let first = !self
             .store
             .has_sent_besides(&row.engagement_id, &row.id)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| SendFailure::Pending(e.to_string()))?;
         self.store
-            .finish_dispatch(&row.id, &request_id, at)
-            .map_err(|e| e.to_string())?;
-        if first {
-            let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
-            self.store
-                .fix_inputs(&row.engagement_id, &keys, at)
-                .map_err(|e| e.to_string())?;
-        }
-        self.store
-            .approve_payload(&row.engagement_id, &row.payload.approval_hash(), at)
-            .map_err(|e| e.to_string())?;
+            .confirm_dispatch(
+                &row.id,
+                &request_id,
+                &row.engagement_id,
+                first
+                    .then(|| {
+                        row.payload
+                            .inputs()
+                            .iter()
+                            .map(Input::key)
+                            .collect::<Vec<_>>()
+                    })
+                    .as_deref(),
+                &row.payload.approval_hash(),
+                now_unix(),
+            )
+            .map_err(|e| SendFailure::Pending(e.to_string()))?;
         Ok(request_id)
     }
 
@@ -1587,23 +1695,13 @@ impl Relay {
         let mut done = row.clone();
         match self.execute(row).await {
             Ok(request_id) => {
-                if self
-                    .store
-                    .transition(
-                        &row.id,
-                        State::AwaitingApproval,
-                        State::Sent,
-                        Some(&request_id),
-                        None,
-                        now_unix(),
-                    )
-                    .unwrap_or(false)
-                {
+                if self.mark_direct_sent(row, &request_id) {
                     done.state = State::Sent;
                     done.request_id = Some(request_id);
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
             }
+            Err(_) if self.dispatch_pending(&row.id) => {}
             Err(error) => {
                 let _ = self.store.transition(
                     &row.id,
@@ -1680,6 +1778,10 @@ impl Relay {
                             done.state = State::Sent;
                             done.request_id = Some(request_id);
                             self.audit(&done, "owner", "approved_sent").await;
+                        }
+                        Err(_) if self.dispatch_pending(&row.id) => {
+                            // Left pending by a transient failure: the next
+                            // sweep finishes it ([`Self::recover_dispatching`]).
                         }
                         Err(error) => {
                             let _ = self.store.transition(

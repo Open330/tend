@@ -2241,14 +2241,14 @@ mod tests {
         // lists only the unreleased `device_redaction_v1`/`_v2`): the device read
         // fails before its request is sent; the owner's still goes.
         let old = dir.path().join("old.sock");
-        let listener = tokio::net::UnixListener::bind(&old).unwrap();
+        let listener = tend::transport::Listener::bind(&old).unwrap();
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&asked);
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = listener.accept().await {
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
+                    let (reader, mut writer) = tokio::io::split(stream);
                     let mut lines = tokio::io::BufReader::new(reader).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let request: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -2303,14 +2303,14 @@ mod tests {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("rolled-back.sock");
-        let listener = tokio::net::UnixListener::bind(&old).unwrap();
+        let listener = tend::transport::Listener::bind(&old).unwrap();
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&asked);
         tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            while let Ok(stream) = listener.accept().await {
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
+                    let (reader, mut writer) = tokio::io::split(stream);
                     let mut lines = tokio::io::BufReader::new(reader).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let request: serde_json::Value = serde_json::from_str(&line).unwrap();

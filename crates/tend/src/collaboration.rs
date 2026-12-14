@@ -675,6 +675,13 @@ fn wraps_external(request: &CollaborationRequest) -> bool {
 /// says, after `[tend:<assignment>] @<name>`: the durable mark that tells
 /// one apart from any other console notice, including notices stored
 /// before they came from the external room ([`external_progress_notice`]).
+/// The retirement evidence of an outbound external dispatch the mailbox
+/// committed already cancelled because the engagement's deadline passed at
+/// the commit: it never reached the participant open. A recovery tells it
+/// apart from a row closed after it was delivered by this.
+pub const DISPATCH_AFTER_DEADLINE_EVIDENCE: &str =
+    "dispatch committed after the engagement deadline";
+
 pub const EXTERNAL_NOTICE_MARK: &str = " (external participant) posted ";
 
 /// Whether `request` is the dashboard's progress notice about an external
@@ -7549,7 +7556,7 @@ impl CollaborationStore {
                             row.status = RequestStatus::Cancelled;
                             row.retirement = Some(RequestRetirement {
                                 reason: "engagement expired".into(),
-                                evidence: "dispatch committed after the engagement deadline".into(),
+                                evidence: DISPATCH_AFTER_DEADLINE_EVIDENCE.into(),
                                 at: now,
                             });
                         }
@@ -8669,6 +8676,24 @@ pub(crate) mod test_support {
             console: false,
             external: None,
         }
+    }
+}
+
+#[cfg(test)]
+impl CollaborationStore {
+    /// Close a stored row in memory as `Cancelled` with this retirement
+    /// evidence, as the mailbox itself does (a dispatch committed past its
+    /// deadline, a revoke): for tests that need a row in that state without
+    /// racing a clock.
+    pub(crate) async fn cancel_in_memory_for_test(&self, request_id: &str, evidence: &str) {
+        let mut requests = self.requests.write().await;
+        let row = requests.get_mut(request_id).expect("a stored row");
+        row.status = RequestStatus::Cancelled;
+        row.retirement = Some(RequestRetirement {
+            reason: "test".into(),
+            evidence: evidence.into(),
+            at: OffsetDateTime::now_utc(),
+        });
     }
 }
 

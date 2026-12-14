@@ -409,24 +409,69 @@ impl Store {
         self.rows("state = 'sent' AND note = ?1", &DISPATCHING_NOTE)
     }
 
-    /// The dispatch of a row marked `Sent` ahead of it is confirmed: its
-    /// [`DISPATCHING_NOTE`] is cleared and `request_id` recorded (the row a
-    /// retry found may be stored under the other id shape). `false` when the
-    /// row was not waiting on one.
-    pub(in crate::dashboard) fn finish_dispatch(
+    /// The dispatch of a row marked `Sent` ahead of it is confirmed, in one
+    /// transaction: the engagement's inputs fixed (`fix_keys`, given for its
+    /// first send; nothing changes when a set is already fixed), the payload
+    /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
+    /// cleared with `request_id` recorded (a retry may have found it under
+    /// the other id shape). A stop before the commit leaves all of it
+    /// undone and the row pending. `false` when the row was not pending.
+    pub(in crate::dashboard) fn confirm_dispatch(
         &self,
         id: &str,
         request_id: &str,
+        engagement_id: &str,
+        fix_keys: Option<&[String]>,
+        payload_hash: &str,
         at: i64,
     ) -> io::Result<bool> {
-        self.connection()
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        if let Some(keys) = fix_keys {
+            let existing: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
+                    params![engagement_id],
+                    |row| row.get(0),
+                )
+                .map_err(io::Error::other)?;
+            if existing == 0 {
+                for key in keys {
+                    transaction
+                        .execute(
+                            "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
+                             VALUES (?1, ?2, ?3)",
+                            params![engagement_id, key, at],
+                        )
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, payload_hash, at],
+            )
+            .map_err(io::Error::other)?;
+        let cleared = transaction
             .execute(
                 "UPDATE outbound SET note = NULL, request_id = ?3, updated_at = ?4 \
                  WHERE id = ?1 AND state = 'sent' AND note = ?2",
                 params![id, DISPATCHING_NOTE, request_id, at],
             )
-            .map(|changed| changed == 1)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        Ok(cleared == 1)
+    }
+
+    /// Make every later write of an approved payload fail, for a test of
+    /// what a failure inside [`Self::confirm_dispatch`] leaves behind.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn break_approved_payloads_for_test(&self) {
+        self.connection()
+            .execute_batch("DROP TABLE approved_payloads")
+            .unwrap();
     }
 
     fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
