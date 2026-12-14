@@ -6581,6 +6581,97 @@ mod tests {
         assert!(!shown.to_string().contains("secret review"), "{shown}");
     }
 
+    /// A waiting agent with a pending provider approval on an older Fleet
+    /// host (its relay cannot leave external cards out, so a device's board
+    /// never reads its queue), and the same host with its queue read
+    /// failing: the unit's revision is the same on the operator's board and
+    /// a device's, as no other host's approvals go into it on either.
+    #[tokio::test]
+    async fn an_older_hosts_provider_approval_keeps_one_revision_on_both_boards() {
+        for answers in [true, false] {
+            let remote_rows = crate::state::Store::shared();
+            let now = OffsetDateTime::now_utc();
+            remote_rows
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: "lead".into(),
+                        surface: None,
+                        pane: Some("%1".into()),
+                        cwd: None,
+                    },
+                    at: now,
+                })
+                .await;
+            let mut agents = remote_rows.snapshot().await;
+            agents[0].state = crate::AgentState::WaitingInput;
+            let mut host = fleet_host("mini", "test");
+            host.mode = crate::fleet::HostAccessMode::Control;
+            host.state = crate::fleet::FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into()];
+            host.remote = Some(crate::fleet::RemoteSnapshot {
+                revision: 1,
+                observed_at: now,
+                agents,
+                panes: Vec::new(),
+                sessions: Vec::new(),
+                backends: Vec::new(),
+                pipeline_runs: Vec::new(),
+                owned_tasks: Vec::new(),
+                projects: crate::home_board::ProjectObservation::default(),
+            });
+            let fleet = Arc::new(crate::fleet::FleetStore::new());
+            fleet.upsert_host(host).await;
+            let (runtime, mut commands) = FleetRuntime::new(fleet);
+            if answers {
+                let queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+                    "items": [{"kind": "agent_waiting", "session_id": "lead", "agent_kind": "codex",
+                        "pane": "%1", "state": "waiting_input", "since": now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                        "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                            "session_id": "lead", "tool": "Bash", "detail": "ls"}]}]
+                }))
+                .unwrap();
+                tokio::spawn(async move {
+                    while let Some(command) = commands.recv().await {
+                        let result = match command.operation {
+                            FleetOperation::DecisionQueue { .. } => Ok(
+                                crate::fleet::FleetCommandResult::decision_queue(queue.clone()),
+                            ),
+                            other => Err(format!("unexpected {other:?}")),
+                        };
+                        let _ = command.reply.send(result);
+                    }
+                });
+            } else {
+                drop(commands);
+            }
+            let state = state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime));
+            let app = router(state.clone());
+            let device = matrix_device(&app, Some("operate")).await;
+            let unit = |board: &Value| -> Value {
+                crate::home_board::cards(board, "needs_you")
+                    .find(|card| card["source"]["session_id"] == "lead")
+                    .unwrap_or_else(|| panic!("{board}"))
+                    .clone()
+            };
+            let owner = unit(&home_as(&app, MATRIX_TOKEN).await);
+            state.home_sources.forget_boards().await;
+            let shown = unit(&home_as(&app, &device).await);
+            assert!(owner["later_revision"].is_string(), "{owner}");
+            assert_eq!(
+                owner["later_revision"], shown["later_revision"],
+                "answers: {answers}"
+            );
+            if answers {
+                assert_eq!(owner["has_provider_approval"], true, "{owner}");
+            }
+        }
+    }
+
     /// An idle agent on an older Fleet host that asked its person something
     /// is Your Turn on a device's board too: the device reads the host's
     /// rows without free text, but that the agent waits for a reply is kept

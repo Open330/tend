@@ -1092,6 +1092,10 @@ struct Unit {
     /// The agent a view shows as the focus when it is not `focus`
     /// ([`device_headed`]): display only, never the unit's authority.
     shown_focus: Option<usize>,
+    /// A blocked or failed stage of its run, with the agent on it (if
+    /// any): an ordinary source the person is needed for, whatever its
+    /// agents ask ([`ordinary_ask`]).
+    blocked: Option<(LineSource, Option<usize>)>,
     handled_limit: bool,
     revision: String,
     last_change: Option<OffsetDateTime>,
@@ -1400,6 +1404,16 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     } else {
         active.or((!participants.is_empty()).then_some(0))
     });
+    let blocked_line = blocked.as_ref().map(|(key, state)| {
+        (
+            LineSource::Blocked {
+                stage: key.clone(),
+                status: str_of(state, "status").unwrap_or("").to_owned(),
+                error: str_of(state, "error").and_then(Derived::first_line),
+            },
+            blocked_participant.map(|i| group.participants[i]),
+        )
+    });
     let headline = if let Some(i) = attention {
         LineSource::Question(group.participants[i])
     } else if let Some((key, state)) = &blocked {
@@ -1451,6 +1465,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         probable_helper: false,
         empty_session: false,
         shown_focus: None,
+        blocked: blocked_line,
     }
 }
 
@@ -1493,6 +1508,7 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         probable_helper: false,
         empty_session: false,
         shown_focus: None,
+        blocked: None,
     }
 }
 
@@ -2161,7 +2177,9 @@ fn ordinary_ask(
 /// source too stays on a device, headed by that source
 /// ([`device_headed`]).
 fn external_ask(unit: &Unit, agents: &[Hosted], waiting: &HashMap<(&str, &str), &Value>) -> bool {
-    asks_from_wake(unit, agents) && ordinary_ask(unit, agents, waiting).is_none()
+    asks_from_wake(unit, agents)
+        && unit.blocked.is_none()
+        && ordinary_ask(unit, agents, waiting).is_none()
 }
 
 /// A unit as a paired device's Your turn shows it: when its headline is a
@@ -2177,10 +2195,17 @@ fn device_headed<'u>(
     if !asks_from_wake(unit, agents) {
         return Some(std::borrow::Cow::Borrowed(unit));
     }
-    let i = ordinary_ask(unit, agents, waiting)?;
     let mut shown = unit.clone();
-    shown.shown_focus = Some(i);
-    shown.headline = LineSource::OwnerSays(i);
+    if let Some(i) = ordinary_ask(unit, agents, waiting) {
+        shown.shown_focus = Some(i);
+        shown.headline = LineSource::OwnerSays(i);
+    } else {
+        // A blocked or failed stage, which needs the person whatever the
+        // agents ask.
+        let (line, on) = unit.blocked.clone()?;
+        shown.shown_focus = on;
+        shown.headline = line;
+    }
     shown.replaced = None;
     Some(std::borrow::Cow::Owned(shown))
 }
@@ -2284,6 +2309,12 @@ fn unit_json(
         "agents": unit.agents.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
         "helpers": unit.helpers.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
         "focus": shown_focus.map(|i| words[i].reference()),
+        // The unit's own host (its focus's, else its first), whatever focus
+        // a view shows: what a snooze groups its events by.
+        "host": unit
+            .focus
+            .map(|i| agents[i].host.alias.clone())
+            .or_else(|| host_aliases.first().cloned()),
         "host_aliases": host_aliases,
         "agent_kinds": kinds,
         "handled_limit": unit.handled_limit,
@@ -2754,9 +2785,10 @@ impl BoardDraft<'_> {
     /// keyed revision ([`unit_keys`]): each of its agents and folded
     /// helpers whose status needs attention, with that status and its text
     /// (a question, a notification; one cut from an external wake prompt
-    /// without its text), and every one's provider approvals from this
-    /// board's own waiting cards (any host's, hidden ones included: they
-    /// only go into the keyed digest).
+    /// without its text), and every one's provider approvals on this host
+    /// from this board's own waiting cards (hidden ones included: they only
+    /// go into the keyed digest; another host's are left out on every
+    /// board, as a device's board never reads an older host's queue).
     #[must_use]
     pub fn attention(&self) -> HashMap<String, Value> {
         let waiting = waiting_entries(self.input);
@@ -2769,8 +2801,12 @@ impl BoardDraft<'_> {
                     .chain(&unit.helpers)
                     .map(|i| &self.agents[*i])
                     .map(|agent| {
+                        // This host's only, as a unit's revision always
+                        // took them: another host's come from its queue,
+                        // which an older host's device board never reads.
                         let approvals = waiting
                             .get(&(agent.host.alias.as_str(), agent.session()))
+                            .filter(|_| agent.host.local)
                             .map_or(Value::Null, |entry| entry["provider_approvals"].clone());
                         // A question cut from an external wake prompt
                         // counts as one, without its text (see

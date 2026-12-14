@@ -491,6 +491,84 @@ impl Activity {
 mod tests {
     use super::*;
 
+    /// A Work unit asked from an external wake on one host, with an
+    /// ordinary provider approval waiting on another: a device's copy shows
+    /// it focused on the approval's host, the operator's on the asker's.
+    /// A project snooze saved from either board does not wake on the other:
+    /// its events group by the unit's own host on both.
+    #[test]
+    fn switching_boards_on_a_mixed_host_unit_wakes_no_project_snooze() {
+        use crate::home_board::{BoardHost, BoardInput, ProjectObservation};
+        let wake = format!(
+            "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let stamped = |id: &str| {
+            json!({"pane_id": id, "socket": "s", "window_id": "@1", "current_path": "/w/tend",
+                "workspace_id": "tend", "work_id": "w"})
+        };
+        let host = |alias: &str, local: bool, agent: Value, pane: Value| BoardHost {
+            alias: alias.into(),
+            node_id: None,
+            local,
+            state: "online".into(),
+            error: None,
+            mode: None,
+            tend_version: None,
+            agents: vec![agent],
+            panes: vec![pane],
+            projects: ProjectObservation::default(),
+        };
+        let asker = json!({"agent_session_id": "a", "kind": "codex", "pane": "%1", "tmux_socket": "s",
+            "state": "idle", "state_entered_at": "2026-12-14T00:00:00Z", "last_response": wake,
+            "awaiting_reply": {"question": "Should I merge it now?"}});
+        let approver = json!({"agent_session_id": "b", "kind": "claude_code", "pane": "%2", "tmux_socket": "s",
+            "state": "idle", "state_entered_at": "2026-12-14T00:00:00Z"});
+        let input = BoardInput {
+            hosts: vec![
+                host("mini", false, asker, stamped("%1")),
+                host("mba", true, approver, stamped("%2")),
+            ],
+            decisions: vec![
+                json!({"alias": "mba", "local": true, "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": [{"kind": "agent_waiting", "session_id": "b",
+                        "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                            "session_id": "b", "tool": "Bash", "detail": "ls"}]}]}}),
+                json!({"alias": "mini", "local": false, "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": []}}),
+            ],
+            now: Some(
+                time::OffsetDateTime::parse(
+                    "2026-12-14T00:10:00Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let draft = crate::home_board::draft(&input);
+        let attention = draft.attention();
+        let (mut owner, mut device) = draft.finish_for_device(None, &input);
+        // Keyed as the dashboard keys both boards, from the operator's.
+        let keys = super::super::unit_keys(&owner, &attention, &[9; 32]);
+        super::super::attach_unit_keys(&mut owner, &keys);
+        super::super::attach_unit_keys(&mut device, &keys);
+        let unit = |board: &Value| {
+            cards(board, "needs_you")
+                .find(|card| card["id"] == "work:tend/w")
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        assert_eq!(unit(&owner)["focus"]["host"], "mini", "{}", unit(&owner));
+        assert_eq!(unit(&device)["focus"]["host"], "mba", "{}", unit(&device));
+        for (from, to) in [(&owner, &device), (&device, &owner)] {
+            let saved = Activity::read(from);
+            let mut mark = saved.snooze("tend").unwrap();
+            mark.observed = saved.observed;
+            assert_eq!(Activity::read(to).wake_reason(&mark), None);
+        }
+    }
+
     /// A snooze baseline saved before cards carried keys holds each card's
     /// event as the board showed it. The first read of the card with keys
     /// moves those events to the keyed ones ([`Activity::rekey`]): the

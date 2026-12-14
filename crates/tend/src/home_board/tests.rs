@@ -577,6 +577,41 @@ fn a_blocked_stage_with_nobody_on_it_has_no_focus() {
     assert_eq!(unit["agent_kinds"], json!(["claude_code", "codex"]));
 }
 
+/// A Work unit whose agent waits on a question cut from an external wake
+/// prompt and whose other stage failed with nobody on it: the failure needs
+/// the person whatever the agent asks, so a device's Home keeps the unit,
+/// headed by the failed stage, without the external question, and the
+/// operator's board does not mark it external.
+#[test]
+fn a_failed_stage_keeps_a_work_unit_on_a_device_beside_an_external_ask() {
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let mut asker = agent("i", "%1", "idle", "impl", 1);
+    asker["last_response"] = json!(wake);
+    asker["awaiting_reply"] = json!({"question": "Should I merge it now?"});
+    let input = BoardInput {
+        hosts: vec![host("mba", true, vec![asker], vec![stamped("%1", "impl")])],
+        runs: vec![run(
+            json!([{"alias": "impl", "program": "claude"}, {"alias": "review", "program": "codex"}]),
+            json!({"impl": {"alias": "impl", "status": "running"}, "review": {"alias": "review", "status": "failed", "error": "review crashed"}}),
+        )],
+        now: Some(now()),
+        ..Default::default()
+    };
+    let owner = draft(&input).finish(None);
+    let (_, device) = draft(&input).finish_for_device(None, &input);
+    let own = &items(&owner, "needs_you")[0];
+    assert!(own.get("external").is_none(), "{own}");
+    assert!(own.to_string().contains("Should I merge"), "{own}");
+    let shown = items(&device, "needs_you");
+    assert_eq!(shown.len(), 1, "{device}");
+    assert_eq!(shown[0]["headline"], "review crashed", "{}", shown[0]);
+    assert!(!device.to_string().contains("Should I merge"), "{device}");
+    assert_eq!(device["counts"]["your_turn"], 1);
+}
+
 #[test]
 fn task_questions_and_reviews_use_the_project_instead_of_the_checkout_name() {
     let mut asker = agent("q", "%2", "waiting_input", "pick", 5);
