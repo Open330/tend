@@ -338,24 +338,55 @@ fn device_read(request: &RelayRequest) -> bool {
     }
 }
 
+/// A paired device's write (an answer, Keep, Seen, Close all): answered
+/// only over a daemon that treats the device flag as a device's
+/// ([`tend::decision_queue::DEVICE_DECISIONS_CAPABILITY`]) on the connection
+/// that carries it. A daemon rolled back under this relay would otherwise
+/// ignore the flag and act as the owner, deciding an external card.
+fn device_write(request: &RelayRequest) -> bool {
+    match request {
+        RelayRequest::DecisionKeep { keep, .. } => keep.device,
+        RelayRequest::DecisionSeen { seen, .. } => seen.device,
+        RelayRequest::DecisionCloseUnanswerable { close, .. } => close.device,
+        RelayRequest::DecisionAnswer { device, .. }
+        | RelayRequest::CollaborationReply { device, .. }
+        | RelayRequest::CollaborationReplyContract { device, .. } => *device,
+        _ => false,
+    }
+}
+
+/// The capabilities the daemon on each connection must list for `request`
+/// ([`device_read`], [`device_write`]); none for anything else.
+fn required_capabilities(request: &RelayRequest) -> Vec<&'static str> {
+    let mut required = Vec::new();
+    if device_read(request) {
+        required.push(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY);
+    }
+    if device_write(request) {
+        required.push(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY);
+    }
+    required
+}
+
 /// Answer `request`. A device read ([`device_read`]) goes only over
 /// connections whose own `hello` lists
 /// [`tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY`] (so a
 /// daemon replaced under this relay by one without it is never asked), and
 /// each of its daemon requests carries the device flag: the daemon answers
 /// it already redacted, from its own store, in that one request (its
-/// external row ids never leave it).
+/// external row ids never leave it). A device write ([`device_write`])
+/// goes only over connections whose `hello` lists
+/// [`tend::decision_queue::DEVICE_DECISIONS_CAPABILITY`], whatever this
+/// relay announced earlier: refused otherwise, nothing sent.
 async fn handle_request(
     request: RelayRequest,
     client: Client,
     backends: Vec<SharedBackend>,
     revision: Arc<AtomicU64>,
 ) -> Result<RelayFrame> {
-    let client = if device_read(&request) {
-        client.requiring(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY)
-    } else {
-        client
-    };
+    let client = required_capabilities(&request)
+        .into_iter()
+        .fold(client, |client, capability| client.requiring(capability));
     Box::pin(answer_request(request, client, backends, revision)).await
 }
 
@@ -2253,6 +2284,170 @@ mod tests {
         );
         let _ = read(Client::new(old), get(false)).await;
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A device write (Keep, Seen, Close all, an answer or a reply) goes only
+    /// over a connection whose daemon lists `device_decisions_v1`: a daemon
+    /// rolled back under a relay that announced it earlier gets nothing past
+    /// its `hello` (it would ignore the device flag and act as the owner);
+    /// the owner's writes still go.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every device write, then the owner's
+    async fn a_device_write_needs_the_device_decisions_capability_on_its_connection() {
+        use tend::collaboration::RequestStatus;
+        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep, FleetDecisionSeen};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("rolled-back.sock");
+        let listener = tokio::net::UnixListener::bind(&old).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let kind = request["kind"].as_str().unwrap_or_default().to_owned();
+                        let answer = if kind == "hello" {
+                            // Redacts reads, but predates device decisions.
+                            serde_json::json!({
+                                "ok": true,
+                                "capabilities": [tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY],
+                                "protocol": tend::event::PROTOCOL_VERSION,
+                            })
+                        } else {
+                            log.lock().unwrap().push(kind);
+                            serde_json::json!({"ok": false, "error": "no such request"})
+                        };
+                        let mut bytes = serde_json::to_vec(&answer).unwrap();
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let writes = |device: bool| {
+            let who = || "device:dev_phone".to_owned();
+            vec![
+                RelayRequest::DecisionKeep {
+                    request_id: "k".into(),
+                    keep: FleetDecisionKeep {
+                        id: "req_1".into(),
+                        episode: "e".into(),
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionSeen {
+                    request_id: "s".into(),
+                    seen: FleetDecisionSeen {
+                        id: "req_1".into(),
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionCloseUnanswerable {
+                    request_id: "c".into(),
+                    close: FleetCloseUnanswerable {
+                        items: vec![tend::collaboration::subject_check::CloseItem {
+                            request_id: "req_1".into(),
+                            episode: "e".into(),
+                        }],
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionAnswer {
+                    request_id: "a".into(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    generation: None,
+                    submission: tend::decision::Submission {
+                        key: uuid::Uuid::new_v4().to_string(),
+                        actor: who(),
+                        by: None,
+                    },
+                    device,
+                },
+                RelayRequest::CollaborationReply {
+                    request_id: "r".into(),
+                    pane: pane.clone(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    report: None,
+                    device,
+                },
+                RelayRequest::CollaborationReplyContract {
+                    request_id: "rc".into(),
+                    pane: pane.clone(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    report: None,
+                    device,
+                },
+            ]
+        };
+        for request in writes(true) {
+            let error = handle_request(
+                request,
+                Client::new(old.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY),
+                "{error:#}"
+            );
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        for request in writes(false) {
+            let _ = handle_request(
+                request,
+                Client::new(old.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await;
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            6,
+            "{:?}",
+            asked.lock().unwrap()
+        );
     }
 
     /// A pane whose screen is fixed, for a relayed capture.

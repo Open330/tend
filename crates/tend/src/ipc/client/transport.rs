@@ -10,19 +10,20 @@ impl Client {
             socket_path,
             collaboration_client_kind: CollaborationClientKind::Unknown,
             mailbox_cache: None,
-            required_capability: None,
+            required_capabilities: Vec::new(),
         }
     }
 
     /// A client whose every connection sends its request only after that
-    /// connection's own `hello` lists `capability`; otherwise the call fails
+    /// connection's own `hello` lists `capability` (and every capability
+    /// required before, when chained); otherwise the call fails
     /// with [`RuntimeError::Daemon`] and nothing is sent. For a read that
     /// must be served by a daemon with it (a Fleet relay's device reads),
     /// whatever daemon answered earlier.
     #[must_use]
     pub fn requiring(&self, capability: &'static str) -> Self {
         let mut client = self.clone();
-        client.required_capability = Some(capability);
+        client.required_capabilities.push(capability);
         client
     }
 
@@ -342,7 +343,7 @@ impl Client {
         // request still goes through. Unless this client requires a
         // capability: then this connection's daemon must list it.
         let ack = serde_json::from_str::<serde_json::Value>(ack.trim());
-        if let Some(required) = self.required_capability {
+        for &required in &self.required_capabilities {
             let listed = ack.as_ref().is_ok_and(|ack| {
                 ack["capabilities"]
                     .as_array()

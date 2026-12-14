@@ -16,9 +16,9 @@ pub struct Client {
     pub(super) socket_path: PathBuf,
     pub(super) collaboration_client_kind: CollaborationClientKind,
     pub(super) mailbox_cache: Option<Arc<tokio::sync::Mutex<mailbox_cache::MailboxCache>>>,
-    /// A capability every connection's `hello` must answer with before the
-    /// request is sent ([`Client::requiring`]).
-    pub(super) required_capability: Option<&'static str>,
+    /// The capabilities every connection's `hello` must answer with before
+    /// the request is sent ([`Client::requiring`]).
+    pub(super) required_capabilities: Vec<&'static str>,
 }
 
 /// Identity and feature information returned by the daemon's `hello` method.

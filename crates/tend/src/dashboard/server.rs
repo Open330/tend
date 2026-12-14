@@ -1754,6 +1754,20 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
     let Some(request) = request.as_object_mut() else {
         return;
     };
+    // A question kept from a legacy external wake prompt (its marker
+    // anywhere in the text): `decision.needed` reads generic, classified
+    // on the whole text, as a device's queue reads it.
+    if let Some(needed) = request
+        .get_mut("decision")
+        .and_then(|decision| decision.get_mut("needed"))
+    {
+        if needed
+            .as_str()
+            .is_some_and(crate::collaboration::external_wake_prompt)
+        {
+            *needed = serde_json::Value::from(crate::decision_queue::GENERIC_QUESTION_TEXT);
+        }
+    }
     for field in ["body", "provenance", "paths", "artifacts", "links"] {
         request.remove(field);
     }
@@ -8549,6 +8563,119 @@ mod tests {
                 .status(),
             StatusCode::ACCEPTED
         );
+    }
+
+    /// A question kept from a legacy full-format external progress wake (its
+    /// marker below the first line, and past an update's 600-character cut)
+    /// reads generic on every device and public path that shows its text: the
+    /// device queue (which Home and pushes are built from), the device Home,
+    /// the device history and the public collaboration projection's
+    /// `decision.needed`; the operator reads it as stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one question, every reader
+    async fn a_legacy_external_wake_question_reads_generic_on_device_and_public_paths() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant, RoomId};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let app = &matrix.app;
+        let creds = |who: Principal| {
+            matrix
+                .credentials
+                .iter()
+                .find(|(principal, _)| *principal == who)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let wake = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).\n\n\
+                    [tend:dispatch-secret-1] @muse (external participant) posted an update: done";
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = crate::AgentKind::Codex;
+        sender.agent_session_id = "asker".into();
+        sender.pane = "%1".into();
+        let question = state
+            .collaboration
+            .create(
+                sender.clone(),
+                Participant::console(room),
+                NewRequest {
+                    body: wake.into(),
+                    human_action: Some(HumanAction::Choice),
+                    decision: Some(
+                        serde_json::from_value(json!({"needed": wake, "options": ["a", "b"]}))
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let update = format!(
+            "[tend:req_18e7f3fc81ee47e8_2] Notice from console. {}\n\
+             [tend:dispatch-secret-1] @muse (external participant) posted an update: more",
+            "x".repeat(700)
+        );
+        state
+            .collaboration
+            .update_request(&sender, &question, update)
+            .await
+            .unwrap();
+        let leaks = |text: &str| text.contains("@muse") || text.contains("Notice from console");
+        let get = |who: Principal, path: &'static str| {
+            let headers = creds(who);
+            async move {
+                let response = matrix_call(app, "GET", path, &headers, None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                body_json(response).await.to_string()
+            }
+        };
+        for path in ["/api/decisions", "/api/device/home"] {
+            let text = get(OperateDevice, path).await;
+            assert!(!leaks(&text), "{path}: {text}");
+            assert!(
+                text.contains(&question) || path == "/api/device/home",
+                "{path}: {text}"
+            );
+        }
+        let owner = get(OperatorBearer, "/api/decisions").await;
+        assert!(owner.contains("@muse"), "{owner}");
+        let public = get(ViewerSession, "/api/collaboration").await;
+        assert!(!leaks(&public), "{public}");
+        assert!(
+            public.contains(crate::decision_queue::GENERIC_QUESTION_TEXT),
+            "{public}"
+        );
+        // Answered: the device's history reads it generic too.
+        let console = Participant::console(RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        });
+        state
+            .collaboration
+            .reply_as_operator(
+                &console,
+                &question,
+                crate::collaboration::RequestStatus::Completed,
+                "a".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let history = get(OperateDevice, "/api/decisions/history").await;
+        assert!(history.contains(&question), "{history}");
+        assert!(!leaks(&history), "{history}");
+        let owner = get(OperatorBearer, "/api/decisions/history").await;
+        assert!(owner.contains("@muse"), "{owner}");
     }
 
     /// Who asks, in the Home route matrix below.

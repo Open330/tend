@@ -201,6 +201,50 @@ pub struct QuestionUpdate {
     pub at: OffsetDateTime,
 }
 
+/// What a paired device reads for a question's body, `decision.needed` or
+/// update that is one of tend's external wake prompts.
+pub const GENERIC_QUESTION_TEXT: &str = crate::collaboration::older::GENERIC_QUESTION_TITLE;
+
+impl HumanRequestEntry {
+    /// For a paired device: the body, `decision.needed` and each update
+    /// that is one of tend's external wake prompts
+    /// ([`crate::collaboration::external_wake_prompt`], every wording it has
+    /// had, a legacy full-format wake with its marker below the first line
+    /// included), classified on the whole stored text of `source` (before
+    /// an update is shortened) and on the text listed, read as
+    /// [`GENERIC_QUESTION_TEXT`]. The operator's entry is never passed here.
+    pub fn hide_external_wake(
+        &mut self,
+        source: Option<&crate::collaboration::CollaborationRequest>,
+    ) {
+        use crate::collaboration::external_wake_prompt as wake;
+        let generic = |text: &mut String| {
+            text.clear();
+            text.push_str(GENERIC_QUESTION_TEXT);
+        };
+        if wake(&self.body) || source.is_some_and(|r| wake(&r.body)) {
+            generic(&mut self.body);
+        }
+        let stored_needed = source
+            .and_then(|r| r.decision.as_ref())
+            .and_then(|d| d.needed.as_deref())
+            .is_some_and(wake);
+        if let Some(needed) = self.decision.as_mut().and_then(|d| d.needed.as_mut()) {
+            if stored_needed || wake(needed) {
+                generic(needed);
+            }
+        }
+        for update in &mut self.updates {
+            let stored = source
+                .and_then(|r| r.updates.iter().find(|u| u.sequence == update.sequence))
+                .is_some_and(|u| wake(&u.body));
+            if stored || wake(&update.body) {
+                generic(&mut update.body);
+            }
+        }
+    }
+}
+
 impl QuestionUpdate {
     fn listed(update: &crate::collaboration::CollaborationUpdate) -> Self {
         let body = match update.body.char_indices().nth(MAX_UPDATE_CHARS) {
@@ -602,6 +646,12 @@ pub async fn read_pending_for(
             }
         }
         hide_external_agent_text(&mut queue);
+        for item in &mut queue.items {
+            if let PendingItem::HumanRequest(entry) = item {
+                let source = human.requests.iter().find(|r| r.id == entry.request_id);
+                entry.hide_external_wake(source);
+            }
+        }
         // Then every text left (a question's body, `decision.needed`, its
         // updates) loses any external row's id, cut short or whole.
         crate::collaboration::redact::redact_typed(&mut queue);
@@ -709,6 +759,20 @@ pub async fn read_history_for(
     let mut history = assemble_history_with_closures(decided, &answered, &closed, limit);
     history.truncated |= truncated;
     history.unavailable = unavailable;
+    if hide_external {
+        for item in &mut history.items {
+            let entry = match item {
+                DecidedItem::HumanAnswer(answer) => &mut answer.request,
+                DecidedItem::ClosedByTend(by_tend) => &mut by_tend.request,
+                DecidedItem::Review(_) => continue,
+            };
+            let source = answered
+                .iter()
+                .chain(&closed)
+                .find(|r| r.id == entry.request_id);
+            entry.hide_external_wake(source);
+        }
+    }
     // Every other text (an answer, a question naming an external row) too.
     if hide_external {
         crate::collaboration::redact::redact_typed(&mut history);
