@@ -489,6 +489,13 @@ fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status 
         {
             return Status::Asked(question.to_owned());
         }
+        // An older Fleet host's agent as a device reads it: its question is
+        // left out with every free text, but that it was asked is kept
+        // ([`crate::fleet::public_remote_agents`]), so it is classified as
+        // the operator's board classifies it.
+        if agent.get("reply_required") == Some(&Value::Bool(true)) {
+            return Status::Asked(String::new());
+        }
     }
     if state == "working" && working_unverified(agent) {
         // tend no longer vouches for this Working (hours silent on a
@@ -881,6 +888,9 @@ const GENERIC_NOTICES: [&str; 5] = [
 /// derived from an external wake prompt ([`Derived`]).
 fn question(hosted: &Hosted) -> (Text, bool) {
     if let Status::Asked(question) = &hosted.status {
+        if question.is_empty() {
+            return (Text::key("waits_for_answer"), false);
+        }
         return (
             Text::plain(question.clone()),
             asked_from_wake(hosted.agent, question),
@@ -2745,7 +2755,7 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_legacy_revisions,
+    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_keys,
 };
 
 /// True when a queue item is one a paired device never receives: the items

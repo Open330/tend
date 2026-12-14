@@ -460,6 +460,23 @@ impl Store {
         .await
         .unwrap();
     }
+
+    /// Defer `authority` with Later at `revision` for `actor`, as a build
+    /// before the upgrade could have saved it (route tests).
+    pub(crate) async fn later_for_test(&self, actor: &str, authority: &str, revision: &str) {
+        let (authority, revision) = (authority.to_owned(), revision.to_owned());
+        self.update(actor, move |own| {
+            own.insert(
+                authority,
+                super::Mark {
+                    revision,
+                    ..super::Mark::default()
+                },
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

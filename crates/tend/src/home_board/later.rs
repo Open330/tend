@@ -541,21 +541,6 @@ fn legacy_revision(card: &Value) -> String {
         .map_or_else(|| shown_revision(card), str::to_owned)
 }
 
-/// What a work or agent unit's keyed revision covers: only structural
-/// fields every view of the unit carries alike (its agents' states and the
-/// times they entered them, its run's generation and stage statuses, its
-/// last turn), never text a view may drop or rewrite (a headline from an
-/// agent's notification, which a device does not get from an older Fleet
-/// host).
-fn unit_material(card: &Value) -> Value {
-    json!([
-        card["revision"],
-        card["focus"]["state"],
-        card["focus"]["state_entered_at"],
-        card["last_turn"],
-    ])
-}
-
 fn unit_cards_mut(board: &mut Value) -> impl Iterator<Item = &mut Value> {
     board["lanes"]
         .as_object_mut()
@@ -566,14 +551,6 @@ fn unit_cards_mut(board: &mut Value) -> impl Iterator<Item = &mut Value> {
         .filter_map(|group| group["items"].as_array_mut())
         .flatten()
         .filter(|card| card["type"] == "unit")
-}
-
-/// Each work or agent unit's revision as the operator's board shows it,
-/// by unit id: what a mark saved before units carried keys holds.
-pub(crate) fn unit_legacy_revisions(owner: &Value) -> HashMap<String, String> {
-    board_units(owner)
-        .filter_map(|card| Some((card["id"].as_str()?.to_owned(), shown_revision(card))))
-        .collect()
 }
 
 fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
@@ -588,48 +565,69 @@ fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
         .filter(|card| card["type"] == "unit")
 }
 
-/// Give every work and agent unit on `board` its keys: an HMAC-SHA256
-/// under this install's key ([`crate::decision_queue::keyed_digest`]) of
-/// [`unit_material`], bound to the unit's kind, id and host, and the
-/// revision the operator's board shows for it (`legacy`, by unit id) for a
-/// mark saved before units carried keys. The operator's board and a
-/// device's, built apart, carry the same keys for the same unit.
-pub(crate) fn attach_unit_keys(
-    board: &mut Value,
-    key: &[u8; 32],
-    legacy: &HashMap<String, String>,
-) {
+/// Every work and agent unit's keys, by unit id, taken from `canonical`: a
+/// board built from the hosts' agents as they are, before any device,
+/// public or Fleet-structural projection (the operator's own board, or the
+/// one a device's board is built beside from the same snapshot). `revision`
+/// is an HMAC-SHA256 under this install's key
+/// ([`crate::decision_queue::keyed_digest`]) of the unit's
+/// [`unit_material`] (what its revision always covered, hidden text
+/// included), bound to its kind, id and host; `legacy_revision` is the
+/// revision that board shows ([`shown_revision`]), for a mark saved before
+/// units carried keys. Both come from the same card, so a mark never moves
+/// to a different state of the unit.
+pub(crate) fn unit_keys(canonical: &Value, key: &[u8; 32]) -> HashMap<String, Value> {
+    board_units(canonical)
+        .filter_map(|card| {
+            let id = card["id"].as_str()?;
+            let host = card["focus"]["host"]
+                .as_str()
+                .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
+                .unwrap_or("");
+            let bound = json!(["revision", "unit", id, host, unit_material(card)]);
+            Some((
+                id.to_owned(),
+                json!({
+                    "revision": crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes()),
+                    crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
+                }),
+            ))
+        })
+        .collect()
+}
+
+/// Put on every work and agent unit of `board` its keys from
+/// [`unit_keys`]; a unit with none there keeps none, and compares by the
+/// revision its own board shows.
+pub(crate) fn attach_unit_keys(board: &mut Value, keys: &HashMap<String, Value>) {
     for card in unit_cards_mut(board) {
-        let host = card["focus"]["host"]
-            .as_str()
-            .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
-            .unwrap_or("")
-            .to_owned();
-        let bound = json!(["revision", "unit", card["id"], host, unit_material(card)]);
-        let mut keys = json!({
-            "revision": crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes()),
-        });
-        if let Some(legacy) = card["id"].as_str().and_then(|id| legacy.get(id)) {
-            keys[crate::decision_queue::LEGACY_REVISION_FIELD] = json!(legacy);
+        if let Some(keys) = card["id"].as_str().and_then(|id| keys.get(id)) {
+            card["card_keys"] = keys.clone();
         }
-        card["card_keys"] = keys;
     }
+}
+
+/// What a work or agent unit's revision covers, as it always has: its
+/// focus agent's state and when it entered it, its last turn, its headline
+/// (the question or notification it shows), its provider approvals and its
+/// stages.
+fn unit_material(card: &Value) -> Value {
+    json!([
+        card["focus"]["state"],
+        card["focus"]["state_entered_at"],
+        card["last_turn"],
+        card["headline"],
+        card["provider_approvals"],
+        card["stages"],
+    ])
 }
 
 /// The revision taken from the card's fields as this board shows them:
 /// a card's without keys (an older host's, a work card).
 fn shown_revision(card: &Value) -> String {
     let entry = &card["entry"];
-    let material = crate::decision_queue::revision_material(entry).unwrap_or_else(|| {
-        json!([
-            card["focus"]["state"],
-            card["focus"]["state_entered_at"],
-            card["last_turn"],
-            card["headline"],
-            card["provider_approvals"],
-            card["stages"],
-        ])
-    });
+    let material =
+        crate::decision_queue::revision_material(entry).unwrap_or_else(|| unit_material(card));
     format!("{:x}", Sha256::digest(material.to_string()))
 }
 
@@ -1700,14 +1698,15 @@ mod tests {
     }
 
     /// The operator's board and a device's for the same units: each built
-    /// apart, keyed by [`attach_unit_keys`] with the legacy revisions the
-    /// operator's board shows.
+    /// apart, both keyed by [`unit_keys`] of the units as they are (the
+    /// operator's board here; beside a device's, the canonical board built
+    /// from the same snapshot).
     fn keyed_unit_boards(owner_items: Vec<Value>, device_items: Vec<Value>) -> (Value, Value) {
         let mut owner = one_lane_board(owner_items);
         let mut device = one_lane_board(device_items);
-        let legacy = unit_legacy_revisions(&owner);
-        attach_unit_keys(&mut owner, &[9; 32], &legacy);
-        attach_unit_keys(&mut device, &[9; 32], &legacy);
+        let keys = unit_keys(&owner, &[9; 32]);
+        attach_unit_keys(&mut owner, &keys);
+        attach_unit_keys(&mut device, &keys);
         (owner, device)
     }
 
@@ -1722,17 +1721,73 @@ mod tests {
             card
         };
         let (board, _) = keyed_unit_boards(
-            vec![
-                same("agent:h:a", "h"),
-                same("agent:h:b", "h"),
-                same("agent:h:a", "g"),
-            ],
+            vec![same("agent:h:a", "h"), same("agent:h:b", "h")],
             Vec::new(),
         );
-        let revisions: Vec<String> = cards(&board, "needs_you").map(revision).collect();
+        let (elsewhere, _) = keyed_unit_boards(vec![same("agent:h:a", "g")], Vec::new());
+        let revisions: Vec<String> = cards(&board, "needs_you")
+            .chain(cards(&elsewhere, "needs_you"))
+            .map(revision)
+            .collect();
         assert_eq!(revisions.len(), 3);
         assert_ne!(revisions[0], revisions[1]);
         assert_ne!(revisions[0], revisions[2]);
+    }
+
+    /// For any change to a unit, its keyed revision changes exactly when the
+    /// revision Home gave units before keys (origin/main's, copied here)
+    /// changes.
+    #[test]
+    fn a_units_keyed_revision_changes_exactly_when_its_old_revision_did() {
+        fn main_revision(card: &Value) -> String {
+            let material = json!([
+                card["focus"]["state"],
+                card["focus"]["state_entered_at"],
+                card["last_turn"],
+                card["headline"],
+                card["provider_approvals"],
+                card["stages"],
+            ]);
+            format!("{:x}", Sha256::digest(material.to_string()))
+        }
+        let keyed = |card: &Value| {
+            let (board, _) = keyed_unit_boards(vec![card.clone()], Vec::new());
+            let first = cards(&board, "needs_you").next().unwrap().clone();
+            revision(&first)
+        };
+        let mut base = unit_card("agent:h:s", "Which toast should I fix?");
+        base["provider_approvals"] = json!([]);
+        base["stages"] = json!([{"kind": "codex", "state": "needs_you"}]);
+        base["title"] = json!("fix the toast");
+        let edits: Vec<(&str, Value)> = vec![
+            ("/headline", json!("Which colour should the toast be?")),
+            ("/provider_approvals", json!([{"id": "permission"}])),
+            ("/stages", json!([{"kind": "codex", "state": "running"}])),
+            ("/focus/state", json!("waiting_choice")),
+            ("/focus/state_entered_at", json!("2026-12-13T01:00:00Z")),
+            ("/last_turn", json!("2026-12-13T02:00:00Z")),
+            ("/title", json!("fix the other toast")),
+            ("/since", json!("2026-12-13T03:00:00Z")),
+            ("/recent", json!(false)),
+            ("/review_key", json!("home:other")),
+            ("/headline", json!("Which toast should I fix?")),
+        ];
+        let (mut changed, mut same) = (0, 0);
+        for (field, value) in edits {
+            let mut card = base.clone();
+            match card.pointer_mut(field) {
+                Some(slot) => *slot = value,
+                None => card[field.trim_start_matches('/')] = value,
+            }
+            let main_changed = main_revision(&card) != main_revision(&base);
+            assert_eq!(keyed(&card) != keyed(&base), main_changed, "{field}");
+            if main_changed {
+                changed += 1;
+            } else {
+                same += 1;
+            }
+        }
+        assert_eq!((changed, same), (6, 5));
     }
 
     /// An agent unit from an older Fleet host: the operator's board shows a

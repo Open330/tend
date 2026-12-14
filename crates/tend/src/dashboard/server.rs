@@ -6056,6 +6056,214 @@ mod tests {
         assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
     }
 
+    /// A Later mark saved before units carried keys moves only to the unit
+    /// it was saved for: a device's board takes a unit's legacy revision
+    /// and its keyed one from the same snapshot, never from an operator's
+    /// board kept from before the unit changed, so a mark on the old
+    /// question does not defer the replaced one.
+    #[tokio::test]
+    async fn a_legacy_later_mark_never_moves_to_a_changed_unit() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-3".into(),
+            surface: None,
+            pane: Some("%6".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let ask = |message: &str| AgentEvent::NotificationFired {
+            id: id.clone(),
+            level: crate::event::NotificationLevel::NeedsInput,
+            message: message.into(),
+            at,
+        };
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state.store.apply(&ask("Which toast should I fix?")).await;
+        // The operator's board, kept for two seconds, shows the old question.
+        let kept =
+            crate::dashboard::home::shared_board(&state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["id"] == "agent:this host:unit-3")
+                .cloned()
+        };
+        let old = unit(&kept, "needs_you").unwrap_or_else(|| panic!("{kept}"));
+        let legacy = old["card_keys"]["legacy_revision"].as_str().unwrap();
+        state
+            .home_sources
+            .later_for_test("owner", old["authority"].as_str().unwrap(), legacy)
+            .await;
+        state
+            .store
+            .apply(&ask("Which colour should the toast be?"))
+            .await;
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(unit(&shown, "deferred").is_none(), "{shown}");
+        let card = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(
+            card["focus"]["state_entered_at"],
+            old["focus"]["state_entered_at"]
+        );
+        // The unchanged unit would have stayed deferred: the mark holds.
+        state.home_sources.forget_boards().await;
+        let fresh =
+            crate::dashboard::home::shared_board(&state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let now = unit(&fresh, "needs_you").unwrap();
+        state
+            .home_sources
+            .later_for_test(
+                "owner",
+                now["authority"].as_str().unwrap(),
+                now["card_keys"]["legacy_revision"].as_str().unwrap(),
+            )
+            .await;
+        state.home_sources.forget_boards().await;
+        let shown = home_as(&app, &device).await;
+        assert!(unit(&shown, "deferred").is_some(), "{shown}");
+    }
+
+    /// An idle agent on an older Fleet host that asked its person something
+    /// is Your Turn on a device's board too: the device reads the host's
+    /// rows without free text, but that the agent waits for a reply is kept
+    /// apart from the question, so it is not shown as finished.
+    #[tokio::test]
+    async fn an_older_hosts_asked_agent_is_your_turn_on_a_device() {
+        let remote_rows = crate::state::Store::shared();
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "asked".into(),
+            surface: None,
+            pane: Some("%7".into()),
+            cwd: None,
+        };
+        let now = OffsetDateTime::now_utc();
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: id.clone(),
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::Idle;
+        agents[0].awaiting_reply = Some(crate::state::AwaitingReply {
+            question: "Should I also fix the secret header?".into(),
+            since: now,
+        });
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // No relay answers: its queue read fails at once.
+        let (runtime, commands) = FleetRuntime::new(fleet);
+        drop(commands);
+        let app = router(
+            state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime)),
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let asked = |board: &Value| {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| card["source"]["session_id"] == "asked")
+                .cloned()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let owner_card = asked(&owner).unwrap_or_else(|| panic!("{owner}"));
+        let shown = home_as(&app, &device).await;
+        let card = asked(&shown).unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(shown["counts"]["your_turn"], owner["counts"]["your_turn"]);
+        assert_eq!(card["later_revision"], owner_card["later_revision"]);
+        assert_eq!(card["headline"]["key"], "waits_for_answer", "{card}");
+        assert!(!shown.to_string().contains("secret header"), "{shown}");
+    }
+
+    /// An agent that replaces its question while it stays waiting for input
+    /// (a second notification, the same state since the same time) changes
+    /// its unit's keyed revision on both boards, so a snooze set before
+    /// wakes, as it did before units carried keys.
+    #[tokio::test]
+    async fn a_replaced_question_wakes_a_snoozed_agent_unit() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-2".into(),
+            surface: None,
+            pane: Some("%5".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let ask = |message: &str| AgentEvent::NotificationFired {
+            id: id.clone(),
+            level: crate::event::NotificationLevel::NeedsInput,
+            message: message.into(),
+            at,
+        };
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state.store.apply(&ask("Which toast should I fix?")).await;
+        let (store, sources) = (state.store.clone(), state.home_sources.clone());
+        let app = router(state);
+        let device = matrix_device(&app, Some("operate")).await;
+        let unit = "agent:this host:unit-2";
+        let find = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["id"] == unit)
+                .cloned()
+        };
+        let before = home_as(&app, MATRIX_TOKEN).await;
+        let card = find(&before, "needs_you").unwrap_or_else(|| panic!("{before}"));
+        let shown_before = find(&home_as(&app, &device).await, "needs_you").unwrap();
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(MATRIX_TOKEN),
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let snoozed = home_as(&app, MATRIX_TOKEN).await;
+        assert!(find(&snoozed, "deferred").is_some(), "{snoozed}");
+        let entered = card["focus"]["state_entered_at"].clone();
+        store.apply(&ask("Which colour should the toast be?")).await;
+        // Not the boards kept for the last two seconds.
+        sources.forget_boards().await;
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let woken = find(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+        assert_eq!(woken["focus"]["state"], "waiting_input");
+        assert_eq!(woken["focus"]["state_entered_at"], entered);
+        assert_ne!(woken["later_revision"], card["later_revision"]);
+        assert!(woken["snooze_wake"].is_object(), "{woken}");
+        let shown = find(&home_as(&app, &device).await, "needs_you").unwrap();
+        assert_ne!(shown["later_revision"], shown_before["later_revision"]);
+        assert_eq!(shown["later_revision"], woken["later_revision"]);
+    }
+
     /// The same review deferred with Later on one side stays deferred on the
     /// other: the mark holds the keyed revision both boards carry.
     #[tokio::test]

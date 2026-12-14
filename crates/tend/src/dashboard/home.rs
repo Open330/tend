@@ -40,34 +40,37 @@ pub(super) struct HomeQuery {
 /// Every host's agents and panes: the Fleet snapshot when Fleet runs (it
 /// always lists this host), else this host from its own registry.
 async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
-    board_hosts_for(state, false).await
+    board_hosts_both(state).await.0
 }
 
-/// [`board_hosts`]; `public` (a paired device's board) reads another Fleet
-/// host's agents as that host classifies them, or without free text
+/// [`board_hosts`] twice from one snapshot: as they are, and as a paired
+/// device's board reads them, another Fleet host's agents as that host
+/// classifies them or without free text
 /// ([`crate::fleet::public_remote_agents`]).
-async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
+async fn board_hosts_both(state: &AppState) -> (Vec<BoardHost>, Vec<BoardHost>) {
+    let read = |value: &Value| -> Vec<BoardHost> {
+        value
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(home_board::host_from_snapshot)
+            .collect()
+    };
     if let Some(fleet) = &state.fleet {
         let snapshot = fleet.store.snapshot_selected(None).await;
-        if let Ok(mut value) = serde_json::to_value(&snapshot) {
-            if public {
-                crate::fleet::public_remote_agents(&mut value);
-            }
-            let hosts: Vec<BoardHost> = value
-                .get("hosts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(home_board::host_from_snapshot)
-                .collect();
+        if let Ok(value) = serde_json::to_value(&snapshot) {
+            let hosts = read(&value);
             if !hosts.is_empty() {
-                return hosts;
+                let mut public = value;
+                crate::fleet::public_remote_agents(&mut public);
+                return (hosts, read(&public));
             }
         }
     }
     let agents = state.store.snapshot().await;
     let scan = state.refresh_pane_scan().await;
-    vec![BoardHost {
+    let hosts = vec![BoardHost {
         alias: "this host".into(),
         node_id: None,
         local: true,
@@ -85,7 +88,8 @@ async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
             .iter()
             .filter_map(|p| serde_json::to_value(p).ok())
             .collect(),
-    }]
+    }];
+    (hosts.clone(), hosts)
 }
 
 /// The board, built now: everything gathered, then the finished units'
@@ -107,8 +111,8 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let mut board = draft.finish(reviewed.as_ref());
     if let Some(key) = state.reviews.card_key().await {
-        let legacy = home_board::unit_legacy_revisions(&board);
-        home_board::attach_unit_keys(&mut board, &key, &legacy);
+        let keys = home_board::unit_keys(&board, &key);
+        home_board::attach_unit_keys(&mut board, &keys);
     }
     board["snooze_sample"] = home_board::owner_sample(&board);
     board
@@ -150,7 +154,7 @@ pub(in crate::dashboard) async fn device_board_from_queue(
     state: &AppState,
     sections: &[Value],
 ) -> Value {
-    let hosts = board_hosts_for(state, true).await;
+    let hosts = board_hosts_both(state).await;
     device_board_with(state, hosts, home_page(sections)).await
 }
 
@@ -292,7 +296,7 @@ pub(in crate::dashboard) async fn device_raw_board(
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
     let (hosts, (visible, full)) = tokio::join!(
-        board_hosts_for(state, true),
+        board_hosts_both(state),
         super::decisions::device_queue_sections(state, limit, count)
     );
     (device_board_with(state, hosts, visible).await, full)
@@ -304,7 +308,7 @@ pub(in crate::dashboard) async fn device_raw_board(
 /// never counts a card device Home leaves out.
 async fn device_board_with(
     state: &AppState,
-    mut hosts: Vec<BoardHost>,
+    (canonical, mut hosts): (Vec<BoardHost>, Vec<BoardHost>),
     mut visible: Vec<Value>,
 ) -> Value {
     // A device's agent lines never read an external wake prompt (nor a
@@ -319,18 +323,22 @@ async fn device_board_with(
     visible
         .iter_mut()
         .for_each(super::external_work::strip_external_from_section);
-    let input = state.home_sources.gather_for(hosts, visible, true).await;
+    // Beside it, from the same snapshot and the same reads, the board of
+    // the hosts' agents as they are: the units' keys come from it
+    // ([`home_board::unit_keys`]), so they match the operator's whatever
+    // this board's projection drops. Read server-side only.
+    let mut inputs = state
+        .home_sources
+        .gather_each(vec![(canonical, false), (hosts, true)], visible)
+        .await;
+    let input = inputs.pop().expect("the device's input");
+    let canonical = inputs.pop().expect("the canonical input");
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let mut board = draft.finish(reviewed.as_ref());
     if let Some(key) = state.reviews.card_key().await {
-        // A mark saved before units carried keys holds a unit's revision as
-        // the operator's board showed it, which this board's text may not
-        // (an older Fleet host's agents come without their notifications).
-        // Read server-side only; no device answer carries it.
-        let owner = shared_board(state, DEFAULT_LIMIT).await;
-        let legacy = home_board::unit_legacy_revisions(&owner);
-        home_board::attach_unit_keys(&mut board, &key, &legacy);
+        let keys = home_board::unit_keys(&home_board::draft(&canonical).finish(None), &key);
+        home_board::attach_unit_keys(&mut board, &keys);
     }
     board
 }

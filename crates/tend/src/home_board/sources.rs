@@ -186,6 +186,12 @@ impl HomeSources {
         self.later.retitle_seen_for_test(actor, title).await;
     }
 
+    /// [`super::later::Store::later_for_test`].
+    #[cfg(test)]
+    pub(crate) async fn later_for_test(&self, actor: &str, authority: &str, revision: &str) {
+        self.later.later_for_test(actor, authority, revision).await;
+    }
+
     pub(crate) async fn record_later(
         &self,
         board: &Value,
@@ -220,10 +226,23 @@ impl HomeSources {
     /// line ([`super::hide_external_wakes`]).
     pub async fn gather_for(
         &self,
-        mut hosts: Vec<BoardHost>,
+        hosts: Vec<BoardHost>,
         decisions: Vec<Value>,
         device: bool,
     ) -> BoardInput {
+        let mut inputs = self.gather_each(vec![(hosts, device)], decisions).await;
+        inputs.pop().expect("one input per host set")
+    }
+
+    /// [`Self::gather_for`] once per host set (`hosts`, `device`), every
+    /// set read from the same reads of this host's stores, so boards built
+    /// from them describe one snapshot. The project roots are observed on
+    /// the first set's local host and given to every set's.
+    pub async fn gather_each(
+        &self,
+        sets: Vec<(Vec<BoardHost>, bool)>,
+        decisions: Vec<Value>,
+    ) -> Vec<BoardInput> {
         let now = time::OffsetDateTime::now_utc();
         let runs: Vec<Value> = match &self.pipeline_runs {
             Some(store) => store
@@ -250,7 +269,12 @@ impl HomeSources {
             Some(store) => Some(store.snapshot(false).await),
             None => None,
         };
-        if let Some(local) = hosts.iter_mut().find(|host| host.local) {
+        let mut sets = sets;
+        let mut observed = None;
+        if let Some(local) = sets
+            .first_mut()
+            .and_then(|(hosts, _)| hosts.iter_mut().find(|host| host.local))
+        {
             let paths = local
                 .agents
                 .iter()
@@ -268,34 +292,45 @@ impl HomeSources {
                 )
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            local.projects = super::ProjectObservation {
+            observed = Some(super::ProjectObservation {
                 roots: tokio::task::spawn_blocking(|| super::checkout_roots(paths))
                     .await
                     .unwrap_or_default(),
                 backlog: records.as_deref().map(super::backlog_events),
                 scheduled: schedule.as_ref().and_then(super::scheduled_events),
-            };
+            });
         }
         let backlog = records
             .iter()
             .flatten()
             .filter_map(|record| serde_json::to_value(record).ok())
             .collect();
-        let mut input = BoardInput {
-            hosts,
-            runs,
-            decisions,
-            automation,
-            swap_ready: self.swap_ready().await,
-            reviewed: None,
-            backlog,
-            scheduled: Self::scheduled(schedule, device),
-            now: Some(now),
-        };
-        if device {
-            super::hide_external_wakes(&mut input);
-        }
-        input
+        let backlog: Vec<Value> = backlog;
+        let swap_ready = self.swap_ready().await;
+        sets.into_iter()
+            .map(|(mut hosts, device)| {
+                if let (Some(observed), Some(local)) =
+                    (&observed, hosts.iter_mut().find(|host| host.local))
+                {
+                    local.projects = observed.clone();
+                }
+                let mut input = BoardInput {
+                    hosts,
+                    runs: runs.clone(),
+                    decisions: decisions.clone(),
+                    automation: automation.clone(),
+                    swap_ready,
+                    reviewed: None,
+                    backlog: backlog.clone(),
+                    scheduled: Self::scheduled(schedule.clone(), device),
+                    now: Some(now),
+                };
+                if device {
+                    super::hide_external_wakes(&mut input);
+                }
+                input
+            })
+            .collect()
     }
 
     fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>, device: bool) -> Vec<Value> {
