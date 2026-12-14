@@ -355,7 +355,9 @@ impl AppState {
 
     #[must_use]
     pub fn with_reviews(mut self, reviews: crate::review::ReviewStore) -> Self {
-        self.reviews = reviews;
+        // Summaries are classified against this daemon's agent rows, as
+        // tendd attaches them ([`crate::review::ReviewStore::with_agents`]).
+        self.reviews = reviews.with_agents(self.store.clone());
         self
     }
 
@@ -4617,7 +4619,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(plain.summary_external, None);
+        assert_eq!(plain.summary_external, Some(SummaryExternal::Ordinary));
     }
 
     #[tokio::test]

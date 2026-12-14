@@ -3231,18 +3231,18 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
     env.state.outbound.insert(&row).unwrap();
     // First send succeeds and dispatches the request.
     let request_id = env.relay().execute(&row).await.unwrap();
-    // Cancel the request in the mailbox so it is terminal. A retry of the same
-    // dispatch id now returns Ok(existing) with status Cancelled — the exact
-    // finding-7 case: B returns a committed-but-terminal request, not an error.
+    // The request as the mailbox commits a dispatch whose window closed
+    // before it landed: cancelled at the deadline, with that evidence — the
+    // finding-7 case (B returns a committed-but-terminal request, not an
+    // error). A request closed for any other reason after it was delivered
+    // is a send that happened (round 39 #4, round 45 #3).
     env.state
         .collaboration
-        .external_cancel(
-            &super::endpoint(&engagement),
+        .cancel_in_memory_for_test(
             &request_id,
-            super::engagement_deadline(&engagement),
+            crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE,
         )
-        .await
-        .unwrap();
+        .await;
     // Reset the row to AwaitingApproval (as a crash-retry would re-run execute)
     // and clear the engagement's record of this approved payload.
     env.state
@@ -5367,4 +5367,136 @@ async fn an_answer_committed_before_a_stop_is_recorded_after_the_engagement_expi
     let row = outbound(&never);
     assert_eq!(row.state, State::Refused, "{row:?}");
     assert!(env.state.outbound.relayed(&row.id).unwrap().is_none());
+}
+
+/// The crash state a released build leaves: it wrote the approved
+/// assignment to the mailbox (as `dispatch-<uuid>`) before moving the row to
+/// `Sent`, so the row still awaits approval. After the upgrade, with the
+/// engagement expired meanwhile, the approval sweep finds the committed
+/// dispatch before any liveness, budget or terminal check and finishes the
+/// row as sent, sending nothing twice. A dispatch committed already
+/// cancelled at its deadline is refused, as the uninterrupted send is; one
+/// completed after delivery is a send that happened.
+#[tokio::test]
+async fn a_released_builds_interrupted_dispatch_is_finished_after_the_upgrade() {
+    for retired in [None, Some("completed"), Some("deadline")] {
+        let env = env().await;
+        let (pid, _) = env.participant("dots");
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+        let (status, receipt) = env.assign(&engagement.id, repo).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "awaiting_approval");
+        let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+        let awaiting = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(awaiting.state, State::AwaitingApproval);
+        let current = env
+            .relay()
+            .dispatch_assignment(&awaiting, &engagement)
+            .await
+            .unwrap();
+        let uuid = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+        let legacy = crate::collaboration::dispatch_row_id(&uuid, false);
+        env.state
+            .collaboration
+            .rekey_for_test(&current, &legacy)
+            .await;
+        match retired {
+            Some("completed") => {
+                env.state
+                    .collaboration
+                    .cancel_in_memory_for_test(&legacy, "the participant finished it")
+                    .await;
+            }
+            Some(_) => {
+                env.state
+                    .collaboration
+                    .cancel_in_memory_for_test(
+                        &legacy,
+                        crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE,
+                    )
+                    .await;
+            }
+            None => {}
+        }
+        // The engagement expires before the upgraded daemon's sweep.
+        env.external.expire_engagement(&engagement.id, 7200);
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        if retired == Some("deadline") {
+            assert_eq!(row.state, State::Refused, "{row:?}");
+        } else {
+            assert_eq!(row.state, State::Sent, "{retired:?} {row:?}");
+            assert_eq!(row.request_id.as_deref(), Some(legacy.as_str()));
+            assert_eq!(
+                env.state.outbound.stored_state_for_test(&outbound_id),
+                "sent"
+            );
+        }
+        // Nothing was dispatched under the new shape.
+        let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+        assert!(matches!(
+            env.state.collaboration.peek_for(&agent(None), &fresh).await,
+            Err(crate::collaboration::CollaborationError::NotFound(_))
+        ));
+    }
+}
+
+/// The same released-build crash state for a direct send (no approval
+/// card): recovery finds the committed `dispatch-<uuid>` before checking
+/// the expired engagement and finishes the row as sent.
+#[tokio::test]
+async fn a_released_builds_interrupted_direct_send_is_finished_after_the_upgrade() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    let current = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    let legacy = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy)
+        .await;
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent, "{after:?}");
+    assert_eq!(after.request_id.as_deref(), Some(legacy.as_str()));
 }

@@ -4479,7 +4479,40 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
         )
         .await
         .unwrap();
-    assert_eq!(plain.summary_external, None);
+    assert_eq!(
+        plain.summary_external,
+        Some(crate::review::SummaryExternal::Ordinary)
+    );
+    // Strong evidence only: an unrelated short text, a text inside the
+    // summary, or a piece of a text never makes a summary ordinary.
+    for (session, pane, prompt) in [
+        ("review-a", "%9", "a"),
+        ("review-notes", "%10", "release notes"),
+    ] {
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: AgentId {
+                    session_id: session.into(),
+                    pane: Some(pane.into()),
+                    ..agent.clone()
+                },
+                prompt: prompt.into(),
+                at: now,
+            })
+            .await;
+    }
+    let piece = client
+        .review_record(
+            &record("piece", "port the"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        piece.summary_external,
+        Some(crate::review::SummaryExternal::Unknown)
+    );
     let untraced = client
         .review_record(
             &record("untraced", "Ship the release notes"),

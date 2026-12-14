@@ -275,12 +275,16 @@ pub struct ReviewDisposition {
     pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
-/// How a stored summary may relate to tend's external wake prompts
-/// ([`ReviewStore::summary_external`]). Absent: an ordinary summary (or one
-/// stored before this was kept). Both values read generic on a device.
+/// How a stored summary relates to tend's external wake prompts
+/// ([`ReviewStore::summary_external`]). Absent: stored by a build that did
+/// not classify it, read generic on a device like `external` and
+/// `unknown`; only `ordinary` reads as stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryExternal {
+    /// Classified when it was stored: no external wake prompt behind it.
+    /// The only value a device reads the summary as stored under.
+    Ordinary,
     /// Derived from an external wake prompt.
     External,
     /// A decided record's summary tendd could not trace to any agent text
@@ -322,15 +326,15 @@ pub const GENERIC_HOME_SUMMARY: &str = "Reviewed in Home";
 pub const GENERIC_SUMMARY: &str = "Result for review";
 
 impl ReviewItem {
-    /// For a paired device: a summary recorded with `summary_external` (cut
-    /// from an external wake prompt, [`ReviewStore::record_classified`]), or
-    /// stored (before an upgrade, from an agent's raw last prompt) that is
-    /// one of tend's external wake prompts or names an id of the external
-    /// shape
-    /// ([`crate::collaboration::stale_external_text`]) reads as a generic
-    /// one instead.
+    /// For a paired device or a public reader: the summary as stored only
+    /// when tendd classified it `ordinary` when it was stored
+    /// ([`ReviewStore::summary_external`]) and it names no external row
+    /// ([`crate::collaboration::stale_external_text`]); every other summary
+    /// (external, unknown, or stored by a build that did not classify it,
+    /// returned by an idempotent retry included) reads as a generic one.
+    /// Over-redacting history stored before the upgrade is accepted.
     pub fn hide_external_summary(&mut self) {
-        if self.summary_external.is_some()
+        if self.summary_external != Some(SummaryExternal::Ordinary)
             || crate::collaboration::stale_external_text(&self.summary)
         {
             let home = self
@@ -775,21 +779,32 @@ impl ReviewStore {
         {
             return Some(SummaryExternal::External);
         }
-        if self.agents.is_none() && self.fleet.get().is_none() {
-            // An embedder with no agent rows to read: nothing to trace.
-            return None;
-        }
         let texts = self.agent_texts().await;
-        let mut found = false;
-        for text in &texts {
-            if derived_from(&new.summary, text) {
-                if crate::collaboration::external_wake_prompt(text) {
-                    return Some(SummaryExternal::External);
-                }
-                found = true;
-            }
+        // Any trace of a wake, however loose, makes it external: that only
+        // ever makes a device read it generic.
+        if texts.iter().any(|text| {
+            crate::collaboration::external_wake_prompt(text) && derived_from(&new.summary, text)
+        }) {
+            return Some(SummaryExternal::External);
         }
-        (traced && !found).then_some(SummaryExternal::Unknown)
+        if !traced {
+            // An agent's own words for its result, not derived from a wake.
+            return Some(SummaryExternal::Ordinary);
+        }
+        // Ordinary only on strong evidence: the summary is exactly the line
+        // Home derives from one agent text ([`crate::home_board::first_line`])
+        // or that whole text. A piece of a text, or a text found inside the
+        // summary, is no evidence: anything weaker is unknown.
+        let summary = new.summary.trim();
+        let traced_exactly = texts.iter().any(|text| {
+            text.trim() == summary
+                || crate::home_board::first_line(text).is_some_and(|line| line == summary)
+        });
+        Some(if traced_exactly {
+            SummaryExternal::Ordinary
+        } else {
+            SummaryExternal::Unknown
+        })
     }
 
     pub(crate) async fn capture_patch(
@@ -2235,6 +2250,56 @@ mod tests {
             },
             decision: None,
         }
+    }
+
+    /// A summary stored by a build that did not classify it (no
+    /// `summary_external`) reads generic for a device, also when an
+    /// idempotent retry returns it; the owner reads it as stored. A summary
+    /// classified ordinary reads as stored for both.
+    #[tokio::test]
+    async fn a_legacy_unclassified_summary_reads_generic_on_a_device() {
+        let reviews = ReviewStore::in_memory();
+        let legacy = reviews
+            .with(|connection| {
+                let mut new = claim(session("legacy"), Some("home:legacy"));
+                new.summary = "Built the parser".into();
+                create(
+                    connection,
+                    Filing {
+                        new,
+                        patch: None,
+                        summary_external: None,
+                    },
+                    None,
+                    None,
+                    OffsetDateTime::now_utc(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy.summary_external, None);
+        // An idempotent retry of the same key returns the stored item.
+        let mut retry = claim(session("legacy"), Some("home:legacy"));
+        retry.summary = "Built the parser".into();
+        let returned = reviews
+            .record(retry, DispositionKind::Accepted, None)
+            .await
+            .unwrap();
+        assert_eq!(returned.id, legacy.id);
+        assert_eq!(returned.summary, "Built the parser");
+        let mut device = returned.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, GENERIC_HOME_SUMMARY);
+        assert_eq!(device.summary_external, None);
+        // A summary classified when it was stored reads as stored.
+        let mut fresh = claim(session("fresh"), None);
+        fresh.summary = "Built the lexer".into();
+        let item = reviews.create(fresh).await.unwrap();
+        assert_eq!(item.summary_external, Some(SummaryExternal::Ordinary));
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, "Built the lexer");
+        assert_eq!(device.summary_external, None);
     }
 
     /// A paired device's Older preview never shows a result summary stored
