@@ -3398,9 +3398,25 @@ async fn device_text_naming_a_real_or_made_up_external_id_reads_alike() {
         tool: "Bash".into(),
         detail,
     };
-    for template in ["tend msg wait ID", "reply to [tend:ID] now", "ID"] {
-        let named = template.replace("ID", &real);
-        let guessed = template.replace("ID", made_up);
+    // Also inside a larger word and in any letter case.
+    for (template, upper) in [
+        ("tend msg wait ID", false),
+        ("reply to [tend:ID] now", false),
+        ("ID", false),
+        ("cat result-ID.json", false),
+        ("foo_ID", false),
+        ("tend msg wait ID", true),
+        ("see out-ID", true),
+    ] {
+        let case = |id: &str| {
+            if upper {
+                id.to_uppercase()
+            } else {
+                id.to_owned()
+            }
+        };
+        let named = template.replace("ID", &case(&real));
+        let guessed = template.replace("ID", &case(made_up));
         assert!(super::stale_external_text(&named), "{named}");
         assert!(super::stale_external_text(&guessed), "{guessed}");
         assert!(crate::provider_approval::names_external(&card(named)));

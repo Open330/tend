@@ -1724,7 +1724,7 @@ fn scrub_external_ids(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(text) => {
-            if crate::collaboration::external_id_shape(text) {
+            if crate::collaboration::external_shape_at(text).is_some() {
                 crate::collaboration::redact::PLACEHOLDER.clone_into(text);
             }
         }
@@ -8428,7 +8428,8 @@ mod tests {
         let (secret_card, _secret_answer) = register(
             reading.clone(),
             "Bash".into(),
-            json!({"command": format!("tend msg wait {external}")}).to_string(),
+            // The id inside a larger word (`result-<id>`) is found too.
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
         )
         .unwrap();
         let (plain_card, _plain_answer) = register(

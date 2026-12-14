@@ -33,10 +33,13 @@ fn cut_filler(text: &str) -> bool {
         .all(|c| c.is_whitespace() || matches!(c, '…' | '.'))
 }
 
-/// Whether `word` has an external row id's shape, whole or as its
-/// cut-off start ([`crate::collaboration::EXTERNAL_ID_PREFIXES`]).
-fn external_start(word: &str) -> bool {
-    crate::collaboration::external_id_shape(word)
+/// Where in `word` an external row id's shape starts, whole or as its
+/// cut-off start, at any position (also after other letters, `_` or `-`:
+/// `result-xreq_…`), ASCII case ignored
+/// ([`crate::collaboration::external_shape_at`]). The rest of the word from
+/// there is the id.
+fn external_start(word: &str) -> Option<usize> {
+    crate::collaboration::external_shape_at(word)
 }
 
 /// Whether `word`, starting a line, is the cut-off end of an external id
@@ -71,7 +74,12 @@ pub fn redact_text(text: &str) -> Option<String> {
             Some(newline) => cut_filler(&before[newline + 1..]),
             None => index == 0 && cut_filler(before),
         };
-        if external_start(word) || (starts_line && external_end(word)) {
+        if let Some(at) = external_start(word) {
+            out.push_str(&text[copied..from + at]);
+            out.push_str(PLACEHOLDER);
+            copied = to;
+            changed = true;
+        } else if starts_line && external_end(word) {
             out.push_str(&text[copied..from]);
             out.push_str(PLACEHOLDER);
             copied = to;
@@ -164,6 +172,32 @@ mod tests {
             None
         );
         assert_eq!(redact_text("cargo test — 한국어도"), None);
+    }
+
+    #[test]
+    fn an_external_id_inside_a_larger_word_or_in_any_case_is_redacted() {
+        assert_eq!(
+            redact_text("See result-xreq_18e7f3fc81ee47e8_36_x now").as_deref(),
+            Some("See result-[external] now")
+        );
+        assert_eq!(
+            redact_text("foo_xdispatch-1f2e3d4c-aa-x.").as_deref(),
+            Some("foo_[external].")
+        );
+        assert_eq!(
+            redact_text("XREQ_18E7F3FC81EE47E8_36_X and Xdispatch-1F2E-X").as_deref(),
+            Some("[external] and [external]")
+        );
+        assert_eq!(
+            redact_text("path/to/abcXReq_1_2_x").as_deref(),
+            Some("path/to/abc[external]")
+        );
+        assert!(crate::collaboration::stale_external_text(
+            "see result-xreq_18e7f3fc81ee47e8_36_x"
+        ));
+        assert!(crate::collaboration::external_id_shape("XREQ_1_2_X"));
+        // Ordinary ids embedded the same way stay.
+        assert_eq!(redact_text("result-req_18e7f3fc81ee47e8_36"), None);
     }
 
     #[test]

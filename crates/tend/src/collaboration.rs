@@ -274,12 +274,26 @@ pub fn dispatch_row_id(uuid: &impl std::fmt::Display, external: bool) -> String 
 /// exist.
 pub const EXTERNAL_ID_PREFIXES: [&str; 2] = ["xreq_", "xdispatch-"];
 
-/// Whether `id` has an external row's shape ([`EXTERNAL_ID_PREFIXES`]).
+/// Whether `id` has an external row's shape ([`EXTERNAL_ID_PREFIXES`],
+/// ASCII case ignored).
 #[must_use]
 pub fn external_id_shape(id: &str) -> bool {
+    EXTERNAL_ID_PREFIXES.iter().any(|prefix| {
+        id.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Where the first external id shape starts inside `text`, at any
+/// position, also inside a larger word (`result-xreq_…`, `foo_xdispatch-…`),
+/// ASCII case ignored ([`EXTERNAL_ID_PREFIXES`]).
+#[must_use]
+pub fn external_shape_at(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
     EXTERNAL_ID_PREFIXES
         .iter()
-        .any(|prefix| id.starts_with(prefix))
+        .filter_map(|prefix| lower.find(prefix))
+        .min()
 }
 
 fn dispatch_request_id(
@@ -5732,7 +5746,10 @@ impl CollaborationStore {
                 next_cursor: None,
             });
         }
-        let hidden = |id: &Option<String>| id.as_deref().is_some_and(external_id_shape);
+        let hidden = |id: &Option<String>| {
+            id.as_deref()
+                .is_some_and(|id| external_shape_at(id).is_some())
+        };
         let mut page = self
             .query_page_locked(caller, mailbox, scope, query, offset)
             .await?;
