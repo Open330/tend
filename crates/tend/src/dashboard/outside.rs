@@ -165,7 +165,7 @@ pub(crate) async fn batch(
     let Action::Waiting(plan) = request.action else {
         return state
             .home_sources
-            .snooze(&board, actor, request.cards, &raw)
+            .snooze(&board, actor, request.cards, &raw, device)
             .await;
     };
     let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")

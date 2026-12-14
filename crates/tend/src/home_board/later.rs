@@ -64,6 +64,11 @@ struct Mark {
     /// it as possibly external.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external: Option<bool>,
+    /// A project snooze set on a paired device's board: it hides the card
+    /// on devices only, and from the operator only a card with no external
+    /// part ([`snooze_applies`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    device: bool,
 }
 
 type Marks = HashMap<String, Mark>;
@@ -264,6 +269,7 @@ impl Store {
         actor: &str,
         targets: Vec<Target>,
         raw: &Value,
+        device: bool,
     ) -> Result<Vec<Receipt>, String> {
         let now = OffsetDateTime::now_utc();
         let activity = Activity::read(raw);
@@ -288,6 +294,7 @@ impl Store {
                     snooze: Some(snooze),
                     revision: stamp.to_owned(),
                     until: Some(until),
+                    device,
                     ..Mark::default()
                 })
             });
@@ -596,36 +603,44 @@ pub(crate) fn unit_keys(
                 .unwrap_or("");
             let sources = attention.get(id);
             let ordinary = sources.map_or(Value::Null, |s| s["ordinary"].clone());
-            let bound = json!(["revision", "unit", id, host, keyed_material(card), ordinary]);
-            let device = crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes());
-            // What only external participants asked: the operator's
-            // revision covers it too; a device's never does.
             let external = sources.map_or(Value::Null, |s| s["external"].clone());
-            let headline = if card["external_text"] == true {
-                card["headline"].clone()
-            } else {
-                Value::Null
-            };
-            let full = if external.is_null() && headline.is_null() {
-                device.clone()
-            } else {
+            // The unit has an external part: something in it only external
+            // participants asked (a wake question, an approval naming an
+            // external row) or a title or headline derived from one.
+            let external_part = !external.is_null() || card["external_text"] == true;
+            let bound = json!([
+                "revision",
+                "unit",
+                id,
+                host,
+                device_material(card, external_part),
+                ordinary
+            ]);
+            let device = crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes());
+            let mut keys = json!({
+                crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
+            });
+            if external_part {
+                // The operator's revision covers every source: the card as
+                // it is (its headline, times and approvals) and both parts.
                 let bound = json!([
                     "revision",
                     "unit-owner",
                     id,
                     host,
-                    device,
-                    external,
-                    headline
+                    unit_material(card),
+                    ordinary,
+                    external
                 ]);
-                crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes())
-            };
-            let mut keys = json!({
-                "revision": full,
-                crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
-            });
-            if full != device {
+                keys["revision"] = json!(crate::decision_queue::keyed_digest(
+                    key,
+                    bound.to_string().as_bytes()
+                ));
                 keys[DEVICE_REVISION_FIELD] = json!(device);
+                keys[EXTERNAL_PART_FIELD] = json!(true);
+            } else {
+                // Both revisions come from the same sources: one.
+                keys["revision"] = json!(device);
             }
             Some((id.to_owned(), keys))
         })
@@ -633,9 +648,13 @@ pub(crate) fn unit_keys(
 }
 
 /// A unit's revision as a paired device's board reads it, beside the
-/// operator's `revision` when the two differ (only external participants
-/// asked part of it): what a device's mark is set against.
+/// operator's `revision` when the unit has an external part
+/// ([`EXTERNAL_PART_FIELD`]): what a device's mark is set against.
 const DEVICE_REVISION_FIELD: &str = "device_revision";
+/// Set on a unit that has an external part (something only external
+/// participants asked): its two revisions come from different sources, and
+/// a device's mark never hides it from the operator. Server-side only.
+const EXTERNAL_PART_FIELD: &str = "external_part";
 /// On a device's copy of such a unit, the operator's revision: a mark the
 /// operator set there hides it on the device too. Server-side only (taken
 /// out with `legacy_revision` before any reader gets the card).
@@ -697,15 +716,27 @@ fn unit_material(card: &Value) -> Value {
     ])
 }
 
-/// [`unit_material`] for the keyed revision: a headline derived from an
-/// external wake prompt (`external_text`) counts as no headline, so text
-/// only external participants changed never changes what a device is shown
-/// (its revision included); every ordinary source still does
-/// ([`unit_keys`]'s `attention`).
-fn keyed_material(card: &Value) -> Value {
+/// [`unit_material`] for a device's revision. With an external part, none
+/// of the card's own headline, focus state, focus time or last turn (any of
+/// them may be an external participant's: [`unit_keys`]'s `attention`
+/// gives each ordinary source's text and times instead), and only the
+/// provider approvals that name nothing external; otherwise the card's
+/// material as it always was.
+fn device_material(card: &Value, external_part: bool) -> Value {
     let mut material = unit_material(card);
-    if card["external_text"] == true {
-        material[3] = Value::Null;
+    if external_part {
+        for at in 0..4 {
+            material[at] = Value::Null;
+        }
+        material[4] = json!(card["provider_approvals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|approval| {
+                !serde_json::from_value::<crate::provider_approval::Card>((*approval).clone())
+                    .is_ok_and(|card| crate::provider_approval::names_external(&card))
+            })
+            .collect::<Vec<_>>());
     }
     material
 }
@@ -1006,7 +1037,21 @@ fn card_deferral<'a>(
         wake.is_none()
             && m.until.is_some_and(|at| at > now)
             && deadline(card).is_none_or(|d| d > now)
+            && snooze_applies(m, card)
     }))
+}
+
+/// Whether a project snooze hides `card` on the board it is read on. The
+/// operator's hides it everywhere. A device's hides it on devices, and from
+/// the operator only a card with no external part (an ordinary card, or a
+/// unit nothing in which only external participants asked): it never moves
+/// an external question out of the operator's Your turn.
+fn snooze_applies(mark: &Mark, card: &Value) -> bool {
+    let keys = card_keys(card);
+    let device_copy = keys.is_some_and(|keys| keys.get(OWNER_REVISION_FIELD).is_some());
+    let external_part = keys.is_some_and(|keys| keys[EXTERNAL_PART_FIELD] == true)
+        || crate::home_board::is_external_item(card);
+    !mark.device || device_copy || !external_part
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1141,6 +1186,7 @@ fn apply_projection(
         if let Some(keys) = card.get_mut("card_keys").and_then(Value::as_object_mut) {
             keys.remove(DEVICE_REVISION_FIELD);
             keys.remove(OWNER_REVISION_FIELD);
+            keys.remove(EXTERNAL_PART_FIELD);
         }
     }
 }
@@ -1527,7 +1573,7 @@ mod tests {
         let target =
             serde_json::from_value(card(&visible, "needs_you", id)["triage"].clone()).unwrap();
         let receipts = store
-            .snooze(&visible, "alice", vec![target], &raw)
+            .snooze(&visible, "alice", vec![target], &raw, false)
             .await
             .unwrap();
         assert!(receipts[0].error.is_none());
@@ -2194,7 +2240,7 @@ mod tests {
         let target =
             serde_json::from_value(card(&shown, "needs_you", "q0-0")["triage"].clone()).unwrap();
         let receipts = store
-            .snooze(&shown, "alice", vec![target], &raw)
+            .snooze(&shown, "alice", vec![target], &raw, true)
             .await
             .unwrap();
         assert!(receipts[0].error.is_none());
@@ -2342,7 +2388,7 @@ mod tests {
             .collect();
         let stale = vec![targets[0].clone()];
         let receipts = store
-            .snooze(&visible, "alice", targets, &original)
+            .snooze(&visible, "alice", targets, &original, false)
             .await
             .unwrap();
         assert!(receipts.iter().all(|r| r.error.is_none()));
@@ -2385,7 +2431,7 @@ mod tests {
         assert_eq!(recovered["counts"]["coverage"], "complete");
         assert_eq!(recovered["counts"]["your_turn"], 73);
         assert!(store
-            .snooze(&recovered, "alice", stale, &build(&input))
+            .snooze(&recovered, "alice", stale, &build(&input), false)
             .await
             .unwrap()[0]
             .error

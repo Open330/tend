@@ -2079,6 +2079,116 @@ async fn a_device_later_mark_never_hides_a_mixed_units_external_part() {
     }
 }
 
+/// A project snooze is the board's it was set on: one a device sets on a
+/// mixed unit hides it on devices only (the operator keeps the external
+/// question in Your turn), one the operator sets hides it on both boards.
+#[tokio::test]
+async fn a_device_project_snooze_never_hides_a_mixed_units_external_part() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    wake_asked_lead(&h.state, "Should I merge it now?").await;
+    ordinary_helper(&h.state, "Allow the edit?").await;
+    let read = |path: &'static str, token: String| {
+        let h = &h;
+        async move {
+            h.state.home_sources.forget_boards().await;
+            let (status, board) = call(&h.app, "GET", path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{board}");
+            board
+        }
+    };
+    let snooze = |token: String, card: Value| {
+        let h = &h;
+        async move {
+            let (status, receipts) = call(
+                &h.app,
+                "POST",
+                "/api/decisions/triage",
+                Some(&token),
+                Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{receipts}");
+            assert!(receipts[0].get("error").is_none(), "{receipts}");
+        }
+    };
+    let shown = lead_unit(&read("/api/device/home", operate.clone()).await);
+    assert!(shown["triage"].is_object(), "{shown}");
+    snooze(operate.clone(), shown).await;
+    for _ in 0..2 {
+        let device = read("/api/device/home", operate.clone()).await;
+        assert_eq!(device["counts"]["your_turn"], 0, "{device}");
+        let owner = read("/api/home", TOKEN.to_owned()).await;
+        assert_eq!(owner["counts"]["your_turn"], 1, "{owner}");
+        assert!(lead_unit(&owner).to_string().contains("Should I merge"));
+    }
+    let own = lead_unit(&read("/api/home", TOKEN.to_owned()).await);
+    snooze(TOKEN.to_owned(), own).await;
+    for (path, token) in [("/api/home", TOKEN), ("/api/device/home", operate.as_str())] {
+        let board = read(path, token.to_owned()).await;
+        assert_eq!(board["counts"]["your_turn"], 0, "{path}: {board}");
+    }
+}
+
+/// Only the external asker's response time moves (it ends its turn again
+/// on the same wake question): a device's revision of the mixed unit is
+/// unchanged and a device's project snooze does not wake; the operator's
+/// revision changes.
+#[tokio::test]
+async fn an_external_response_time_changes_nothing_a_device_compares() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(5);
+    wake_asked_lead_at(&h.state, "Should I merge it now?", at, true).await;
+    ordinary_helper(&h.state, "Allow the edit?").await;
+    let read = |path: &'static str, token: String| {
+        let h = &h;
+        async move {
+            h.state.home_sources.forget_boards().await;
+            let (status, board) = call(&h.app, "GET", path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{board}");
+            board
+        }
+    };
+    let owner = lead_unit(&read("/api/home", TOKEN.to_owned()).await);
+    let shown = lead_unit(&read("/api/device/home", operate.clone()).await);
+    let (status, receipts) = call(
+        &h.app,
+        "POST",
+        "/api/decisions/triage",
+        Some(&operate),
+        Some(json!({"cards": [shown["triage"]], "action": "snooze_project"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert!(receipts[0].get("error").is_none(), "{receipts}");
+    // After the helper's own last event: the unit's last turn is now the
+    // external asker's.
+    wake_asked_lead_at(
+        &h.state,
+        "Should I merge it now?",
+        time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
+        false,
+    )
+    .await;
+    let owner_after = lead_unit(&read("/api/home", TOKEN.to_owned()).await);
+    assert_ne!(owner_after["later_revision"], owner["later_revision"]);
+    assert_ne!(
+        owner_after["last_turn"], owner["last_turn"],
+        "{owner_after}"
+    );
+    let device = read("/api/device/home", operate.clone()).await;
+    assert_eq!(device["counts"]["your_turn"], 0, "{device}");
+    let deferred = crate::home_board::cards(&device, "deferred")
+        .find(|card| card["source"]["session_id"] == "asked-from-wake")
+        .unwrap_or_else(|| panic!("{device}"))
+        .clone();
+    assert!(deferred.get("snooze_wake").is_none(), "{deferred}");
+    assert_eq!(deferred["later_revision"], shown["later_revision"]);
+}
+
 /// The helper of a mixed unit asks something new without its state, the
 /// lead's headline, last turn, approvals or stages changing: the unit's
 /// keyed revision changes on both views (a Later mark does not keep the

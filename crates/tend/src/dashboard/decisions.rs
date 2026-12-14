@@ -596,15 +596,13 @@ fn with_operator_words(
     {
         for item in items.iter_mut() {
             let shown = item.clone();
-            // Only the same generation of the card (the same keys): one
-            // changed between the two reads keeps the device's words on
-            // both boards, never two generations' keys.
+            // Only the same generation of the card, shown by both reads: one
+            // changed between them, or that neither read can show the
+            // generation of, keeps the device's words on both boards, never
+            // two generations' keys.
             if let Some(own) = item_identity(item)
                 .and_then(|id| words.get(&id))
-                .filter(|own| {
-                    own.pointer("/card_keys/revision") == item.pointer("/card_keys/revision")
-                        && own.pointer("/card_keys/updates") == item.pointer("/card_keys/updates")
-                })
+                .filter(|own| same_generation(own, item))
             {
                 *item = (*own).clone();
             }
@@ -612,6 +610,29 @@ fn with_operator_words(
         }
     }
     held
+}
+
+/// Whether two reads of a queue item are the same generation of it, by
+/// positive evidence only: equal keys (`card_keys`, revision and updates)
+/// on both, or, for a waiting agent (which carries no keys), the same state
+/// since the same moment. Anything else, keys missing on both included, is
+/// not.
+fn same_generation(own: &serde_json::Value, held: &serde_json::Value) -> bool {
+    let keyed = |at: &str| {
+        own.pointer(at)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| {
+                held.pointer(at).and_then(serde_json::Value::as_str) == Some(value)
+            })
+    };
+    if own.get("card_keys").is_some() || held.get("card_keys").is_some() {
+        return keyed("/card_keys/revision")
+            && own.pointer("/card_keys/updates") == held.pointer("/card_keys/updates");
+    }
+    own["kind"] == "agent_waiting"
+        && held["kind"] == "agent_waiting"
+        && keyed("/since")
+        && keyed("/state")
 }
 
 /// `from`'s external cards appended to `section`'s items (the operator's

@@ -2807,73 +2807,96 @@ impl BoardDraft<'_> {
     /// Per unit id, every source in it that needs the person, for its
     /// keyed revision ([`unit_keys`]): each of its agents and folded
     /// helpers whose status needs attention, with that status and its text
-    /// (a question, a notification; one cut from an external wake prompt
-    /// without its text), and every one's provider approvals on this host
-    /// from this board's own waiting cards (hidden ones included: they only
-    /// go into the keyed digest; another host's are left out on every
-    /// board, as a device's board never reads an older host's queue).
+    /// (a question, a notification), provider approvals on this host from
+    /// this board's own waiting cards (another host's are left out on every
+    /// board, as a device's board never reads an older host's queue) and
+    /// times, in two parts: `ordinary`, everything that names nothing
+    /// external (a question cut from an external wake prompt counts only
+    /// as being one, with no text and no time), and `external`, the rest:
+    /// wake questions with their responses and times, and approvals that
+    /// name an external row. A unit has an external part when `external`
+    /// is set ([`unit_keys`]).
     #[must_use]
     pub fn attention(&self) -> HashMap<String, Value> {
         let waiting = waiting_entries(self.input);
+        let names_external = |card: &Value| {
+            serde_json::from_value::<crate::provider_approval::Card>(card.clone())
+                .is_ok_and(|card| crate::provider_approval::names_external(&card))
+        };
         self.units
             .iter()
             .map(|unit| {
-                let sources: Vec<Value> = unit
+                let members: Vec<&Hosted> = unit
                     .agents
                     .iter()
                     .chain(&unit.helpers)
                     .map(|i| &self.agents[*i])
-                    .map(|agent| {
-                        // This host's only, as a unit's revision always
-                        // took them: another host's come from its queue,
-                        // which an older host's device board never reads.
-                        let approvals = waiting
-                            .get(&(agent.host.alias.as_str(), agent.session()))
-                            .filter(|_| agent.host.local)
-                            .map_or(Value::Null, |entry| entry["provider_approvals"].clone());
-                        // A question cut from an external wake prompt
-                        // counts as one, without its text (see
-                        // `keyed_material`).
-                        let status = agent.status.needs_attention().then(|| {
-                            if wake_asked(agent) {
-                                json!("asked from an external wake")
-                            } else {
-                                json!([
-                                    format!("{:?}", agent.status),
-                                    str_of(agent.agent, "last_notification"),
-                                ])
-                            }
-                        });
-                        json!([agent.host.alias, agent.session(), status, approvals])
-                    })
                     .collect();
+                // This host's only, as a unit's revision always took them:
+                // another host's come from its queue, which an older host's
+                // device board never reads.
+                let approvals = |agent: &Hosted| -> Vec<Value> {
+                    waiting
+                        .get(&(agent.host.alias.as_str(), agent.session()))
+                        .filter(|_| agent.host.local)
+                        .and_then(|entry| entry["provider_approvals"].as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let mut ordinary: Vec<Value> = Vec::new();
+                let mut external: Vec<Value> = Vec::new();
+                for agent in &members {
+                    let (hidden, shown): (Vec<Value>, Vec<Value>) = approvals(agent)
+                        .into_iter()
+                        .partition(|card| names_external(card));
+                    let times = json!([
+                        format_time(agent.turn_time()),
+                        str_of(agent.agent, "state_entered_at"),
+                    ]);
+                    let asked = wake_asked(agent);
+                    // Ordinary: its status and text, its approvals that name
+                    // nothing external and its times, unless what it waits on
+                    // is a question cut from an external wake prompt (then
+                    // only that it is one, with no text and no time).
+                    let status = agent.status.needs_attention().then(|| {
+                        if asked {
+                            json!("asked from an external wake")
+                        } else {
+                            json!([
+                                format!("{:?}", agent.status),
+                                str_of(agent.agent, "last_notification"),
+                            ])
+                        }
+                    });
+                    ordinary.push(json!([
+                        agent.host.alias,
+                        agent.session(),
+                        status,
+                        shown,
+                        (!asked).then_some(times.clone()),
+                    ]));
+                    if asked {
+                        external.push(json!([
+                            agent.host.alias,
+                            agent.session(),
+                            format!("{:?}", agent.status),
+                            str_of(agent.agent, "last_response"),
+                            times,
+                        ]));
+                    }
+                    if !hidden.is_empty() {
+                        external.push(json!([agent.host.alias, agent.session(), hidden]));
+                    }
+                }
                 // A blocked or failed stage as it reads (its error included).
                 let blocked = unit
                     .blocked
                     .as_ref()
                     .map_or(Value::Null, |(line, _)| json!(format!("{line:?}")));
-                // What only external participants asked: each wake question
-                // and the response it was cut from (the operator's
-                // revision only, [`unit_keys`]).
-                let external: Vec<Value> = unit
-                    .agents
-                    .iter()
-                    .chain(&unit.helpers)
-                    .map(|i| &self.agents[*i])
-                    .filter(|agent| wake_asked(agent))
-                    .map(|agent| {
-                        json!([
-                            agent.host.alias,
-                            agent.session(),
-                            format!("{:?}", agent.status),
-                            str_of(agent.agent, "last_response"),
-                        ])
-                    })
-                    .collect();
                 (
                     unit.id.clone(),
                     json!({
-                        "ordinary": [sources, blocked],
+                        "ordinary": [ordinary, blocked],
                         "external": (!external.is_empty()).then_some(external),
                     }),
                 )

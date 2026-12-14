@@ -1639,6 +1639,7 @@ fn strip_legacy_revisions(value: &mut serde_json::Value) {
                 // answer, never part of one.
                 keys.remove("owner_revision");
                 keys.remove("device_revision");
+                keys.remove("external_part");
             }
             fields.values_mut().for_each(strip_legacy_revisions);
         }
@@ -6041,6 +6042,14 @@ mod tests {
     /// board never shows the other generation's text.
     #[tokio::test]
     async fn a_card_changed_between_two_fleet_reads_is_never_mixed() {
+        for keyed in [true, false] {
+            card_changed_between_fleet_reads(keyed).await;
+        }
+    }
+
+    /// [`a_card_changed_between_two_fleet_reads_is_never_mixed`]; without
+    /// `keyed`, neither read carries keys (no install key on that host).
+    async fn card_changed_between_fleet_reads(keyed: bool) {
         use crate::collaboration::ExternalCards;
         use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
         let fleet = Arc::new(FleetStore::new());
@@ -6072,15 +6081,21 @@ mod tests {
                             external,
                         )
                         .await;
-                        // The plain read sees the question's next generation.
-                        if external == ExternalCards::Include {
-                            let mut value = serde_json::to_value(&queue).unwrap();
-                            for item in value["items"].as_array_mut().unwrap() {
-                                item["body"] = json!("Merge it now, or rebase first?");
-                                item["card_keys"]["revision"] = json!("next-generation");
+                        let mut value = serde_json::to_value(&queue).unwrap();
+                        for item in value["items"].as_array_mut().unwrap() {
+                            if !keyed {
+                                item.as_object_mut().unwrap().remove("card_keys");
                             }
-                            queue = serde_json::from_value(value).unwrap();
+                            // The plain read sees the question's next
+                            // generation.
+                            if external == ExternalCards::Include {
+                                item["body"] = json!("Merge it now, or rebase first?");
+                                if keyed {
+                                    item["card_keys"]["revision"] = json!("next-generation");
+                                }
+                            }
                         }
+                        queue = serde_json::from_value(value).unwrap();
                         Ok(FleetCommandResult::decision_queue(queue))
                     }
                     other => Err(format!("unexpected {other:?}")),
@@ -6105,7 +6120,10 @@ mod tests {
         state.home_sources.forget_boards().await;
         let device = matrix_device(&app, Some("operate")).await;
         let shown = card(&home_as(&app, &device).await);
-        assert!(!owner.to_string().contains("rebase first"), "{owner}");
+        assert!(
+            !owner.to_string().contains("rebase first"),
+            "{keyed}: {owner}"
+        );
         assert_eq!(owner["later_revision"], shown["later_revision"]);
         assert_ne!(owner["later_revision"], "next-generation");
     }
@@ -6485,11 +6503,13 @@ mod tests {
     }
 
     /// A provider approval a device never gets (its input names an external
-    /// row) still counts in the unit's revision on both boards: one board
-    /// decides the unit, so the device's `later_revision` is the operator's,
-    /// and a second such approval changes it on both.
+    /// row) is an external part of the unit: the operator's revision covers
+    /// it and a device's never does, so a second such approval changes the
+    /// operator's revision only. A device's Later on the unit hides it on
+    /// devices only: the operator keeps the approval in Your turn.
     #[tokio::test]
-    async fn a_hidden_provider_approval_counts_in_the_units_revision_on_both_boards() {
+    #[allow(clippy::too_many_lines)] // the approval set up, then both boards over three reads
+    async fn a_hidden_provider_approval_is_the_operators_part_of_the_unit() {
         use crate::collaboration::{Participant, RoomId};
         use crate::event::{AgentEvent, NotificationLevel};
         use crate::provider_approval::register;
@@ -6557,7 +6577,7 @@ mod tests {
         };
         let (owner, shown) = (read(MATRIX_TOKEN.into()).await, read(operate.clone()).await);
         assert!(!shown.to_string().contains(&external), "{shown}");
-        assert_eq!(shown["later_revision"], owner["later_revision"]);
+        assert_ne!(shown["later_revision"], owner["later_revision"]);
         assert_eq!(owner["has_provider_approval"], true, "{owner}");
         assert_eq!(shown["has_provider_approval"], true, "{shown}");
         let _second = register(
@@ -6566,10 +6586,27 @@ mod tests {
             json!({"command": format!("rm result-{external}.json")}).to_string(),
         )
         .unwrap();
-        let (after, now) = (read(MATRIX_TOKEN.into()).await, read(operate).await);
+        let (after, now) = (read(MATRIX_TOKEN.into()).await, read(operate.clone()).await);
         assert_ne!(after["later_revision"], owner["later_revision"]);
-        assert_eq!(now["later_revision"], after["later_revision"]);
-        assert_ne!(now["later_revision"], shown["later_revision"]);
+        assert_eq!(now["later_revision"], shown["later_revision"]);
+        // A device's Later hides it on devices only.
+        let request = serde_json::from_value(json!({
+            "id": now["authority"], "revision": now["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(state, "owner", request, false, true)
+            .await
+            .unwrap();
+        state.home_sources.forget_boards().await;
+        let device = home_as(&matrix.app, &operate).await;
+        assert!(
+            crate::home_board::cards(&device, "needs_you")
+                .all(|card| card["source"]["session_id"] != "approves"),
+            "{device}"
+        );
+        state.home_sources.forget_boards().await;
+        let still = read(MATRIX_TOKEN.into()).await;
+        assert!(still.to_string().contains(&external), "{still}");
     }
 
     /// An ordinary helper waiting on an older Fleet host, which a device

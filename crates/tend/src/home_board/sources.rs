@@ -149,8 +149,9 @@ impl HomeSources {
         actor: &str,
         cards: Vec<super::triage::Target>,
         raw: &Value,
+        device: bool,
     ) -> Result<Vec<super::triage::Receipt>, String> {
-        self.later.snooze(board, actor, cards, raw).await
+        self.later.snooze(board, actor, cards, raw, device).await
     }
 
     /// Dismiss seen on this projected board: preview, dismiss or undo.
