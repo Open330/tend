@@ -289,7 +289,7 @@ impl Store {
                                     revision: row.revision.clone(),
                                     batch: Some(id.clone()),
                                     title: Some(row.title.clone()),
-                                    external: row.external,
+                                    external: Some(row.external),
                                     ..Mark::default()
                                 },
                             );
@@ -368,7 +368,15 @@ impl Store {
                         } else {
                             Status::Restored
                         },
-                        title: shown_title(kind, id, mark.title, mark.external, listed_only),
+                        // A mark saved before the flag was recorded may be
+                        // external: a device reads its generic title.
+                        title: shown_title(
+                            kind,
+                            id,
+                            mark.title,
+                            mark.external.unwrap_or(true),
+                            listed_only,
+                        ),
                         reason: reason.map(str::to_owned),
                     });
                 }
@@ -415,6 +423,7 @@ impl Store {
             for (key, mark) in own.iter_mut() {
                 if split(key).is_some() {
                     mark.title = Some(title.clone());
+                    mark.external = None;
                 }
             }
         })
@@ -499,6 +508,50 @@ mod tests {
             .unwrap();
         let marks = store.update("p", |own| own.clone()).await.unwrap();
         assert!(!marks.contains_key(&key(Kind::Card, "a")));
+    }
+
+    /// A mark saved before the external flag was recorded may hold only a
+    /// full-format wake's header (its marker cut off): a device's Undo names
+    /// the session id, the operator's the stored title.
+    #[tokio::test]
+    async fn a_device_undo_never_returns_a_pre_upgrade_marks_title() {
+        let header = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).";
+        let now = time::OffsetDateTime::now_utc();
+        let mut agent = crate::agent_locator::tests::agent("silent", None);
+        agent.state_entered_at = now - time::Duration::hours(50);
+        agent.last_activity_at = now - time::Duration::hours(50);
+        agent.working_unverified_since = Some(now - time::Duration::hours(1));
+        let agents = vec![agent];
+        let board = json!({});
+        let rows = rows(&board, Some(&agents));
+        for (device, expected) in [(true, "silent"), (false, header)] {
+            let store = Store::open(None).unwrap();
+            let dismissed = store
+                .dismiss_seen(
+                    "p",
+                    &rows,
+                    current(&board, Some(&agents)),
+                    preview(&rows, false).eligible(),
+                    false,
+                )
+                .await
+                .unwrap();
+            // As a build before the flag wrote it: the header alone, no flag.
+            let saved =
+                serde_json::to_value(store.update("p", |own| own.clone()).await.unwrap()).unwrap();
+            assert!(saved.to_string().contains("\"external\":false"), "{saved}");
+            store.retitle_seen_for_test("p", header).await;
+            let undone = store
+                .undo_seen(
+                    "p",
+                    current(&board, Some(&agents)),
+                    dismissed.batch.as_deref().unwrap(),
+                    device,
+                )
+                .await
+                .unwrap();
+            assert_eq!(undone.items[0].title.as_deref(), Some(expected));
+        }
     }
 
     /// An Unknown agent whose last prompt is a stored full-format progress

@@ -2180,18 +2180,7 @@ pub(in crate::dashboard) fn mark_queue(value: &mut Value) {
 /// The fields sit at the item's top level in the `/api/decisions` queue shape
 /// and under `entry` in a Home lane-group item, so both are checked.
 pub(in crate::dashboard) fn is_external_item(item: &Value) -> bool {
-    let is_external_session = |from: &str| {
-        from == OUTBOUND_SESSION || from.starts_with(collaboration::EXTERNAL_SESSION_PREFIX)
-    };
-    let flagged = |at: &str| item.pointer(at) == Some(&Value::Bool(true));
-    let top = item.get("from_session_id").and_then(Value::as_str);
-    let nested = item
-        .pointer("/entry/from_session_id")
-        .and_then(Value::as_str);
-    flagged("/external")
-        || flagged("/entry/external")
-        || top.is_some_and(is_external_session)
-        || nested.is_some_and(is_external_session)
+    crate::home_board::is_external_item(item)
 }
 
 /// The key a host's `turn_people` lists a queue entry under

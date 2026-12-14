@@ -71,7 +71,8 @@ pub(crate) fn quiet_sample(board: &Value) -> Value {
 /// ([`quiet_sample`]), except for each decision host that board could not
 /// read (a Fleet host whose relay lacks the device filter: `needs_update`,
 /// no cards), whose samples and coverage come from `owner`'s ordinary cards
-/// (external ones left out, as always). The operator's board reads that
+/// (external ones left out by the device board's own predicate), redacted
+/// as a device board's are so their hashes match the device sample's. The operator's board reads that
 /// host's queue in full, so a new ordinary decision there still wakes the
 /// operator's snooze; only event hashes go into the sample, it never reaches
 /// a device (the projection removes it), and a device's own read keeps that
@@ -90,6 +91,10 @@ pub(crate) fn quiet_sample_with(device: &Value, owner: &Value) -> Value {
         if let Some(fields) = owner.as_object_mut() {
             fields.remove(QUIET_SAMPLE);
         }
+        // Device-shaped, as that host's cards will read once it can filter
+        // for devices (redacted at the source): the same revision and event
+        // hash, so the upgrade alone never wakes a snooze.
+        crate::collaboration::redact::redact_value(&mut owner);
         let owner = Activity::read(&owner);
         for alias in stale {
             sample.partial.remove(alias);
@@ -162,15 +167,12 @@ fn decision_coverage(board: &Value) -> (HashSet<String>, HashSet<String>) {
     (partial, read)
 }
 
-/// A card raised by an external participant (an engagement's request or an
-/// outbound approval). Paired devices never receive these.
+/// A card a paired device never receives: the device board's own predicate
+/// ([`crate::home_board::is_external_item`]), the store's `external` flag
+/// included (a gone sender's reply-wake item about an external assignment
+/// is sent by `tend:reply-wake` and flagged), not only the sender.
 fn external_card(card: &Value) -> bool {
-    let from = card["entry"]["from_session_id"]
-        .as_str()
-        .or_else(|| card["from_session_id"].as_str())
-        .unwrap_or("");
-    from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
-        || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
+    crate::home_board::is_external_item(card)
 }
 
 impl Snooze {
@@ -469,10 +471,55 @@ mod tests {
         assert_eq!(first.wake_reason(&mark), None);
         let external = read(owner(vec![card("a", "sess"), card("x", "external:p1:e1")]));
         assert_eq!(external.wake_reason(&mark), None);
+        // A gone sender's reply-wake item about an external assignment is
+        // sent by tend and flagged: external too, as the device board reads it.
+        let mut flagged = card("y", "tend:reply-wake");
+        flagged["entry"]["external"] = json!(true);
+        let flagged = read(owner(vec![card("a", "sess"), flagged]));
+        assert_eq!(flagged.wake_reason(&mark), None);
         let ordinary = read(owner(vec![card("a", "sess"), card("b", "sess")]));
         assert_eq!(ordinary.wake_reason(&mark), Some("your_turn"));
         // The device's own read keeps the host partial with nothing in it.
         assert_eq!(Activity::read(&device).wake_reason(&mark), None);
+    }
+
+    /// A snooze taken while a Fleet host needs an update samples that host's
+    /// ordinary cards as a device board will read them (redacted): once the
+    /// host can filter for devices, an unchanged question whose body names
+    /// an external id hashes alike and does not wake it.
+    #[test]
+    fn a_hosts_upgrade_alone_never_wakes_a_snooze() {
+        let card = |body: &str| {
+            json!({"type": "decision", "id": "a", "project_id": "p", "host": "old",
+                   "entry": {"kind": "human_request", "request_id": "a",
+                             "from_session_id": "sess", "body": body}})
+        };
+        let board = |hosts: Value, body: &str| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": hosts,
+                "lanes": {"needs_you": {"groups": [{"items": [card(body)]}]}},
+            })
+        };
+        let raw = "Can I merge after xreq_18e7f3fc81ee47e8_36_x?";
+        let shown = "Can I merge after [external]?";
+        let complete = json!([{"alias": "old", "covers": ["a", "b", "c"]}]);
+        let stale = json!([{"alias": "old", "needs_update": true, "covers": []}]);
+        let empty = json!({
+            "generated_at": "2026-12-14T00:00:00Z",
+            "decision_hosts": stale,
+            "lanes": {"needs_you": {"groups": [{"items": []}]}},
+        });
+        let mut before = board(complete.clone(), raw);
+        before[QUIET_SAMPLE] = quiet_sample_with(&empty, &before);
+        let before = Activity::read(&before);
+        let mut mark = before.snooze("p").unwrap();
+        mark.observed = before.observed;
+        // Upgraded: the device board reads the card itself, redacted.
+        let device = board(complete.clone(), shown);
+        let mut after = board(complete, raw);
+        after[QUIET_SAMPLE] = quiet_sample_with(&device, &after);
+        assert_eq!(Activity::read(&after).wake_reason(&mark), None);
     }
 
     /// A snooze saved before baselines left external cards out holds their

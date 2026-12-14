@@ -57,10 +57,13 @@ struct Mark {
     /// Dismiss seen: the row's title when it was dismissed, for receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
-    /// Dismiss seen: the title came from external text (an external wake
-    /// prompt, an external id), so a paired device's receipt never shows it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    external: bool,
+    /// Dismiss seen: whether the title came from external text (an external
+    /// wake prompt, an external id), so a paired device's receipt never shows
+    /// it. `None` on a mark saved before this was recorded: it may hold only
+    /// the first line of such a prompt (its marker gone), so a device reads
+    /// it as possibly external.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external: Option<bool>,
 }
 
 type Marks = HashMap<String, Mark>;

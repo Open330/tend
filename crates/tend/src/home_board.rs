@@ -2638,6 +2638,32 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{cards, queue_counts, quiet_sample_with, scope_queue};
+
+/// True when a queue item is one a paired device never receives: the items
+/// the dashboard strips from a device-readable queue, its External group and
+/// what a device's count counts, and the cards snooze samples leave out. The
+/// classification is the store's ([`crate::collaboration::hidden_from_devices`]),
+/// carried on the entry as `external` (so tendd's own item about an external
+/// participant's row is one too); the sender check stays for an entry
+/// written without the flag. The fields sit at the item's top level in the
+/// `/api/decisions` queue shape and under `entry` in a Home lane-group item,
+/// so both are checked.
+#[must_use]
+pub fn is_external_item(item: &Value) -> bool {
+    let is_external_session = |from: &str| {
+        from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
+            || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
+    };
+    let flagged = |at: &str| item.pointer(at) == Some(&Value::Bool(true));
+    let top = item.get("from_session_id").and_then(Value::as_str);
+    let nested = item
+        .pointer("/entry/from_session_id")
+        .and_then(Value::as_str);
+    flagged("/external")
+        || flagged("/entry/external")
+        || top.is_some_and(is_external_session)
+        || nested.is_some_and(is_external_session)
+}
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod observation;
