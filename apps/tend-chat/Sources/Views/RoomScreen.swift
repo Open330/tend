@@ -61,13 +61,30 @@ struct RoomScreen: View {
         let _ = ChatPerformanceBench.count("RoomScreen.body")
         // On the Mac the side panel is a plain column of paper: the
         // system inspector draws it vibrant, which greys out its colours.
-        HStack(spacing: 0) {
-            room
-            if let inspecting {
-                Divider()
-                panel(inspecting)
-                    .frame(width: 340)
+        // Beside the room while both fit; over the room's trailing edge
+        // when the window is too narrow for the room to stay readable.
+        GeometryReader { proxy in
+            let beside = proxy.size.width >= Self.roomMin + Self.panelWidth
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 0) {
+                    room
+                    if let inspecting, beside {
+                        Divider()
+                        panel(inspecting)
+                            .frame(width: Self.panelWidth)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                if let inspecting, !beside {
+                    HStack(spacing: 0) {
+                        Divider()
+                        panel(inspecting)
+                    }
+                    .frame(width: min(Self.panelWidth, proxy.size.width))
+                    .background(Theme.paper)
+                    .shadow(color: .black.opacity(0.14), radius: 14, x: -3)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
         }
         #else
@@ -81,6 +98,12 @@ struct RoomScreen: View {
             }
         #endif
     }
+
+    #if os(macOS)
+    /// The side panel's width, and the least the room keeps beside it.
+    private static let panelWidth: CGFloat = 340
+    private static let roomMin: CGFloat = 380
+    #endif
 
     private func panel(_ item: Inspect) -> some View {
         InspectorPanel(item: item, go: { id in

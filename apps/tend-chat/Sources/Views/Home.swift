@@ -67,22 +67,29 @@ struct ChatHome: View {
             )
             .navigationSplitViewColumnWidth(min: 250, ideal: 300, max: 400)
         } detail: {
-            if let current {
-                RoomScreen(
-                    id: current,
-                    back: compact ? { close() } : nil,
-                    open: { open($0) },
-                    settle: { selection = $0 },
-                    listHidden: !compact && columns == .detailOnly,
-                    showList: { withAnimation { columns = .all } },
-                    inspecting: $inspecting,
-                    showSettings: { showSettings = true },
-                    showPairing: { showPairing = true },
-                    find: find
-                )
-            } else {
-                Placeholder()
+            // The room keeps a readable width: a narrower window stops
+            // there rather than squeezing it (the list keeps its own).
+            Group {
+                if let current {
+                    RoomScreen(
+                        id: current,
+                        back: compact ? { close() } : nil,
+                        open: { open($0) },
+                        settle: { selection = $0 },
+                        listHidden: !compact && columns == .detailOnly,
+                        showList: { withAnimation { columns = .all } },
+                        inspecting: $inspecting,
+                        showSettings: { showSettings = true },
+                        showPairing: { showPairing = true },
+                        find: find
+                    )
+                } else {
+                    Placeholder()
+                }
             }
+            #if os(macOS)
+            .navigationSplitViewColumnWidth(min: 420, ideal: 680)
+            #endif
         }
         .navigationSplitViewStyle(.balanced)
         #if os(iOS)
