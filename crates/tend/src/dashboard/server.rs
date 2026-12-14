@@ -5993,6 +5993,69 @@ mod tests {
         }
     }
 
+    /// A work or agent unit carries the same keyed revision on the
+    /// operator's board and a device's, each built apart, and a device's
+    /// answer never carries the unit's legacy revision.
+    #[tokio::test]
+    async fn an_agent_unit_has_the_same_keys_on_both_boards() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-1".into(),
+            surface: None,
+            pane: Some("%4".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: "fix the toast".into(),
+                at,
+            })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id,
+                level: crate::event::NotificationLevel::NeedsInput,
+                message: "Which toast should I fix?".into(),
+                at,
+            })
+            .await;
+        let app = router(state);
+        let device_token = matrix_device(&app, Some("operate")).await;
+        let units = |board: &Value| -> Vec<Value> {
+            board["lanes"]
+                .as_object()
+                .into_iter()
+                .flat_map(|lanes| lanes.values())
+                .filter_map(|lane| lane["groups"].as_array())
+                .flatten()
+                .filter_map(|group| group["items"].as_array())
+                .flatten()
+                .filter(|card| card["id"] == "agent:this host:unit-1")
+                .cloned()
+                .collect()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let shown = home_as(&app, &device_token).await;
+        let (owner_units, device_units) = (units(&owner), units(&shown));
+        assert_eq!(owner_units.len(), 1, "{owner}");
+        assert_eq!(device_units.len(), 1, "{shown}");
+        let keyed = owner_units[0]["card_keys"]["revision"].as_str().unwrap();
+        assert_eq!(owner_units[0]["later_revision"], keyed);
+        assert_eq!(device_units[0]["later_revision"], keyed, "{shown}");
+        assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
+    }
+
     /// The same review deferred with Later on one side stays deferred on the
     /// other: the mark holds the keyed revision both boards carry.
     #[tokio::test]

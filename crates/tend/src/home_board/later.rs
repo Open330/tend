@@ -513,24 +513,107 @@ fn deadline(card: &Value) -> Option<OffsetDateTime> {
     )
 }
 
-/// A card's revision: the keyed one its host attached from the card as
-/// stored ([`crate::decision_queue::CardKeys`]) when it carries one, so the
-/// operator's board and a device's agree whatever each view shows;
-/// otherwise (an older host, a work card) [`shown_revision`].
+/// A card's keys: a queue card's from its host
+/// ([`crate::decision_queue::CardKeys`], on its entry), a work or agent
+/// unit's from the dashboard ([`attach_unit_keys`], on the card).
+pub(super) fn card_keys(card: &Value) -> Option<&Value> {
+    card.pointer("/entry/card_keys")
+        .or_else(|| card.get("card_keys"))
+        .filter(|keys| keys.is_object())
+}
+
+/// A card's revision: its keyed one ([`card_keys`]) when it carries one,
+/// so the operator's board and a device's agree whatever each view shows;
+/// otherwise (an older host's queue card) [`shown_revision`].
 fn revision(card: &Value) -> String {
-    card.pointer("/entry/card_keys/revision")
-        .and_then(Value::as_str)
+    card_keys(card)
+        .and_then(|keys| keys["revision"].as_str())
         .map_or_else(|| shown_revision(card), str::to_owned)
 }
 
 /// The revision a mark saved before cards carried keys holds for this card:
-/// the one its host took from the card as stored
+/// the one taken from the card as the operator's board showed it
 /// ([`crate::decision_queue::CardKeys::legacy_revision`]), the same on
 /// every view; [`shown_revision`] for a card without one.
 fn legacy_revision(card: &Value) -> String {
-    card.pointer("/entry/card_keys/legacy_revision")
-        .and_then(Value::as_str)
+    card_keys(card)
+        .and_then(|keys| keys["legacy_revision"].as_str())
         .map_or_else(|| shown_revision(card), str::to_owned)
+}
+
+/// What a work or agent unit's keyed revision covers: only structural
+/// fields every view of the unit carries alike (its agents' states and the
+/// times they entered them, its run's generation and stage statuses, its
+/// last turn), never text a view may drop or rewrite (a headline from an
+/// agent's notification, which a device does not get from an older Fleet
+/// host).
+fn unit_material(card: &Value) -> Value {
+    json!([
+        card["revision"],
+        card["focus"]["state"],
+        card["focus"]["state_entered_at"],
+        card["last_turn"],
+    ])
+}
+
+fn unit_cards_mut(board: &mut Value) -> impl Iterator<Item = &mut Value> {
+    board["lanes"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|lanes| lanes.values_mut())
+        .filter_map(|lane| lane["groups"].as_array_mut())
+        .flatten()
+        .filter_map(|group| group["items"].as_array_mut())
+        .flatten()
+        .filter(|card| card["type"] == "unit")
+}
+
+/// Each work or agent unit's revision as the operator's board shows it,
+/// by unit id: what a mark saved before units carried keys holds.
+pub(crate) fn unit_legacy_revisions(owner: &Value) -> HashMap<String, String> {
+    board_units(owner)
+        .filter_map(|card| Some((card["id"].as_str()?.to_owned(), shown_revision(card))))
+        .collect()
+}
+
+fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
+    board["lanes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|lanes| lanes.values())
+        .filter_map(|lane| lane["groups"].as_array())
+        .flatten()
+        .filter_map(|group| group["items"].as_array())
+        .flatten()
+        .filter(|card| card["type"] == "unit")
+}
+
+/// Give every work and agent unit on `board` its keys: an HMAC-SHA256
+/// under this install's key ([`crate::decision_queue::keyed_digest`]) of
+/// [`unit_material`], bound to the unit's kind, id and host, and the
+/// revision the operator's board shows for it (`legacy`, by unit id) for a
+/// mark saved before units carried keys. The operator's board and a
+/// device's, built apart, carry the same keys for the same unit.
+pub(crate) fn attach_unit_keys(
+    board: &mut Value,
+    key: &[u8; 32],
+    legacy: &HashMap<String, String>,
+) {
+    for card in unit_cards_mut(board) {
+        let host = card["focus"]["host"]
+            .as_str()
+            .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        let bound = json!(["revision", "unit", card["id"], host, unit_material(card)]);
+        let mut keys = json!({
+            "revision": crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes()),
+        });
+        if let Some(legacy) = card["id"].as_str().and_then(|id| legacy.get(id)) {
+            keys[crate::decision_queue::LEGACY_REVISION_FIELD] = json!(legacy);
+        }
+        card["card_keys"] = keys;
+    }
 }
 
 /// The revision taken from the card's fields as this board shows them:
@@ -564,10 +647,7 @@ fn holds(marked: &str, card: &Value) -> bool {
 fn rekey_marks(marks: &mut Marks, board: &Value) -> bool {
     let mut changed = false;
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
-        let Some(keyed) = card
-            .pointer("/entry/card_keys/revision")
-            .and_then(Value::as_str)
-        else {
+        let Some(keyed) = card_keys(card).and_then(|keys| keys["revision"].as_str()) else {
             continue;
         };
         let Some(id) = identity(card) else {
@@ -861,11 +941,10 @@ fn apply_projection(
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
         // Read above; no reader needs it ([`crate::decision_queue::CardKeys`]).
-        if let Some(keys) = card
-            .pointer_mut("/entry/card_keys")
-            .and_then(Value::as_object_mut)
-        {
-            keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+        for keys in ["/entry/card_keys", "/card_keys"] {
+            if let Some(keys) = card.pointer_mut(keys).and_then(Value::as_object_mut) {
+                keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+            }
         }
         if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
             if let Some(entry) = card["entry"].as_object_mut() {
@@ -1607,6 +1686,183 @@ mod tests {
                 None,
             )
             .await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+    }
+
+    /// A work or agent unit as a board lists it: the same structural fields
+    /// on every view, the headline as that view has it (an older Fleet
+    /// host's agent comes to a device without its notification).
+    fn unit_card(id: &str, headline: &str) -> Value {
+        json!({"type": "unit", "id": id, "authority": id, "project_id": "p",
+            "lane": "needs_you", "headline": headline, "revision": format!("{id}|waiting|t1"),
+            "last_turn": "2026-12-13T00:00:00Z",
+            "focus": {"host": "h", "state": "waiting", "state_entered_at": "2026-12-13T00:00:00Z"}})
+    }
+
+    /// The operator's board and a device's for the same units: each built
+    /// apart, keyed by [`attach_unit_keys`] with the legacy revisions the
+    /// operator's board shows.
+    fn keyed_unit_boards(owner_items: Vec<Value>, device_items: Vec<Value>) -> (Value, Value) {
+        let mut owner = one_lane_board(owner_items);
+        let mut device = one_lane_board(device_items);
+        let legacy = unit_legacy_revisions(&owner);
+        attach_unit_keys(&mut owner, &[9; 32], &legacy);
+        attach_unit_keys(&mut device, &[9; 32], &legacy);
+        (owner, device)
+    }
+
+    /// A unit's keyed revision is bound to its id and host: two units whose
+    /// other fields match never share one, nor the same unit on two hosts.
+    #[test]
+    fn a_units_key_is_bound_to_its_id_and_host() {
+        let same = |id: &str, host: &str| {
+            let mut card = unit_card(id, "Waiting");
+            card["revision"] = json!("same|waiting|t1");
+            card["focus"]["host"] = json!(host);
+            card
+        };
+        let (board, _) = keyed_unit_boards(
+            vec![
+                same("agent:h:a", "h"),
+                same("agent:h:b", "h"),
+                same("agent:h:a", "g"),
+            ],
+            Vec::new(),
+        );
+        let revisions: Vec<String> = cards(&board, "needs_you").map(revision).collect();
+        assert_eq!(revisions.len(), 3);
+        assert_ne!(revisions[0], revisions[1]);
+        assert_ne!(revisions[0], revisions[2]);
+    }
+
+    /// An agent unit from an older Fleet host: the operator's board shows a
+    /// headline from its notification, a device's a fallback. Both carry the
+    /// same keyed revision, so Later set on one side holds on the other and
+    /// a snooze set on either side does not wake on the other while the
+    /// agent is unchanged.
+    #[tokio::test]
+    async fn an_older_hosts_agent_unit_is_the_same_unit_on_both_boards() {
+        let (owner, device) = keyed_unit_boards(
+            vec![unit_card("agent:n1:s1", "Build finished: 3 warnings")],
+            vec![unit_card("agent:n1:s1", "Codex on h")],
+        );
+        let owner_card = cards(&owner, "needs_you").next().unwrap();
+        let device_card = cards(&device, "needs_you").next().unwrap();
+        assert_ne!(shown_revision(owner_card), shown_revision(device_card));
+        assert_eq!(revision(owner_card), revision(device_card));
+        for owner_snoozes in [true, false] {
+            let (first, second) = if owner_snoozes {
+                (&owner, &device)
+            } else {
+                (&device, &owner)
+            };
+            let mut taken = first.clone();
+            taken[projects::QUIET_SAMPLE] = owner_sample(&taken);
+            let before = Activity::read(&taken);
+            let mark = before.snooze("p").unwrap();
+            assert_eq!(Activity::read(second).wake_reason(&mark), None);
+        }
+        let store = Store::open(None).unwrap();
+        store.operators.lock().await.insert(
+            "owner".into(),
+            HashMap::from([(
+                "agent:n1:s1".to_owned(),
+                Mark {
+                    revision: revision(owner_card),
+                    ..Mark::default()
+                },
+            )]),
+        );
+        let shown = store.view(device.clone(), "owner", false, None).await;
+        assert_eq!(cards(&shown, "deferred").count(), 1, "{shown}");
+        assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
+    }
+
+    /// A released snooze over a question, a review, a waiting work unit and
+    /// an agent unit, saved before cards carried keys: a device's read moves
+    /// every event (the units by the operator board's legacy revisions, the
+    /// agent unit's headline differing on the device), so it is compared
+    /// whole; the review's later removal wakes it on a device's read and
+    /// the operator's read keeps the wake.
+    #[tokio::test]
+    async fn a_mixed_released_snooze_moves_whole_and_wakes_when_the_review_goes() {
+        let stored_review = {
+            let mut card = keyed_review("r", false, "unused");
+            card["entry"].as_object_mut().unwrap().remove("card_keys");
+            card
+        };
+        let question = |keys: bool| {
+            let mut card = json!({"type": "decision", "id": "q", "authority": "q",
+                "project_id": "p", "host": "h", "actionable": true,
+                "entry": {"kind": "human_request", "request_id": "q", "from_session_id": "s",
+                          "body": "Merge it?", "generation": 1}});
+            if keys {
+                let legacy = shown_revision(&card);
+                card["entry"]["card_keys"] =
+                    json!({"revision": "kq", "updates": "uq", "legacy_revision": legacy});
+            }
+            card
+        };
+        let work = |headline: &str| unit_card("work:ws/w1", headline);
+        let agent = |headline: &str| unit_card("agent:n1:s1", headline);
+        let released = vec![
+            question(false),
+            stored_review,
+            work("Waiting for review"),
+            agent("Build finished: 3 warnings"),
+        ];
+        let before = Activity::read(&one_lane_board(released));
+        let snooze = before.snooze("p").unwrap().released();
+        let key = format!("snooze:{}", public_id("q"));
+        let store = Store::open(None).unwrap();
+        store.operators.lock().await.insert(
+            "owner".into(),
+            HashMap::from([(
+                key.clone(),
+                Mark {
+                    snooze: Some(snooze),
+                    ..Mark::default()
+                },
+            )]),
+        );
+        let wake = |store: &Store| {
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store.operators.lock().await["owner"][&key]
+                    .snooze
+                    .as_ref()
+                    .unwrap()
+                    .wake
+                    .as_ref()
+                    .map(|wake| wake.reason.clone())
+            }
+        };
+        let boards = |with_review: bool| {
+            let mut owner = vec![
+                question(true),
+                work("Waiting for review"),
+                agent("Build finished: 3 warnings"),
+            ];
+            let mut device = vec![
+                question(true),
+                work("Waiting for review"),
+                agent("Codex on h"),
+            ];
+            if with_review {
+                owner.push(keyed_review("r", false, "k1"));
+                device.push(keyed_review("r", true, "k1"));
+            }
+            keyed_unit_boards(owner, device)
+        };
+        let (_, device) = boards(true);
+        store.view(device, "owner", false, None).await;
+        assert_eq!(wake(&store).await, None);
+        let (_, device) = boards(false);
+        store.view(device, "owner", false, None).await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+        let (owner, _) = boards(false);
+        store.apply(owner, "owner", false, None).await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
     }
 

@@ -2744,7 +2744,9 @@ pub mod dismiss;
 mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::{cards, owner_sample, queue_counts, scope_queue};
+pub(crate) use later::{
+    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_legacy_revisions,
+};
 
 /// True when a queue item is one a paired device never receives: the items
 /// the dashboard strips from a device-readable queue, its External group and

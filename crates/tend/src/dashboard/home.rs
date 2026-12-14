@@ -106,6 +106,10 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let mut board = draft.finish(reviewed.as_ref());
+    if let Some(key) = state.reviews.card_key().await {
+        let legacy = home_board::unit_legacy_revisions(&board);
+        home_board::attach_unit_keys(&mut board, &key, &legacy);
+    }
     board["snooze_sample"] = home_board::owner_sample(&board);
     board
 }
@@ -318,7 +322,17 @@ async fn device_board_with(
     let input = state.home_sources.gather_for(hosts, visible, true).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    draft.finish(reviewed.as_ref())
+    let mut board = draft.finish(reviewed.as_ref());
+    if let Some(key) = state.reviews.card_key().await {
+        // A mark saved before units carried keys holds a unit's revision as
+        // the operator's board showed it, which this board's text may not
+        // (an older Fleet host's agents come without their notifications).
+        // Read server-side only; no device answer carries it.
+        let owner = shared_board(state, DEFAULT_LIMIT).await;
+        let legacy = home_board::unit_legacy_revisions(&owner);
+        home_board::attach_unit_keys(&mut board, &key, &legacy);
+    }
+    board
 }
 
 /// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when

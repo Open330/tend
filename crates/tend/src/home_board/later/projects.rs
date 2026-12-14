@@ -142,11 +142,12 @@ fn external_card(card: &Value) -> bool {
 /// holds for it (its host's revision of the card as stored, with the
 /// updates as this board shows them), when that differs.
 fn card_event(card: &Value) -> (String, Option<String>) {
-    let updates = card
-        .pointer("/entry/card_keys/updates")
+    let keys = super::card_keys(card);
+    let updates = keys
+        .and_then(|keys| keys.get("updates"))
         .unwrap_or(&card["entry"]["updates"]);
     let event = public_id(&json!([identity(card), revision(card), updates]).to_string());
-    let shown = card.pointer("/entry/card_keys").and_then(|_| {
+    let shown = keys.and_then(|_| {
         let shown = public_id(
             &json!([
                 identity(card),
