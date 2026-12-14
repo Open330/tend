@@ -1,4 +1,5 @@
 """Reads a live-bench folder (log, shown) and prints the request rate and display delays."""
+import math
 import os
 import statistics
 import sys
@@ -30,7 +31,7 @@ delays = sorted((shown[k] - answers[k]) / 1000 for k in answers if k in shown)
 # An answer in the last seconds may land after the app stopped.
 missing = [k for k in answers if k not in shown and answers[k] < fleet[-1] - 5000]
 if delays:
-    p95 = delays[min(len(delays) - 1, int(0.95 * len(delays)))]
+    p95 = delays[math.ceil(0.95 * len(delays)) - 1]  # nearest rank, as ChatPerformanceBench
     print(f"  {len(delays)} of {len(answers)} answers shown: median {statistics.median(delays):.2f} s, "
           f"p95 {p95:.2f} s, worst {max(delays):.2f} s; missing {missing or 'none'}")
 else:
