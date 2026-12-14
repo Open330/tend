@@ -4388,6 +4388,7 @@ async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
 /// ordinary summary is stored as is.
 #[cfg(unix)]
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one daemon round trip: wake, ordinary and untraced summaries
 async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
     use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
     let dir = tempdir().unwrap();
@@ -4445,12 +4446,31 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
             .await
             .unwrap();
         assert!(!crate::collaboration::stale_external_text(summary));
-        assert_eq!(item.summary_external, Some(true), "{summary}");
+        assert_eq!(
+            item.summary_external,
+            Some(crate::review::SummaryExternal::External),
+            "{summary}"
+        );
         let mut device = item.clone();
         device.hide_external_summary();
         assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
         assert_eq!(device.summary_external, None);
     }
+    // A summary traced to an ordinary agent text is stored as is; one
+    // tendd cannot trace to any agent text it sees is unknown, which a
+    // device reads generic too.
+    let ordinary = AgentId {
+        session_id: "review-plain".into(),
+        pane: Some("%8".into()),
+        ..agent.clone()
+    };
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: ordinary,
+            prompt: "port the parser\nand its tests".into(),
+            at: now,
+        })
+        .await;
     let plain = client
         .review_record(
             &record("plain", "port the parser"),
@@ -4460,6 +4480,22 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
         .await
         .unwrap();
     assert_eq!(plain.summary_external, None);
+    let untraced = client
+        .review_record(
+            &record("untraced", "Ship the release notes"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        untraced.summary_external,
+        Some(crate::review::SummaryExternal::Unknown)
+    );
+    let mut device = untraced.clone();
+    device.hide_external_summary();
+    assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+    assert_eq!(untraced.summary, "Ship the release notes");
     tx.send(()).unwrap();
     handle.await.unwrap();
 }

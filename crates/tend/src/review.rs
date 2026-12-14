@@ -275,7 +275,20 @@ pub struct ReviewDisposition {
     pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
-/// Whether `summary` was derived from the wake text `source`: a non-empty
+/// How a stored summary may relate to tend's external wake prompts
+/// ([`ReviewStore::summary_external`]). Absent: an ordinary summary (or one
+/// stored before this was kept). Both values read generic on a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryExternal {
+    /// Derived from an external wake prompt.
+    External,
+    /// A decided record's summary tendd could not trace to any agent text
+    /// it sees: possibly from a wake it no longer sees.
+    Unknown,
+}
+
+/// Whether `summary` was derived from the text `source`: a non-empty
 /// piece of it (a first line, a sentence, a prefix cut with or without an
 /// ellipsis), or a line that carries the first sentence of the source's
 /// first line (the whole line when that sentence is short).
@@ -317,7 +330,7 @@ impl ReviewItem {
     /// ([`crate::collaboration::stale_external_text`]) reads as a generic
     /// one instead.
     pub fn hide_external_summary(&mut self) {
-        if self.summary_external == Some(true)
+        if self.summary_external.is_some()
             || crate::collaboration::stale_external_text(&self.summary)
         {
             let home = self
@@ -358,7 +371,7 @@ pub struct ReviewItem {
     /// tend's external wake prompts, which the derived text alone no longer
     /// shows: a device reads such a summary generic. Set only by tendd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_external: Option<bool>,
+    pub summary_external: Option<SummaryExternal>,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
     /// path, a transcript locator). Recorded, never opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,6 +595,8 @@ pub struct ReviewStore {
     /// The daemon's agent rows, whose stored text a filed summary is
     /// classified against ([`Self::summary_external`]).
     agents: Option<crate::state::SharedStore>,
+    /// Remote Fleet hosts' agent rows ([`Self::attach_fleet`]).
+    fleet: Arc<std::sync::OnceLock<Arc<crate::fleet::FleetStore>>>,
 }
 
 impl std::fmt::Debug for ReviewStore {
@@ -590,6 +605,7 @@ impl std::fmt::Debug for ReviewStore {
             .field("available", &self.inner.is_ok())
             .field("captures_patches", &self.works.is_some())
             .field("classifies_summaries", &self.agents.is_some())
+            .field("reads_fleet", &self.fleet.get().is_some())
             .finish()
     }
 }
@@ -636,6 +652,7 @@ impl ReviewStore {
             inner: Err(reason.into()),
             works: None,
             agents: None,
+            fleet: Arc::default(),
         }
     }
 
@@ -660,6 +677,7 @@ impl ReviewStore {
             inner: Ok(Arc::new(Mutex::new(connection))),
             works: None,
             agents: None,
+            fleet: Arc::default(),
         })
     }
 
@@ -692,40 +710,86 @@ impl ReviewStore {
         self
     }
 
-    /// Whether a summary being filed came from one of tend's external wake
-    /// prompts, decided here by tendd from the whole stored text, whatever
-    /// the client said: the summary itself is one (or names an external
-    /// row), or it was derived from one an agent row holds (a first line,
-    /// a sentence, a cut prefix of a wake prompt, response, recap, title or
-    /// notice, or a line built around such a wake's first line). Tend for
-    /// Mac and any other client send a summary they derived themselves
-    /// without a flag; this is what keeps a device from reading it.
-    /// Over-matching only makes a device read the summary generic.
-    pub(crate) async fn summary_external(&self, new: &NewReview) -> bool {
-        if crate::collaboration::stale_external_text(&new.summary)
-            || crate::collaboration::external_wake_prompt(&new.summary)
-        {
-            return true;
-        }
-        let Some(agents) = &self.agents else {
-            return false;
+    /// Remote Fleet hosts' agent rows, as this daemon's Fleet store last
+    /// saw them: a summary Tend for Mac derived from a remote agent is
+    /// classified against them too ([`Self::summary_external`]). Set once,
+    /// after the Fleet manager starts; every clone of this store shares it.
+    pub fn attach_fleet(&self, fleet: Arc<crate::fleet::FleetStore>) {
+        let _ = self.fleet.set(fleet);
+    }
+
+    /// Every stored text of every agent row this daemon can see, local and
+    /// remote ([`Self::attach_fleet`]).
+    async fn agent_texts(&self) -> Vec<String> {
+        let mut rows = match &self.agents {
+            Some(agents) => agents.snapshot().await,
+            None => Vec::new(),
         };
-        let rows = agents.snapshot().await;
-        let derived = rows
-            .iter()
+        if let Some(fleet) = self.fleet.get() {
+            let snapshot = fleet.snapshot_selected(None).await;
+            rows.extend(
+                snapshot
+                    .hosts
+                    .into_iter()
+                    .filter(|host| !host.local)
+                    .filter_map(|host| host.remote)
+                    .flat_map(|remote| remote.agents),
+            );
+        }
+        rows.into_iter()
             .flat_map(|agent| {
                 [
-                    agent.last_prompt.as_deref(),
-                    agent.last_response.as_deref(),
-                    agent.recap.as_deref(),
-                    agent.ai_title.as_deref(),
-                    agent.last_notification.as_deref(),
+                    agent.last_prompt,
+                    agent.last_response,
+                    agent.recap,
+                    agent.ai_title,
+                    agent.last_notification,
+                    agent.awaiting_reply.map(|reply| reply.question),
                 ]
             })
             .flatten()
-            .filter(|source| crate::collaboration::external_wake_prompt(source))
-            .any(|source| derived_from(&new.summary, source));
-        derived
+            .collect()
+    }
+
+    /// How a summary being filed reads to a device, decided here by tendd
+    /// from the whole stored text, whatever the client said:
+    /// [`SummaryExternal::External`] when the summary itself is one of
+    /// tend's external wake prompts (or names an external row), or was
+    /// derived from one an agent row holds, local or on a Fleet host (a
+    /// first line, a sentence, a cut prefix of a wake prompt, response,
+    /// recap, title or notice, or a line built around such a wake's first
+    /// sentence). With `traced` (a decided record: Home's Looks Good and
+    /// Send Back, from any client), a summary tendd cannot trace to any
+    /// agent text it can see is [`SummaryExternal::Unknown`], which a device
+    /// reads generic too: it may come from a wake tendd no longer sees.
+    /// Tend for Mac and any other client send a summary they derived
+    /// themselves without a flag; this is what keeps a device from reading
+    /// it. Over-matching only makes a device read the summary generic.
+    pub(crate) async fn summary_external(
+        &self,
+        new: &NewReview,
+        traced: bool,
+    ) -> Option<SummaryExternal> {
+        if crate::collaboration::stale_external_text(&new.summary)
+            || crate::collaboration::external_wake_prompt(&new.summary)
+        {
+            return Some(SummaryExternal::External);
+        }
+        if self.agents.is_none() && self.fleet.get().is_none() {
+            // An embedder with no agent rows to read: nothing to trace.
+            return None;
+        }
+        let texts = self.agent_texts().await;
+        let mut found = false;
+        for text in &texts {
+            if derived_from(&new.summary, text) {
+                if crate::collaboration::external_wake_prompt(text) {
+                    return Some(SummaryExternal::External);
+                }
+                found = true;
+            }
+        }
+        (traced && !found).then_some(SummaryExternal::Unknown)
     }
 
     pub(crate) async fn capture_patch(
@@ -811,7 +875,7 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
-            summary_external: self.summary_external(&new).await,
+            summary_external: self.summary_external(&new, false).await,
             new,
         };
         self.with(move |connection| {
@@ -852,7 +916,7 @@ impl ReviewStore {
         patch: Option<crate::review_evidence::filed::FiledPatch>,
     ) -> Result<Option<ReviewItem>, ReviewError> {
         new.validate()?;
-        let summary_external = self.summary_external(&new).await;
+        let summary_external = self.summary_external(&new, false).await;
         self.with(move |connection| {
             create_turn_result(
                 connection,
@@ -908,7 +972,7 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
-            summary_external: self.summary_external(&new).await,
+            summary_external: self.summary_external(&new, false).await,
             new,
         };
         self.with(move |connection| {
@@ -1102,7 +1166,11 @@ impl ReviewStore {
         }
         // The caller's classification only adds: tendd classifies every
         // summary itself.
-        let summary_external = summary_external || self.summary_external(&new).await;
+        let summary_external = if summary_external {
+            Some(SummaryExternal::External)
+        } else {
+            self.summary_external(&new, true).await
+        };
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,
@@ -1638,7 +1706,7 @@ struct Filing {
     patch: Option<crate::review_evidence::filed::FiledPatch>,
     /// The summary was derived from an external wake prompt
     /// ([`ReviewItem::summary_external`]).
-    summary_external: bool,
+    summary_external: Option<SummaryExternal>,
 }
 
 fn accepted_patch(
@@ -1741,7 +1809,7 @@ fn insert(
             crate::review_evidence::DiffStatus::Available { .. } => None,
         }),
         summary: new.summary,
-        summary_external: summary_external.then_some(true),
+        summary_external,
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
         requested_at: now,
@@ -2190,7 +2258,7 @@ mod tests {
                     Filing {
                         new,
                         patch: None,
-                        summary_external: false,
+                        summary_external: None,
                     },
                     None,
                     None,
@@ -2240,7 +2308,7 @@ mod tests {
                     Filing {
                         new: claim(session("standalone"), None),
                         patch: None,
-                        summary_external: false,
+                        summary_external: None,
                     },
                     None,
                     None,
@@ -2256,7 +2324,7 @@ mod tests {
                     Filing {
                         new: options,
                         patch: None,
-                        summary_external: false,
+                        summary_external: None,
                     },
                     None,
                     None,

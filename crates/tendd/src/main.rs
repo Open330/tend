@@ -452,6 +452,9 @@ async fn run() -> Result<()> {
         shutdown_tx.subscribe(),
     )
     .await;
+    // A summary Tend for Mac derived from a remote Fleet agent is classified
+    // against that host's agent rows too.
+    reviews.attach_fleet(fleet_runtime.store.clone());
 
     let (activity_log, activity_writer_handle) =
         build_activity_log(&cfg, &writer_shutdown_tx).await;

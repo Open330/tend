@@ -4517,6 +4517,109 @@ mod tests {
         }
     }
 
+    /// Tend for Mac builds Home cards from remote Fleet agents too and
+    /// records a Looks Good with its local tendd: a summary derived from a
+    /// remote agent's external wake is classified against the Fleet store's
+    /// remote rows; one traced to nothing tendd sees is unknown. Both read
+    /// generic on a device; the owner reads the summary as stored.
+    #[tokio::test]
+    async fn a_summary_from_a_remote_agents_wake_is_classified_against_the_fleet() {
+        use crate::event::{AgentEvent, AgentId, AgentKind};
+        use crate::review::{
+            ActorKind, DispositionKind, NewReview, ReviewActor, ReviewStore, ReviewTarget,
+            SummaryExternal,
+        };
+        let wake = format!(
+            "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        // The remote host's agent row, as its relay reported it.
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        for (session, prompt) in [
+            ("remote-wake", wake.as_str()),
+            ("remote-plain", "port the parser"),
+        ] {
+            remote_rows
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: session.into(),
+                        surface: None,
+                        pane: Some(format!("%{}", session.len())),
+                        cwd: None,
+                    },
+                    prompt: prompt.into(),
+                    at: now,
+                })
+                .await;
+        }
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents: remote_rows.snapshot().await,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // The recording daemon has no local agent with that text.
+        let reviews = ReviewStore::in_memory().with_agents(crate::state::Store::shared());
+        let record = |key: &str, summary: &str| NewReview {
+            target: ReviewTarget::Session {
+                provider: Some("codex".into()),
+                session_id: "remote-wake".into(),
+            },
+            summary: summary.into(),
+            anchor: None,
+            idempotency_key: Some(format!("home:{key}")),
+            requested_by: ReviewActor {
+                kind: ActorKind::User,
+                label: Some("mac".into()),
+            },
+            decision: None,
+        };
+        let before = reviews
+            .record(
+                record("before", "[tend] Update on your delegated work"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        // Not seen anywhere yet: unknown, generic on a device all the same.
+        assert_eq!(before.summary_external, Some(SummaryExternal::Unknown));
+        reviews.attach_fleet(fleet);
+        let item = reviews
+            .record(
+                record("after", "[tend] Update on your delegated work"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(item.summary_external, Some(SummaryExternal::External));
+        assert_eq!(item.summary, "[tend] Update on your delegated work");
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+        let plain = reviews
+            .record(
+                record("plain", "port the parser"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain.summary_external, None);
+    }
+
     #[tokio::test]
     async fn fleet_endpoint_reads_cache_and_applies_label_selector() {
         let store = Arc::new(crate::fleet::FleetStore::new());

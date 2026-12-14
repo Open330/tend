@@ -6341,6 +6341,56 @@ impl CollaborationStore {
         Ok(updated)
     }
 
+    /// The request as it stands when an owner answer with exactly this
+    /// body for `answers_seq` was already committed to it (the durable
+    /// owner-answer key), else `None`: whatever the request's state or its
+    /// engagement's liveness since. Writes nothing. The relay reads this
+    /// before any liveness check, so an answer that committed before a stop
+    /// is recorded as sent even after its engagement closed or expired.
+    pub async fn external_owner_answer_committed(
+        &self,
+        expected_endpoint: &Participant,
+        request_id: &str,
+        body: &str,
+        answers_seq: u64,
+    ) -> Result<Option<CollaborationRequest>, CollaborationError> {
+        self.ensure_enabled()?;
+        let Some(expected) = expected_endpoint.external.as_ref() else {
+            return Ok(None);
+        };
+        let body = body.trim();
+        let _transaction = self.transaction_lock.lock().await;
+        let staged = self.stage_request_rows(&[request_id]).await;
+        let Some(request) = staged.get(request_id) else {
+            return Ok(None);
+        };
+        let Some(live) = request.to.external.as_ref() else {
+            return Ok(None);
+        };
+        if external::endpoint_key(live) != external::endpoint_key(expected) {
+            return Ok(None);
+        }
+        let recipient_key = external::endpoint_key(live);
+        let payload = external::UpdatePayload {
+            body,
+            is_question: false,
+            recipient_key: &recipient_key,
+            attempt_id: "",
+            generation: answers_seq,
+        };
+        Ok(matches!(
+            self.check_update_key(
+                expected,
+                request_id,
+                external::KeyKind::OwnerAnswer,
+                &answers_seq.to_string(),
+                payload,
+            )?,
+            external::UpdateKeyCheck::Duplicate
+        )
+        .then(|| request.clone()))
+    }
+
     /// Append an **owner-approved answer authored by the console relay** into an
     /// external request's thread — the dashboard's in-process seam for replying
     /// to an external participant's question.
@@ -6384,9 +6434,12 @@ impl CollaborationStore {
     ///   approved while the engagement was still live. The close is the ordering
     ///   fence; the mailbox cannot observe the engagement transition otherwise.
     ///
-    /// This path also already refuses a non-open request, so a terminally closed
-    /// request's answer is refused regardless.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // author/endpoint binding, liveness, durable at-most-one check and the append form one write boundary
+    /// This path also refuses a fresh answer to a non-open request. An exact
+    /// retry of an answer that already committed (the durable owner-answer
+    /// key, checked first) returns that answer whatever the request's state
+    /// or the engagement's liveness since.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    // author/endpoint binding, liveness, durable at-most-one check and the append form one write boundary
     pub async fn external_owner_answer(
         &self,
         author: &Participant,

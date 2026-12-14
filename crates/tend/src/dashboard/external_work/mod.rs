@@ -1273,6 +1273,23 @@ impl Relay {
             row.clone()
         };
         let row = &row;
+        // An answer already relayed, or committed in the mailbox before a
+        // stop, is that answer whatever the engagement's liveness since:
+        // only one that never committed may be refused for a closed or
+        // expired engagement.
+        if let Payload::Answer {
+            request_id,
+            body,
+            answers_seq,
+        } = &row.payload
+        {
+            if let Some(id) = self
+                .finish_committed_answer(row, request_id, body, *answers_seq)
+                .await?
+            {
+                return Ok(id);
+            }
+        }
         let action = if row.payload.kind() == "answer" {
             Action::Converse
         } else {
@@ -1440,6 +1457,58 @@ impl Relay {
                 .map_err(pending)?;
         }
         Ok(request_id)
+    }
+
+    /// An approved answer row whose answer is already relayed or committed
+    /// in the mailbox (its durable owner-answer key, with this exact body):
+    /// recorded as relayed if it was not, and the row marked sent. `None`
+    /// when the answer never committed. Reads nothing about the engagement's
+    /// liveness. A store or mailbox read error leaves the row pending.
+    async fn finish_committed_answer(
+        &self,
+        row: &Row,
+        request_id: &str,
+        body: &str,
+        answers_seq: u64,
+    ) -> Result<Option<String>, SendFailure> {
+        if self.store.relayed(&row.id).map_err(pending)?.is_none() {
+            let endpoint = Participant::external(&row.participant_id, &row.engagement_id);
+            let Some(updated) = self
+                .collaboration
+                .external_owner_answer_committed(&endpoint, request_id, body, answers_seq)
+                .await
+                .map_err(SendFailure::from)?
+            else {
+                return Ok(None);
+            };
+            let appended = updated
+                .updates
+                .iter()
+                .rev()
+                .find(|u| u.answers == Some(answers_seq))
+                .map(|u| u.sequence);
+            self.store
+                .set_relayed(&row.id, request_id, appended, body)
+                .map_err(pending)?;
+        }
+        let at = now_unix();
+        let first = !self.store.has_sent(&row.engagement_id).map_err(pending)?;
+        self.store
+            .transition(
+                &row.id,
+                State::AwaitingApproval,
+                State::Sent,
+                Some(request_id),
+                None,
+                at,
+            )
+            .map_err(pending)?;
+        if first {
+            self.store
+                .fix_inputs(&row.engagement_id, &[], at)
+                .map_err(pending)?;
+        }
+        Ok(Some(request_id.to_owned()))
     }
 
     /// Dispatch an approved assignment row to its engagement. B can return a

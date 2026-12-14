@@ -5257,3 +5257,114 @@ async fn an_answer_committed_before_a_stop_is_recorded_after_the_request_finishe
     assert!(!is_error, "{view}");
     assert!(view["thread"].to_string().contains("use main"), "{view}");
 }
+
+/// An approved answer whose mailbox write committed before a stop, on an
+/// engagement that expired before the restart: the sweep finds the
+/// committed answer before any liveness check, records it as relayed and
+/// marks it sent. An approved answer that never committed is refused for
+/// the expired engagement as before.
+#[tokio::test]
+async fn an_answer_committed_before_a_stop_is_recorded_after_the_engagement_expired() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let latest_question = || async {
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &id)
+            .await
+            .unwrap()
+            .updates
+            .iter()
+            .rev()
+            .find(|u| u.question)
+            .map(|u| u.sequence)
+            .expect("a pending question")
+    };
+    let ask = |key: &'static str, body: &'static str, generation: u64| {
+        let (env, token, id, attempt) = (&env, token.clone(), id.clone(), attempt.clone());
+        async move {
+            let (_, is_error) = env
+                .tool(
+                    &token,
+                    "ext_update",
+                    json!({"id": id, "attempt": attempt, "generation": generation, "key": key, "body": body, "question": true}),
+                )
+                .await;
+            assert!(!is_error);
+        }
+    };
+    ask("q1", "which branch?", 0).await;
+    let first_question = latest_question().await;
+    let propose = |body: &'static str, answers_seq: u64| {
+        let (env, engagement, id) = (&env, engagement.clone(), id.clone());
+        async move {
+            env.relay()
+                .propose(
+                    &relay_console(),
+                    &engagement,
+                    "dots",
+                    Payload::Answer {
+                        request_id: id,
+                        body: body.into(),
+                        answers_seq,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let committed = propose("use main", first_question).await;
+    // The mailbox write of an earlier pass committed; the stop came before
+    // the relay recorded it.
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            first_question,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // A second question whose approved answer never reached the mailbox.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    ask("q2", "and the tag?", view["generation"].as_u64().unwrap()).await;
+    let second_question = latest_question().await;
+    assert_ne!(first_question, second_question);
+    let never = propose("v2", second_question).await;
+    // The engagement expires before the restart.
+    env.external.expire_engagement(&engagement.id, 7200);
+    for receipt in [&committed, &never] {
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+    }
+    let outbound = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let row = outbound(&committed);
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert!(env.state.outbound.relayed(&row.id).unwrap().is_some());
+    let row = outbound(&never);
+    assert_eq!(row.state, State::Refused, "{row:?}");
+    assert!(env.state.outbound.relayed(&row.id).unwrap().is_none());
+}
