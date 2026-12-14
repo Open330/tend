@@ -102,10 +102,11 @@ async fn board_hosts_both(state: &AppState) -> (Vec<BoardHost>, Vec<BoardHost>) 
 /// another read, so a snooze checked against this board saves as its
 /// baseline exactly what the operator saw.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
-    let (hosts, decisions) = tokio::join!(
+    let (hosts, sections) = tokio::join!(
         board_hosts(state),
         super::decisions::board_sections(state, limit, false),
     );
+    let decisions = super::decisions::owner_sections(&sections);
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
@@ -119,6 +120,7 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
 }
 
 /// A queue read cut to Home's page size.
+#[cfg(test)]
 fn home_page(sections: &[Value]) -> Vec<Value> {
     sections
         .iter()
@@ -144,21 +146,6 @@ pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &
     let hosts = board_hosts(state).await;
     let input = state.home_sources.gather(hosts, home_page(sections)).await;
     home_board::build(&input)
-}
-
-/// The push sender's broader device queue read, cut to Home's page size and
-/// built into the board exactly as a device's Home is
-/// ([`device_board_with`]), so its app-icon badges count what device Home
-/// shows, by construction.
-pub(in crate::dashboard) async fn device_board_from_queue(
-    state: &AppState,
-    sections: &[Value],
-) -> Value {
-    let (hosts, own) = tokio::join!(
-        board_hosts_both(state),
-        super::decisions::board_sections(state, DEFAULT_LIMIT, true)
-    );
-    device_board_with(state, hosts, own, home_page(sections)).await
 }
 
 /// The board for a read: the one built in the last
@@ -288,37 +275,48 @@ pub(crate) async fn scoped_board(
 }
 
 /// The board a paired device sees, unprojected: the operator's board,
-/// worded for the device ([`device_board_with`]). Its counts, coverage and
-/// `truncated` are its own queue read's, without external cards. With
-/// `count`, also the external cards' audiences to count from
-/// ([`super::decisions::device_queue_sections`]); writes pass `false`.
+/// worded for the device ([`device_board_with`]), from the one queue read
+/// per host that decides the operator's board too
+/// ([`super::decisions::board_sections`]), so its cards, coverage and
+/// `truncated` are that read's. With `count`, also the external cards'
+/// audiences to count from
+/// ([`super::decisions::device_external_audiences`]); writes and the push
+/// sender pass `false`.
 pub(in crate::dashboard) async fn device_raw_board(
     state: &AppState,
     limit: usize,
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
-    let (hosts, own, (visible, full)) = tokio::join!(
+    let (hosts, sections, counted) = tokio::join!(
         board_hosts_both(state),
         super::decisions::board_sections(state, limit, true),
-        super::decisions::device_queue_sections(state, limit, count)
+        async {
+            if count {
+                super::decisions::device_external_audiences(state).await
+            } else {
+                super::decisions::ExternalAudiences::default()
+            }
+        }
     );
-    (device_board_with(state, hosts, own, visible).await, full)
+    let own = super::decisions::owner_sections(&sections);
+    let visible = super::decisions::device_sections(&sections);
+    (device_board_with(state, hosts, own, visible).await, counted)
 }
 
-/// The one construction of a paired device's board: device Home
-/// ([`device_raw_board`]) and the push sender's badges
-/// ([`device_board_from_queue`]) both build it here, so a badge never counts
-/// a card device Home leaves out.
+/// The one construction of a paired device's board: device Home and the
+/// push sender's badges both read [`device_raw_board`], so a badge never
+/// counts a card device Home leaves out.
 ///
 /// It is the operator's board, built from the same reads as
 /// [`board`] (`hosts.0`, the agents as they are; `own`, the queue as the
 /// operator reads it): one draft decides every unit, its lane, its focus,
 /// its helpers and which cards Your turn holds, and gives each unit its keys
 /// ([`home_board::unit_keys`]). Only then is it worded for the device
-/// ([`home_board::BoardDraft::finish_for_device`]): its cards from its own
-/// queue read (`visible`, without external cards; a card that read lacks is
-/// left out, so is a host it may not read) and its units' text from agent
-/// rows as a device reads them (`hosts.1`).
+/// ([`home_board::BoardDraft::finish_for_device`]): its cards are the same
+/// read's items in a device's words (`visible`,
+/// [`super::decisions::device_sections`]: the same ordinary cards, no
+/// external one, a host it may not read only as needing an update) and its
+/// units' text from agent rows as a device reads them (`hosts.1`).
 async fn device_board_with(
     state: &AppState,
     (canonical, mut hosts): (Vec<BoardHost>, Vec<BoardHost>),

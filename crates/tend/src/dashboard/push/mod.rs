@@ -357,7 +357,9 @@ impl Push {
             .collect();
         // The same board device Home builds, so a badge counts exactly the
         // Your Turn items device Home shows.
-        let board = super::home::device_board_from_queue(state, &sections).await;
+        let board = super::home::device_raw_board(state, super::home::DEFAULT_LIMIT, false)
+            .await
+            .0;
         let mut by_scope = HashMap::new();
         let mut badges = BTreeMap::new();
         for device in state

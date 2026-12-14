@@ -2046,6 +2046,9 @@ fn turn_unit(
     if has_approval {
         item["has_provider_approval"] = json!(true);
     }
+    if external_ask(unit, agents, waiting) {
+        item["external"] = Value::Bool(true);
+    }
     if let Some(entry) =
         focus.and_then(|agent| shown.get(&(agent.host.alias.as_str(), agent.session())))
     {
@@ -2092,20 +2095,88 @@ fn matching_question<'a>(unit: &Value, questions: &'a [Decision]) -> Option<&'a 
     matches.next().is_none().then_some(question)
 }
 
-/// Whether a unit is in Your turn only for a question cut from one of tend's
-/// external wake prompts (an agent asked by an external participant's
-/// update): an external item ([`is_external_item`], `external` on the
-/// unit), which a paired device's board leaves out and a snooze never
-/// counts.
-fn external_ask(unit: &Unit, agents: &[Hosted]) -> bool {
+/// Whether a unit's headline in Your turn is a question cut from one of
+/// tend's external wake prompts (an agent asked by an external
+/// participant's update).
+fn asks_from_wake(unit: &Unit, agents: &[Hosted]) -> bool {
     unit.lane == Lane::NeedsYou
         && match &unit.headline {
-            LineSource::Question(i) | LineSource::OwnerSays(i) => matches!(
-                &agents[*i].status,
-                Status::Asked(question) if asked_from_wake(agents[*i].agent, question)
-            ),
+            LineSource::Question(i) | LineSource::OwnerSays(i) => wake_asked(&agents[*i]),
             _ => false,
         }
+}
+
+fn wake_asked(agent: &Hosted) -> bool {
+    matches!(&agent.status, Status::Asked(question) if asked_from_wake(agent.agent, question))
+}
+
+/// The unit's agent (its own or a folded helper) that independently needs
+/// the person for something not external, the most urgent first: a status
+/// that needs attention other than a question cut from an external wake
+/// prompt, or a provider approval whose tool and input name nothing
+/// external ([`crate::provider_approval::names_external`]).
+///
+/// `waiting`: the board's own waiting cards by host and session, whose
+/// provider approvals are read as they are (any host's).
+fn ordinary_ask(
+    unit: &Unit,
+    agents: &[Hosted],
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<usize> {
+    unit.agents
+        .iter()
+        .chain(&unit.helpers)
+        .copied()
+        .filter(|i| {
+            let agent = &agents[*i];
+            let asks = agent.status.needs_attention() && !wake_asked(agent);
+            let approves = waiting
+                .get(&(agent.host.alias.as_str(), agent.session()))
+                .and_then(|entry| entry["provider_approvals"].as_array())
+                .is_some_and(|cards| {
+                    cards.iter().any(|card| {
+                        serde_json::from_value::<crate::provider_approval::Card>(card.clone())
+                            .map_or(true, |card| {
+                                !crate::provider_approval::names_external(&card)
+                            })
+                    })
+                });
+            asks || approves
+        })
+        .min_by_key(|i| agents[*i].status.priority())
+}
+
+/// Whether a unit is in Your turn only for external participants: its
+/// headline is a question cut from an external wake prompt
+/// ([`asks_from_wake`]) and nothing else in it needs the person
+/// ([`ordinary_ask`]). Such a unit is an external item
+/// ([`is_external_item`], `external` on the unit), which a paired device's
+/// board leaves out and a snooze never counts. A unit with an ordinary
+/// source too stays on a device, headed by that source
+/// ([`device_headed`]).
+fn external_ask(unit: &Unit, agents: &[Hosted], waiting: &HashMap<(&str, &str), &Value>) -> bool {
+    asks_from_wake(unit, agents) && ordinary_ask(unit, agents, waiting).is_none()
+}
+
+/// A unit as a paired device's Your turn shows it: when its headline is a
+/// question cut from an external wake prompt but something ordinary in it
+/// needs the person too, headed and focused on that ordinary source (its
+/// id, lane, place and keys unchanged); `None` when only external
+/// participants need it; as it is otherwise.
+fn device_headed<'u>(
+    unit: &'u Unit,
+    agents: &[Hosted],
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<std::borrow::Cow<'u, Unit>> {
+    if !asks_from_wake(unit, agents) {
+        return Some(std::borrow::Cow::Borrowed(unit));
+    }
+    let i = ordinary_ask(unit, agents, waiting)?;
+    let mut shown = unit.clone();
+    shown.focus = Some(i);
+    shown.headline = LineSource::OwnerSays(i);
+    shown.replaced = None;
+    Some(std::borrow::Cow::Owned(shown))
 }
 
 /// Who reads a rendering of the board: its queue sections and agent rows,
@@ -2227,9 +2298,6 @@ fn unit_json(
     // Looks Good record keeps it on its summary).
     if external_text {
         out["external_text"] = Value::Bool(true);
-    }
-    if external_ask(unit, agents) {
-        out["external"] = Value::Bool(true);
     }
     out
 }
@@ -2800,9 +2868,14 @@ impl BoardDraft<'_> {
             .filter(|u| u.lane == Lane::NeedsYou)
             .enumerate()
         {
-            if view.device && external_ask(unit, agents) {
-                continue;
-            }
+            let shown_unit = if view.device {
+                let Some(shown) = device_headed(unit, agents, &scoped_waiting) else {
+                    continue;
+                };
+                shown
+            } else {
+                std::borrow::Cow::Borrowed(unit)
+            };
             let Some(own_item) = turn_unit(
                 unit,
                 agents,
@@ -2817,7 +2890,7 @@ impl BoardDraft<'_> {
             };
             let item = if view.device {
                 let Some(item) = turn_unit(
-                    unit,
+                    &shown_unit,
                     agents,
                     view,
                     reviewed,

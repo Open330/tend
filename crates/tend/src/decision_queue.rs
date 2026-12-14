@@ -711,6 +711,46 @@ pub async fn read_pending_for(
     operator: bool,
     external: ExternalCards,
 ) -> PendingQueue {
+    let (queue, device) =
+        read_pending_views(reviews, collaboration, agents, limit, operator, external).await;
+    device.unwrap_or(queue)
+}
+
+/// One read of the queue without external participants' cards (left out
+/// at the source, so they take no page slot and never set `truncated`), in
+/// two views of the same items: as stored (provider approvals and text as
+/// they are), and as a paired device reads them ([`read_pending_for`] with
+/// [`ExternalCards::Hide`]).
+pub async fn read_pending_both(
+    reviews: &crate::review::ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    agents: &[Agent],
+    limit: usize,
+) -> (PendingQueue, PendingQueue) {
+    let (queue, device) = read_pending_views(
+        reviews,
+        collaboration,
+        agents,
+        limit,
+        true,
+        ExternalCards::Hide,
+    )
+    .await;
+    let device = device.unwrap_or_else(|| queue.clone());
+    (queue, device)
+}
+
+/// The queue as stored and, for [`ExternalCards::Hide`], the same items as
+/// a paired device reads them.
+#[allow(clippy::too_many_lines)] // three sources, then the device's view
+async fn read_pending_views(
+    reviews: &crate::review::ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    agents: &[Agent],
+    limit: usize,
+    operator: bool,
+    external: ExternalCards,
+) -> (PendingQueue, Option<PendingQueue>) {
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
@@ -782,7 +822,11 @@ pub async fn read_pending_for(
     if let Some(key) = card_key {
         attach_card_keys(&mut queue.items, &key);
     }
-    if device {
+    if !device {
+        return (queue, None);
+    }
+    let raw = queue.clone();
+    {
         for item in &mut queue.items {
             if let PendingItem::Review(review) = item {
                 review.hide_external_summary();
@@ -809,7 +853,7 @@ pub async fn read_pending_for(
         // updates) loses any external row's id, cut short or whole.
         crate::collaboration::redact::redact_typed(&mut queue);
     }
-    queue
+    (raw, Some(queue))
 }
 
 /// A waiting agent's message, as a paired device reads it, when it is one

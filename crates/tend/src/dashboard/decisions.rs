@@ -430,14 +430,28 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 }
 
 /// The queue sections Home's board is built from, for the operator
-/// ([`super::home::board`]) and for the board a paired device's Home is
-/// worded from ([`super::home::device_raw_board`], `device`): each host's
-/// queue as the operator reads it, external cards included, but on a page
-/// of `limit` other cards ([`refilled`]), so external cards never push an
-/// ordinary card off either board. For `device`, a Fleet host whose relay
-/// cannot leave external cards out is not read at all
-/// ([`needs_update_section`]), so nothing of a device's board can vary with
-/// what it sends.
+/// ([`super::home::board`]) and for a paired device's copy of it
+/// ([`super::home::device_raw_board`]): one read per host decides which
+/// ordinary cards the board holds and what that host's queue covers, read
+/// without external cards so they never take a page slot; each of its items
+/// carries, as `device_view`, the same item as a paired device reads it.
+/// External cards are added beside them for the operator only, from a read
+/// that never decides which ordinary cards are held ([`owner_sections`]
+/// keeps them, [`device_sections`] leaves them out):
+///
+/// - this host: [`crate::decision_queue::read_pending_both`], and an
+///   external-only read;
+/// - a Fleet host whose relay filters: its read without external cards (in
+///   a device's words, as its relay redacts them), and the operator's plain
+///   read ([`refilled`]) for the operator's words of the same items (an
+///   item it lacks keeps the device's words; its keys are the same) and the
+///   external cards;
+/// - any other Fleet host: the operator's plain read alone, on a page of
+///   `limit` cards besides external ones ([`refilled`]), marked
+///   `device_unreadable` (a device's copy shows only that it needs an
+///   update); for a board built for a paired device (`device`), not read
+///   at all: the host needs an update, on both its boards (no cards, not
+///   covered).
 pub(in crate::dashboard) async fn board_sections(
     state: &AppState,
     limit: usize,
@@ -445,29 +459,251 @@ pub(in crate::dashboard) async fn board_sections(
 ) -> Vec<serde_json::Value> {
     let fleet_hosts = fleet_hosts(state).await;
     let alias = local_alias(&fleet_hosts);
-    let mut hosts = vec![
-        refilled(limit, |n| {
-            local_queue_section(state, alias.clone(), n, ExternalCards::Include)
-        })
-        .await,
-    ];
+    let mut hosts = vec![local_board_section(state, alias, limit).await];
     if let Some(fleet) = &state.fleet {
         let sections =
             futures::future::join_all(fleet_hosts.into_iter().filter(|host| !host.local).map(
                 |host| async move {
-                    if device && !filters_external(&host) {
-                        return needs_update_section(&host, "queue");
+                    if !filters_external(&host) {
+                        if device {
+                            return needs_update_section(&host, "queue");
+                        }
+                        let mut section = refilled(limit, |n| {
+                            remote_queue_section(
+                                state,
+                                fleet,
+                                host.clone(),
+                                n,
+                                ExternalCards::Include,
+                            )
+                        })
+                        .await;
+                        section["device_unreadable"] = json!(true);
+                        return section;
                     }
-                    refilled(limit, |n| {
-                        remote_queue_section(state, fleet, host.clone(), n, ExternalCards::Include)
-                    })
-                    .await
+                    let (held, plain) = tokio::join!(
+                        remote_queue_section(
+                            state,
+                            fleet,
+                            host.clone(),
+                            limit,
+                            ExternalCards::Hide
+                        ),
+                        refilled(limit, |n| remote_queue_section(
+                            state,
+                            fleet,
+                            host.clone(),
+                            n,
+                            ExternalCards::Include,
+                        )),
+                    );
+                    with_operator_words(held, &plain)
                 },
             ))
             .await;
         hosts.extend(sections);
     }
     hosts
+}
+
+/// This host's [`board_sections`] entry.
+async fn local_board_section(state: &AppState, alias: String, limit: usize) -> serde_json::Value {
+    let agents = state.store.snapshot().await;
+    let ((mut held, mut device), mut external) = tokio::join!(
+        crate::decision_queue::read_pending_both(
+            &state.reviews,
+            &state.collaboration,
+            &agents,
+            limit,
+        ),
+        crate::decision_queue::read_pending_for(
+            &state.reviews,
+            &state.collaboration,
+            &agents,
+            limit,
+            true,
+            ExternalCards::Only,
+        ),
+    );
+    super::turn_people::enrich(state, &mut held, None).await;
+    super::turn_people::enrich(state, &mut device, None).await;
+    super::turn_people::enrich(state, &mut external, None).await;
+    let shown: Vec<serde_json::Value> = device
+        .items
+        .iter()
+        .map(|item| serde_json::to_value(item).unwrap_or_default())
+        .collect();
+    let mut section = json!({
+        "alias": alias, "local": true, "control": true,
+        "decides_reviews": true,
+        "outside": true,
+        "subject_check": true,
+        "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
+        "covers": ["questions", "waiting agents", "review items"],
+        "unavailable": held.unavailable.clone(), "queue": held,
+    });
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (item, shown) in items.iter_mut().zip(shown) {
+            item["device_view"] = shown;
+        }
+    }
+    add_external_cards(&mut section, &json!({"queue": external}));
+    section
+}
+
+/// A queue item's identity within its host: kind and id.
+fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
+    let kind = item.get("kind")?.as_str()?;
+    let id = ["request_id", "id", "session_id"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(serde_json::Value::as_str))?;
+    Some((kind.to_owned(), id.to_owned()))
+}
+
+/// A filtering Fleet host's [`board_sections`] entry: `held` (read without
+/// external cards) decides the items and the coverage; each item is the
+/// operator's plain read of it when `plain` has it (as a device reads it
+/// otherwise), with the device's as `device_view`; `plain`'s external cards
+/// are added beside them.
+fn with_operator_words(
+    mut held: serde_json::Value,
+    plain: &serde_json::Value,
+) -> serde_json::Value {
+    let words: HashMap<(String, String), &serde_json::Value> = plain
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| !super::external_work::is_external_item(item))
+        .filter_map(|item| Some((item_identity(item)?, item)))
+        .collect();
+    if let Some(items) = held
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in items.iter_mut() {
+            let shown = item.clone();
+            if let Some(own) = item_identity(item).and_then(|id| words.get(&id)) {
+                *item = (*own).clone();
+            }
+            item["device_view"] = shown;
+        }
+    }
+    add_external_cards(&mut held, plain);
+    held
+}
+
+/// `from`'s external cards appended to `section`'s items (the operator's
+/// only; [`device_sections`] leaves them out).
+fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value) {
+    let external: Vec<serde_json::Value> = from
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| super::external_work::is_external_item(item))
+        .cloned()
+        .collect();
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.extend(external);
+    }
+}
+
+/// [`board_sections`] as the operator's board reads them: every item in
+/// the operator's words, external cards included.
+pub(in crate::dashboard) fn owner_sections(
+    sections: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    sections
+        .iter()
+        .map(|section| {
+            let mut section = section.clone();
+            if let Some(fields) = section.as_object_mut() {
+                fields.remove("device_unreadable");
+            }
+            if let Some(items) = section
+                .pointer_mut("/queue/items")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for item in items.iter_mut() {
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.remove("device_view");
+                    }
+                }
+            }
+            section
+        })
+        .collect()
+}
+
+/// [`board_sections`] as a paired device's copy of the board reads them:
+/// the same ordinary items, each in the device's words (`device_view`),
+/// no external card; a host it may not read is only that it needs an update
+/// (no cards, not covered).
+pub(in crate::dashboard) fn device_sections(
+    sections: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    sections
+        .iter()
+        .map(|section| {
+            if section["device_unreadable"] == true {
+                return json!({
+                    "alias": section["alias"], "local": false, "control": section["control"],
+                    "needs_update": true, "covers": [],
+                    "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
+                    "queue": crate::decision_queue::assemble_queue(&[], &[], Vec::new(), 0),
+                });
+            }
+            let mut section = section.clone();
+            if let Some(items) = section
+                .pointer_mut("/queue/items")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                *items = items
+                    .iter()
+                    .filter(|item| !super::external_work::is_external_item(item))
+                    .filter_map(|item| item.get("device_view").cloned())
+                    .collect();
+            }
+            section
+        })
+        .collect()
+}
+
+/// Per host whose number is known, the audiences of the external cards
+/// waiting there, for a paired device's count ([`external_counts`]): this
+/// host's from the store, a filtering Fleet host's from an external-only
+/// read when complete, no other host's.
+pub(in crate::dashboard) async fn device_external_audiences(state: &AppState) -> ExternalAudiences {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let mut audiences: ExternalAudiences = local_external_audiences(state)
+        .await
+        .map(|a| (alias, a))
+        .into_iter()
+        .collect();
+    if let Some(fleet) = &state.fleet {
+        let only = crate::decision_queue::MAX_QUEUE_LIMIT;
+        let counted = futures::future::join_all(
+            fleet_hosts
+                .into_iter()
+                .filter(|host| !host.local && filters_external(host))
+                .map(|host| async move {
+                    let section =
+                        remote_queue_section(state, fleet, host, only, ExternalCards::Only).await;
+                    audiences_of(&section)
+                }),
+        )
+        .await;
+        audiences.extend(counted.into_iter().flatten());
+    }
+    audiences
 }
 
 /// A host's queue section with `limit` cards besides its external ones:

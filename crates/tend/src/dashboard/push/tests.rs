@@ -1860,6 +1860,122 @@ async fn the_badge_counts_exactly_device_homes_your_turn() {
     }
 }
 
+/// A unit whose headline is a question cut from an external wake response
+/// stays on device Home when a helper folded into it independently needs
+/// ordinary input: it is headed and focused on that helper, never reads the
+/// external question, and the badge counts it as device Home does. The
+/// operator's board shows it as an ordinary unit (not external).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // two agents set up event by event, then three readers
+async fn an_external_headline_with_an_ordinary_helper_stays_on_device_home() {
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    register(&h.app, &operate, PHONE_B, "production", false).await;
+    tick(&h, 0).await;
+    let at = time::OffsetDateTime::now_utc();
+    let lead = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: "asked-from-wake".into(),
+        surface: None,
+        pane: Some("%31".into()),
+        cwd: Some("/w/asked".into()),
+    };
+    h.state
+        .store
+        .apply(&AgentEvent::Started {
+            id: lead.clone(),
+            at,
+        })
+        .await;
+    h.state
+        .store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: lead.clone(),
+            prompt: "check the branch".into(),
+            at,
+        })
+        .await;
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    h.state
+        .store
+        .apply(&AgentEvent::TurnStopped {
+            id: lead,
+            response: Some(wake),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: true,
+            at,
+        })
+        .await;
+    let helper = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::ClaudeCode,
+        session_id: "helper".into(),
+        surface: None,
+        pane: Some("%32".into()),
+        cwd: Some("/w/asked".into()),
+    };
+    h.state
+        .store
+        .apply(&AgentEvent::Started {
+            id: helper.clone(),
+            at,
+        })
+        .await;
+    let request = json!({"from": {"agent_session_id": "asked-from-wake"}});
+    h.state
+        .store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: helper.clone(),
+            prompt: format!(
+                "[tend] Claimed; review.\n--- peer request ---\n{request}\n--- end peer request ---"
+            ),
+            at,
+        })
+        .await;
+    h.state
+        .store
+        .apply(&AgentEvent::NotificationFired {
+            id: helper,
+            level: NotificationLevel::NeedsInput,
+            message: "Allow the edit?".into(),
+            at,
+        })
+        .await;
+    let unit = |home: &Value| -> Value {
+        home["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+            .find(|card| card["source"]["session_id"] == "asked-from-wake")
+            .unwrap_or_else(|| panic!("{home}"))
+    };
+    let (status, home) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert!(!home.to_string().contains("Should I merge"), "{home}");
+    let shown = unit(&home);
+    assert_eq!(shown["helpers"][0]["session_id"], "helper", "{shown}");
+    assert_eq!(shown["focus"]["session_id"], "helper", "{shown}");
+    assert!(shown.get("external").is_none(), "{shown}");
+    assert_eq!(home["counts"]["your_turn"], 1, "{home}");
+    let (status, owner) = call(&h.app, "GET", "/api/home", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    let own = unit(&owner);
+    assert!(own.get("external").is_none(), "{own}");
+    assert_eq!(own["later_revision"], shown["later_revision"]);
+    tick(&h, 15).await;
+    let sent = fake.take();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].body["aps"]["badge"], 1);
+}
+
 /// An `operate` device paired over HTTP; its bearer token.
 async fn pair_operate(app: &Router) -> String {
     let (status, asked) = call(

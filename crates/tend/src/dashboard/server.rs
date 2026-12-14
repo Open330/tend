@@ -5594,10 +5594,11 @@ mod tests {
         );
     }
 
-    /// The operator's Home board takes its snooze sample from its own read
-    /// only: building it asks a Fleet host for its whole queue and nothing
-    /// else (no device-filtered or external-only read), and it never waits
-    /// for a device board being built.
+    /// The operator's Home board reads a filtering Fleet host once for
+    /// which ordinary cards it holds (without external cards, so they take
+    /// no page slot) and its plain queue for the operator's words and
+    /// external cards (no external-only read), and it never waits for a
+    /// device board being built.
     #[tokio::test]
     async fn the_operator_board_reads_only_its_own_queue() {
         use crate::collaboration::ExternalCards;
@@ -5639,8 +5640,16 @@ mod tests {
         assert!(board.get("snooze_sample").is_some());
         let reads = asked.lock().unwrap().clone();
         assert!(!reads.is_empty());
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|read| **read == ExternalCards::Hide)
+                .count(),
+            1,
+            "{reads:?}"
+        );
         assert!(
-            reads.iter().all(|read| *read == ExternalCards::Include),
+            reads.iter().all(|read| *read != ExternalCards::Only),
             "the operator's board made another read: {reads:?}"
         );
 
@@ -5814,23 +5823,147 @@ mod tests {
         still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &first);
     }
 
-    /// A Fleet host's device-filtered read times out while the operator's
-    /// own read of it succeeds: the operator's snooze still takes that
-    /// host's cards into its baseline (its sample is its own read), so the
-    /// next read, with the filtered read working again and no cache
-    /// cleared, does not wake it.
+    /// The read that decides which of a Fleet host's cards the board holds
+    /// (without external cards) times out while the operator's plain read
+    /// of it succeeds: that host is not covered on the board (what it could
+    /// not read is said), so its snoozed card is not counted as removed and
+    /// nothing wakes; with the read working again the snooze holds. Nothing
+    /// external is involved.
     #[tokio::test]
-    async fn a_filtered_fleet_read_timing_out_never_drops_a_host_from_an_owner_snooze() {
+    async fn a_failed_fleet_membership_read_is_not_covered_and_never_wakes_a_snooze() {
         let (_, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
         let asked = ask_on(&remote, "sess-a", "Merge it?").await;
         let owner = owner_get(&app, "/api/home?limit=99").await;
-        // The operator snoozes while the filtered read times out.
-        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
         owner_snooze(&app, &owner, &asked).await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = owner_get(&app, "/api/home?limit=98").await;
+        let host = failed["decision_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["alias"] == "new")
+            .unwrap_or_else(|| panic!("{failed}"))
+            .clone();
+        assert!(
+            host["unavailable"]
+                .as_array()
+                .is_some_and(|unavailable| !unavailable.is_empty()),
+            "{host}"
+        );
+        assert!(!failed.to_string().contains("snooze_wake"), "{failed}");
+        assert!(
+            crate::home_board::cards(&failed, "needs_you")
+                .all(|card| card["entry"]["request_id"] != asked.as_str()),
+            "{failed}"
+        );
         timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
-        // A fresh build (another page size): the filtered read works again.
-        still_snoozed(&owner_get(&app, "/api/home?limit=98").await, &asked);
+        still_snoozed(&owner_get(&app, "/api/home?limit=97").await, &asked);
         still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &asked);
+    }
+
+    /// A filtering Fleet host's ordinary question naming an external row's
+    /// id: the read that decides the board's cards gives it in a device's
+    /// words (the id redacted), and the operator's board still reads it in
+    /// the operator's own words, from its plain read of the same card; a
+    /// device never reads the id.
+    #[tokio::test]
+    async fn the_operator_reads_a_filtering_hosts_card_in_its_own_words() {
+        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
+        let named = "Can I proceed with xreq_18e7f3fc81ee47e8_36_x?";
+        let asked = ask_on(&remote, "sess-a", named).await;
+        let owner = owner_get(&app, "/api/home").await;
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == asked.as_str())
+            .unwrap_or_else(|| panic!("{owner}"))
+            .clone();
+        assert!(
+            card.to_string().contains("xreq_18e7f3fc81ee47e8_36_x"),
+            "{card}"
+        );
+        assert!(card.get("device_view").is_none(), "{card}");
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(shown.to_string().contains(asked.as_str()), "{shown}");
+        assert!(
+            !shown.to_string().contains("xreq_18e7f3fc81ee47e8_36_x"),
+            "{shown}"
+        );
+    }
+
+    /// 500 older external questions ahead of 100 ordinary ones on this
+    /// host: external cards take no slot of the page that decides which
+    /// ordinary cards the board holds, so a paired device's Home holds all
+    /// 100, the push sender's badge counts 100, and the operator's board
+    /// holds the same 100 beside its external cards.
+    #[tokio::test]
+    async fn external_cards_never_push_ordinary_cards_off_the_board() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let ask = |session: String, body: String| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                let mut from = console();
+                from.console = false;
+                from.agent_session_id = session;
+                from.pane = "%7".into();
+                collaboration
+                    .create(
+                        from,
+                        console(),
+                        NewRequest {
+                            human_action: Some(HumanAction::Choice),
+                            expects_reply: true,
+                            body,
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        for n in 0..500 {
+            ask(format!("external:p1:e{n}"), format!("Outside {n}?")).await;
+        }
+        let mut ordinary = Vec::new();
+        for n in 0..100 {
+            ordinary.push(ask(format!("sess-{n}"), format!("Merge {n}?")).await);
+        }
+        let state = state_with_token(MATRIX_TOKEN).with_collaboration(Arc::clone(&collaboration));
+        let app = router(state.clone());
+        let held = |board: &Value| -> usize {
+            ordinary
+                .iter()
+                .filter(|id| {
+                    crate::home_board::cards(board, "needs_you").any(|card| {
+                        card["entry"]["request_id"] == id.as_str()
+                            || card["request_id"] == id.as_str()
+                    })
+                })
+                .count()
+        };
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let response = matrix_call(&app, "GET", "/api/decisions/turn", &phone, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let shown = body_json(response).await;
+        assert_eq!(held(&shown), 100, "{shown}");
+        assert_eq!(shown["counts"]["your_turn"], 100);
+        assert!(!shown.to_string().contains("Outside "), "{shown}");
+        // The push sender's badge: the board it counts.
+        let (badge, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert_eq!(held(&badge), 100);
+        assert_eq!(badge["counts"]["your_turn"], 100);
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(held(&owner), 100);
+        assert!(owner.to_string().contains("Outside "), "{owner}");
     }
 
     /// This host with one ordinary review in project `ws`, stored before
