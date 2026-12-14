@@ -389,8 +389,7 @@ fn device_rows(
     // host.
     for host in &mut hosts {
         for agent in &mut host.agents {
-            crate::collaboration::omit_external_wake(agent);
-            crate::collaboration::omit_external_mentions(agent);
+            home_board::device_row(agent);
         }
     }
     // An agent the device's rows lack (a field naming an external row took

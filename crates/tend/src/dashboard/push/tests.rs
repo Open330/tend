@@ -2259,6 +2259,190 @@ async fn without_the_install_key_a_device_mark_never_hides_an_external_part() {
     }
 }
 
+/// An agent, `names-row`, waiting on a notification that names an
+/// external row's id (`xreq_…`), fired at `at`.
+async fn notify_naming(state: &AppState, id: &str, at: time::OffsetDateTime, start: bool) {
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    let agent = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: "names-row".into(),
+        surface: None,
+        pane: Some("%35".into()),
+        cwd: Some("/w/names".into()),
+    };
+    if start {
+        state
+            .store
+            .apply(&AgentEvent::Started {
+                id: agent.clone(),
+                at,
+            })
+            .await;
+    }
+    state
+        .store
+        .apply(&AgentEvent::NotificationFired {
+            id: agent,
+            level: NotificationLevel::NeedsInput,
+            message: format!("Run tend msg wait {id}?"),
+            at,
+        })
+        .await;
+}
+
+/// A notification an ordinary agent waits on names an external row's id,
+/// which a device's projection removes: the unit has an external part. A
+/// device's Later hides it on devices only (the operator keeps it, id and
+/// all), and a new notification that changes only the id changes nothing a
+/// device compares.
+#[tokio::test]
+async fn a_notification_naming_an_external_row_is_the_operators_part() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(4);
+    notify_naming(&h.state, "xreq_0123456789abcdef_9_x", at, true).await;
+    let read = |path: &'static str, token: String| {
+        let h = &h;
+        async move {
+            h.state.home_sources.forget_boards().await;
+            let (status, board) = call(&h.app, "GET", path, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK, "{board}");
+            board
+        }
+    };
+    let unit = |board: &Value, lane: &str| {
+        crate::home_board::cards(board, lane)
+            .find(|card| card["source"]["session_id"] == "names-row")
+            .cloned()
+    };
+    let device = read("/api/device/home", operate.clone()).await;
+    let shown = unit(&device, "needs_you").unwrap_or_else(|| panic!("{device}"));
+    assert!(!shown.to_string().contains("xreq_"), "{shown}");
+    let request = serde_json::from_value(json!({
+        "id": shown["authority"], "revision": shown["later_revision"], "choice": "until_change",
+    }))
+    .unwrap();
+    crate::dashboard::home::set_later(&h.state, "owner", request, false, true)
+        .await
+        .unwrap();
+    for id in ["xreq_0123456789abcdef_9_x", "xreq_fedcba9876543210_4_x"] {
+        notify_naming(&h.state, id, at, false).await;
+        let device = read("/api/device/home", operate.clone()).await;
+        assert!(unit(&device, "needs_you").is_none(), "{device}");
+        let deferred = unit(&device, "deferred").unwrap_or_else(|| panic!("{device}"));
+        assert_eq!(deferred["later_revision"], shown["later_revision"], "{id}");
+        let owner = read("/api/home", TOKEN.to_owned()).await;
+        let own = unit(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+        assert!(own.to_string().contains(id), "{own}");
+    }
+}
+
+/// An agent waiting on a choice an external wake asked for gets it again
+/// later: a device's responses (its Home card and its queue entry) carry
+/// none of either wake's moments, the same on both reads.
+#[tokio::test]
+async fn a_devices_responses_carry_no_external_wake_moment() {
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let operate = pair_operate(&h.app).await;
+    let started = time::OffsetDateTime::now_utc() - time::Duration::minutes(30);
+    let agent = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: "chooses".into(),
+        surface: None,
+        pane: Some("%36".into()),
+        cwd: Some("/w/chooses".into()),
+    };
+    h.state
+        .store
+        .apply(&AgentEvent::Started {
+            id: agent.clone(),
+            at: started,
+        })
+        .await;
+    let wake = |n: u8| {
+        format!(
+            "[tend:dispatch-secret-{n}] @muse{}an update on your assignment.\n\nWhich one?",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        )
+    };
+    let moments = |board: &Value| -> Value {
+        let card = crate::home_board::cards(board, "needs_you")
+            .find(|card| card["source"]["session_id"] == "chooses")
+            .cloned()
+            .unwrap_or_else(|| panic!("{board}"));
+        assert!(!card.to_string().contains("dispatch-secret"), "{card}");
+        json!([
+            card["since"],
+            card["last_change"],
+            card["shown_time"],
+            card["last_turn"],
+            card["focus"]["state_entered_at"],
+            card["agents"][0]["state_entered_at"]
+        ])
+    };
+    let mut seen = Vec::new();
+    for (n, minutes) in [(1, 20), (2, 5)] {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+        h.state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: agent.clone(),
+                prompt: wake(n),
+                at,
+            })
+            .await;
+        h.state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id: agent.clone(),
+                level: NotificationLevel::NeedsChoice,
+                message: wake(n),
+                at,
+            })
+            .await;
+        h.state.home_sources.forget_boards().await;
+        let (status, home) = call(&h.app, "GET", "/api/device/home", Some(&operate), None).await;
+        assert_eq!(status, StatusCode::OK, "{home}");
+        let (status, queue) = call(&h.app, "GET", "/api/decisions", Some(&operate), None).await;
+        assert_eq!(status, StatusCode::OK, "{queue}");
+        let mut waits = Vec::new();
+        collect_waits(&queue, &mut waits);
+        assert_eq!(waits.len(), 1, "{queue}");
+        seen.push((moments(&home), waits[0]["since"].clone()));
+    }
+    assert_eq!(seen[0], seen[1]);
+    let started = started
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert_eq!(
+        seen[0].1,
+        json!(started),
+        "the wait reads since the agent started"
+    );
+}
+
+/// Every waiting-agent entry for `chooses` anywhere in `value`.
+fn collect_waits(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind") == Some(&json!("agent_waiting"))
+                && map.get("session_id") == Some(&json!("chooses"))
+            {
+                found.push(value.clone());
+            } else {
+                map.values().for_each(|child| collect_waits(child, found));
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|child| collect_waits(child, found)),
+        _ => {}
+    }
+}
+
 /// Only the external asker's response time moves (it ends its turn again
 /// on the same wake question): a device's revision of the mixed unit is
 /// unchanged and a device's project snooze does not wake; the operator's

@@ -7201,6 +7201,133 @@ mod tests {
         }
     }
 
+    /// A waiting agent on a Fleet host whose relay filters external cards
+    /// gets its first provider approval (an ordinary one) and nothing else
+    /// changes: the unit's revision changes on both boards, which both
+    /// show it, so the operator's Later on the unit wakes.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // a filtering relay set up, then both boards twice
+    async fn a_first_remote_approval_changes_a_units_revision() {
+        use crate::collaboration::ExternalCards;
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    tmux_socket: None,
+                    kind: AgentKind::Codex,
+                    session_id: "lead".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    cwd: None,
+                },
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::WaitingInput;
+        let mut host = fleet_host("new", "dev");
+        host.mode = crate::fleet::HostAccessMode::Control;
+        host.state = crate::fleet::FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let approving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let approves = Arc::clone(&approving);
+        let since = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { external, .. } => {
+                        let approvals = if approves.load(std::sync::atomic::Ordering::SeqCst) {
+                            json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                                "session_id": "lead", "tool": "Bash", "detail": "cargo test"}])
+                        } else {
+                            json!([])
+                        };
+                        let items = if external == ExternalCards::Only {
+                            json!([])
+                        } else {
+                            json!([{"kind": "agent_waiting", "session_id": "lead",
+                                "agent_kind": "codex", "pane": "%1", "state": "waiting_input",
+                                "since": since, "provider_approvals": approvals}])
+                        };
+                        let queue: crate::decision_queue::PendingQueue =
+                            serde_json::from_value(json!({"items": items})).unwrap();
+                        Ok(crate::fleet::FleetCommandResult::decision_queue(queue))
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(crate::fleet::FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("operate")).await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["source"]["session_id"] == "lead")
+                .cloned()
+        };
+        let read = |token: String| {
+            let (app, sources) = (app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                home_as(&app, &token).await
+            }
+        };
+        let owner = read(MATRIX_TOKEN.into()).await;
+        let owner = unit(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+        let shown = read(device.clone()).await;
+        let shown = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(owner["later_revision"], shown["later_revision"]);
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = read(MATRIX_TOKEN.into()).await;
+        assert!(unit(&board, "needs_you").is_none(), "{board}");
+        approving.store(true, std::sync::atomic::Ordering::SeqCst);
+        let after = read(MATRIX_TOKEN.into()).await;
+        let after = unit(&after, "needs_you").unwrap_or_else(|| panic!("{after}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        let now_shown = read(device.clone()).await;
+        let now_shown = unit(&now_shown, "needs_you").unwrap_or_else(|| panic!("{now_shown}"));
+        assert_eq!(now_shown["has_provider_approval"], true, "{now_shown}");
+        assert_eq!(now_shown["later_revision"], after["later_revision"]);
+    }
+
     async fn older_fixture_relay(
         mut commands: crate::fleet::FleetCommandReceiver,
         expected: BTreeMap<&str, crate::NodeId>,

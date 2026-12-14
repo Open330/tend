@@ -685,10 +685,9 @@ pub(in crate::dashboard) fn owner_sections(
     sections
         .iter()
         .map(|section| {
+            // `device_unreadable` stays: the board leaves such a host's
+            // approvals out of what a unit's revision says is visible.
             let mut section = section.clone();
-            if let Some(fields) = section.as_object_mut() {
-                fields.remove("device_unreadable");
-            }
             if let Some(items) = section
                 .pointer_mut("/queue/items")
                 .and_then(serde_json::Value::as_array_mut)

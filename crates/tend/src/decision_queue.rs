@@ -894,6 +894,17 @@ async fn read_pending_views(
             }
         }
         hide_external_agent_text(&mut queue);
+        // A wait whose message a device reads generic (an external
+        // participant's) shows no moment of it: since the agent started.
+        for item in &mut queue.items {
+            if let PendingItem::AgentWaiting(entry) = item {
+                if entry.message.as_deref() == Some(GENERIC_WAITING_MESSAGE) {
+                    if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
+                        entry.since = agent.started_at;
+                    }
+                }
+            }
+        }
         for item in &mut queue.items {
             if let PendingItem::HumanRequest(entry) = item {
                 let source = human.requests.iter().find(|r| r.id == entry.request_id);
@@ -921,21 +932,37 @@ pub const GENERIC_WAITING_MESSAGE: &str = crate::provider_approval::OPEN_AGENT;
 /// never decides it, and an Allow on a hidden input would be blind: such a
 /// request is answered in the agent, [`crate::provider_approval::OPEN_AGENT`]).
 pub fn hide_external_agent_text(queue: &mut PendingQueue) {
-    use crate::collaboration::stale_external_text;
     for item in &mut queue.items {
-        let PendingItem::AgentWaiting(entry) = item else {
-            continue;
-        };
-        if let Some(message) = entry.message.as_mut() {
-            if stale_external_text(message) {
-                message.clear();
-                message.push_str(GENERIC_WAITING_MESSAGE);
-            }
+        if let PendingItem::AgentWaiting(entry) = item {
+            hide_external_entry_text(entry);
         }
-        entry
-            .provider_approvals
-            .retain(|card| !crate::provider_approval::names_external(card));
     }
+}
+
+/// [`hide_external_agent_text`] for one waiting agent's entry.
+fn hide_external_entry_text(entry: &mut AgentWaitingEntry) {
+    if let Some(message) = entry.message.as_mut() {
+        if crate::collaboration::stale_external_text(message) {
+            message.clear();
+            message.push_str(GENERIC_WAITING_MESSAGE);
+        }
+    }
+    entry
+        .provider_approvals
+        .retain(|card| !crate::provider_approval::names_external(card));
+}
+
+/// Whether a paired device's projection of a waiting agent's entry, as
+/// stored (any host's), removes or rewrites something
+/// ([`hide_external_agent_text`]): its external part.
+#[must_use]
+pub fn device_hides_waiting(entry: &serde_json::Value) -> bool {
+    let Ok(stored) = serde_json::from_value::<AgentWaitingEntry>(entry.clone()) else {
+        return false;
+    };
+    let mut shown = stored.clone();
+    hide_external_entry_text(&mut shown);
+    shown != stored
 }
 
 /// Read the decision history; the same operator rule as [`read_pending`].

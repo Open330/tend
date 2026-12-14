@@ -116,16 +116,7 @@ pub struct BoardInput {
 pub fn hide_external_wakes(input: &mut BoardInput) {
     for host in &mut input.hosts {
         for agent in &mut host.agents {
-            // A wake `last_response` takes the question cut from it along.
-            crate::collaboration::omit_external_wake(agent);
-            if let Some(fields) = agent.as_object_mut() {
-                fields.retain(|_, value| {
-                    !value
-                        .as_str()
-                        .is_some_and(crate::collaboration::external_wake_prompt)
-                });
-            }
-            crate::collaboration::hide_external_wake_value(agent);
+            device_row(agent);
         }
         host.panes
             .iter_mut()
@@ -141,6 +132,25 @@ pub fn hide_external_wakes(input: &mut BoardInput) {
     {
         crate::collaboration::hide_external_wake_value(value);
     }
+}
+
+/// An agent row as a paired device reads it: no external wake prompt (a
+/// wake `last_response` takes the question cut from it along), no string
+/// field that is one, no field naming an external row, and no text derived
+/// from one. Whatever this removes is the agent's external part
+/// ([`BoardDraft::external_parts`]); a device's input is projected by it
+/// alone, so the two never disagree.
+pub fn device_row(agent: &mut Value) {
+    crate::collaboration::omit_external_wake(agent);
+    crate::collaboration::omit_external_mentions(agent);
+    if let Some(fields) = agent.as_object_mut() {
+        fields.retain(|_, value| {
+            !value
+                .as_str()
+                .is_some_and(crate::collaboration::external_wake_prompt)
+        });
+    }
+    crate::collaboration::hide_external_wake_value(agent);
 }
 
 // ---------------------------------------------------------------- text --
@@ -579,6 +589,10 @@ struct Hosted<'a> {
     agent: &'a Value,
     pane: Option<&'a Value>,
     status: Status,
+    /// A paired device's projection of its row removes something
+    /// ([`device_row`]): an external participant's part is in it, and a
+    /// device's copy shows none of its moments.
+    hidden: bool,
 }
 
 fn checkout_project<'a>(host: &'a BoardHost, path: &'a str) -> (&'a str, String) {
@@ -703,6 +717,11 @@ fn hosted_agents<'a>(
                 agent,
                 pane,
                 status: status_of(agent, coverage, now),
+                hidden: {
+                    let mut row = agent.clone();
+                    device_row(&mut row);
+                    row != *agent
+                },
             });
         }
     }
@@ -751,6 +770,7 @@ fn text_agents<'c>(agents: &[Hosted<'c>], view: &'c BoardInput) -> Vec<Hosted<'c
                 agent: row,
                 pane: hosted.pane,
                 status,
+                hidden: hosted.hidden,
             }
         })
         .collect()
@@ -2036,9 +2056,24 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
 // ---------------------------------------------------------------- board --
 
 fn waiting_entries(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    waiting_entries_where(input, |_| true)
+}
+
+/// [`waiting_entries`] of the hosts whose queue a paired device's board
+/// reads: a section marked `device_unreadable` (an older Fleet host, whose
+/// queue only the operator's board reads) is left out.
+fn device_read_waiting(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    waiting_entries_where(input, |section| section["device_unreadable"] != true)
+}
+
+fn waiting_entries_where(
+    input: &BoardInput,
+    keep: impl Fn(&Value) -> bool,
+) -> HashMap<(&str, &str), &Value> {
     input
         .decisions
         .iter()
+        .filter(|section| keep(section))
         .filter_map(|section| {
             Some((
                 str_of(section, "alias")?,
@@ -2067,6 +2102,7 @@ fn turn_unit(
     approvals: &HashMap<&str, &Vec<Value>>,
     waiting: &HashMap<(&str, &str), &Value>,
     shown: &HashMap<(&str, &str), &Value>,
+    approvals_seen: &HashMap<(&str, &str), &Value>,
 ) -> Option<Value> {
     let live = |agent: &Hosted| {
         agent.host.local || matches!(agent.host.state.as_str(), "online" | "degraded")
@@ -2093,6 +2129,20 @@ fn turn_unit(
     });
     if has_approval {
         item["has_provider_approval"] = json!(true);
+    }
+    // Whether an approval a device gets is there, on a host whose queue a
+    // device's board reads (an older Fleet host's it never reads, so both
+    // boards leave those out): in the unit's revision, so a first approval
+    // wakes a mark.
+    let visible = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+        let agent = &agents[i];
+        approvals_seen
+            .get(&(agent.host.alias.as_str(), agent.session()))
+            .and_then(|entry| entry["provider_approvals"].as_array())
+            .is_some_and(|cards| cards.iter().any(|card| !approval_names_external(card)))
+    });
+    if let Some(sources) = item[REVISION_SOURCES].as_array_mut() {
+        sources.push(json!(["approval", visible]));
     }
     if external_ask(unit, agents, waiting) {
         item["external"] = Value::Bool(true);
@@ -2196,31 +2246,6 @@ fn approval_names_external(card: &Value) -> bool {
         .is_ok_and(|card| crate::provider_approval::names_external(&card))
 }
 
-/// Whether what `agent` needs the person for is an external
-/// participant's: a question cut from an external wake prompt, or a
-/// question or notification that is one. A paired device's copy never
-/// reads its text nor when it began.
-fn external_attention(agent: &Hosted) -> bool {
-    wake_asked(agent) || (agent.status.needs_attention() && question(agent).1)
-}
-
-/// Whether `agent`'s `field` is one of tend's external wake prompts.
-fn wake_text(agent: &Hosted, field: &str) -> bool {
-    str_of(agent.agent, field).is_some_and(crate::collaboration::external_wake_prompt)
-}
-
-/// [`Hosted::turn_time`] without an external participant's moments: a
-/// last prompt or response that is an external wake prompt does not
-/// count. What a paired device's copy shows as a unit's last turn.
-fn ordinary_turn_time(agent: &Hosted) -> Option<OffsetDateTime> {
-    let at = |time: &str, text: &str| {
-        parse_time(str_of(agent.agent, time)).filter(|_| !wake_text(agent, text))
-    };
-    at("last_prompt_at", "last_prompt")
-        .max(at("last_response_at", "last_response"))
-        .or_else(|| parse_time(str_of(agent.agent, "started_at")))
-}
-
 /// Whether a unit is in Your turn only for external participants: its
 /// headline is a question cut from an external wake prompt
 /// ([`asks_from_wake`]) and nothing else in it needs the person
@@ -2297,7 +2322,7 @@ fn revision_sources(unit: &Unit, agents: &[Hosted], view: &View) -> Vec<Value> {
             let shown = &words[i];
             // Never an external participant's ask on a device's copy,
             // whatever rows it was worded from.
-            let ask = if view.device && external_attention(&agents[i]) {
+            let ask = if view.device && agents[i].hidden {
                 json!("external")
             } else if shown.status.needs_attention() {
                 json!([format!("{:?}", shown.status), question(shown).0])
@@ -2346,7 +2371,6 @@ fn unit_json(
             .replaced
             .as_ref()
             .is_some_and(|earlier| earlier.text(words, view.device).1);
-    let shown = unit.shown_time();
     let key = review_key(&unit.id, &unit.revision);
     let mut host_aliases: Vec<String> = Vec::new();
     let mut kinds: Vec<String> = Vec::new();
@@ -2386,23 +2410,45 @@ fn unit_json(
             format!("agent:{node}:{}", agent.session())
         }
     });
-    // A paired device's copy never reads when an external participant's
-    // ask began, nor their prompts' and responses' moments.
+    // A paired device's copy shows no moment of an agent its projection
+    // removed something from ([`Hosted::hidden`]): the unit's times are its
+    // other agents'.
+    let shown_moments = view.device
+        && unit
+            .agents
+            .iter()
+            .chain(&unit.helpers)
+            .any(|&i| agents[i].hidden);
     let reference = |i: usize| {
         let mut row = words[i].reference();
-        if view.device && external_attention(&agents[i]) {
+        if view.device && agents[i].hidden {
             row["state_entered_at"] = Value::Null;
         }
         row
     };
-    let last_turn = if view.device {
-        unit.agents
+    let (since, last_change, last_turn) = if shown_moments {
+        let ordinary: Vec<&Hosted> = unit
+            .agents
             .iter()
             .chain(&unit.helpers)
-            .filter_map(|&i| ordinary_turn_time(&agents[i]))
-            .max()
+            .map(|&i| &agents[i])
+            .filter(|agent| !agent.hidden)
+            .collect();
+        (
+            shown_focus
+                .map(|i| &agents[i])
+                .filter(|agent| !agent.hidden)
+                .and_then(Hosted::time),
+            latest_change(&ordinary),
+            latest_turn(&ordinary),
+        )
     } else {
-        unit.last_turn
+        (unit.since, unit.last_change, unit.last_turn)
+    };
+    let shown = match unit.lane {
+        Lane::NeedsYou => since,
+        Lane::Running => last_change.or(since),
+        Lane::Finished => last_turn.or(last_change).or(since),
     };
     let sources = revision_sources(unit, agents, view);
     let mut out = json!({
@@ -2421,8 +2467,8 @@ fn unit_json(
         "lane": unit.lane,
         "stages": unit.stages,
         "headline": headline,
-        "since": format_time(unit.since),
-        "last_change": format_time(unit.last_change),
+        "since": format_time(since),
+        "last_change": format_time(last_change),
         "shown_time": format_time(shown),
         "agents": unit.agents.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
         "helpers": unit.helpers.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
@@ -2918,17 +2964,15 @@ impl BoardDraft<'_> {
             .collect()
     }
 
-    /// Per unit id, whether something in it is an external participant's
-    /// (its external part), decided from the units and agents as they
-    /// are, never from keys or from how either copy hashes: an agent
-    /// waiting on a question cut from an external wake prompt, a question
-    /// or notification cut from one, a last prompt or response that is one
-    /// (its time is external too), a provider approval naming an external
-    /// row on any host (whether or not its details are actionable here),
-    /// a title or headline derived from one, or a blocked stage's error
-    /// that is one. A unit with an external part has two revisions, each
-    /// from its own copy as rendered ([`unit_keys`]), and a device's mark
-    /// never hides it from the operator.
+    /// Per unit id, whether a paired device's projection hides something
+    /// of it (its external part): an agent's or folded helper's row that
+    /// [`device_row`] changes, a waiting entry (any host's) that
+    /// [`crate::decision_queue::device_hides_waiting`] changes, or a
+    /// blocked stage's line a device reads redacted. Decided from what the
+    /// projection does, never from keys or from how either copy hashes. A
+    /// unit with an external part has two revisions, each from its own copy
+    /// as rendered ([`unit_keys`]), and a device's mark never hides it from
+    /// the operator.
     #[must_use]
     pub fn external_parts(&self) -> HashMap<String, bool> {
         let waiting = waiting_entries(self.input);
@@ -2936,29 +2980,16 @@ impl BoardDraft<'_> {
         self.units
             .iter()
             .map(|unit| {
-                let members = unit.agents.iter().chain(&unit.helpers).map(|i| &agents[*i]);
-                let agent_part = members.clone().any(|agent| {
-                    external_attention(agent)
-                        || wake_text(agent, "last_prompt")
-                        || wake_text(agent, "last_response")
+                let hid = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+                    let agent = &agents[i];
+                    agent.hidden
+                        || waiting
+                            .get(&(agent.host.alias.as_str(), agent.session()))
+                            .is_some_and(|entry| crate::decision_queue::device_hides_waiting(entry))
+                }) || unit.blocked.as_ref().is_some_and(|(line, _)| {
+                    line.text(agents, true).0 != line.text(agents, false).0
                 });
-                let approval_part = members.clone().any(|agent| {
-                    waiting
-                        .get(&(agent.host.alias.as_str(), agent.session()))
-                        .and_then(|entry| entry["provider_approvals"].as_array())
-                        .is_some_and(|cards| cards.iter().any(approval_names_external))
-                });
-                let text_part = unit.title.text(agents).1
-                    || unit.headline.text(agents, false).1
-                    || unit
-                        .replaced
-                        .as_ref()
-                        .is_some_and(|earlier| earlier.text(agents, false).1)
-                    || unit
-                        .blocked
-                        .as_ref()
-                        .is_some_and(|(line, _)| line.text(agents, false).1);
-                (unit.id.clone(), agent_part || approval_part || text_part)
+                (unit.id.clone(), hid)
             })
             .collect()
     }
@@ -3046,6 +3077,7 @@ impl BoardDraft<'_> {
             .map(|(k, v)| (k.as_str(), v))
             .collect();
         let scoped_waiting = waiting_entries(input);
+        let readable_waiting = device_read_waiting(input);
         let shown_waiting = waiting_entries(view.input);
         let decisions = decisions(input, agents);
         let shown_decisions = if view.device {
@@ -3110,6 +3142,7 @@ impl BoardDraft<'_> {
                 &own_approvals,
                 &scoped_waiting,
                 &scoped_waiting,
+                &readable_waiting,
             ) else {
                 continue;
             };
@@ -3123,6 +3156,7 @@ impl BoardDraft<'_> {
                     &approvals,
                     &scoped_waiting,
                     &shown_waiting,
+                    &readable_waiting,
                 ) else {
                     continue;
                 };
