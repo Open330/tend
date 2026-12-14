@@ -302,7 +302,16 @@ async fn locate(
         .collaboration
         .peek_for(&relay_console(), request_id)
         .await
-        .map_err(|_| missing())?;
+        .map_err(|error| {
+            if mailbox_unavailable(&error) {
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the mailbox is unavailable; try again",
+                )
+            } else {
+                missing()
+            }
+        })?;
     let mine = match row.payload.kind() {
         "message" => request.from == me,
         _ => request.to == me,
@@ -439,7 +448,14 @@ where
         .remember_mutation(&engagement.id, op, &scoped, &bytes)
     {
         Mutation::Replay(result) => {
-            let mut value: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+            // A stored result that does not read is no result to replay.
+            let mut value: Value = serde_json::from_str(&result).map_err(|error| {
+                tracing::warn!(%error, tool, "a recorded result does not read");
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "this call's recorded result cannot be read right now",
+                )
+            })?;
             value["replayed"] = json!(true);
             Ok(value)
         }
@@ -485,9 +501,25 @@ where
     }
 }
 
+/// The mailbox could not be read or written now (retryable), as opposed to
+/// a definitive answer about the request.
+fn mailbox_unavailable(error: &crate::collaboration::CollaborationError) -> bool {
+    use crate::collaboration::CollaborationError as E;
+    matches!(
+        error,
+        E::Unavailable(_)
+            | E::Disabled
+            | E::Persistence(_)
+            | E::InvalidSnapshot(_)
+            | E::Database(_)
+            | E::UnsupportedSchema(_)
+    )
+}
+
 fn mailbox_error(error: &crate::collaboration::CollaborationError) -> (StatusCode, String) {
     use crate::collaboration::CollaborationError as E;
     let status = match error {
+        _ if mailbox_unavailable(error) => StatusCode::SERVICE_UNAVAILABLE,
         E::NotFound(_) | E::NotParticipant(_) => StatusCode::NOT_FOUND,
         E::Changed { .. } | E::AlreadyTerminal(_) => StatusCode::CONFLICT,
         E::MessageTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -513,7 +545,13 @@ async fn run(state: &AppState, principal: &ExternalPrincipal, name: &str, args: 
         "ext_get_assignment" => {
             let (row, engagement, request) =
                 locate(&relay, principal, arg(args, "id")?, &ANY).await?;
-            let relayed = relay.store.relayed_answers(&request.id).unwrap_or_default();
+            let relayed = relay.store.relayed_answers(&request.id).map_err(|error| {
+                tracing::warn!(%error, request = %request.id, "the relayed answers could not be read");
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "this assignment's answers cannot be read right now; try again",
+                )
+            })?;
             Ok(projection(&row, &engagement, &request, &relayed))
         }
         "ext_claim" => {

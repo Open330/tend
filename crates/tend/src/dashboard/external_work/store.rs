@@ -1168,8 +1168,10 @@ impl Store {
         let rows: Vec<RelayedAnswer> = statement
             .query_map(params![request_id], relayed_answer)
             .map_err(io::Error::other)?
-            .filter_map(Result::ok)
-            .collect();
+            // A record that does not read is an error, never an answer
+            // silently left out of what the participant is shown.
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)?;
         // One answer per mailbox answer identity, even for duplicates
         // recorded before the identity was kept (the first, preferring one
         // with a mailbox sequence, stands for it).

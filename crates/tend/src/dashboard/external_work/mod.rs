@@ -820,17 +820,14 @@ impl Relay {
                 expected_work,
             )
         };
+        // A result may come back as a patch: either permission allows an
+        // assignment, as the participant's `RESULT` gate reads them.
         let engagement = gate(action)
             .or_else(|error| {
-                if action == Action::TextResult {
-                    // An unreadable permission on either side is no denial.
-                    gate(Action::Patch).map_err(|patch| {
-                        if error == super::external::EngagementError::Unreadable {
-                            error
-                        } else {
-                            patch
-                        }
-                    })
+                if action == Action::TextResult
+                    && error == super::external::EngagementError::ActionNotAllowed
+                {
+                    gate(Action::Patch)
                 } else {
                     Err(error)
                 }
@@ -854,16 +851,9 @@ impl Relay {
                 }
                 // Only a permission read as a denial refuses.
                 super::external::EngagementError::Unreadable => SendFailure::Pending(
-                    "the engagement's stored permissions cannot be read".to_owned(),
+                    "the engagement's stored permissions or input level cannot be read".to_owned(),
                 ),
             })?;
-        // The input level gates what may go out: one this build cannot read
-        // neither allows nor refuses anything.
-        if engagement.input_level_unreadable {
-            return Err(SendFailure::Pending(
-                "the engagement's stored input level cannot be read".to_owned(),
-            ));
-        }
         if !is_local(&engagement.host_node, self.local_node.as_deref()) {
             return Err(SendFailure::Refused(format!(
                 "the engagement is on host {}; P1 serves only this host's Work",

@@ -282,13 +282,14 @@ pub(in crate::dashboard) struct Engagement {
     pub created_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
-    /// The stored action set held a name this build cannot read: an action
-    /// missing from `actions` may then be one it allows, so its absence is
-    /// no denial ([`EngagementError::Unreadable`]).
+    /// The stored action set held a name this build cannot read: the
+    /// engagement's whole authority is unreadable
+    /// ([`EngagementError::Unreadable`] for every action).
     #[serde(skip)]
     pub actions_unreadable: bool,
     /// The stored input level is one this build cannot read (`input_level`
-    /// holds the display default): nothing is sent or refused on it.
+    /// holds the display default): the whole authority is unreadable, as
+    /// for an unreadable action.
     #[serde(skip)]
     pub input_level_unreadable: bool,
 }
@@ -334,8 +335,8 @@ pub(in crate::dashboard) enum EngagementError {
     Closed,
     /// Live, but does not allow the action asked for (403).
     ActionNotAllowed,
-    /// The action is not among the ones read, but the stored set held one
-    /// this build cannot read: not a denial, so nothing is refused for it.
+    /// The stored authority holds an action or input level this build
+    /// cannot read: no denial, and no permission, for any action.
     Unreadable,
 }
 
@@ -726,12 +727,16 @@ impl External {
         if !engagement.live(at) {
             return Err(EngagementError::Closed);
         }
+        // One rule for both sides: stored authority this build cannot read
+        // in full (any action, or the input level) is no authority to act
+        // on or to deny, for every action. The relay keeps its work pending
+        // and a participant's call answers 503, so nothing goes out that
+        // the participant could not then fetch.
+        if engagement.actions_unreadable || engagement.input_level_unreadable {
+            return Err(EngagementError::Unreadable);
+        }
         if !engagement.actions.contains(&op) {
-            return Err(if engagement.actions_unreadable {
-                EngagementError::Unreadable
-            } else {
-                EngagementError::ActionNotAllowed
-            });
+            return Err(EngagementError::ActionNotAllowed);
         }
         Ok(engagement.clone())
     }
