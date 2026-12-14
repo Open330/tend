@@ -572,23 +572,25 @@ fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
         .filter(|card| card["type"] == "unit")
 }
 
-/// Every work and agent unit's keys, by unit id, taken from `canonical`: a
-/// board built from the hosts' agents as they are, before any device,
-/// public or Fleet-structural projection (the operator's own board, or the
-/// one a device's board is built beside from the same snapshot). `revision`
-/// is an HMAC-SHA256 under this install's key
-/// ([`crate::decision_queue::keyed_digest`]) of the unit's
-/// [`unit_material`] (what its revision always covered, hidden text
-/// included), bound to its kind, id and host; `legacy_revision` is the
-/// revision that board shows ([`shown_revision`]), for a mark saved before
-/// units carried keys. Both come from the same card, so a mark never moves
-/// to a different state of the unit.
+/// Every work and agent unit's keys, by unit id, taken from `canonical`
+/// (the operator's rendering of the board, for each unit's id, host and
+/// legacy revision) and `attention`, what each unit's two revisions cover
+/// ([`crate::home_board::BoardDraft::attention`]). Both are HMAC-SHA256
+/// under `key` ([`crate::decision_queue::keyed_digest`]), bound to their
+/// kind, id and host:
 ///
-/// `attention`: per unit id, every source in it that needs the person
-/// ([`crate::home_board::BoardDraft::attention`]: each of its agents' and
-/// folded helpers' attention status and text, and their provider
-/// approvals), in the material too, so a helper's replaced question changes
-/// the revision even when the headline does not.
+/// - the device's covers exactly what a paired device's copy renders
+///   (`attention`'s `device` part, a fixed layout with nothing external in
+///   it), so a device's mark holds whatever external participants do;
+/// - the operator's covers everything the operator's board renders: the
+///   card as it is (title, headline, focus, times, approvals, stages), the
+///   device's part and the external part. When the unit has no external
+///   part both come from the same sources and are one revision.
+///
+/// `external_part` is `attention`'s own classification, kept on the keys
+/// ([`snooze_applies`]). `legacy_revision` is the revision the operator's
+/// board shows ([`shown_revision`]), for a mark saved before units carried
+/// keys.
 pub(crate) fn unit_keys(
     canonical: &Value,
     attention: &HashMap<String, Value>,
@@ -602,49 +604,51 @@ pub(crate) fn unit_keys(
                 .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
                 .unwrap_or("");
             let sources = attention.get(id);
-            let ordinary = sources.map_or(Value::Null, |s| s["ordinary"].clone());
+            // A unit the draft did not describe (a board built by hand)
+            // has only its card: what its revision always covered.
+            let device_part = sources.map_or_else(|| unit_material(card), |s| s["device"].clone());
             let external = sources.map_or(Value::Null, |s| s["external"].clone());
-            // The unit has an external part: something in it only external
-            // participants asked (a wake question, an approval naming an
-            // external row) or a title or headline derived from one.
-            let external_part = !external.is_null() || card["external_text"] == true;
-            let bound = json!([
-                "revision",
-                "unit",
-                id,
-                host,
-                device_material(card, external_part),
-                ordinary
-            ]);
-            let device = crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes());
+            let external_part = sources.is_some_and(|s| s["external_part"] == true);
+            let digest = |bound: Value| {
+                crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes())
+            };
+            let device = digest(json!(["revision", "unit", id, host, device_part]));
             let mut keys = json!({
                 crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
+                "revision": device,
             });
             if external_part {
-                // The operator's revision covers every source: the card as
-                // it is (its headline, times and approvals) and both parts.
-                let bound = json!([
+                keys["revision"] = json!(digest(json!([
                     "revision",
                     "unit-owner",
                     id,
                     host,
-                    unit_material(card),
-                    ordinary,
+                    owner_material(card),
+                    device_part,
                     external
-                ]);
-                keys["revision"] = json!(crate::decision_queue::keyed_digest(
-                    key,
-                    bound.to_string().as_bytes()
-                ));
+                ])));
                 keys[DEVICE_REVISION_FIELD] = json!(device);
                 keys[EXTERNAL_PART_FIELD] = json!(true);
-            } else {
-                // Both revisions come from the same sources: one.
-                keys["revision"] = json!(device);
             }
             Some((id.to_owned(), keys))
         })
         .collect()
+}
+
+/// The key for unit revisions while this install's key cannot be read: one
+/// per process, made the first time it is asked for. Revisions keyed with
+/// it change on a restart (a mark set under them stops holding, so the
+/// card comes back), but a unit's two revisions still come apart exactly
+/// as under the install key, so a device's mark never hides a unit's
+/// external part from the operator.
+pub(crate) fn process_key() -> [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key
+    })
 }
 
 /// A unit's revision as a paired device's board reads it, beside the
@@ -716,29 +720,16 @@ fn unit_material(card: &Value) -> Value {
     ])
 }
 
-/// [`unit_material`] for a device's revision. With an external part, none
-/// of the card's own headline, focus state, focus time or last turn (any of
-/// them may be an external participant's: [`unit_keys`]'s `attention`
-/// gives each ordinary source's text and times instead), and only the
-/// provider approvals that name nothing external; otherwise the card's
-/// material as it always was.
-fn device_material(card: &Value, external_part: bool) -> Value {
-    let mut material = unit_material(card);
-    if external_part {
-        for at in 0..4 {
-            material[at] = Value::Null;
-        }
-        material[4] = json!(card["provider_approvals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|approval| {
-                !serde_json::from_value::<crate::provider_approval::Card>((*approval).clone())
-                    .is_ok_and(|card| crate::provider_approval::names_external(&card))
-            })
-            .collect::<Vec<_>>());
-    }
-    material
+/// What the operator's revision of a unit covers of its card: everything
+/// the operator's board renders that a revision ever compared, the title
+/// included.
+fn owner_material(card: &Value) -> Value {
+    json!([
+        unit_material(card),
+        card["title"],
+        card["has_provider_approval"],
+        card["external_text"],
+    ])
 }
 
 /// The revision taken from the card's fields as this board shows them:

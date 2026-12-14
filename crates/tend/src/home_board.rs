@@ -2077,13 +2077,19 @@ fn turn_unit(
     }
     let mut item = unit_json(unit, agents, view, reviewed, now, approvals);
     // A remote approval still categorizes the unit. Actionable card
-    // details stay in the existing local-only provider_approvals field.
+    // details stay in the existing local-only provider_approvals field. A
+    // device's copy counts only the approvals a device gets: one naming an
+    // external row is never visible there, not even as being there.
     let has_approval = unit.agents.iter().chain(&unit.helpers).any(|&i| {
         let agent = &agents[i];
         waiting
             .get(&(agent.host.alias.as_str(), agent.session()))
             .and_then(|entry| entry["provider_approvals"].as_array())
-            .is_some_and(|cards| !cards.is_empty())
+            .is_some_and(|cards| {
+                cards
+                    .iter()
+                    .any(|card| !view.device || !approval_names_external(card))
+            })
     });
     if has_approval {
         item["has_provider_approval"] = json!(true);
@@ -2176,17 +2182,18 @@ fn ordinary_ask(
             let approves = waiting
                 .get(&(agent.host.alias.as_str(), agent.session()))
                 .and_then(|entry| entry["provider_approvals"].as_array())
-                .is_some_and(|cards| {
-                    cards.iter().any(|card| {
-                        serde_json::from_value::<crate::provider_approval::Card>(card.clone())
-                            .map_or(true, |card| {
-                                !crate::provider_approval::names_external(&card)
-                            })
-                    })
-                });
+                .is_some_and(|cards| cards.iter().any(|card| !approval_names_external(card)));
             asks || approves
         })
         .min_by_key(|i| agents[*i].status.priority())
+}
+
+/// Whether a provider approval card names an external row
+/// ([`crate::provider_approval::names_external`]): a paired device never
+/// gets it. A card that does not parse names nothing.
+fn approval_names_external(card: &Value) -> bool {
+    serde_json::from_value::<crate::provider_approval::Card>(card.clone())
+        .is_ok_and(|card| crate::provider_approval::names_external(&card))
 }
 
 /// Whether a unit is in Your turn only for external participants: its
@@ -2232,6 +2239,10 @@ fn device_headed<'u>(
     shown.replaced = None;
     Some(std::borrow::Cow::Owned(shown))
 }
+
+/// What a revision's slot reads when its text or time is an external
+/// participant's ([`BoardDraft::attention`]).
+const EXTERNAL_SLOT: &str = "external";
 
 /// Who reads a rendering of the board: its queue sections and agent rows,
 /// for text only. Every unit, its lane, its focus and which cards it holds
@@ -2804,24 +2815,44 @@ impl BoardDraft<'_> {
             .collect()
     }
 
-    /// Per unit id, every source in it that needs the person, for its
-    /// keyed revision ([`unit_keys`]): each of its agents and folded
-    /// helpers whose status needs attention, with that status and its text
-    /// (a question, a notification), provider approvals on this host from
-    /// this board's own waiting cards (another host's are left out on every
-    /// board, as a device's board never reads an older host's queue) and
-    /// times, in two parts: `ordinary`, everything that names nothing
-    /// external (a question cut from an external wake prompt counts only
-    /// as being one, with no text and no time), and `external`, the rest:
-    /// wake questions with their responses and times, and approvals that
-    /// name an external row. A unit has an external part when `external`
-    /// is set ([`unit_keys`]).
+    /// Per unit id, what its two keyed revisions cover ([`unit_keys`]),
+    /// decided here, from the units and agents as they are, never from
+    /// which keys a host has:
+    ///
+    /// - `device`: exactly what a paired device's copy of the unit renders,
+    ///   in a fixed layout whatever else the unit holds: its title, its
+    ///   headline (as [`device_headed`] heads it), the focus it shows with
+    ///   that agent's state and time, its last turn, the provider approvals
+    ///   a device gets, its stages and the blocked stage's line as a device
+    ///   reads it, and every agent's and folded helper's ordinary attention
+    ///   (status, question or notification, visible approvals, times). A
+    ///   field whose text or time is an external participant's always
+    ///   reads [`EXTERNAL_SLOT`]: nothing external, and nothing about how
+    ///   much of it there is, ever reaches this part.
+    /// - `external`: the rest, as the operator reads it: wake questions
+    ///   with their responses and times, notifications and run errors cut
+    ///   from an external wake prompt, approvals that name an external row,
+    ///   and whether the title or headline was derived from one (their text
+    ///   is the card's, which the operator's revision covers). `null` when
+    ///   there is none.
+    /// - `external_part`: whether `external` is set, the unit's own
+    ///   classification: a device's mark never hides such a unit from the
+    ///   operator.
+    ///
+    /// Provider approvals come from this host's queue only, as a unit's
+    /// revision always took them: another host's come from its queue,
+    /// which an older host's device board never reads.
     #[must_use]
+    #[allow(clippy::too_many_lines)] // one fixed layout, slot by slot
     pub fn attention(&self) -> HashMap<String, Value> {
         let waiting = waiting_entries(self.input);
-        let names_external = |card: &Value| {
-            serde_json::from_value::<crate::provider_approval::Card>(card.clone())
-                .is_ok_and(|card| crate::provider_approval::names_external(&card))
+        let agents = &self.agents;
+        let slot = |text: Text, external: bool| {
+            if external {
+                json!(EXTERNAL_SLOT)
+            } else {
+                json!(text)
+            }
         };
         self.units
             .iter()
@@ -2830,11 +2861,8 @@ impl BoardDraft<'_> {
                     .agents
                     .iter()
                     .chain(&unit.helpers)
-                    .map(|i| &self.agents[*i])
+                    .map(|i| &agents[*i])
                     .collect();
-                // This host's only, as a unit's revision always took them:
-                // another host's come from its queue, which an older host's
-                // device board never reads.
                 let approvals = |agent: &Hosted| -> Vec<Value> {
                     waiting
                         .get(&(agent.host.alias.as_str(), agent.session()))
@@ -2844,36 +2872,47 @@ impl BoardDraft<'_> {
                         .unwrap_or_default()
                 };
                 let mut ordinary: Vec<Value> = Vec::new();
+                let mut visible: Vec<Value> = Vec::new();
                 let mut external: Vec<Value> = Vec::new();
                 for agent in &members {
                     let (hidden, shown): (Vec<Value>, Vec<Value>) = approvals(agent)
                         .into_iter()
-                        .partition(|card| names_external(card));
+                        .partition(approval_names_external);
+                    visible.extend(shown.iter().cloned());
                     let times = json!([
                         format_time(agent.turn_time()),
                         str_of(agent.agent, "state_entered_at"),
                     ]);
                     let asked = wake_asked(agent);
-                    // Ordinary: its status and text, its approvals that name
-                    // nothing external and its times, unless what it waits on
-                    // is a question cut from an external wake prompt (then
-                    // only that it is one, with no text and no time).
-                    let status = agent.status.needs_attention().then(|| {
-                        if asked {
-                            json!("asked from an external wake")
-                        } else {
-                            json!([
-                                format!("{:?}", agent.status),
+                    let status = if !agent.status.needs_attention() {
+                        Value::Null
+                    } else if asked {
+                        json!(EXTERNAL_SLOT)
+                    } else {
+                        // The question or notification as the board words
+                        // it; one cut from an external wake prompt is the
+                        // operator's only.
+                        let (text, cut) = question(agent);
+                        if cut {
+                            external.push(json!([
+                                agent.host.alias,
+                                agent.session(),
+                                "notification",
                                 str_of(agent.agent, "last_notification"),
-                            ])
+                            ]));
                         }
-                    });
+                        json!([format!("{:?}", agent.status), slot(text, cut)])
+                    };
                     ordinary.push(json!([
                         agent.host.alias,
                         agent.session(),
                         status,
                         shown,
-                        (!asked).then_some(times.clone()),
+                        if asked {
+                            json!(EXTERNAL_SLOT)
+                        } else {
+                            times.clone()
+                        },
                     ]));
                     if asked {
                         external.push(json!([
@@ -2888,16 +2927,78 @@ impl BoardDraft<'_> {
                         external.push(json!([agent.host.alias, agent.session(), hidden]));
                     }
                 }
-                // A blocked or failed stage as it reads (its error included).
-                let blocked = unit
-                    .blocked
-                    .as_ref()
-                    .map_or(Value::Null, |(line, _)| json!(format!("{line:?}")));
+                // A blocked or failed stage, its stage and status, and its
+                // line as a device reads it (an error cut from an external
+                // wake prompt is the operator's only).
+                let blocked = unit.blocked.as_ref().map_or(Value::Null, |(line, _)| {
+                    let (text, cut) = line.text(agents, false);
+                    if cut {
+                        external.push(json!(["blocked", text]));
+                    }
+                    let (shown, cut) = line.text(agents, true);
+                    let place = match line {
+                        LineSource::Blocked { stage, status, .. } => json!([stage, status]),
+                        _ => Value::Null,
+                    };
+                    json!([place, slot(shown, cut)])
+                });
+                // A title or headline derived from an external wake prompt:
+                // the operator's revision covers its text with the card's
+                // ([`unit_keys`]); here only that there is one.
+                let (title, title_cut) = unit.title.text(agents);
+                if title_cut {
+                    external.push(json!("title"));
+                }
+                let headline_cut = unit.headline.text(agents, false).1
+                    || unit
+                        .replaced
+                        .as_ref()
+                        .is_some_and(|earlier| earlier.text(agents, false).1);
+                if headline_cut {
+                    external.push(json!("headline"));
+                }
+                // Only external participants need it: no device has it.
+                let shown = device_headed(unit, agents, &waiting);
+                let device = shown.as_deref().map_or(Value::Null, |shown| {
+                    let (headline, cut) = shown.headline.text(agents, true);
+                    let focus = shown.shown_focus.of(shown.focus).map(|i| &agents[i]);
+                    let focus = focus.map(|agent| {
+                        json!([
+                            agent.host.alias,
+                            agent.session(),
+                            if wake_asked(agent) {
+                                json!(EXTERNAL_SLOT)
+                            } else {
+                                json!([
+                                    str_of(agent.agent, "state"),
+                                    str_of(agent.agent, "state_entered_at"),
+                                ])
+                            },
+                        ])
+                    });
+                    let last_turn = members
+                        .iter()
+                        .filter(|agent| !wake_asked(agent))
+                        .filter_map(|agent| agent.turn_time())
+                        .max();
+                    json!([
+                        slot(title.clone(), title_cut),
+                        slot(headline, cut),
+                        focus,
+                        format_time(last_turn),
+                        visible,
+                        shown.stages,
+                        blocked,
+                        ordinary,
+                    ])
+                });
+                let external_part = !external.is_empty();
                 (
                     unit.id.clone(),
                     json!({
-                        "ordinary": [ordinary, blocked],
-                        "external": (!external.is_empty()).then_some(external),
+                        "device": device,
+                        "external": external_part.then_some(external),
+                        "external_part": external_part,
                     }),
                 )
             })
@@ -3252,7 +3353,7 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_keys,
+    attach_unit_keys, cards, owner_sample, process_key, queue_counts, scope_queue, unit_keys,
 };
 
 /// True when a queue item is one a paired device never receives: the items

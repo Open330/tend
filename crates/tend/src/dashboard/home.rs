@@ -112,10 +112,15 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let attention = draft.attention();
     let mut board = draft.finish(reviewed.as_ref());
-    if let Some(key) = state.reviews.card_key().await {
-        let keys = home_board::unit_keys(&board, &attention, &key);
-        home_board::attach_unit_keys(&mut board, &keys, false);
-    }
+    // Without this install's key, a key of this process's: a unit's two
+    // revisions and its external part never depend on the key being there.
+    let key = state
+        .reviews
+        .card_key()
+        .await
+        .unwrap_or_else(home_board::process_key);
+    let keys = home_board::unit_keys(&board, &attention, &key);
+    home_board::attach_unit_keys(&mut board, &keys, false);
     board["snooze_sample"] = home_board::owner_sample(&board);
     board
 }
@@ -364,10 +369,13 @@ async fn device_board_with(
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let attention = draft.attention();
     let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
-    if let Some(key) = state.reviews.card_key().await {
-        let keys = home_board::unit_keys(&owner, &attention, &key);
-        home_board::attach_unit_keys(&mut board, &keys, true);
-    }
+    let key = state
+        .reviews
+        .card_key()
+        .await
+        .unwrap_or_else(home_board::process_key);
+    let keys = home_board::unit_keys(&owner, &attention, &key);
+    home_board::attach_unit_keys(&mut board, &keys, true);
     board
 }
 

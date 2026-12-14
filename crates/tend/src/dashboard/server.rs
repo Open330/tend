@@ -6579,7 +6579,8 @@ mod tests {
         assert!(!shown.to_string().contains(&external), "{shown}");
         assert_ne!(shown["later_revision"], owner["later_revision"]);
         assert_eq!(owner["has_provider_approval"], true, "{owner}");
-        assert_eq!(shown["has_provider_approval"], true, "{shown}");
+        // A device never learns that one is there.
+        assert!(shown.get("has_provider_approval").is_none(), "{shown}");
         let _second = register(
             id,
             "Bash".into(),
@@ -6607,6 +6608,120 @@ mod tests {
         state.home_sources.forget_boards().await;
         let still = read(MATRIX_TOKEN.into()).await;
         assert!(still.to_string().contains(&external), "{still}");
+    }
+
+    /// The first provider approval naming an external row appears on a
+    /// unit, then the last one goes: a device's revision of the unit, its
+    /// copy (no approval indicator) and a device's project snooze on it
+    /// never change, so the snooze never wakes. The operator's revision
+    /// changes both times, and the operator sees the approval while it is
+    /// there (the device's snooze hides the unit from the operator only
+    /// while it has no external part).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // three states, both boards each
+    async fn the_first_and_last_hidden_approval_change_nothing_a_device_compares() {
+        use crate::collaboration::{Participant, RoomId};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::register;
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let id = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "approves-once".into(),
+            surface: None,
+            pane: Some("%42".into()),
+            tmux_socket: None,
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(2);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id: id.clone(),
+                level: NotificationLevel::NeedsInput,
+                message: "Which branch?".into(),
+                at,
+            })
+            .await;
+        let operate = matrix_device(&matrix.app, Some("operate")).await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["source"]["session_id"] == "approves-once")
+                .cloned()
+        };
+        let read = |token: String| {
+            let (app, sources) = (matrix.app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                home_as(&app, &token).await
+            }
+        };
+        let owner = unit(&read(MATRIX_TOKEN.into()).await, "needs_you").unwrap();
+        let shown = unit(&read(operate.clone()).await, "needs_you").unwrap();
+        assert_eq!(owner["later_revision"], shown["later_revision"]);
+        let response = matrix_call(
+            &matrix.app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(&operate),
+            Some(json!({"cards": [shown["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+        // The device's snooze, on a unit with no external part, hides it
+        // on both boards; a device's copy never changes.
+        let device_unchanged = |board: &Value| {
+            let card = unit(board, "deferred").unwrap_or_else(|| panic!("{board}"));
+            assert_eq!(card["later_revision"], shown["later_revision"], "{card}");
+            assert!(card.get("snooze_wake").is_none(), "{card}");
+            assert!(card.get("has_provider_approval").is_none(), "{card}");
+            assert!(!card.to_string().contains(&external), "{card}");
+        };
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        assert!(unit(&board, "deferred").is_some(), "{board}");
+        let lease = register(
+            id,
+            "Bash".into(),
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        let with = unit(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_ne!(with["later_revision"], owner["later_revision"]);
+        assert_eq!(with["has_provider_approval"], true, "{with}");
+        assert!(with.to_string().contains(&external), "{with}");
+        drop(lease);
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        let without = unit(&board, "deferred").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(without["later_revision"], owner["later_revision"]);
+        assert!(without.get("snooze_wake").is_none(), "{without}");
     }
 
     /// An ordinary helper waiting on an older Fleet host, which a device

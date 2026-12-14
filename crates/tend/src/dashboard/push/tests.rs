@@ -2131,6 +2131,134 @@ async fn a_device_project_snooze_never_hides_a_mixed_units_external_part() {
     }
 }
 
+/// An ordinary lead (`ordinary-lead`, waiting for input) with a folded
+/// helper (`wake-helper`) waiting on a question cut from an external wake
+/// prompt: the operator's card and a device's read alike, and only the
+/// helper is external.
+async fn ordinary_lead_with_wake_helper(state: &AppState) {
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(2);
+    let id = |session: &str, pane: &str| AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: session.into(),
+        surface: None,
+        pane: Some(pane.into()),
+        cwd: Some("/w/mixed".into()),
+    };
+    let (lead, helper) = (id("ordinary-lead", "%33"), id("wake-helper", "%34"));
+    for agent in [&lead, &helper] {
+        state
+            .store
+            .apply(&AgentEvent::Started {
+                id: agent.clone(),
+                at,
+            })
+            .await;
+    }
+    let request = json!({"from": {"agent_session_id": "ordinary-lead"}});
+    state
+        .store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: helper.clone(),
+            prompt: format!(
+                "[tend] Claimed; review.\n--- peer request ---\n{request}\n--- end peer request ---"
+            ),
+            at,
+        })
+        .await;
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    state
+        .store
+        .apply(&AgentEvent::TurnStopped {
+            id: helper,
+            response: Some(wake),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: true,
+            at,
+        })
+        .await;
+    state
+        .store
+        .apply(&AgentEvent::NotificationFired {
+            id: lead,
+            level: NotificationLevel::NeedsInput,
+            message: "Pick a branch?".into(),
+            at,
+        })
+        .await;
+}
+
+/// This install's key cannot be read, and a mixed unit (an ordinary lead,
+/// a helper external participants asked) reads alike on both boards: a
+/// device's Later, and then a device's project snooze, hide it on devices
+/// only. The operator keeps it in Your turn, its external helper included.
+#[tokio::test]
+async fn without_the_install_key_a_device_mark_never_hides_an_external_part() {
+    for action in ["later", "snooze"] {
+        let fake = Fake::start().await;
+        let mut h = harness(push_on(&fake, &[Environment::Production], false)).await;
+        h.state = h
+            .state
+            .clone()
+            .with_reviews(ReviewStore::unavailable("no key"));
+        h.app = router(h.state.clone());
+        assert!(h.state.reviews.card_key().await.is_none());
+        let operate = pair_operate(&h.app).await;
+        ordinary_lead_with_wake_helper(&h.state).await;
+        let read = |path: &'static str, token: String| {
+            let h = &h;
+            async move {
+                h.state.home_sources.forget_boards().await;
+                let (status, board) = call(&h.app, "GET", path, Some(&token), None).await;
+                assert_eq!(status, StatusCode::OK, "{board}");
+                board
+            }
+        };
+        let unit = |board: &Value| {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| card["source"]["session_id"] == "ordinary-lead")
+                .cloned()
+        };
+        let shown = unit(&read("/api/device/home", operate.clone()).await)
+            .unwrap_or_else(|| panic!("{action}: not on the device"));
+        assert!(!shown.to_string().contains("Should I merge"), "{shown}");
+        if action == "later" {
+            let request = serde_json::from_value(json!({
+                "id": shown["authority"], "revision": shown["later_revision"],
+                "choice": "until_change",
+            }))
+            .unwrap();
+            crate::dashboard::home::set_later(&h.state, "owner", request, false, true)
+                .await
+                .unwrap();
+        } else {
+            assert!(shown["triage"]["project_revision"].is_string(), "{shown}");
+            let (status, receipts) = call(
+                &h.app,
+                "POST",
+                "/api/decisions/triage",
+                Some(&operate),
+                Some(json!({"cards": [shown["triage"]], "action": "snooze_project"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{receipts}");
+            assert!(receipts[0].get("error").is_none(), "{receipts}");
+        }
+        for _ in 0..2 {
+            let device = read("/api/device/home", operate.clone()).await;
+            assert!(unit(&device).is_none(), "{action}: {device}");
+            let owner = read("/api/home", TOKEN.to_owned()).await;
+            let own = unit(&owner).unwrap_or_else(|| panic!("{action}: {owner}"));
+            assert_eq!(own["helpers"][0]["session_id"], "wake-helper", "{own}");
+        }
+    }
+}
+
 /// Only the external asker's response time moves (it ends its turn again
 /// on the same wake question): a device's revision of the mixed unit is
 /// unchanged and a device's project snooze does not wake; the operator's

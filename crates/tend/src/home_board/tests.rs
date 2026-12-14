@@ -654,6 +654,105 @@ fn a_new_stage_failure_changes_a_mixed_units_revision_on_both_boards() {
     assert_ne!(device, device_after);
 }
 
+/// The first Your turn unit's revisions as unit keys give them: the
+/// operator's, the device's (the same one when the unit has no external
+/// part) and whether it has one.
+#[cfg(feature = "dashboard")]
+fn unit_revisions(input: &BoardInput) -> (Value, Value, bool, Value) {
+    let draft = draft(input);
+    let attention = draft.attention();
+    let owner = draft.finish(None);
+    let keys = unit_keys(&owner, &attention, &[7; 32]);
+    let unit = items(&owner, "needs_you")[0].clone();
+    let keys = &keys[unit["id"].as_str().unwrap()];
+    let device = keys.get("device_revision").unwrap_or(&keys["revision"]);
+    (
+        keys["revision"].clone(),
+        device.clone(),
+        keys["external_part"] == true,
+        unit,
+    )
+}
+
+/// An external wake prompt whose first line names `dispatch` and whose
+/// question is `question`.
+#[cfg(feature = "dashboard")]
+fn wake_text(dispatch: &str, question: &str) -> String {
+    format!(
+        "[tend:{dispatch}] @muse{}an update on your assignment.\n\n{question}",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    )
+}
+
+/// Text a device never reads changes and nothing else does: an agent
+/// waiting on a choice whose notification was cut from an external wake
+/// prompt, and a Work unit's blocked stage whose error was. The device's
+/// revision (what its marks and the snooze event compare) stays the same;
+/// the operator's changes.
+#[cfg(feature = "dashboard")]
+#[test]
+fn hidden_text_never_moves_a_devices_revision() {
+    let choosing = |dispatch: &str| {
+        let mut asker = agent("c", "%1", "waiting_choice", "pick one", 1);
+        asker["last_notification"] = json!(wake_text(dispatch, "Which option?"));
+        BoardInput {
+            hosts: vec![host("mba", true, vec![asker], vec![])],
+            now: Some(now()),
+            ..Default::default()
+        }
+    };
+    let blocked = |dispatch: &str| BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![agent("i", "%1", "working", "impl", 1)],
+            vec![stamped("%1", "impl")],
+        )],
+        runs: vec![run(
+            json!([{"alias": "impl", "program": "claude"}, {"alias": "review", "program": "codex"}]),
+            json!({"impl": {"alias": "impl", "status": "running"}, "review": {"alias": "review", "status": "blocked", "error": wake_text(dispatch, "Retry it?")}}),
+        )],
+        now: Some(now()),
+        ..Default::default()
+    };
+    for (name, input) in [
+        ("choice", &choosing as &dyn Fn(&str) -> BoardInput),
+        ("blocked", &blocked),
+    ] {
+        let (owner, device, external, card) = unit_revisions(&input("dispatch-secret-1"));
+        assert!(external, "{name}: {card}");
+        let (owner_after, device_after, _, card_after) =
+            unit_revisions(&input("dispatch-secret-2"));
+        assert_ne!(card["headline"], card_after["headline"], "{name}");
+        assert_eq!(device, device_after, "{name}");
+        assert_ne!(owner, owner_after, "{name}");
+    }
+}
+
+/// Only a title derived from an external wake prompt changes: the
+/// operator's revision changes (its board shows the title), a device's
+/// does not.
+#[cfg(feature = "dashboard")]
+#[test]
+fn an_external_title_moves_the_operators_revision_only() {
+    let input = |who: &str| {
+        let prompt = wake_text("dispatch-secret-1", "Ship it?").replace("@muse", who);
+        let asker = agent("t", "%1", "waiting_input", &prompt, 1);
+        BoardInput {
+            hosts: vec![host("mba", true, vec![asker], vec![])],
+            now: Some(now()),
+            ..Default::default()
+        }
+    };
+    let (owner, device, external, card) = unit_revisions(&input("@muse"));
+    assert!(external, "{card}");
+    let (owner_after, device_after, _, card_after) = unit_revisions(&input("@kite"));
+    assert_ne!(card["title"], card_after["title"]);
+    assert_eq!(card["headline"], card_after["headline"]);
+    assert_eq!(device, device_after);
+    assert_ne!(owner, owner_after);
+}
+
 #[test]
 fn task_questions_and_reviews_use_the_project_instead_of_the_checkout_name() {
     let mut asker = agent("q", "%2", "waiting_input", "pick", 5);
