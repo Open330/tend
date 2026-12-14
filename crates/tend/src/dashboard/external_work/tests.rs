@@ -4325,12 +4325,13 @@ async fn bench_device_reads_with_many_external_cards() {
     }
 }
 
-/// Snoozes are shared by the operator and the devices it approved. With
-/// external cards crowding an ordinary card of the snoozed project off the
-/// operator's page (but not off the device's), the device still sees the
-/// snooze unwoken: both views sample the same ordinary cards.
+/// An operator's snooze takes its baseline from the operator's own read
+/// only. With external cards crowding an ordinary card of the snoozed
+/// project off the operator's page (but not off the device's), the
+/// operator's reads keep it snoozed; a device, whose page holds that card,
+/// sees an ordinary card the snooze's baseline never held and returns it.
 #[tokio::test]
-async fn a_shared_snooze_does_not_wake_on_the_device_past_the_operator_page() {
+async fn an_owner_snooze_is_based_on_the_owner_page_only() {
     let env = env().await;
     let ask = |session: String, body: &str| {
         let mut pane = relay_console();
@@ -4393,14 +4394,17 @@ async fn a_shared_snooze_does_not_wake_on_the_device_past_the_operator_page() {
     assert!(receipts[0].get("error").is_none(), "{receipts}");
     env.state.home_sources.forget_boards().await;
     let device = device_token(&env).await;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    let snoozed = crate::home_board::cards(&owner, "deferred")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("woken for the operator: {owner}"));
+    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
     let (_, turn) = env.get("/api/decisions/turn", &device).await;
     assert!(turn.to_string().contains(&second), "the device sees it");
-    let snoozed = crate::home_board::cards(&turn, "deferred")
+    let returned = crate::home_board::cards(&turn, "needs_you")
         .find(|card| card["request_id"] == first)
-        .unwrap_or_else(|| panic!("woken on the device: {turn}"));
-    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
-    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
-    assert!(crate::home_board::cards(&owner, "deferred").any(|c| c["request_id"] == first));
+        .unwrap_or_else(|| panic!("{turn}"));
+    assert_eq!(returned["snooze_wake"]["reason"], "your_turn", "{returned}");
 }
 
 /// A decision forgets the board kept for paired devices: an owner's answer

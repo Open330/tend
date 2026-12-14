@@ -5564,12 +5564,12 @@ mod tests {
         );
     }
 
-    /// The operator's Home board takes its snooze sample from the device
-    /// board without the devices' external counts: building it never reads
-    /// a Fleet host's external-only queue, and the cached device board (with
-    /// counts) is reused when fresh.
+    /// The operator's Home board takes its snooze sample from its own read
+    /// only: building it asks a Fleet host for its whole queue and nothing
+    /// else (no device-filtered or external-only read), and it never waits
+    /// for a device board being built.
     #[tokio::test]
-    async fn the_operator_board_never_reads_external_only_queues() {
+    async fn the_operator_board_reads_only_its_own_queue() {
         use crate::collaboration::ExternalCards;
         use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
         let fleet = Arc::new(FleetStore::new());
@@ -5610,12 +5610,12 @@ mod tests {
         let reads = asked.lock().unwrap().clone();
         assert!(!reads.is_empty());
         assert!(
-            !reads.contains(&ExternalCards::Only),
-            "the operator's board read an external-only queue: {reads:?}"
+            reads.iter().all(|read| *read == ExternalCards::Include),
+            "the operator's board made another read: {reads:?}"
         );
 
         // A device board build in flight (its cache lock held) is not
-        // waited for: the owner builds the count-free sample.
+        // waited for.
         state.home_sources.forget_boards().await;
         let building = state.home_sources.last_device_board.lock().await;
         let board = tokio::time::timeout(
@@ -5626,6 +5626,181 @@ mod tests {
         .expect("the owner's board waited for a device board build");
         assert!(board.get("snooze_sample").is_some());
         drop(building);
+    }
+
+    /// One filtering Fleet host, `new`, read through a fake relay: its
+    /// device-filtered reads time out while the returned flag is set; the
+    /// operator's whole reads always work. Returns the state, its router,
+    /// the host's store and the flag.
+    async fn owner_snooze_fleet_fixture() -> (
+        AppState,
+        Router,
+        Arc<CollaborationStore>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let timing_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::clone(&timing_out);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        if external == ExternalCards::Hide
+                            && failing.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            Err("timed out".to_owned())
+                        } else {
+                            Ok(FleetCommandResult::decision_queue(
+                                crate::decision_queue::read_pending_for(
+                                    &reviews,
+                                    &store,
+                                    &[],
+                                    limit,
+                                    true,
+                                    external,
+                                )
+                                .await,
+                            ))
+                        }
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime));
+        let app = router(state.clone());
+        (state, app, remote, timing_out)
+    }
+
+    /// An ordinary question on the fixture's Fleet host, in project `ws`.
+    async fn ask_on(store: &CollaborationStore, session: &str, body: &str) -> String {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let console = super::super::external_work::relay_console;
+        let mut from = console();
+        from.console = false;
+        from.agent_session_id = session.into();
+        from.pane = "%7".into();
+        store
+            .create(
+                from,
+                console(),
+                NewRequest {
+                    human_action: Some(HumanAction::Choice),
+                    expects_reply: true,
+                    body: body.into(),
+                    workspace_id: Some("ws".into()),
+                    work_id: Some("w1".into()),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn owner_get(app: &Router, uri: &str) -> Value {
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(app, "GET", uri, &bearer, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        body_json(response).await
+    }
+
+    /// Snooze the project of request `id` from an operator read of `board`.
+    async fn owner_snooze(app: &Router, board: &Value, id: &str) {
+        let card = crate::home_board::cards(board, "needs_you")
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{board}"))
+            .clone();
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/triage",
+            &bearer,
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+    }
+
+    fn still_snoozed(board: &Value, id: &str) {
+        let snoozed = crate::home_board::cards(board, "deferred")
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("woken: {board}"));
+        assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    }
+
+    /// No cache cleared: a device's board is kept with only the first
+    /// question, a second ordinary question arrives, the operator reads a
+    /// page of 99 and snoozes the project, then reads the default page
+    /// within the reuse window. The operator's sample is its own read,
+    /// never the kept device board, so the second question does not read
+    /// as removed and the snooze does not wake.
+    #[tokio::test]
+    async fn an_owner_read_never_borrows_a_kept_device_sample() {
+        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&remote, "sess-a", "First?").await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            true,
+            None,
+        )
+        .await;
+        assert!(device.to_string().contains(&first), "{device}");
+        let second = ask_on(&remote, "sess-b", "Second?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        assert!(owner.to_string().contains(&second), "{owner}");
+        owner_snooze(&app, &owner, &first).await;
+        still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &first);
+    }
+
+    /// A Fleet host's device-filtered read times out while the operator's
+    /// own read of it succeeds: the operator's snooze still takes that
+    /// host's cards into its baseline (its sample is its own read), so the
+    /// next read, with the filtered read working again and no cache
+    /// cleared, does not wake it.
+    #[tokio::test]
+    async fn a_filtered_fleet_read_timing_out_never_drops_a_host_from_an_owner_snooze() {
+        let (_, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        // The operator snoozes while the filtered read times out.
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        owner_snooze(&app, &owner, &asked).await;
+        timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        // A fresh build (another page size): the filtered read works again.
+        still_snoozed(&owner_get(&app, "/api/home?limit=98").await, &asked);
+        still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &asked);
     }
 
     async fn older_fixture_relay(

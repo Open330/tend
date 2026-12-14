@@ -39,8 +39,8 @@ pub(super) struct Snooze {
     quiet: bool,
 }
 
-/// The board field carrying a paired device's snooze sample into the
-/// operator's board ([`quiet_sample`]); read and removed by the projection.
+/// The board field carrying the operator's board's own snooze sample
+/// ([`owner_sample`]); read and removed by the projection.
 pub(super) const QUIET_SAMPLE: &str = "snooze_sample";
 
 /// The sample a board gives snoozes, without external cards, and the hosts
@@ -54,75 +54,25 @@ struct QuietSample {
     read: HashSet<String>,
 }
 
-/// `board`'s snooze sample ([`QUIET_SAMPLE`]): put on the operator's board
-/// from the board a paired device is shown, so both views sample the same
-/// ordinary cards, even where external ones crowd the operator's page.
-pub(crate) fn quiet_sample(board: &Value) -> Value {
-    let activity = Activity::read(board);
+/// The operator's board's snooze sample ([`QUIET_SAMPLE`]), taken from that
+/// same board and nothing else: its ordinary cards (external ones left out
+/// by [`crate::home_board::is_external_item`]), redacted as a paired
+/// device's board reads them, so an unchanged card hashes alike in both
+/// views and across a Fleet host's upgrade to filtering for devices. Only
+/// event hashes go into it; the projection removes it before any reader.
+pub(crate) fn owner_sample(owner: &Value) -> Value {
+    let mut owner = owner.clone();
+    if let Some(fields) = owner.as_object_mut() {
+        fields.remove(QUIET_SAMPLE);
+    }
+    crate::collaboration::redact::redact_value(&mut owner);
+    let activity = Activity::read(&owner);
     serde_json::to_value(QuietSample {
         projects: activity.quiet,
         partial: activity.partial,
         read: activity.read,
     })
     .unwrap_or_default()
-}
-
-/// The snooze sample for the operator's board: `device`'s
-/// ([`quiet_sample`]), except for each decision host that board could not
-/// read (a Fleet host whose relay lacks the device filter: `needs_update`,
-/// no cards), whose samples and coverage come from `owner`'s ordinary cards
-/// (external ones left out by the device board's own predicate), redacted
-/// as a device board's are so their hashes match the device sample's. The operator's board reads that
-/// host's queue in full, so a new ordinary decision there still wakes the
-/// operator's snooze; only event hashes go into the sample, it never reaches
-/// a device (the projection removes it), and a device's own read keeps that
-/// host partial (no cards, so nothing there wakes or is compared for it).
-pub(crate) fn quiet_sample_with(device: &Value, owner: &Value) -> Value {
-    let mut sample = QuietSample::deserialize(quiet_sample(device)).unwrap_or_default();
-    let stale: Vec<&str> = device["decision_hosts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|host| host["needs_update"] == true)
-        .filter_map(|host| str_of(host, "alias"))
-        .collect();
-    if !stale.is_empty() {
-        let mut owner = owner.clone();
-        if let Some(fields) = owner.as_object_mut() {
-            fields.remove(QUIET_SAMPLE);
-        }
-        // Device-shaped, as that host's cards will read once it can filter
-        // for devices (redacted at the source): the same revision and event
-        // hash, so the upgrade alone never wakes a snooze.
-        crate::collaboration::redact::redact_value(&mut owner);
-        let owner = Activity::read(&owner);
-        for alias in stale {
-            sample.partial.remove(alias);
-            sample.read.remove(alias);
-            if owner.partial.contains(alias) {
-                sample.partial.insert(alias.to_owned());
-            } else if owner.read.contains(alias) {
-                sample.read.insert(alias.to_owned());
-            }
-            for project in sample.projects.values_mut() {
-                project.hosts.remove(alias);
-            }
-            for (project, quiet) in &owner.quiet {
-                if let Some(host) = quiet.hosts.get(alias) {
-                    sample
-                        .projects
-                        .entry(project.clone())
-                        .or_default()
-                        .hosts
-                        .insert(alias.to_owned(), host.clone());
-                }
-            }
-        }
-        sample
-            .projects
-            .retain(|_, project| !project.hosts.is_empty());
-    }
-    serde_json::to_value(sample).unwrap_or_default()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -264,7 +214,8 @@ impl Activity {
             }
         }
         let (partial, read) = decision_coverage(board);
-        // The device board's sample, when the operator's board carries it.
+        // The operator board's own sample ([`owner_sample`]), when it carries
+        // one; a device board has none and keeps what it read itself.
         let (quiet, partial, read) = match board
             .get(QUIET_SAMPLE)
             .and_then(|sample| QuietSample::deserialize(sample).ok())
@@ -462,7 +413,7 @@ mod tests {
         });
         let read = |board: Value| {
             let mut board = board;
-            board[QUIET_SAMPLE] = quiet_sample_with(&device, &board);
+            board[QUIET_SAMPLE] = owner_sample(&board);
             Activity::read(&board)
         };
         let first = read(owner(vec![card("a", "sess")]));
@@ -504,21 +455,16 @@ mod tests {
         let raw = "Can I merge after xreq_18e7f3fc81ee47e8_36_x?";
         let shown = "Can I merge after [external]?";
         let complete = json!([{"alias": "old", "covers": ["a", "b", "c"]}]);
-        let stale = json!([{"alias": "old", "needs_update": true, "covers": []}]);
-        let empty = json!({
-            "generated_at": "2026-12-14T00:00:00Z",
-            "decision_hosts": stale,
-            "lanes": {"needs_you": {"groups": [{"items": []}]}},
-        });
         let mut before = board(complete.clone(), raw);
-        before[QUIET_SAMPLE] = quiet_sample_with(&empty, &before);
+        before[QUIET_SAMPLE] = owner_sample(&before);
         let before = Activity::read(&before);
         let mut mark = before.snooze("p").unwrap();
         mark.observed = before.observed;
         // Upgraded: the device board reads the card itself, redacted.
         let device = board(complete.clone(), shown);
+        assert_eq!(Activity::read(&device).wake_reason(&mark), None);
         let mut after = board(complete, raw);
-        after[QUIET_SAMPLE] = quiet_sample_with(&device, &after);
+        after[QUIET_SAMPLE] = owner_sample(&after);
         assert_eq!(Activity::read(&after).wake_reason(&mark), None);
     }
 

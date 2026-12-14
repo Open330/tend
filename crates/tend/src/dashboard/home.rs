@@ -91,36 +91,22 @@ async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
 /// The board, built now: everything gathered, then the finished units'
 /// reviewed marks looked up by their exact keys.
 ///
-/// It carries the snooze sample of the board a paired device is shown
-/// (`snooze_sample`, taken out by the projection): snoozes are shared with
-/// the operator's devices, so both views compare the same ordinary cards,
-/// even where external cards crowd the operator's page. A host the device
-/// board could not read (an older Fleet host, `needs_update`) is sampled
-/// from the operator's own ordinary cards instead. The sample never waits
-/// for the devices' external counts ([`sample_board`]).
-///
-/// This is the board writes check against (a snooze, a triage batch, a
-/// review mark): its sample is built from this same read, never taken
-/// from the board kept for devices, so a snooze's baseline is exactly what
-/// it was checked against. Reads go through [`shared_board`], which may
-/// reuse that kept board for the sample.
+/// It carries its own snooze sample (`snooze_sample`, taken out by the
+/// projection; [`home_board::owner_sample`]): this board's ordinary cards,
+/// redacted as a device's board reads them so the hashes match the
+/// device's. It never comes from the board kept for devices or from
+/// another read, so a snooze checked against this board saves as its
+/// baseline exactly what the operator saw.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
-    build_board(state, limit, false).await
-}
-
-async fn build_board(state: &AppState, limit: usize, reuse_sample: bool) -> Value {
-    let (hosts, decisions, device) = tokio::join!(
+    let (hosts, decisions) = tokio::join!(
         board_hosts(state),
         super::decisions::queue_sections(state, limit),
-        sample_board(state, limit, reuse_sample),
     );
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let mut board = draft.finish(reviewed.as_ref());
-    // A host the device board could not read (`needs_update`) is sampled
-    // from this board's ordinary cards ([`home_board::quiet_sample_with`]).
-    board["snooze_sample"] = home_board::quiet_sample_with(&device, &board);
+    board["snooze_sample"] = home_board::owner_sample(&board);
     board
 }
 
@@ -174,7 +160,7 @@ pub(crate) async fn shared_board(state: &AppState, limit: usize) -> Value {
             return board.clone();
         }
     }
-    let board = build_board(state, limit, true).await;
+    let board = board(state, limit).await;
     if limit == DEFAULT_LIMIT {
         *last = Some((std::time::Instant::now(), board.clone()));
     }
@@ -333,26 +319,6 @@ async fn device_board_with(
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     draft.finish(reviewed.as_ref())
-}
-
-/// The device board the operator's snooze sample is taken from: built now
-/// without external counts, so the operator's board never reads a Fleet
-/// host's external-only queue or counts this host's external questions.
-/// With `reuse` (an operator read, never a write), the one devices were
-/// shown in the last [`home_board::BOARD_REUSE`] when there is one; a
-/// device board being built right now (its lock held across the counting
-/// reads) is not waited for either.
-async fn sample_board(state: &AppState, limit: usize, reuse: bool) -> Value {
-    if reuse && limit == DEFAULT_LIMIT {
-        if let Ok(last) = state.home_sources.last_device_board.try_lock() {
-            if let Some((at, (board, _))) = last.as_ref() {
-                if at.elapsed() < home_board::BOARD_REUSE {
-                    return board.clone();
-                }
-            }
-        }
-    }
-    device_raw_board(state, limit, false).await.0
 }
 
 /// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when

@@ -16,7 +16,7 @@ mod projects;
 mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
-pub(crate) use projects::quiet_sample_with;
+pub(crate) use projects::owner_sample;
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
