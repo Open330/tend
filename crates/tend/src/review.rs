@@ -738,6 +738,18 @@ impl ReviewStore {
         Some(*self.card_key.get_or_init(|| key))
     }
 
+    /// This install's key can no longer be read (its table is gone), as
+    /// when the store fails under it ([`Self::card_key`] is `None`).
+    #[cfg(all(test, feature = "dashboard"))]
+    pub(crate) async fn break_card_key(&self) {
+        self.with(|connection| {
+            connection.execute_batch("DROP TABLE install_keys")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     /// A review as a build before summaries were classified stored it:
     /// without `summary_external`.
     #[cfg(all(test, feature = "dashboard"))]

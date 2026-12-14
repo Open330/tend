@@ -6208,8 +6208,17 @@ mod tests {
     /// reads its summary generic, the operator reads it as stored. Returns
     /// the router, a paired `operate` device's token and the review id.
     async fn legacy_review_app() -> (Router, String, String) {
+        legacy_review_app_with(false).await
+    }
+
+    /// [`legacy_review_app`]; `no_key`: this install's key cannot be read.
+    async fn legacy_review_app_with(no_key: bool) -> (Router, String, String) {
         use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
         let reviews = ReviewStore::in_memory();
+        if no_key {
+            reviews.break_card_key().await;
+            assert!(reviews.card_key().await.is_none());
+        }
         let id = reviews
             .create(NewReview {
                 target: ReviewTarget::Work {
@@ -7053,6 +7062,142 @@ mod tests {
             later_review_as(&app, token(marker), &id).await;
             deferred_unwoken(&home_as(&app, token(reader)).await, &id);
             deferred_unwoken(&home_as(&app, token(marker)).await, &id);
+        }
+    }
+
+    /// This install's key cannot be read and an ordinary review stored
+    /// before summaries were classified reads generic on a device: its
+    /// cards still carry keys (this process's), so a Later mark or a
+    /// project snooze set on either board holds on the other, and on its
+    /// own, over repeated reads.
+    #[tokio::test]
+    async fn without_the_install_key_a_legacy_reviews_marks_hold_on_both_boards() {
+        for later in [true, false] {
+            for (marker, reader) in [(true, false), (false, true)] {
+                let (app, device, id) = legacy_review_app_with(true).await;
+                let token = |operator: bool| {
+                    if operator {
+                        MATRIX_TOKEN
+                    } else {
+                        device.as_str()
+                    }
+                };
+                let shown = home_as(&app, &device).await;
+                let card =
+                    review_card(&shown, "needs_you", &id).unwrap_or_else(|| panic!("{shown}"));
+                assert_eq!(card["summary"], "Result for review", "{card}");
+                if later {
+                    later_review_as(&app, token(marker), &id).await;
+                } else {
+                    snooze_review_as(&app, token(marker), &id).await;
+                }
+                for _ in 0..2 {
+                    deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+                    deferred_unwoken(&home_as(&app, token(marker)).await, &id);
+                }
+            }
+        }
+    }
+
+    /// A waiting agent on an older Fleet host (a device's board never reads
+    /// its queue) with a provider approval whose input is an external wake:
+    /// the approval is the unit's external part though its details are not
+    /// actionable here, so a device's Later on the unit leaves it in the
+    /// operator's Your turn, the approval still marked.
+    #[tokio::test]
+    async fn a_remote_external_approval_survives_a_devices_later() {
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    tmux_socket: None,
+                    kind: AgentKind::Codex,
+                    session_id: "lead".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    cwd: None,
+                },
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::WaitingInput;
+        let mut host = fleet_host("mini", "test");
+        host.mode = crate::fleet::HostAccessMode::Control;
+        host.state = crate::fleet::FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into()];
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let wake = "[tend] a question from an external participant: which repo?";
+        let detail = json!({"command": "echo hi", "description": wake}).to_string();
+        let queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+            "items": [{"kind": "agent_waiting", "session_id": "lead", "agent_kind": "codex",
+                "pane": "%1", "state": "waiting_input", "since": now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                    "session_id": "lead", "tool": "Bash", "detail": detail}]}]
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => Ok(
+                        crate::fleet::FleetCommandResult::decision_queue(queue.clone()),
+                    ),
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("operate")).await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["source"]["session_id"] == "lead")
+                .cloned()
+        };
+        let read = |token: String| {
+            let (app, sources) = (app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                home_as(&app, &token).await
+            }
+        };
+        let shown = read(device.clone()).await;
+        let shown = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        assert!(
+            !shown.to_string().contains("external participant"),
+            "{shown}"
+        );
+        let request = serde_json::from_value(json!({
+            "id": shown["authority"], "revision": shown["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, true)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let board = read(device.clone()).await;
+            assert!(unit(&board, "needs_you").is_none(), "{board}");
+            let owner = read(MATRIX_TOKEN.into()).await;
+            let own = unit(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+            assert_eq!(own["has_provider_approval"], true, "{own}");
         }
     }
 

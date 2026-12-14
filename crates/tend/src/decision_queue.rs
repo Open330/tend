@@ -271,6 +271,23 @@ pub fn revision_material(entry: &serde_json::Value) -> Option<serde_json::Value>
     }
 }
 
+/// The key for card and unit digests while this install's key cannot be
+/// read ([`crate::review::ReviewStore::card_key`]): one per process, made
+/// the first time it is asked for. Digests under it change on a restart (a
+/// mark set under them stops holding, so the card comes back), but every
+/// view of a card in this process keys it alike, so a mark set on one
+/// board holds on the other exactly as under the install key.
+#[must_use]
+pub fn process_key() -> [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key
+    })
+}
+
 /// HMAC-SHA256 (RFC 2104) of `message` under `key`, lower-case hex.
 #[must_use]
 pub fn keyed_digest(key: &[u8], message: &[u8]) -> String {
@@ -792,7 +809,9 @@ async fn read_pending_views(
     // and no waiting agents.
     let only = external == ExternalCards::Only;
     let agents = if only { &[] } else { agents };
-    let card_key = reviews.card_key().await;
+    // Without this install's key, this process's: a card always carries
+    // keys, so its revision never depends on which view's text it reads.
+    let card_key = reviews.card_key().await.unwrap_or_else(process_key);
     // A paired device's queue: stored and live text classified by the
     // external shape alone.
     let device = external == ExternalCards::Hide;
@@ -855,9 +874,7 @@ async fn read_pending_views(
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
     // Before any view below rewrites a card's text.
-    if let Some(key) = card_key {
-        attach_card_keys(&mut queue.items, &key);
-    }
+    attach_card_keys(&mut queue.items, &card_key);
     if !device {
         return (queue, None);
     }

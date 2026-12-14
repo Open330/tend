@@ -546,10 +546,10 @@ mod tests {
             ..Default::default()
         };
         let draft = crate::home_board::draft(&input);
-        let attention = draft.attention();
+        let parts = draft.external_parts();
         let (mut owner, mut device) = draft.finish_for_device(None, &input);
-        // Keyed as the dashboard keys both boards, from the operator's.
-        let keys = super::super::unit_keys(&owner, &attention, &[9; 32]);
+        // Keyed as the dashboard keys both boards, from both copies.
+        let keys = super::super::unit_keys(&owner, Some(&device), &parts, &[9; 32]);
         super::super::attach_unit_keys(&mut owner, &keys, false);
         super::super::attach_unit_keys(&mut device, &keys, true);
         let unit = |board: &Value| {

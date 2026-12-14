@@ -39,6 +39,7 @@ pub(super) struct HomeQuery {
 
 /// Every host's agents and panes: the Fleet snapshot when Fleet runs (it
 /// always lists this host), else this host from its own registry.
+#[cfg(test)]
 async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
     board_hosts_both(state).await.0
 }
@@ -103,26 +104,44 @@ async fn board_hosts_both(state: &AppState) -> (Vec<BoardHost>, Vec<BoardHost>) 
 /// baseline exactly what the operator saw.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
     let (hosts, sections) = tokio::join!(
-        board_hosts(state),
+        board_hosts_both(state),
         super::decisions::board_sections(state, limit, false),
     );
+    let (canonical, shown) = hosts;
     let decisions = super::decisions::owner_sections(&sections);
-    let input = state.home_sources.gather(hosts, decisions).await;
+    let input = state
+        .home_sources
+        .gather(canonical.clone(), decisions)
+        .await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    let attention = draft.attention();
-    let mut board = draft.finish(reviewed.as_ref());
-    // Without this install's key, a key of this process's: a unit's two
-    // revisions and its external part never depend on the key being there.
-    let key = state
-        .reviews
-        .card_key()
-        .await
-        .unwrap_or_else(home_board::process_key);
-    let keys = home_board::unit_keys(&board, &attention, &key);
+    let parts = draft.external_parts();
+    let key = unit_key(state).await;
+    // A unit with an external part is keyed from each copy as rendered, so
+    // the device's copy is rendered too (only then).
+    let (mut board, device) = if parts.values().any(|part| *part) {
+        let visible = super::decisions::device_sections(&sections);
+        let device_input = device_input(state, &canonical, shown, visible).await;
+        let (board, device) = draft.finish_for_device(reviewed.as_ref(), &device_input);
+        (board, Some(device))
+    } else {
+        (draft.finish(reviewed.as_ref()), None)
+    };
+    let keys = home_board::unit_keys(&board, device.as_ref(), &parts, &key);
     home_board::attach_unit_keys(&mut board, &keys, false);
     board["snooze_sample"] = home_board::owner_sample(&board);
     board
+}
+
+/// The key a unit's revisions are digested under: this install's, else
+/// this process's ([`crate::decision_queue::process_key`]), so a unit's two
+/// revisions and its external part never depend on the key being there.
+async fn unit_key(state: &AppState) -> [u8; 32] {
+    state
+        .reviews
+        .card_key()
+        .await
+        .unwrap_or_else(crate::decision_queue::process_key)
 }
 
 /// A queue read cut to Home's page size.
@@ -325,10 +344,46 @@ pub(in crate::dashboard) async fn device_raw_board(
 /// units' text from agent rows as a device reads them (`hosts.1`).
 async fn device_board_with(
     state: &AppState,
-    (canonical, mut hosts): (Vec<BoardHost>, Vec<BoardHost>),
+    (canonical, hosts): (Vec<BoardHost>, Vec<BoardHost>),
     own: Vec<Value>,
-    mut visible: Vec<Value>,
+    visible: Vec<Value>,
 ) -> Value {
+    let (hosts, visible) = device_rows(&canonical, hosts, visible);
+    let mut inputs = state
+        .home_sources
+        .gather_each(vec![(canonical, own, false), (hosts, visible, true)])
+        .await;
+    let input = inputs.pop().expect("the device's input");
+    let canonical = inputs.pop().expect("the board's input");
+    let draft = home_board::draft(&canonical);
+    let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    let parts = draft.external_parts();
+    let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
+    let key = unit_key(state).await;
+    let keys = home_board::unit_keys(&owner, Some(&board), &parts, &key);
+    home_board::attach_unit_keys(&mut board, &keys, true);
+    board
+}
+
+/// A paired device's input for the operator's draft, read for words only
+/// ([`device_rows`]).
+async fn device_input(
+    state: &AppState,
+    canonical: &[BoardHost],
+    hosts: Vec<BoardHost>,
+    visible: Vec<Value>,
+) -> home_board::BoardInput {
+    let (hosts, visible) = device_rows(canonical, hosts, visible);
+    state.home_sources.gather_for(hosts, visible, true).await
+}
+
+/// A paired device's agent rows and queue sections, as its copy of the
+/// board is worded from them.
+fn device_rows(
+    canonical: &[BoardHost],
+    mut hosts: Vec<BoardHost>,
+    mut visible: Vec<Value>,
+) -> (Vec<BoardHost>, Vec<Value>) {
     // A device's agent lines never read an external wake prompt (nor a
     // question cut from one), nor any field naming an external row of this
     // host.
@@ -340,7 +395,7 @@ async fn device_board_with(
     }
     // An agent the device's rows lack (a field naming an external row took
     // its session) reads as its structural row: never its text.
-    for host in &canonical {
+    for host in canonical {
         let Some(shown) = hosts.iter_mut().find(|shown| shown.alias == host.alias) else {
             continue;
         };
@@ -359,24 +414,7 @@ async fn device_board_with(
     visible
         .iter_mut()
         .for_each(super::external_work::strip_external_from_section);
-    let mut inputs = state
-        .home_sources
-        .gather_each(vec![(canonical, own, false), (hosts, visible, true)])
-        .await;
-    let input = inputs.pop().expect("the device's input");
-    let canonical = inputs.pop().expect("the board's input");
-    let draft = home_board::draft(&canonical);
-    let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    let attention = draft.attention();
-    let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
-    let key = state
-        .reviews
-        .card_key()
-        .await
-        .unwrap_or_else(home_board::process_key);
-    let keys = home_board::unit_keys(&owner, &attention, &key);
-    home_board::attach_unit_keys(&mut board, &keys, true);
-    board
+    (hosts, visible)
 }
 
 /// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when

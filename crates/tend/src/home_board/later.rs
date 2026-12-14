@@ -572,83 +572,66 @@ fn board_units(board: &Value) -> impl Iterator<Item = &Value> {
         .filter(|card| card["type"] == "unit")
 }
 
-/// Every work and agent unit's keys, by unit id, taken from `canonical`
-/// (the operator's rendering of the board, for each unit's id, host and
-/// legacy revision) and `attention`, what each unit's two revisions cover
-/// ([`crate::home_board::BoardDraft::attention`]). Both are HMAC-SHA256
-/// under `key` ([`crate::decision_queue::keyed_digest`]), bound to their
-/// kind, id and host:
+/// Every work and agent unit's keys, by unit id: HMAC-SHA256 under `key`
+/// ([`crate::decision_queue::keyed_digest`]) of a rendered copy of the unit
+/// ([`card_material`]), bound to its kind, id and host.
 ///
-/// - the device's covers exactly what a paired device's copy renders
-///   (`attention`'s `device` part, a fixed layout with nothing external in
-///   it), so a device's mark holds whatever external participants do;
-/// - the operator's covers everything the operator's board renders: the
-///   card as it is (title, headline, focus, times, approvals, stages), the
-///   device's part and the external part. When the unit has no external
-///   part both come from the same sources and are one revision.
-///
-/// `external_part` is `attention`'s own classification, kept on the keys
-/// ([`snooze_applies`]). `legacy_revision` is the revision the operator's
-/// board shows ([`shown_revision`]), for a mark saved before units carried
-/// keys.
+/// `owner` is the operator's rendering; `device`, a paired device's
+/// rendering of the same draft (`None` when no unit has an external part:
+/// then no copy differs). `external_parts` is the draft's own
+/// classification ([`crate::home_board::BoardDraft::external_parts`]). A
+/// unit with no external part has one revision, the operator's copy's,
+/// which both boards share (a device's copy of it renders the same sources,
+/// up to ordinary text an older host's projection drops). A unit with an
+/// external part has two, each from its own copy after that copy was
+/// rendered: `revision` from the operator's card and `device_revision` from
+/// the device's (`null` material when a device has no copy of it), with
+/// `external_part` set; a device's mark then never hides it from the
+/// operator. `legacy_revision` is the revision the operator's board shows
+/// ([`shown_revision`]), for a mark saved before units carried keys.
 pub(crate) fn unit_keys(
-    canonical: &Value,
-    attention: &HashMap<String, Value>,
+    owner: &Value,
+    device: Option<&Value>,
+    external_parts: &HashMap<String, bool>,
     key: &[u8; 32],
 ) -> HashMap<String, Value> {
-    board_units(canonical)
+    let shown: HashMap<&str, &Value> = device
+        .into_iter()
+        .flat_map(board_units)
+        .filter_map(|card| Some((card["id"].as_str()?, card)))
+        .collect();
+    board_units(owner)
         .filter_map(|card| {
             let id = card["id"].as_str()?;
             let host = card["focus"]["host"]
                 .as_str()
                 .or_else(|| card["host_aliases"].get(0).and_then(Value::as_str))
                 .unwrap_or("");
-            let sources = attention.get(id);
-            // A unit the draft did not describe (a board built by hand)
-            // has only its card: what its revision always covered.
-            let device_part = sources.map_or_else(|| unit_material(card), |s| s["device"].clone());
-            let external = sources.map_or(Value::Null, |s| s["external"].clone());
-            let external_part = sources.is_some_and(|s| s["external_part"] == true);
-            let digest = |bound: Value| {
+            let digest = |kind: &str, material: Value| {
+                let bound = json!(["revision", kind, id, host, material]);
                 crate::decision_queue::keyed_digest(key, bound.to_string().as_bytes())
             };
-            let device = digest(json!(["revision", "unit", id, host, device_part]));
             let mut keys = json!({
                 crate::decision_queue::LEGACY_REVISION_FIELD: shown_revision(card),
-                "revision": device,
+                "revision": digest("unit", card_material(card)),
             });
-            if external_part {
-                keys["revision"] = json!(digest(json!([
-                    "revision",
-                    "unit-owner",
-                    id,
-                    host,
-                    owner_material(card),
-                    device_part,
-                    external
-                ])));
-                keys[DEVICE_REVISION_FIELD] = json!(device);
+            if external_parts.get(id).copied().unwrap_or(false) {
+                // The operator's is bound apart: it never equals a device
+                // copy's, whatever the two copies render, so a device's
+                // mark never holds on the operator's board.
+                keys["revision"] = json!(digest("unit-owner", card_material(card)));
+                let copy = shown
+                    .get(id)
+                    .map_or(Value::Null, |copy| card_material(copy));
+                // Digested as any copy is: a unit whose external part
+                // comes or goes keeps the device revision its device copy
+                // had (that copy rendered the same then as the operator's).
+                keys[DEVICE_REVISION_FIELD] = json!(digest("unit", copy));
                 keys[EXTERNAL_PART_FIELD] = json!(true);
             }
             Some((id.to_owned(), keys))
         })
         .collect()
-}
-
-/// The key for unit revisions while this install's key cannot be read: one
-/// per process, made the first time it is asked for. Revisions keyed with
-/// it change on a restart (a mark set under them stops holding, so the
-/// card comes back), but a unit's two revisions still come apart exactly
-/// as under the install key, so a device's mark never hides a unit's
-/// external part from the operator.
-pub(crate) fn process_key() -> [u8; 32] {
-    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    *KEY.get_or_init(|| {
-        let mut key = [0; 32];
-        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        key
-    })
 }
 
 /// A unit's revision as a paired device's board reads it, beside the
@@ -670,6 +653,7 @@ const OWNER_REVISION_FIELD: &str = "owner_revision";
 /// device's revision as its `revision`, with the operator's beside it when
 /// they differ.
 pub(crate) fn attach_unit_keys(board: &mut Value, keys: &HashMap<String, Value>, device: bool) {
+    crate::home_board::strip_revision_sources(board);
     for card in unit_cards_mut(board) {
         if let Some(keys) = card["id"].as_str().and_then(|id| keys.get(id)) {
             let mut keys = keys.clone();
@@ -720,15 +704,28 @@ fn unit_material(card: &Value) -> Value {
     ])
 }
 
-/// What the operator's revision of a unit covers of its card: everything
-/// the operator's board renders that a revision ever compared, the title
-/// included.
-fn owner_material(card: &Value) -> Value {
+/// What a unit's revision covers of a rendered copy, in a fixed layout:
+/// the title and headline as that copy reads them, the focus and every
+/// agent and helper as shown (state, status and the moments the copy
+/// shows), the provider approvals and stages it shows (this host's: another
+/// host's only mark `has_provider_approval`, which a device's board cannot
+/// know for an older host whose queue it never reads), its last turn, and
+/// each agent's ask as that copy words it
+/// ([`crate::home_board::REVISION_SOURCES`]). Nothing else: a moment the
+/// copy does not show never moves it.
+fn card_material(card: &Value) -> Value {
     json!([
-        unit_material(card),
         card["title"],
-        card["has_provider_approval"],
+        card["headline"],
+        card["focus"],
+        card["agents"],
+        card["helpers"],
+        card["provider_approvals"],
+        card["stages"],
+        card["last_turn"],
+        card["needs_account"],
         card["external_text"],
+        card[crate::home_board::REVISION_SOURCES],
     ])
 }
 
@@ -1850,7 +1847,7 @@ mod tests {
     fn keyed_unit_boards(owner_items: Vec<Value>, device_items: Vec<Value>) -> (Value, Value) {
         let mut owner = one_lane_board(owner_items);
         let mut device = one_lane_board(device_items);
-        let keys = unit_keys(&owner, &HashMap::new(), &[9; 32]);
+        let keys = unit_keys(&owner, None, &HashMap::new(), &[9; 32]);
         attach_unit_keys(&mut owner, &keys, false);
         attach_unit_keys(&mut device, &keys, true);
         (owner, device)
@@ -1925,7 +1922,8 @@ mod tests {
                 Some(slot) => *slot = value,
                 None => card[field.trim_start_matches('/')] = value,
             }
-            let main_changed = main_revision(&card) != main_revision(&base);
+            // The title too: the revision covers the card as rendered.
+            let main_changed = main_revision(&card) != main_revision(&base) || field == "/title";
             assert_eq!(keyed(&card) != keyed(&base), main_changed, "{field}");
             if main_changed {
                 changed += 1;
@@ -1933,7 +1931,7 @@ mod tests {
                 same += 1;
             }
         }
-        assert_eq!((changed, same), (6, 5));
+        assert_eq!((changed, same), (7, 4));
     }
 
     /// An agent unit from an older Fleet host: the operator's board shows a

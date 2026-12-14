@@ -2196,6 +2196,31 @@ fn approval_names_external(card: &Value) -> bool {
         .is_ok_and(|card| crate::provider_approval::names_external(&card))
 }
 
+/// Whether what `agent` needs the person for is an external
+/// participant's: a question cut from an external wake prompt, or a
+/// question or notification that is one. A paired device's copy never
+/// reads its text nor when it began.
+fn external_attention(agent: &Hosted) -> bool {
+    wake_asked(agent) || (agent.status.needs_attention() && question(agent).1)
+}
+
+/// Whether `agent`'s `field` is one of tend's external wake prompts.
+fn wake_text(agent: &Hosted, field: &str) -> bool {
+    str_of(agent.agent, field).is_some_and(crate::collaboration::external_wake_prompt)
+}
+
+/// [`Hosted::turn_time`] without an external participant's moments: a
+/// last prompt or response that is an external wake prompt does not
+/// count. What a paired device's copy shows as a unit's last turn.
+fn ordinary_turn_time(agent: &Hosted) -> Option<OffsetDateTime> {
+    let at = |time: &str, text: &str| {
+        parse_time(str_of(agent.agent, time)).filter(|_| !wake_text(agent, text))
+    };
+    at("last_prompt_at", "last_prompt")
+        .max(at("last_response_at", "last_response"))
+        .or_else(|| parse_time(str_of(agent.agent, "started_at")))
+}
+
 /// Whether a unit is in Your turn only for external participants: its
 /// headline is a question cut from an external wake prompt
 /// ([`asks_from_wake`]) and nothing else in it needs the person
@@ -2240,9 +2265,10 @@ fn device_headed<'u>(
     Some(std::borrow::Cow::Owned(shown))
 }
 
-/// What a revision's slot reads when its text or time is an external
-/// participant's ([`BoardDraft::attention`]).
-const EXTERNAL_SLOT: &str = "external";
+/// A rendered unit's field (server-side only, taken out with its keys:
+/// [`attach_unit_keys`]): each agent's and folded helper's ask as the
+/// view words it, which the unit's revision covers with the card.
+pub(crate) const REVISION_SOURCES: &str = "revision_sources";
 
 /// Who reads a rendering of the board: its queue sections and agent rows,
 /// for text only. Every unit, its lane, its focus and which cards it holds
@@ -2256,6 +2282,44 @@ struct View<'v, 'a> {
     device: bool,
 }
 
+/// What each agent and folded helper of `unit` needs the person for, as
+/// `view` words it from its own rows, and a blocked or failed stage's
+/// line ([`REVISION_SOURCES`]).
+fn revision_sources(unit: &Unit, agents: &[Hosted], view: &View) -> Vec<Value> {
+    let words = view.agents;
+    // What each agent and folded helper needs the person for, as this view
+    // words it from its own rows (server-side, for the unit's revision:
+    // [`unit_keys`]): a device's rows never hold an external wake prompt.
+    unit.agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|&i| {
+            let shown = &words[i];
+            // Never an external participant's ask on a device's copy,
+            // whatever rows it was worded from.
+            let ask = if view.device && external_attention(&agents[i]) {
+                json!("external")
+            } else if shown.status.needs_attention() {
+                json!([format!("{:?}", shown.status), question(shown).0])
+            } else {
+                Value::Null
+            };
+            json!([shown.host.alias, shown.session(), ask])
+        })
+        .chain(unit.blocked.as_ref().map(|(line, _)| {
+            // A blocked or failed stage's line (its error) as this view
+            // reads it, whether or not it heads the card.
+            let text = line.text(words, view.device).0;
+            let place = match line {
+                LineSource::Blocked { stage, status, .. } => json!([stage, status]),
+                _ => Value::Null,
+            };
+            json!(["blocked", place, text])
+        }))
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)] // one card, field by field (FleetWork)
 fn unit_json(
     unit: &Unit,
     agents: &[Hosted],
@@ -2322,8 +2386,28 @@ fn unit_json(
             format!("agent:{node}:{}", agent.session())
         }
     });
+    // A paired device's copy never reads when an external participant's
+    // ask began, nor their prompts' and responses' moments.
+    let reference = |i: usize| {
+        let mut row = words[i].reference();
+        if view.device && external_attention(&agents[i]) {
+            row["state_entered_at"] = Value::Null;
+        }
+        row
+    };
+    let last_turn = if view.device {
+        unit.agents
+            .iter()
+            .chain(&unit.helpers)
+            .filter_map(|&i| ordinary_turn_time(&agents[i]))
+            .max()
+    } else {
+        unit.last_turn
+    };
+    let sources = revision_sources(unit, agents, view);
     let mut out = json!({
         "type": "unit",
+        REVISION_SOURCES: sources,
         "needs_account": needs_account,
         "authority": authority,
         "provider_approvals": provider_approvals,
@@ -2340,9 +2424,9 @@ fn unit_json(
         "since": format_time(unit.since),
         "last_change": format_time(unit.last_change),
         "shown_time": format_time(shown),
-        "agents": unit.agents.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
-        "helpers": unit.helpers.iter().map(|i| words[*i].reference()).collect::<Vec<_>>(),
-        "focus": shown_focus.map(|i| words[i].reference()),
+        "agents": unit.agents.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
+        "helpers": unit.helpers.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
+        "focus": shown_focus.map(reference),
         // The unit's own host (its focus's, else its first), whatever focus
         // a view shows: what a snooze groups its events by.
         "host": unit
@@ -2356,7 +2440,7 @@ fn unit_json(
         "probable_helper": unit.probable_helper,
         "empty_session": unit.empty_session,
         // By the last turn, not the last state change.
-        "last_turn": format_time(unit.last_turn),
+        "last_turn": format_time(last_turn),
         "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(unit.finished_time(), now).as_str()),
         "recent": unit.lane != Lane::Finished || AgeGroup::of(unit.finished_time(), now) == AgeGroup::Recent,
         "revision": unit.revision,
@@ -2719,7 +2803,26 @@ type TurnEntry = (bool, Option<OffsetDateTime>, usize, Option<String>, Value);
 /// The whole board: lanes of units and decisions in the Mac's order,
 /// grouped by project, with each unit's fold flags and reviewed mark.
 pub fn build(input: &BoardInput) -> Value {
-    draft(input).finish(input.reviewed.as_ref())
+    let mut board = draft(input).finish(input.reviewed.as_ref());
+    strip_revision_sources(&mut board);
+    board
+}
+
+/// Takes [`REVISION_SOURCES`] off every unit of a rendered board.
+pub(crate) fn strip_revision_sources(board: &mut Value) {
+    for lane in board["lanes"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|l| l.values_mut())
+    {
+        for group in lane["groups"].as_array_mut().into_iter().flatten() {
+            for item in group["items"].as_array_mut().into_iter().flatten() {
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove(REVISION_SOURCES);
+                }
+            }
+        }
+    }
 }
 
 /// The board's units, sorted into lanes, before the reviewed marks are
@@ -2815,192 +2918,47 @@ impl BoardDraft<'_> {
             .collect()
     }
 
-    /// Per unit id, what its two keyed revisions cover ([`unit_keys`]),
-    /// decided here, from the units and agents as they are, never from
-    /// which keys a host has:
-    ///
-    /// - `device`: exactly what a paired device's copy of the unit renders,
-    ///   in a fixed layout whatever else the unit holds: its title, its
-    ///   headline (as [`device_headed`] heads it), the focus it shows with
-    ///   that agent's state and time, its last turn, the provider approvals
-    ///   a device gets, its stages and the blocked stage's line as a device
-    ///   reads it, and every agent's and folded helper's ordinary attention
-    ///   (status, question or notification, visible approvals, times). A
-    ///   field whose text or time is an external participant's always
-    ///   reads [`EXTERNAL_SLOT`]: nothing external, and nothing about how
-    ///   much of it there is, ever reaches this part.
-    /// - `external`: the rest, as the operator reads it: wake questions
-    ///   with their responses and times, notifications and run errors cut
-    ///   from an external wake prompt, approvals that name an external row,
-    ///   and whether the title or headline was derived from one (their text
-    ///   is the card's, which the operator's revision covers). `null` when
-    ///   there is none.
-    /// - `external_part`: whether `external` is set, the unit's own
-    ///   classification: a device's mark never hides such a unit from the
-    ///   operator.
-    ///
-    /// Provider approvals come from this host's queue only, as a unit's
-    /// revision always took them: another host's come from its queue,
-    /// which an older host's device board never reads.
+    /// Per unit id, whether something in it is an external participant's
+    /// (its external part), decided from the units and agents as they
+    /// are, never from keys or from how either copy hashes: an agent
+    /// waiting on a question cut from an external wake prompt, a question
+    /// or notification cut from one, a last prompt or response that is one
+    /// (its time is external too), a provider approval naming an external
+    /// row on any host (whether or not its details are actionable here),
+    /// a title or headline derived from one, or a blocked stage's error
+    /// that is one. A unit with an external part has two revisions, each
+    /// from its own copy as rendered ([`unit_keys`]), and a device's mark
+    /// never hides it from the operator.
     #[must_use]
-    #[allow(clippy::too_many_lines)] // one fixed layout, slot by slot
-    pub fn attention(&self) -> HashMap<String, Value> {
+    pub fn external_parts(&self) -> HashMap<String, bool> {
         let waiting = waiting_entries(self.input);
         let agents = &self.agents;
-        let slot = |text: Text, external: bool| {
-            if external {
-                json!(EXTERNAL_SLOT)
-            } else {
-                json!(text)
-            }
-        };
         self.units
             .iter()
             .map(|unit| {
-                let members: Vec<&Hosted> = unit
-                    .agents
-                    .iter()
-                    .chain(&unit.helpers)
-                    .map(|i| &agents[*i])
-                    .collect();
-                let approvals = |agent: &Hosted| -> Vec<Value> {
+                let members = unit.agents.iter().chain(&unit.helpers).map(|i| &agents[*i]);
+                let agent_part = members.clone().any(|agent| {
+                    external_attention(agent)
+                        || wake_text(agent, "last_prompt")
+                        || wake_text(agent, "last_response")
+                });
+                let approval_part = members.clone().any(|agent| {
                     waiting
                         .get(&(agent.host.alias.as_str(), agent.session()))
-                        .filter(|_| agent.host.local)
                         .and_then(|entry| entry["provider_approvals"].as_array())
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                let mut ordinary: Vec<Value> = Vec::new();
-                let mut visible: Vec<Value> = Vec::new();
-                let mut external: Vec<Value> = Vec::new();
-                for agent in &members {
-                    let (hidden, shown): (Vec<Value>, Vec<Value>) = approvals(agent)
-                        .into_iter()
-                        .partition(approval_names_external);
-                    visible.extend(shown.iter().cloned());
-                    let times = json!([
-                        format_time(agent.turn_time()),
-                        str_of(agent.agent, "state_entered_at"),
-                    ]);
-                    let asked = wake_asked(agent);
-                    let status = if !agent.status.needs_attention() {
-                        Value::Null
-                    } else if asked {
-                        json!(EXTERNAL_SLOT)
-                    } else {
-                        // The question or notification as the board words
-                        // it; one cut from an external wake prompt is the
-                        // operator's only.
-                        let (text, cut) = question(agent);
-                        if cut {
-                            external.push(json!([
-                                agent.host.alias,
-                                agent.session(),
-                                "notification",
-                                str_of(agent.agent, "last_notification"),
-                            ]));
-                        }
-                        json!([format!("{:?}", agent.status), slot(text, cut)])
-                    };
-                    ordinary.push(json!([
-                        agent.host.alias,
-                        agent.session(),
-                        status,
-                        shown,
-                        if asked {
-                            json!(EXTERNAL_SLOT)
-                        } else {
-                            times.clone()
-                        },
-                    ]));
-                    if asked {
-                        external.push(json!([
-                            agent.host.alias,
-                            agent.session(),
-                            format!("{:?}", agent.status),
-                            str_of(agent.agent, "last_response"),
-                            times,
-                        ]));
-                    }
-                    if !hidden.is_empty() {
-                        external.push(json!([agent.host.alias, agent.session(), hidden]));
-                    }
-                }
-                // A blocked or failed stage, its stage and status, and its
-                // line as a device reads it (an error cut from an external
-                // wake prompt is the operator's only).
-                let blocked = unit.blocked.as_ref().map_or(Value::Null, |(line, _)| {
-                    let (text, cut) = line.text(agents, false);
-                    if cut {
-                        external.push(json!(["blocked", text]));
-                    }
-                    let (shown, cut) = line.text(agents, true);
-                    let place = match line {
-                        LineSource::Blocked { stage, status, .. } => json!([stage, status]),
-                        _ => Value::Null,
-                    };
-                    json!([place, slot(shown, cut)])
+                        .is_some_and(|cards| cards.iter().any(approval_names_external))
                 });
-                // A title or headline derived from an external wake prompt:
-                // the operator's revision covers its text with the card's
-                // ([`unit_keys`]); here only that there is one.
-                let (title, title_cut) = unit.title.text(agents);
-                if title_cut {
-                    external.push(json!("title"));
-                }
-                let headline_cut = unit.headline.text(agents, false).1
+                let text_part = unit.title.text(agents).1
+                    || unit.headline.text(agents, false).1
                     || unit
                         .replaced
                         .as_ref()
-                        .is_some_and(|earlier| earlier.text(agents, false).1);
-                if headline_cut {
-                    external.push(json!("headline"));
-                }
-                // Only external participants need it: no device has it.
-                let shown = device_headed(unit, agents, &waiting);
-                let device = shown.as_deref().map_or(Value::Null, |shown| {
-                    let (headline, cut) = shown.headline.text(agents, true);
-                    let focus = shown.shown_focus.of(shown.focus).map(|i| &agents[i]);
-                    let focus = focus.map(|agent| {
-                        json!([
-                            agent.host.alias,
-                            agent.session(),
-                            if wake_asked(agent) {
-                                json!(EXTERNAL_SLOT)
-                            } else {
-                                json!([
-                                    str_of(agent.agent, "state"),
-                                    str_of(agent.agent, "state_entered_at"),
-                                ])
-                            },
-                        ])
-                    });
-                    let last_turn = members
-                        .iter()
-                        .filter(|agent| !wake_asked(agent))
-                        .filter_map(|agent| agent.turn_time())
-                        .max();
-                    json!([
-                        slot(title.clone(), title_cut),
-                        slot(headline, cut),
-                        focus,
-                        format_time(last_turn),
-                        visible,
-                        shown.stages,
-                        blocked,
-                        ordinary,
-                    ])
-                });
-                let external_part = !external.is_empty();
-                (
-                    unit.id.clone(),
-                    json!({
-                        "device": device,
-                        "external": external_part.then_some(external),
-                        "external_part": external_part,
-                    }),
-                )
+                        .is_some_and(|earlier| earlier.text(agents, false).1)
+                    || unit
+                        .blocked
+                        .as_ref()
+                        .is_some_and(|(line, _)| line.text(agents, false).1);
+                (unit.id.clone(), agent_part || approval_part || text_part)
             })
             .collect()
     }
@@ -3353,7 +3311,7 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, owner_sample, process_key, queue_counts, scope_queue, unit_keys,
+    attach_unit_keys, cards, owner_sample, queue_counts, scope_queue, unit_keys,
 };
 
 /// True when a queue item is one a paired device never receives: the items

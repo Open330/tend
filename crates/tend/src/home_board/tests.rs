@@ -455,12 +455,15 @@ fn a_draft_names_the_finished_keys_and_finishes_into_the_built_board() {
     assert_eq!(keys, finished_keys(&build(&input)));
     assert_eq!(keys.len(), 1);
     let reviewed = HashSet::from([keys[0].clone()]);
-    let finished_once = draft(&input).finish(Some(&reviewed));
+    let mut finished_once = draft(&input).finish(Some(&reviewed));
+    strip_revision_sources(&mut finished_once);
     input.reviewed = Some(reviewed);
     assert_eq!(finished_once, build(&input));
     assert_eq!(items(&finished_once, "finished")[0]["reviewed"], true);
     input.reviewed = None;
-    assert_eq!(draft(&input).finish(None), build(&input));
+    let mut unmarked = draft(&input).finish(None);
+    strip_revision_sources(&mut unmarked);
+    assert_eq!(unmarked, build(&input));
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -639,9 +642,9 @@ fn a_new_stage_failure_changes_a_mixed_units_revision_on_both_boards() {
             ..Default::default()
         };
         let draft = draft(&input);
-        let attention = draft.attention();
+        let parts = draft.external_parts();
         let (mut owner, mut device) = draft.finish_for_device(None, &input);
-        let keys = unit_keys(&owner, &attention, &[7; 32]);
+        let keys = unit_keys(&owner, Some(&device), &parts, &[7; 32]);
         attach_unit_keys(&mut owner, &keys, false);
         attach_unit_keys(&mut device, &keys, true);
         let revision =
@@ -659,10 +662,20 @@ fn a_new_stage_failure_changes_a_mixed_units_revision_on_both_boards() {
 /// part) and whether it has one.
 #[cfg(feature = "dashboard")]
 fn unit_revisions(input: &BoardInput) -> (Value, Value, bool, Value) {
+    // The device's words as a dashboard reads them: no external wake
+    // prompt and no field naming an external row.
+    let mut shown = input.clone();
+    for host in &mut shown.hosts {
+        for agent in &mut host.agents {
+            crate::collaboration::omit_external_wake(agent);
+            crate::collaboration::omit_external_mentions(agent);
+        }
+    }
+    hide_external_wakes(&mut shown);
     let draft = draft(input);
-    let attention = draft.attention();
-    let owner = draft.finish(None);
-    let keys = unit_keys(&owner, &attention, &[7; 32]);
+    let parts = draft.external_parts();
+    let (owner, device) = draft.finish_for_device(None, &shown);
+    let keys = unit_keys(&owner, Some(&device), &parts, &[7; 32]);
     let unit = items(&owner, "needs_you")[0].clone();
     let keys = &keys[unit["id"].as_str().unwrap()];
     let device = keys.get("device_revision").unwrap_or(&keys["revision"]);
@@ -723,6 +736,7 @@ fn hidden_text_never_moves_a_devices_revision() {
         assert!(external, "{name}: {card}");
         let (owner_after, device_after, _, card_after) =
             unit_revisions(&input("dispatch-secret-2"));
+
         assert_ne!(card["headline"], card_after["headline"], "{name}");
         assert_eq!(device, device_after, "{name}");
         assert_ne!(owner, owner_after, "{name}");
@@ -751,6 +765,57 @@ fn an_external_title_moves_the_operators_revision_only() {
     assert_eq!(card["headline"], card_after["headline"]);
     assert_eq!(device, device_after);
     assert_ne!(owner, owner_after);
+}
+
+/// An agent waiting on a choice an external wake prompt asked repeats
+/// that wake later (a new prompt time, the choice waiting anew): a device's
+/// revision (what its marks and the snooze event compare) is unchanged,
+/// and the device's copy shows no moment of it; the operator's revision
+/// changes.
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_repeated_external_wake_never_moves_a_devices_revision() {
+    let input = |prompted: i64| {
+        let wake = wake_text("dispatch-secret-1", "Which option?");
+        // Its waiting choice began anew with it.
+        let mut asker = agent("c", "%1", "waiting_choice", &wake, prompted);
+        asker["last_notification"] = json!(wake);
+        asker["started_at"] = json!(at(60));
+        asker["last_prompt_at"] = json!(at(prompted));
+        BoardInput {
+            hosts: vec![host("mba", true, vec![asker], vec![])],
+            now: Some(now()),
+            ..Default::default()
+        }
+    };
+    let (owner, device, external, card) = unit_revisions(&input(40));
+    assert!(external, "{card}");
+    let (owner_after, device_after, _, card_after) = unit_revisions(&input(5));
+    assert_ne!(card["last_turn"], card_after["last_turn"]);
+    assert_eq!(device, device_after);
+    assert_ne!(owner, owner_after);
+}
+
+/// The title a device reads changes (an external AI title is never shown
+/// there, so its title comes from the ordinary prompt) and nothing else
+/// does: the device's revision changes.
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_devices_own_title_moves_its_revision() {
+    let input = |prompt: &str| {
+        let mut asker = agent("t", "%1", "waiting_input", prompt, 1);
+        asker["ai_title"] = json!(wake_text("dispatch-secret-1", "Ship it?"));
+        BoardInput {
+            hosts: vec![host("mba", true, vec![asker], vec![])],
+            now: Some(now()),
+            ..Default::default()
+        }
+    };
+    let (_, device, external, card) = unit_revisions(&input("fix the toast"));
+    assert!(external, "{card}");
+    let (_, device_after, _, card_after) = unit_revisions(&input("fix the menu"));
+    assert_eq!(card["title"], card_after["title"], "the operator's title");
+    assert_ne!(device, device_after);
 }
 
 #[test]
