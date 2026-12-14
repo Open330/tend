@@ -234,6 +234,8 @@ scripts/live-bench.zsh ../.. "$app" 180 /tmp/chat-bench/run
 
 - Mac: 창을 좁히면 방 목록이 먼저 접히고(대화 420 pt, 패널을 열면 대화+패널 760 pt가 최소), 넓히면 다시 펼쳐진다. 접기에 애니메이션을 주면 창의 최소 폭이 접기 시작한 폭에 남아 끌기가 멈췄다(측정: 700 pt에서 3 s 동안 멈춤). 지금은 애니메이션 없이 접는다.
 - iPad(regular): Stage Manager 작은 창·Split View에서도 같은 방식으로 목록을 접는다. 패널은 시스템이 좁은 대화 위에 얹는다.
+  - iPadOS는 분할 뷰를 처음 배치하면서 열 표시를 자기 기본값으로 되돌린다(CI 로그에서 접힘 직후 `.all`로 돌아감). 그래서 첫 측정과 compact→regular 전환 때는 300 ms 기다렸다가 그때 폭으로 접거나 편다. 그 사이 사람이 목록을 움직이거나 검색을 시작하면 취소한다.
+  - 상태 칩은 좁은 대화에서 단어 중간에 끊기지 않는다: 한 줄 → 컴퓨터 칩만 아래 → 칩 하나에 한 줄 순으로 맞춘다.
 - 확인 도구:
   - `"$app" --render-resize <폴더>`: 실제 홈을 화면 밖 창에 띄워 20 pt씩 크기를 바꾸며 단계마다 PNG를 남기고, 창이 멈춘 시간을 출력한다. `RESIZE_STEPS="1100,700,480,900,toggle,1200,h480"`(폭, 패널 열고 닫기, 높이). 방 목록은 창 캡처에 그려지지 않아 따로 250·300 pt로 그린다.
-  - iPad: `.github/workflows/tend-chat-ipad-shots.yml`(수동 실행 또는 `ci/tend-chat-shots/` 브랜치 push). 호스팅 러너의 iPad 시뮬레이터에서 `--render-ipad`로 전체 화면부터 Split View 1/3까지 그려 아티팩트로 남긴다.
+  - iPad: `.github/workflows/tend-chat-ipad-shots.yml`(수동 실행 또는 `ci/tend-chat-shots/` 브랜치 push). 호스팅 러너의 iPad 시뮬레이터에서 `--render-ipad`로 전체 화면부터 Split View 1/3까지, 그리고 창을 줄이거나(1032→600) compact를 거쳐 넓히는(678→375→904) 경우까지 11장을 그려 아티팩트로 남긴다. 한 장이라도 못 쓰면 실패한다.
