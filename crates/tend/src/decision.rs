@@ -38,6 +38,16 @@ impl ReviewSubmissionCheck {
         &self,
         reviews: &crate::review::ReviewStore,
     ) -> Result<serde_json::Value, String> {
+        self.read_for(reviews, false).await
+    }
+
+    /// [`Self::read`] as a paired device (`device`) reads it: its note is
+    /// classified whole ([`receipt_excerpt_for`]).
+    pub async fn read_for(
+        &self,
+        reviews: &crate::review::ReviewStore,
+        device: bool,
+    ) -> Result<serde_json::Value, String> {
         use serde_json::json;
         if !self.submission.valid() {
             return Err("invalid submission".into());
@@ -65,10 +75,22 @@ impl ReviewSubmissionCheck {
         Ok(json!({
             "state": state,
             "outcome": disposition.kind,
-            "note": disposition.note.as_deref().map(receipt_excerpt),
+            "note": disposition.note.as_deref().map(|note| receipt_excerpt_for(note, device)),
             "at": disposition.at.format(&time::format_description::well_known::Rfc3339).ok(),
             "by": disposition.by.label,
         }))
+    }
+}
+
+/// A receipt's excerpt of `text` as a paired device (`device`) reads it:
+/// one of tend's external wake prompts, classified on the whole text before
+/// it is cut, reads [`crate::collaboration::redact::PLACEHOLDER`]; anything
+/// else, and everything the operator reads, is [`receipt_excerpt`].
+pub(crate) fn receipt_excerpt_for(text: &str, device: bool) -> String {
+    if device && crate::collaboration::external_wake_prompt(text) {
+        crate::collaboration::redact::PLACEHOLDER.to_owned()
+    } else {
+        receipt_excerpt(text)
     }
 }
 

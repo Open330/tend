@@ -1754,19 +1754,11 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
     let Some(request) = request.as_object_mut() else {
         return;
     };
-    // A question kept from a legacy external wake prompt (its marker
-    // anywhere in the text): `decision.needed` reads generic, classified
-    // on the whole text, as a device's queue reads it.
-    if let Some(needed) = request
-        .get_mut("decision")
-        .and_then(|decision| decision.get_mut("needed"))
-    {
-        if needed
-            .as_str()
-            .is_some_and(crate::collaboration::external_wake_prompt)
-        {
-            *needed = serde_json::Value::from(crate::decision_queue::GENERIC_QUESTION_TEXT);
-        }
+    // Every free-text field left (`decision.needed`, `recommendation`,
+    // options, ...) that is one of tend's external wake prompts, whole, as a
+    // device's queue reads it.
+    for field in request.values_mut() {
+        crate::collaboration::hide_external_wake_value(field);
     }
     for field in ["body", "provenance", "paths", "artifacts", "links"] {
         request.remove(field);
@@ -8676,6 +8668,157 @@ mod tests {
         assert!(!leaks(&history), "{history}");
         let owner = get(OperatorBearer, "/api/decisions/history").await;
         assert!(owner.contains("@muse"), "{owner}");
+    }
+
+    /// One legacy external wake per free-text field (body, `decision.needed`,
+    /// `recommendation`, an option, an update past its listing cut, the
+    /// answer): the device queue, the device history, a device's
+    /// submission receipt and the public collaboration projection never
+    /// show it; the operator reads it as stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one row per field, every reader
+    async fn a_legacy_external_wake_in_any_free_text_field_never_reaches_a_device_or_public_reader()
+    {
+        use crate::collaboration::{HumanAction, NewRequest, Participant, RequestStatus, RoomId};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Field {
+            Body,
+            Needed,
+            Recommendation,
+            Option,
+            Update,
+            Answer,
+        }
+        let wake = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).\n\n\
+                    [tend:dispatch-secret-1] @muse (external participant) posted an update: done";
+        let leaks = |text: &str| text.contains("@muse") || text.contains("Notice from console");
+        for field in [
+            Field::Body,
+            Field::Needed,
+            Field::Recommendation,
+            Field::Option,
+            Field::Update,
+            Field::Answer,
+        ] {
+            let matrix = home_matrix(DashboardAuthMode::Token).await;
+            let state = &matrix.state;
+            let app = &matrix.app;
+            let creds = |who: Principal| {
+                matrix
+                    .credentials
+                    .iter()
+                    .find(|(principal, _)| *principal == who)
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            let room = RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            };
+            let mut sender = Participant::console(room.clone());
+            sender.console = false;
+            sender.agent_kind = crate::AgentKind::Codex;
+            sender.agent_session_id = "asker".into();
+            sender.pane = "%1".into();
+            // An option is one line: the wake's marker line alone.
+            let text = |this: Field, plain: &str| match (this == field, this) {
+                (true, Field::Option) => wake.lines().last().unwrap().to_owned(),
+                (true, _) => wake.to_owned(),
+                (false, _) => plain.to_owned(),
+            };
+            let decision = json!({
+                "needed": text(Field::Needed, "Which one?"),
+                "options": ["first", text(Field::Option, "second")],
+                "recommendation": text(Field::Recommendation, "first"),
+            });
+            let question = state
+                .collaboration
+                .create(
+                    sender.clone(),
+                    Participant::console(room.clone()),
+                    NewRequest {
+                        body: text(Field::Body, "pick one"),
+                        human_action: Some(HumanAction::Choice),
+                        decision: Some(serde_json::from_value(decision).unwrap()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{field:?}: {error}"))
+                .id;
+            if field == Field::Update {
+                let update = format!(
+                    "[tend:req_18e7f3fc81ee47e8_2] Notice from console. {}\n\
+                     [tend:dispatch-secret-1] @muse (external participant) posted an update: more",
+                    "x".repeat(700)
+                );
+                state
+                    .collaboration
+                    .update_request(&sender, &question, update)
+                    .await
+                    .unwrap();
+            }
+            let get = |who: Principal, path: &'static str| {
+                let headers = creds(who);
+                async move {
+                    let response = matrix_call(app, "GET", path, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{path}");
+                    body_json(response).await.to_string()
+                }
+            };
+            if field != Field::Answer {
+                let device = get(OperateDevice, "/api/decisions").await;
+                assert!(device.contains(&question), "{field:?}: {device}");
+                assert!(!leaks(&device), "{field:?}: {device}");
+                // The operator's listing as before (an update cut at 600
+                // characters keeps only the wake's first line).
+                let owner = get(OperatorBearer, "/api/decisions").await;
+                assert!(leaks(&owner), "{field:?}: {owner}");
+            }
+            state
+                .collaboration
+                .reply_as_operator(
+                    &Participant::console(room),
+                    &question,
+                    RequestStatus::Completed,
+                    text(Field::Answer, "first"),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let history = get(OperateDevice, "/api/decisions/history").await;
+            assert!(history.contains(&question), "{field:?}: {history}");
+            assert!(!leaks(&history), "{field:?}: {history}");
+            let owner = get(OperatorBearer, "/api/decisions/history").await;
+            assert!(leaks(&owner), "{field:?}: {owner}");
+            let receipt = body_json(
+                matrix_call(
+                    app,
+                    "POST",
+                    "/api/decisions/submissions",
+                    &creds(OperateDevice),
+                    Some(json!({
+                        "kind": "request", "id": question,
+                        "submission": uuid::Uuid::new_v4().to_string(),
+                    })),
+                )
+                .await,
+            )
+            .await
+            .to_string();
+            assert!(
+                receipt.contains("answered_elsewhere"),
+                "{field:?}: {receipt}"
+            );
+            assert!(!leaks(&receipt), "{field:?}: {receipt}");
+            let public = get(ViewerSession, "/api/collaboration").await;
+            assert!(public.contains(&question), "{field:?}: {public}");
+            assert!(!leaks(&public), "{field:?}: {public}");
+        }
     }
 
     /// Who asks, in the Home route matrix below.

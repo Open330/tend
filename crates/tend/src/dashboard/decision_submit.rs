@@ -168,10 +168,13 @@ fn state(whose: &Whose) -> &'static str {
 }
 
 /// The 409 (or 422) for a question already answered, from its reply.
+/// `device`: a paired device reads it, and its answer excerpt is classified
+/// whole ([`crate::decision::receipt_excerpt_for`]).
 pub(super) fn answered(
     reply: &crate::collaboration::CollaborationReply,
     mine: Option<&Submission>,
     message: String,
+    device: bool,
 ) -> (StatusCode, Value) {
     let whose = whose(reply.submission.as_deref(), mine);
     if whose == Whose::Reused {
@@ -194,7 +197,7 @@ pub(super) fn answered(
             "receipt": {
                 "state": state(&whose),
                 "outcome": reply.status,
-                "answer": crate::decision::receipt_excerpt(&reply.body),
+                "answer": crate::decision::receipt_excerpt_for(&reply.body, device),
                 "at": rfc3339(reply.at),
                 "by": by,
             },
@@ -208,6 +211,7 @@ pub(super) fn disposed(
     recorded: &crate::review::ReviewDisposition,
     mine: Option<&Submission>,
     message: String,
+    device: bool,
 ) -> (StatusCode, Value) {
     let whose = whose(recorded.submission.as_ref(), mine);
     if whose == Whose::Reused {
@@ -220,7 +224,10 @@ pub(super) fn disposed(
             "receipt": {
                 "state": state(&whose),
                 "outcome": recorded.kind,
-                "note": recorded.note.as_deref().map(crate::decision::receipt_excerpt),
+                "note": recorded
+                    .note
+                    .as_deref()
+                    .map(|note| crate::decision::receipt_excerpt_for(note, device)),
                 "at": rfc3339(recorded.at),
                 "by": recorded.by.label,
             },

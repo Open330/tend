@@ -99,6 +99,7 @@ fn request_state(
     request: &crate::collaboration::CollaborationRequest,
     mine: &Submission,
     seen: Option<u64>,
+    device: bool,
 ) -> Checked {
     match &request.reply {
         Some(reply) if is_mine(reply.submission.as_deref(), mine) => {
@@ -108,6 +109,7 @@ fn request_state(
             reply,
             Some(mine),
             format!("request {} is already answered", request.id),
+            device,
         )),
         None if request.status.is_terminal() => gone(),
         None => undecided(seen, request.generation()),
@@ -154,7 +156,7 @@ pub(in crate::dashboard) async fn check_submission(
     }
     match (check.kind, remote) {
         (CheckKind::Request, None) => request_local(state, check, mine, device).await,
-        (CheckKind::Review, None) => review_local(state, check, mine).await,
+        (CheckKind::Review, None) => review_local(state, check, mine, device).await,
         (kind, Some(alias)) => {
             let host = hosts.iter().find(|host| host.alias == alias && !host.local);
             if check.host_node.as_ref().is_some_and(|expected| {
@@ -187,15 +189,23 @@ async fn request_local(
         // Sent by or to an external participant: no such request for a
         // device (the read never acknowledges a reply).
         Ok(request) if device && crate::collaboration::involves_external(&request) => gone(),
-        Ok(request) => request_state(&request, mine, check.generation),
+        Ok(request) => request_state(&request, mine, check.generation, device),
         Err(E::NotFound(_)) => gone(),
         Err(e @ E::NotParticipant(_)) => refused(StatusCode::FORBIDDEN, e.to_string()),
         Err(other) => refused(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
     }
 }
 
-async fn review_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
-    match review_check(check, mine).read(&state.reviews).await {
+async fn review_local(
+    state: &AppState,
+    check: &SubmissionCheck,
+    mine: &Submission,
+    device: bool,
+) -> Checked {
+    match review_check(check, mine)
+        .read_for(&state.reviews, device)
+        .await
+    {
         Ok(receipt) => ok(receipt),
         Err(error) => refused(StatusCode::SERVICE_UNAVAILABLE, error),
     }
@@ -248,7 +258,7 @@ async fn request_remote(
             }
             Some(request) if request.id == check.id => {
                 if request.to.console {
-                    let (code, mut body) = request_state(&request, mine, check.generation);
+                    let (code, mut body) = request_state(&request, mine, check.generation, device);
                     if crate::collaboration::start_failed::is_start_item(&request) {
                         if let Some(receipt) = body.get_mut("receipt") {
                             receipt["host"] = json!(alias);
@@ -426,6 +436,7 @@ async fn review_from_lists(
                     recorded,
                     Some(mine),
                     format!("review {} is already decided", item.id),
+                    device,
                 ));
             }
         }

@@ -4689,3 +4689,92 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
         .unwrap();
     assert!(!open.status.is_terminal(), "{open:?}");
 }
+
+/// Mark an awaiting assignment row `Sent` ahead of its dispatch, exactly as
+/// [`super::Relay::execute`] does before the mailbox write, and return it.
+fn mark_dispatching(env: &Env, outbound_id: &str) -> super::store::Row {
+    let row = env.state.outbound.get(outbound_id).unwrap().unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&crate::collaboration::dispatch_row_id(&uuid, true)),
+            Some(super::store::DISPATCHING_NOTE),
+            1,
+        )
+        .unwrap());
+    row
+}
+
+/// A stop between the assignment's `Sent` mark and its mailbox write (or
+/// between the write and the mark's confirmation) never sends it twice: the
+/// row already reads `Sent`, which every build, the released one included,
+/// takes as handled, and the next approval sweep finishes it exactly once —
+/// dispatching it if the mailbox has no row, confirming the one it has
+/// otherwise — and fixes the engagement's inputs as the first send does.
+#[tokio::test]
+async fn an_assignment_interrupted_around_its_dispatch_is_sent_exactly_once() {
+    for already_dispatched in [false, true] {
+        let env = env().await;
+        let (pid, _) = env.participant("dots");
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+        let (status, receipt) = env.assign(&engagement.id, repo.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "awaiting_approval");
+        let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+        let awaiting = mark_dispatching(&env, &outbound_id);
+        if already_dispatched {
+            env.relay()
+                .dispatch_assignment(&awaiting, &engagement)
+                .await
+                .unwrap();
+        }
+        let events = || async {
+            env.state
+                .collaboration
+                .external_events(&super::endpoint(&engagement), 0, 10)
+                .await
+                .unwrap()
+                .events
+                .len()
+        };
+        assert_eq!(events().await, usize::from(already_dispatched));
+        // What a released build reads: a sent row, nothing left to send.
+        let stuck = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(stuck.state, State::Sent);
+        assert!(env
+            .state
+            .outbound
+            .in_state(State::AwaitingApproval)
+            .unwrap()
+            .is_empty());
+
+        env.relay().process_approvals().await;
+        env.relay().process_approvals().await;
+        assert_eq!(
+            events().await,
+            1,
+            "already dispatched: {already_dispatched}"
+        );
+        let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(row.state, State::Sent);
+        assert_eq!(row.note, None);
+        let request_id = row.request_id.unwrap();
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &request_id)
+            .await
+            .unwrap();
+        assert!(env.state.outbound.dispatching().unwrap().is_empty());
+        // The first send fixed the inputs: the same set now goes directly.
+        let (status, receipt) = env.assign(&engagement.id, repo).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "sent", "{receipt}");
+        assert_eq!(events().await, 2);
+    }
+}

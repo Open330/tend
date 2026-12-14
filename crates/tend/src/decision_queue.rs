@@ -201,45 +201,29 @@ pub struct QuestionUpdate {
     pub at: OffsetDateTime,
 }
 
-/// What a paired device reads for a question's body, `decision.needed` or
-/// update that is one of tend's external wake prompts.
-pub const GENERIC_QUESTION_TEXT: &str = crate::collaboration::older::GENERIC_QUESTION_TITLE;
+/// What a paired device or a public reader reads in place of a free-text
+/// field that is one of tend's external wake prompts
+/// ([`crate::collaboration::hide_external_wake_value`]).
+pub const GENERIC_QUESTION_TEXT: &str = crate::collaboration::redact::PLACEHOLDER;
 
 impl HumanRequestEntry {
-    /// For a paired device: the body, `decision.needed` and each update
-    /// that is one of tend's external wake prompts
-    /// ([`crate::collaboration::external_wake_prompt`], every wording it has
-    /// had, a legacy full-format wake with its marker below the first line
-    /// included), classified on the whole stored text of `source` (before
-    /// an update is shortened) and on the text listed, read as
-    /// [`GENERIC_QUESTION_TEXT`]. The operator's entry is never passed here.
-    pub fn hide_external_wake(
+    /// For a paired device: each update whose whole stored text in `source`
+    /// is one of tend's external wake prompts (the listed text is shortened,
+    /// so a marker past the cut is only in the source) reads
+    /// [`GENERIC_QUESTION_TEXT`]. Every other free-text field is classified
+    /// whole where it is listed, by
+    /// [`crate::collaboration::hide_external_wake_value`] over the response.
+    pub fn hide_external_wake_updates(
         &mut self,
         source: Option<&crate::collaboration::CollaborationRequest>,
     ) {
-        use crate::collaboration::external_wake_prompt as wake;
-        let generic = |text: &mut String| {
-            text.clear();
-            text.push_str(GENERIC_QUESTION_TEXT);
-        };
-        if wake(&self.body) || source.is_some_and(|r| wake(&r.body)) {
-            generic(&mut self.body);
-        }
-        let stored_needed = source
-            .and_then(|r| r.decision.as_ref())
-            .and_then(|d| d.needed.as_deref())
-            .is_some_and(wake);
-        if let Some(needed) = self.decision.as_mut().and_then(|d| d.needed.as_mut()) {
-            if stored_needed || wake(needed) {
-                generic(needed);
-            }
-        }
         for update in &mut self.updates {
             let stored = source
                 .and_then(|r| r.updates.iter().find(|u| u.sequence == update.sequence))
-                .is_some_and(|u| wake(&u.body));
-            if stored || wake(&update.body) {
-                generic(&mut update.body);
+                .is_some_and(|u| crate::collaboration::external_wake_prompt(&u.body));
+            if stored {
+                update.body.clear();
+                update.body.push_str(GENERIC_QUESTION_TEXT);
             }
         }
     }
@@ -649,9 +633,11 @@ pub async fn read_pending_for(
         for item in &mut queue.items {
             if let PendingItem::HumanRequest(entry) = item {
                 let source = human.requests.iter().find(|r| r.id == entry.request_id);
-                entry.hide_external_wake(source);
+                entry.hide_external_wake_updates(source);
             }
         }
+        // Every free-text field that is an external wake prompt, whole.
+        crate::collaboration::hide_external_wake_typed(&mut queue);
         // Then every text left (a question's body, `decision.needed`, its
         // updates) loses any external row's id, cut short or whole.
         crate::collaboration::redact::redact_typed(&mut queue);
@@ -770,8 +756,10 @@ pub async fn read_history_for(
                 .iter()
                 .chain(&closed)
                 .find(|r| r.id == entry.request_id);
-            entry.hide_external_wake(source);
+            entry.hide_external_wake_updates(source);
         }
+        // The answer, the question and every other free-text field, whole.
+        crate::collaboration::hide_external_wake_typed(&mut history);
     }
     // Every other text (an answer, a question naming an external row) too.
     if hide_external {

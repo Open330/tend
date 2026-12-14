@@ -324,7 +324,7 @@ pub(super) async fn handle(
 
         RequestBody::ReviewSubmissionCheck { check, device } => {
             *kind = "review_submission_check";
-            match Box::pin(check.read(reviews)).await {
+            match Box::pin(check.read_for(reviews, device)).await {
                 Ok(mut receipt) => {
                     if device {
                         crate::collaboration::redact::redact_value(&mut receipt);

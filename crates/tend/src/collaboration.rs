@@ -756,6 +756,45 @@ pub fn external_wake_prompt(prompt: &str) -> bool {
             }))
 }
 
+/// Every string of `value`, at any depth, that is one of tend's external
+/// wake prompts ([`external_wake_prompt`], classified on the whole string)
+/// reads [`redact::PLACEHOLDER`]. The one rule for every free-text field a
+/// paired device or a public reader gets from a decision or collaboration
+/// entry: a question's body, title, `decision.needed`, `recommendation`,
+/// options, an answer, update and progress bodies, receipt excerpts (taken
+/// whole, before they are cut). Ids and other structured strings are never
+/// wake prompts, so they are left as they are.
+pub fn hide_external_wake_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            if external_wake_prompt(text) {
+                redact::PLACEHOLDER.clone_into(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_external_wake_value),
+        Value::Object(fields) => fields.values_mut().for_each(hide_external_wake_value),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// [`hide_external_wake_value`] over a typed response, through its JSON
+/// form; a value that does not read back (only strings change, so it never
+/// should) is replaced by its default, so nothing unclassified is returned.
+pub fn hide_external_wake_typed<T>(typed: &mut T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + Default,
+{
+    let classified = serde_json::to_value(&*typed).ok().and_then(|mut value| {
+        hide_external_wake_value(&mut value);
+        serde_json::from_value(value).ok()
+    });
+    *typed = classified.unwrap_or_else(|| {
+        tracing::warn!("a classified response did not read back; sending it empty");
+        T::default()
+    });
+}
+
 /// Take `last_prompt` out of a serialized agent row (or every row of an
 /// array, or of an object's `agents`) when it is an external wake prompt
 /// ([`external_wake_prompt`]): the field is left out entirely, with no

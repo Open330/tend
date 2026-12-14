@@ -1181,8 +1181,10 @@ async fn review_decide(
         .map(str::to_owned);
     let mine = submission.as_ref();
     let (status, outcome, mut body) = match &remote {
-        Some(alias) => review_remote(&state, &hosts, alias, &id, &decision, &by, mine).await,
-        None => review_local(&state, &id, &decision, note, &by, mine).await,
+        Some(alias) => {
+            review_remote(&state, &hosts, alias, &id, &decision, &by, mine, device).await
+        }
+        None => review_local(&state, &id, &decision, note, &by, mine, device).await,
     };
     if device {
         device_review_body(&mut body, remote.is_some());
@@ -1275,6 +1277,7 @@ async fn review_local(
     note: Option<String>,
     by: &str,
     mine: Option<&Submission>,
+    device: bool,
 ) -> ReviewResult {
     use crate::review::ReviewError;
     let item = match state.reviews.get(id.to_owned()).await {
@@ -1365,7 +1368,9 @@ async fn review_local(
                 .ok()
                 .and_then(|item| item.disposition)
             {
-                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                Some(recorded) => {
+                    with_audit(decision_submit::disposed(&recorded, mine, message, device))
+                }
                 None => review_failure(StatusCode::CONFLICT, message),
             }
         }
@@ -1414,6 +1419,7 @@ fn checks_submissions(host: &crate::fleet::FleetHostSnapshot) -> bool {
 /// (`fleet_decision_submission_v1`); an older host takes only an unkeyed
 /// decision, as before.
 #[allow(clippy::too_many_lines)] // each refusal names its own reason
+#[allow(clippy::too_many_arguments)]
 async fn review_remote(
     state: &AppState,
     hosts: &[crate::fleet::FleetHostSnapshot],
@@ -1422,6 +1428,7 @@ async fn review_remote(
     decision: &ReviewDecision,
     by: &str,
     mine: Option<&Submission>,
+    device: bool,
 ) -> ReviewResult {
     use crate::fleet::{FleetOperation, FleetReviewDispose, FleetReviewOutcome, HostAccessMode};
     let Some(fleet) = &state.fleet else {
@@ -1515,7 +1522,9 @@ async fn review_remote(
         }
         Some(FleetReviewOutcome::Conflict { message, item }) => {
             match item.and_then(|item| item.disposition) {
-                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                Some(recorded) => {
+                    with_audit(decision_submit::disposed(&recorded, mine, message, device))
+                }
                 // The host names what it holds only in words.
                 None => with_audit(decision_submit::elsewhere_said(message)),
             }
@@ -1974,7 +1983,7 @@ async fn answer_local(
                 .ok()
                 .and_then(|request| request.reply)
             {
-                Some(reply) => decision_submit::answered(&reply, mine, e.to_string()),
+                Some(reply) => decision_submit::answered(&reply, mine, e.to_string(), device),
                 None => failure(StatusCode::CONFLICT, e.to_string()),
             }
         }
@@ -1996,6 +2005,7 @@ fn start_recovery_receipt(
     alias: &str,
     row: &crate::collaboration::CollaborationRequest,
     recovery: &crate::collaboration::start_failed::StartRecovery,
+    device: bool,
 ) -> Option<(StatusCode, serde_json::Value)> {
     use crate::collaboration::{start_failed::attempt_generation, RequestStatus};
     if row.id != recovery.id || attempt_generation(row) != Some(recovery.attempt) {
@@ -2023,6 +2033,7 @@ fn start_recovery_receipt(
             reply,
             Some(mine),
             format!("start recovery on {alias} was already answered"),
+            device,
         ));
     }
     let generation = row.generation();
@@ -2166,7 +2177,7 @@ async fn answer_remote(
             choice,
             submission: submission.clone(),
         };
-        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery) {
+        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery, device) {
             return receipt;
         }
         let result = fleet
@@ -2183,7 +2194,7 @@ async fn answer_remote(
             if let Some(receipt) = result
                 .collaboration_request
                 .as_ref()
-                .and_then(|row| start_recovery_receipt(alias, row, &recovery))
+                .and_then(|row| start_recovery_receipt(alias, row, &recovery, device))
             {
                 return receipt;
             }
@@ -2191,7 +2202,7 @@ async fn answer_remote(
         // A missing write reply is ambiguous. Read the same attempt before
         // telling the caller whether the choice was recorded.
         if let Ok(Some(row)) = read_back().await {
-            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery) {
+            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery, device) {
                 return receipt;
             }
         }
@@ -2255,7 +2266,7 @@ async fn answer_remote(
             },
             Err(error) if error.contains("already terminal") => match read_back().await {
                 Ok(Some(now)) => match now.reply {
-                    Some(reply) => decision_submit::answered(&reply, mine, error),
+                    Some(reply) => decision_submit::answered(&reply, mine, error, device),
                     None => failure(StatusCode::CONFLICT, error),
                 },
                 _ => decision_submit::elsewhere_said(error),
@@ -2279,9 +2290,12 @@ async fn answer_remote(
             .is_some_and(|reply| reply.status == status && reply.body == body.trim());
         return match (&stored.reply, same) {
             (_, true) => recorded(receipt),
-            (Some(reply), false) => {
-                decision_submit::answered(reply, None, format!("request {id} is already answered"))
-            }
+            (Some(reply), false) => decision_submit::answered(
+                reply,
+                None,
+                format!("request {id} is already answered"),
+                device,
+            ),
             (None, false) => failure(
                 StatusCode::CONFLICT,
                 format!("request {id} is already answered"),

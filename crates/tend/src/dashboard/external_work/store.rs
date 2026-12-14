@@ -48,6 +48,15 @@ const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
     DROP TABLE IF EXISTS notified; \
     DROP TABLE IF EXISTS relayed;";
 
+/// The note on an approved assignment marked `Sent` before its mailbox
+/// dispatch is confirmed. The mark comes first so that no build, this one or
+/// an earlier one that knows dispatch ids only as `dispatch-<uuid>`, ever
+/// dispatches the same approved row twice after a stop between the two
+/// writes: a row in this state is `Sent` to every build, and this build
+/// dispatches it again at its next sweep (the mailbox dedupes it by its
+/// dispatch id), then clears the note.
+pub(in crate::dashboard) const DISPATCHING_NOTE: &str = "dispatching";
+
 /// Where a proposal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -392,6 +401,34 @@ impl Store {
             .map_err(io::Error::other)
     }
 
+    /// The approved assignments marked `Sent` before their dispatch was
+    /// confirmed ([`DISPATCHING_NOTE`]): the mailbox write may not have
+    /// happened yet, so they are dispatched again (the mailbox dedupes by
+    /// dispatch id).
+    pub(in crate::dashboard) fn dispatching(&self) -> io::Result<Vec<Row>> {
+        self.rows("state = 'sent' AND note = ?1", &DISPATCHING_NOTE)
+    }
+
+    /// The dispatch of a row marked `Sent` ahead of it is confirmed: its
+    /// [`DISPATCHING_NOTE`] is cleared and `request_id` recorded (the row a
+    /// retry found may be stored under the other id shape). `false` when the
+    /// row was not waiting on one.
+    pub(in crate::dashboard) fn finish_dispatch(
+        &self,
+        id: &str,
+        request_id: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET note = NULL, request_id = ?3, updated_at = ?4 \
+                 WHERE id = ?1 AND state = 'sent' AND note = ?2",
+                params![id, DISPATCHING_NOTE, request_id, at],
+            )
+            .map(|changed| changed == 1)
+            .map_err(io::Error::other)
+    }
+
     fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
         Self::rows_in(&self.connection(), filter, [value])
     }
@@ -498,11 +535,21 @@ impl Store {
     /// Whether this engagement has sent anything yet: its first send always
     /// needs the owner.
     pub(in crate::dashboard) fn has_sent(&self, engagement_id: &str) -> io::Result<bool> {
+        self.has_sent_besides(engagement_id, "")
+    }
+
+    /// [`Self::has_sent`], not counting the row `except` (one marked `Sent`
+    /// ahead of its dispatch, [`Self::dispatching`]).
+    pub(in crate::dashboard) fn has_sent_besides(
+        &self,
+        engagement_id: &str,
+        except: &str,
+    ) -> io::Result<bool> {
         self.connection()
             .query_row(
                 "SELECT COUNT(*) FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
-                 AND kind IN ('assignment', 'answer')",
-                params![engagement_id],
+                 AND kind IN ('assignment', 'answer') AND id != ?2",
+                params![engagement_id, except],
                 |row| row.get::<_, i64>(0),
             )
             .map(|count| count > 0)

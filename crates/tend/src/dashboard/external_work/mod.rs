@@ -458,6 +458,27 @@ fn outbound_sender() -> Participant {
     from
 }
 
+/// The mailbox request an approved assignment row is dispatched as: its
+/// proposer, the request (its dispatch id the row's own uuid) and that uuid.
+fn assignment_request(row: &Row) -> Result<(Participant, NewRequest, uuid::Uuid), String> {
+    let proposer: Participant = serde_json::from_str(&row.proposer)
+        .map_err(|_| "the proposer record is unreadable".to_owned())?;
+    let contract = row.payload.contract(&row.id)?;
+    let uuid =
+        uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).map_err(|e| e.to_string())?;
+    let request = NewRequest {
+        dispatch_id: Some(uuid.hyphenated().to_string()),
+        kind: RequestKind::Task,
+        body: row.payload.render(),
+        expects_reply: true,
+        workspace_id: Some(row.workspace_id.clone()),
+        work_id: Some(row.work_id.clone()),
+        task_contract: Some(contract),
+        ..NewRequest::default()
+    };
+    Ok((proposer, request, uuid))
+}
+
 /// The mailbox endpoint of an engagement.
 pub(in crate::dashboard) fn endpoint(engagement: &Engagement) -> Participant {
     Participant::external(&engagement.participant_id, &engagement.id)
@@ -1207,40 +1228,44 @@ impl Relay {
         }
         let request_id = match &row.payload {
             Payload::Assignment { .. } => {
-                let proposer: Participant = serde_json::from_str(&row.proposer)
-                    .map_err(|_| "the proposer record is unreadable".to_owned())?;
-                let contract = row.payload.contract(&row.id)?;
-                let dispatch_id = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_"))
-                    .map(|id| id.hyphenated().to_string())
-                    .map_err(|e| e.to_string())?;
-                let request = NewRequest {
-                    dispatch_id: Some(dispatch_id),
-                    kind: RequestKind::Task,
-                    body: row.payload.render(),
-                    expects_reply: true,
-                    workspace_id: Some(row.workspace_id.clone()),
-                    work_id: Some(row.work_id.clone()),
-                    task_contract: Some(contract),
-                    ..NewRequest::default()
-                };
-                let dispatched = Box::pin(self.collaboration.external_dispatch(
-                    proposer,
-                    endpoint(&engagement),
-                    request,
-                    engagement_deadline(&engagement),
-                ))
-                .await
-                .map_err(|e| e.to_string())?;
-                // B can return a committed request that is already terminal —
-                // an exact retry of a dispatch whose window closed before this
-                // attempt lands as the stored `Cancelled`/`Expired` row rather
-                // than an error. Treat that as a failed send: do NOT mark it
-                // Sent, do NOT fix inputs, and do NOT remember the payload as
-                // approved. The caller sees the refusal and the row is Refused.
-                if dispatched.status.is_terminal() {
-                    return Err("the engagement expired before the assignment could be sent".into());
+                let (_, _, uuid) = assignment_request(row)?;
+                // Marked `Sent` (with the id it is about to get) before the
+                // mailbox write, so a stop between the two never lets any
+                // build dispatch it twice ([`store::DISPATCHING_NOTE`]).
+                let minted = collaboration::dispatch_row_id(&uuid, true);
+                if !self
+                    .store
+                    .transition(
+                        &row.id,
+                        State::AwaitingApproval,
+                        State::Sent,
+                        Some(&minted),
+                        Some(store::DISPATCHING_NOTE),
+                        now_unix(),
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("the row is no longer waiting to be sent".into());
                 }
-                dispatched.id
+                match self.dispatch_assignment(row, &engagement).await {
+                    Ok(id) => {
+                        // A failed clear leaves the row for the next sweep,
+                        // which finds it dispatched and clears it then.
+                        let _ = self.store.finish_dispatch(&row.id, &id, now_unix());
+                        id
+                    }
+                    Err(error) => {
+                        let _ = self.store.transition(
+                            &row.id,
+                            State::Sent,
+                            State::Refused,
+                            None,
+                            Some(&error),
+                            now_unix(),
+                        );
+                        return Err(error);
+                    }
+                }
             }
             Payload::Answer {
                 request_id,
@@ -1318,6 +1343,109 @@ impl Relay {
                 .approve_payload(&engagement.id, &row.payload.approval_hash(), at)
                 .map_err(|e| e.to_string())?;
         }
+        Ok(request_id)
+    }
+
+    /// Dispatch an approved assignment row to its engagement. B can return a
+    /// committed request that is already terminal (an exact retry of a
+    /// dispatch whose window closed before this attempt lands as the stored
+    /// `Cancelled`/`Expired` row rather than an error): that is a failed
+    /// send, so the caller refuses the row, does NOT fix inputs and does NOT
+    /// remember the payload as approved.
+    async fn dispatch_assignment(
+        &self,
+        row: &Row,
+        engagement: &Engagement,
+    ) -> Result<String, String> {
+        let (proposer, request, _) = assignment_request(row)?;
+        let dispatched = Box::pin(self.collaboration.external_dispatch(
+            proposer,
+            endpoint(engagement),
+            request,
+            engagement_deadline(engagement),
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+        if dispatched.status.is_terminal() {
+            return Err("the engagement expired before the assignment could be sent".into());
+        }
+        Ok(dispatched.id)
+    }
+
+    /// Finish the assignments marked `Sent` ahead of their dispatch
+    /// ([`store::DISPATCHING_NOTE`]) that a stop interrupted: one already in
+    /// the mailbox (under either id shape) is confirmed as it is; one that is
+    /// not is dispatched now under the same dispatch id, or refused if that
+    /// fails. Either way the first send fixes the engagement's inputs and the
+    /// payload is remembered as approved, as [`Self::execute`] does.
+    pub(in crate::dashboard) async fn recover_dispatching(&self) {
+        let Ok(rows) = self.store.dispatching() else {
+            return;
+        };
+        for row in rows {
+            let _sending = SENDING.lock().await;
+            let mut done = row.clone();
+            match self.redispatch(&row).await {
+                Ok(request_id) => {
+                    done.request_id = Some(request_id);
+                    self.audit(&done, "recovery", "sent_recovered").await;
+                }
+                Err(error) => {
+                    let _ = self.store.transition(
+                        &row.id,
+                        State::Sent,
+                        State::Refused,
+                        None,
+                        Some(&error),
+                        now_unix(),
+                    );
+                    done.state = State::Refused;
+                    self.audit(&done, "recovery", "approved_refused").await;
+                }
+            }
+        }
+    }
+
+    async fn redispatch(&self, row: &Row) -> Result<String, String> {
+        let (proposer, _, uuid) = assignment_request(row)?;
+        let mut stored = None;
+        for id in [
+            collaboration::dispatch_row_id(&uuid, true),
+            collaboration::dispatch_row_id(&uuid, false),
+        ] {
+            if let Ok(found) = self.collaboration.peek_for(&proposer, &id).await {
+                stored = Some(found.id);
+                break;
+            }
+        }
+        let request_id = if let Some(id) = stored {
+            id
+        } else {
+            let engagement = self
+                .external
+                .engagements()
+                .into_iter()
+                .find(|e| e.id == row.engagement_id && e.participant_id == row.participant_id)
+                .ok_or_else(|| "the engagement no longer exists".to_owned())?;
+            self.dispatch_assignment(row, &engagement).await?
+        };
+        let at = now_unix();
+        let first = !self
+            .store
+            .has_sent_besides(&row.engagement_id, &row.id)
+            .map_err(|e| e.to_string())?;
+        self.store
+            .finish_dispatch(&row.id, &request_id, at)
+            .map_err(|e| e.to_string())?;
+        if first {
+            let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
+            self.store
+                .fix_inputs(&row.engagement_id, &keys, at)
+                .map_err(|e| e.to_string())?;
+        }
+        self.store
+            .approve_payload(&row.engagement_id, &row.payload.approval_hash(), at)
+            .map_err(|e| e.to_string())?;
         Ok(request_id)
     }
 
@@ -1492,6 +1620,7 @@ impl Relay {
     /// Carry out answered approval cards: approved rows go out (if their
     /// engagement still allows it), declined or closed ones are dropped.
     pub(in crate::dashboard) async fn process_approvals(&self) {
+        self.recover_dispatching().await;
         let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
             return;
         };
