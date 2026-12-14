@@ -1506,6 +1506,110 @@ mod tests {
         assert!(owner.to_string().contains("snooze_wake"), "{owner}");
     }
 
+    /// A released snooze over two Fleet hosts: a device's read with one host
+    /// offline moves part of it, a later device read with the host back
+    /// finishes it, and then an ordinary card's removal wakes it on a
+    /// device's read; the operator's read keeps that wake.
+    #[tokio::test]
+    async fn a_released_snooze_moved_over_device_reads_wakes_and_the_wake_stays() {
+        let stored = |id: &str, host: &str| {
+            json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
+                "host": host, "actionable": true,
+                "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
+                          "summary": "Check the parser"}})
+        };
+        let keyed = |id: &str, host: &str, device: bool| {
+            let mut card = stored(id, host);
+            let legacy = shown_revision(&card);
+            if device {
+                card["entry"]["summary"] = json!("Result for review");
+            }
+            card["entry"]["card_keys"] =
+                json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            card
+        };
+        let board = |hosts: Value, items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": hosts,
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let both = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
+                          {"alias": "h2", "covers": ["a", "b", "c"]}]);
+        let offline = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
+                             {"alias": "h2", "covers": [], "error": "offline"}]);
+        let before = Activity::read(&board(
+            both.clone(),
+            vec![stored("a", "h1"), stored("b", "h2")],
+        ));
+        let snooze = before.snooze("p").unwrap().released();
+        let key = format!("snooze:{}", public_id("a"));
+        let store = Store::open(None).unwrap();
+        store.operators.lock().await.insert(
+            "owner".into(),
+            HashMap::from([(
+                key.clone(),
+                Mark {
+                    snooze: Some(snooze),
+                    ..Mark::default()
+                },
+            )]),
+        );
+        let wake = |store: &Store| {
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store.operators.lock().await["owner"][&key]
+                    .snooze
+                    .as_ref()
+                    .unwrap()
+                    .wake
+                    .as_ref()
+                    .map(|wake| wake.reason.clone())
+            }
+        };
+        store
+            .view(
+                board(offline, vec![keyed("a", "h1", true)]),
+                "owner",
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(wake(&store).await, None);
+        store
+            .view(
+                board(
+                    both.clone(),
+                    vec![keyed("a", "h1", true), keyed("b", "h2", true)],
+                ),
+                "owner",
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(wake(&store).await, None);
+        store
+            .view(
+                board(both.clone(), vec![keyed("a", "h1", true)]),
+                "owner",
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+        store
+            .apply(
+                board(both, vec![keyed("a", "h1", false)]),
+                "owner",
+                false,
+                None,
+            )
+            .await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+    }
+
     #[tokio::test]
     async fn a_device_seen_ordinary_wake_survives_the_decision_being_answered() {
         let quiet = one_host();

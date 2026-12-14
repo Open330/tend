@@ -39,6 +39,12 @@ pub(super) struct Snooze {
     /// operator's next read takes them out ([`Activity::settle_quiet`]).
     #[serde(default)]
     quiet: bool,
+    /// The keyed events [`Activity::rekey`] moved this baseline's events to
+    /// (each an ordinary card's), over every read so far, while `quiet` is
+    /// false: once every event the baseline holds is one of them, it holds
+    /// no external card and is compared whole.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    moved: BTreeSet<String>,
 }
 
 /// The board field carrying the operator's board's own snooze sample
@@ -155,6 +161,13 @@ fn card_event(card: &Value) -> (String, Option<String>) {
 }
 
 impl Snooze {
+    /// As a build before baselines left external cards out saved it.
+    #[cfg(test)]
+    pub(super) fn released(mut self) -> Self {
+        self.quiet = false;
+        self
+    }
+
     pub(super) fn returned(&mut self, wake: Wake) {
         self.wake = Some(wake);
         self.baseline = Sample::default();
@@ -290,6 +303,7 @@ impl Activity {
                 .cloned()
                 .unwrap_or_default(),
             quiet: true,
+            moved: BTreeSet::new(),
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
@@ -338,29 +352,40 @@ impl Activity {
     /// this read cannot map stays as it was.
     pub(super) fn rekey(&self, mark: &mut Snooze) -> bool {
         let mut changed = false;
-        let mut every_event_moved = true;
         for baseline in mark.baseline.hosts.values_mut() {
             for events in [&mut baseline.turn, &mut baseline.fyi] {
-                let moved: Vec<&String> = events
+                let moved: Vec<String> = events
                     .iter()
-                    .filter_map(|event| self.legacy.get(event))
+                    .filter_map(|event| self.legacy.get(event).cloned())
                     .collect();
-                every_event_moved &= moved.len() == events.len();
                 if moved.is_empty() {
                     continue;
                 }
-                let moved: Vec<String> = moved.into_iter().cloned().collect();
                 events.retain(|event| !self.legacy.contains_key(event));
+                if !mark.quiet {
+                    mark.moved.extend(moved.iter().cloned());
+                }
                 events.extend(moved);
                 changed = true;
             }
         }
         // A snooze saved before baselines left external cards out
-        // (`quiet` false) whose every event this read moved to an ordinary
+        // (`quiet` false) whose every event has been moved, on this read or
+        // an earlier one (a Fleet host may come back later), to an ordinary
         // card's keyed one holds no external card: it is compared whole from
         // now on, so an ordinary card's removal wakes it on any view.
-        if changed && every_event_moved && !mark.quiet && mark.host_scoped {
-            mark.quiet = true;
+        if changed && !mark.quiet && mark.host_scoped {
+            let complete = mark.baseline.hosts.values().all(|baseline| {
+                baseline
+                    .turn
+                    .iter()
+                    .chain(&baseline.fyi)
+                    .all(|event| mark.moved.contains(event))
+            });
+            if complete {
+                mark.quiet = true;
+                mark.moved.clear();
+            }
         }
         changed
     }
@@ -537,6 +562,61 @@ mod tests {
         let one = Activity::read(&board(vec![card("a", true)]));
         assert!(one.rekey(&mut partly));
         assert!(!partly.quiet);
+    }
+
+    /// The same over two Fleet hosts read at different times: the first
+    /// read has B's host offline and moves only A; the baseline is saved
+    /// (serialized) as it stands. When the host is back the next read moves
+    /// B, the whole baseline is now moved (A on the earlier read), and the
+    /// snooze is compared whole: B's removal wakes it.
+    #[test]
+    fn a_released_snooze_moved_over_two_reads_wakes_when_an_ordinary_card_goes() {
+        let card = |id: &str, host: &str, keys: bool| {
+            let mut card = json!({"type": "decision", "id": id, "project_id": "p", "host": host,
+                "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
+                          "summary": "Check"}});
+            if keys {
+                let legacy = super::legacy_revision(&card);
+                card["entry"]["summary"] = json!("Result for review");
+                card["entry"]["card_keys"] =
+                    json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            }
+            card
+        };
+        let board = |hosts: Value, items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": hosts,
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let both = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
+                          {"alias": "h2", "covers": ["a", "b", "c"]}]);
+        let before = Activity::read(&board(
+            both.clone(),
+            vec![card("a", "h1", false), card("b", "h2", false)],
+        ));
+        let mut mark = before.snooze("p").unwrap();
+        mark.observed = before.observed;
+        mark.quiet = false;
+        let offline = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
+                             {"alias": "h2", "covers": [], "error": "offline"}]);
+        let first = Activity::read(&board(offline, vec![card("a", "h1", true)]));
+        assert!(first.rekey(&mut mark));
+        assert!(!mark.quiet);
+        assert_eq!(first.wake_reason(&mark), None);
+        let mut mark: Snooze =
+            serde_json::from_value(serde_json::to_value(&mark).unwrap()).unwrap();
+        let back = Activity::read(&board(
+            both.clone(),
+            vec![card("a", "h1", true), card("b", "h2", true)],
+        ));
+        assert!(back.rekey(&mut mark));
+        assert!(mark.quiet);
+        assert_eq!(back.wake_reason(&mark), None);
+        let mark: Snooze = serde_json::from_value(serde_json::to_value(&mark).unwrap()).unwrap();
+        let gone = Activity::read(&board(both, vec![card("a", "h1", true)]));
+        assert_eq!(gone.wake_reason(&mark), Some("your_turn"));
     }
 
     /// A Fleet host the device board cannot read (`needs_update`) is sampled
