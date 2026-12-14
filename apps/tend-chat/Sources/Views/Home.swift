@@ -124,6 +124,10 @@ struct ChatHome: View {
             settling = nil
             if now != .detailOnly { listFolded = false }
         }
+        .onChange(of: searching) { _, now in
+            // A search the person starts keeps the list in view.
+            if now { settling?.cancel(); settling = nil }
+        }
         #if os(iOS)
         .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
         #endif
@@ -262,15 +266,16 @@ struct ChatHome: View {
     /// iPadOS sets the columns back to its own choice as it first lays the
     /// split view out (measured: a fold on the first look was undone at
     /// once), so a fold then waits for it to settle. A newer measurement
-    /// starts the wait again; a change to the columns meanwhile (the person
-    /// showing the list) cancels it.
+    /// starts the wait again; the person moving the list or starting a
+    /// search meanwhile cancels it. At the end the width alone decides:
+    /// fold when too narrow, unfold a list folded here when wide enough.
     private func settle() {
         settling?.cancel()
         settling = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
             settling = nil
-            fold(narrowing: true)
+            fold(narrowing: windowWidth < listWidth + roomMin + 40)
         }
     }
     #endif

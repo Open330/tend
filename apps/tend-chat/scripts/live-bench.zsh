@@ -17,9 +17,12 @@ here=${0:A:h}
   cargo test -q --release -p tend --features dashboard --lib live_bench_serve -- --ignored --nocapture \
   > $out/server.txt 2>&1) &
 server=$!
-# The server goes with the script, however it ends.
-trap 'kill $server 2>/dev/null; wait $server 2>/dev/null' INT TERM
-trap 'kill $server 2>/dev/null' EXIT
+# The server goes with the script, however it ends: the whole tree, as
+# cargo runs the test binary as a child of its own.
+stop() { local child; for child in $(pgrep -P $1); do stop $child; done; kill $1 2>/dev/null || true; }
+client=
+trap 'stop $server; [ -n "$client" ] && stop $client; exit 130' INT TERM
+trap 'stop $server' EXIT
 for _ in {1..6000}; do
   [ -s $out/token ] && break
   kill -0 $server 2>/dev/null || { echo "the server stopped: $out/server.txt"; exit 1; }
@@ -27,7 +30,10 @@ for _ in {1..6000}; do
 done
 [ -s $out/token ] || { echo "the server did not start: $out/server.txt"; exit 1; }
 sleep 1
-"$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $seconds $out/shown > $out/app.txt 2>&1
+# In the background, so a signal reaches the traps at once.
+"$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $seconds $out/shown > $out/app.txt 2>&1 &
+client=$!
+wait $client
 wait $server
 trap - EXIT
 python3 $here/live-bench-report.py $out

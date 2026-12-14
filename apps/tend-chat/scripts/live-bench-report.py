@@ -20,6 +20,8 @@ streams = sum(1 for _, path in requests if path == "/api/device/events")
 if len(fleet) < 2:
     sys.exit(f"{os.path.basename(out)}: {len(fleet)} fleet fetch(es): too few to measure (see app.txt)")
 minutes = (fleet[-1] - fleet[0]) / 60000
+if minutes <= 0:
+    sys.exit(f"{os.path.basename(out)}: {len(fleet)} fleet fetches in no time: too short to measure")
 gaps = [(b - a) / 1000 for a, b in zip(fleet, fleet[1:])]
 # N fetches span N-1 gaps: the rate counts the gaps.
 print(f"{os.path.basename(out)}: {len(fleet)} fleet fetches in {minutes:.1f} min = {len(gaps) / minutes:.1f}/min, "
