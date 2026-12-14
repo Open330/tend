@@ -1040,9 +1040,12 @@ final class ChatStore {
     }
 
     /// Looked at by the poller itself, each second: it outlives windows.
+    /// Set by `--bench-live`: a window counts as seen without one on screen.
+    static var benchSeen: Bool?
     private var seen: Bool {
         #if os(macOS)
-        NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
+        if let benchSeen = Self.benchSeen { return benchSeen }
+        return NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
         #else
         onScreen
         #endif

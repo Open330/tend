@@ -10,6 +10,8 @@ import SwiftUI
 enum SnapshotRunner {
     static func runIfAsked() {
         let arguments = CommandLine.arguments
+        LiveBench.runIfAsked()
+        ResizeShots.runIfAsked()
         if let option = arguments.dropFirst().first, ["--prepare-chat-bench", "--bench-chat-large"].contains(option) {
             let launchedAt = ProcessInfo.processInfo.environment["TEND_CHAT_BENCH_LAUNCH"].flatMap(Double.init)
             guard arguments.count > 2 else {

@@ -1,0 +1,25 @@
+#!/bin/zsh
+# Live bench: one Tend Chat build against one dashboard build, on a busy
+# synthetic fleet (4 hosts x 50 agents, a clock tick every 50 ms, an
+# answer every 15 s). Prints fleet fetches per minute and how long each
+# answer took to show in the chat. See ../PERFORMANCE.md.
+#
+#   live-bench.zsh <tend checkout> <Tend Chat binary> <seconds> <out dir> [port]
+#
+# The checkout must have the ignored `live_bench_serve` test (in
+# crates/tend/src/dashboard/devices/tests.rs; append it to an older one).
+# The binary is a macOS build of this app with `--bench-live`.
+set -eu
+src=${1:A}; app=$2; seconds=$3; out=${4:A}; port=${5:-18790}
+mkdir -p $out; rm -f $out/token $out/log $out/shown
+here=${0:A:h}
+(cd $src && BENCH_PORT=$port BENCH_SECONDS=$((seconds + 25)) BENCH_EVERY=15 BENCH_DIR=$out \
+  cargo test -q --release -p tend --features dashboard --lib live_bench_serve -- --ignored --nocapture \
+  > $out/server.txt 2>&1) &
+server=$!
+for _ in {1..6000}; do [ -s $out/token ] && break; sleep 0.1; done
+[ -s $out/token ] || { echo "the server did not start: $out/server.txt"; kill $server; exit 1; }
+sleep 1
+"$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $seconds $out/shown > $out/app.txt 2>&1
+wait $server
+python3 $here/live-bench-report.py $out

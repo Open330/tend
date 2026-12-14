@@ -3267,3 +3267,206 @@ async fn device_events_are_bounded_per_device_and_free_their_slot_on_disconnect(
         StatusCode::OK
     );
 }
+
+// Live benches (ignored): a dashboard on 127.0.0.1 with a busy synthetic
+// fleet, for Tend Chat to connect to. apps/tend-chat/PERFORMANCE.md tells
+// how to run them.
+
+/// 4 hosts of 50 agents each, named after projects.
+async fn busy_fleet() -> crate::fleet::FleetRuntime {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let template = store.host_snapshot("mini").await.unwrap();
+    let agent = template.remote.as_ref().unwrap().agents[0].clone();
+    let projects = ["tend", "tend-chat", "haejo", "blog", "infra"];
+    for (h, alias) in BENCH_HOSTS.iter().enumerate() {
+        let mut host = template.clone();
+        host.alias = (*alias).into();
+        host.remote.as_mut().unwrap().agents = (0..50)
+            .map(|i| {
+                let mut agent = agent.clone();
+                agent.session_id = format!("s-{h}-{i}");
+                agent.cwd = Some(format!("/work/{}", projects[i % projects.len()]));
+                agent.ai_title = Some(format!("{} {i}", projects[i % projects.len()]));
+                agent
+            })
+            .collect();
+        store.upsert_host(host).await;
+    }
+    runtime
+}
+
+const BENCH_HOSTS: [&str; 4] = ["mini", "mbp", "rtzr", "local"];
+
+fn bench_env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|value| value.parse().unwrap())
+}
+
+/// One host's agents tick their clocks: what a busy fleet does nonstop.
+async fn bench_tick(store: &crate::fleet::FleetStore, tick: usize) {
+    store
+        .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+            let at = time::OffsetDateTime::now_utc();
+            for agent in &mut host.remote.as_mut().unwrap().agents {
+                agent.last_activity_at = at;
+            }
+            host.last_seen_at = Some(at);
+        })
+        .await;
+}
+
+/// Measures a client: serves on `BENCH_PORT` for `BENCH_SECONDS`, a clock
+/// tick every 50 ms and an answer ("bench-answer-N") every `BENCH_EVERY`
+/// s. Writes the device token to `BENCH_DIR/token`, and each request and
+/// answer, with its time in ms, to `BENCH_DIR/log`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live bench, run by hand"]
+async fn live_bench_serve() {
+    use std::io::Write as _;
+    fn ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+    let port = u16::try_from(bench_env("BENCH_PORT").unwrap()).unwrap();
+    let seconds = bench_env("BENCH_SECONDS").unwrap();
+    let every = bench_env("BENCH_EVERY").unwrap_or(15);
+    let dir = std::path::PathBuf::from(std::env::var("BENCH_DIR").unwrap());
+    let log = Arc::new(std::sync::Mutex::new(
+        std::fs::File::create(dir.join("log")).unwrap(),
+    ));
+    let runtime = busy_fleet().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "bench", Some("operate"), Some("operate")).await;
+    std::fs::write(dir.join("token"), &token).unwrap();
+    let logged = log.clone();
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let line = format!(
+                "{} req {} {}\n",
+                ms(),
+                request.method(),
+                request.uri().path()
+            );
+            logged.lock().unwrap().write_all(line.as_bytes()).unwrap();
+            next.run(request)
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let started = std::time::Instant::now();
+    let (mut tick, mut answers) = (0usize, 0u64);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        bench_tick(&store, tick).await;
+        if started.elapsed().as_secs() >= every * (answers + 1) {
+            answers += 1;
+            let index = usize::try_from(answers % 50).unwrap();
+            store
+                .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+                    let agent = &mut host.remote.as_mut().unwrap().agents[index];
+                    agent.state = crate::event::AgentState::Idle;
+                    agent.last_response = Some(format!("bench-answer-{answers}"));
+                    agent.last_response_at = Some(time::OffsetDateTime::now_utc());
+                })
+                .await;
+            let line = format!("{} answer {answers}\n", ms());
+            log.lock().unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        tick += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}
+
+/// For a person to pair Tend Chat with by hand: serves on `DEV_PORT` for
+/// `DEV_SECONDS`, approves each pairing request at once (operate), ticks
+/// clocks every 50 ms, and every `DEV_EVERY` s a helper asks, answers or
+/// starts work, in turn.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "dev server, run by hand"]
+async fn dev_serve() {
+    use crate::event::AgentState;
+    let port = u16::try_from(bench_env("DEV_PORT").unwrap()).unwrap();
+    let seconds = bench_env("DEV_SECONDS").unwrap();
+    let every = bench_env("DEV_EVERY").unwrap_or(30);
+    let runtime = busy_fleet().await;
+    let store = runtime.store.clone();
+    let inner = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let approver = inner.clone();
+    let app = inner.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let approver = approver.clone();
+            async move {
+                let asks = request.uri().path() == "/auth/devices/request";
+                let response = next.run(request).await;
+                if !asks {
+                    return response;
+                }
+                let (parts, body) = response.into_parts();
+                let bytes = to_bytes(body, usize::MAX).await.unwrap();
+                if let Some(code) = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|asked| asked["user_code"].as_str().map(str::to_owned))
+                {
+                    let approval = json!({"user_code": code, "scope": "operate"});
+                    let (status, _) = call(
+                        &approver,
+                        "POST",
+                        "/api/devices/approve",
+                        Some(TOKEN),
+                        Some(approval),
+                    )
+                    .await;
+                    eprintln!("pairing {code} approved: {status}");
+                }
+                axum::response::Response::from_parts(parts, Body::from(bytes))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    eprintln!("dev server on http://127.0.0.1:{port}");
+    let started = std::time::Instant::now();
+    let (mut tick, mut events) = (0usize, 0u64);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        bench_tick(&store, tick).await;
+        if started.elapsed().as_secs() >= every * (events + 1) {
+            events += 1;
+            let index = usize::try_from((events * 7) % 50).unwrap();
+            store
+                .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+                    let now = time::OffsetDateTime::now_utc();
+                    let agent = &mut host.remote.as_mut().unwrap().agents[index];
+                    agent.state_entered_at = now;
+                    match events % 3 {
+                        1 => {
+                            agent.state = AgentState::WaitingInput;
+                            agent.last_notification =
+                                Some(format!("Question {events}: may I run the tests again?"));
+                        }
+                        2 => {
+                            agent.state = AgentState::Idle;
+                            agent.last_response =
+                                Some(format!("Answer {events}: built and tested, all green."));
+                            agent.last_response_at = Some(now);
+                        }
+                        _ => {
+                            agent.state = AgentState::Working;
+                            agent.last_prompt = Some(format!("Task {events}: tidy the logs"));
+                            agent.last_prompt_at = Some(now);
+                        }
+                    }
+                })
+                .await;
+        }
+        tick += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}

@@ -100,6 +100,12 @@ struct ChatHome: View {
         }
         .navigationSplitViewStyle(.balanced)
         #if os(macOS)
+        // `--render-resize` opens and closes the side panel this way.
+        .onReceive(NotificationCenter.default.publisher(for: ResizeShots.togglePanel)) { _ in
+            inspectingBinding.wrappedValue = inspecting == nil ? .computers : nil
+        }
+        #endif
+        #if os(macOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
             // The first look counts as narrowing: a window restored too
             // narrow for the list folds it at once.
@@ -213,11 +219,20 @@ struct ChatHome: View {
     private func fold(narrowing: Bool) {
         let both = 250 + roomMin
         if narrowing, columns != .detailOnly, windowWidth > 0, windowWidth < both + 40 {
-            withAnimation(.snappy) { columns = .detailOnly }
+            unanimated { columns = .detailOnly }
             listFolded = true
         } else if !narrowing, listFolded, columns == .detailOnly, windowWidth >= both + 120 {
-            withAnimation(.snappy) { columns = .all }
+            unanimated { columns = .all }
         }
+    }
+
+    /// Folding or unfolding the list as the window moves goes without
+    /// animation: an animated fold left the window's least width where the
+    /// fold began (measured: the drag stopped there).
+    private func unanimated(_ change: () -> Void) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction, change)
     }
     #endif
 
@@ -232,7 +247,7 @@ struct ChatHome: View {
         // A panel opening in a window too narrow for the list, the room and
         // the panel: the list makes way first, so the window keeps its size.
         if inspecting == nil, item != nil, columns != .detailOnly, windowWidth > 0, windowWidth < 250 + 760 + 40 {
-            columns = .detailOnly
+            unanimated { columns = .detailOnly }
             listFolded = true
         }
         #endif
