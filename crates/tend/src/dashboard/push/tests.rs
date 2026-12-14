@@ -1698,7 +1698,7 @@ async fn external_cards_make_no_push() {
 }
 
 /// A push for a waiting agent never previews tend's external wake prompt:
-/// the queue entry it is built from has no message from it.
+/// the device queue entry it is built from reads a generic message.
 #[test]
 fn a_waiting_agents_push_never_previews_an_external_wake() {
     let mut agent: crate::Agent = serde_json::from_value(json!({
@@ -1709,7 +1709,7 @@ fn a_waiting_agents_push_never_previews_an_external_wake() {
     }))
     .unwrap();
     let item = serde_json::to_value(crate::decision_queue::PendingItem::AgentWaiting(
-        crate::decision_queue::agent_entry(&agent),
+        crate::decision_queue::device_agent_entry(&agent),
     ))
     .unwrap();
     let pushed = entry(&item).expect("a waiting agent is pushed");
@@ -1720,7 +1720,7 @@ fn a_waiting_agents_push_never_previews_an_external_wake() {
     );
     agent.last_prompt = Some("port the parser".into());
     let item = serde_json::to_value(crate::decision_queue::PendingItem::AgentWaiting(
-        crate::decision_queue::agent_entry(&agent),
+        crate::decision_queue::device_agent_entry(&agent),
     ))
     .unwrap();
     assert!(format!("{:?}", entry(&item).unwrap()).contains("port the parser"));

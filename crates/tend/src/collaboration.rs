@@ -742,13 +742,6 @@ pub fn external_wake_prompt(prompt: &str) -> bool {
             }))
 }
 
-/// `prompt` as text a view may derive a title, message or preview from:
-/// none when it is an external wake prompt ([`external_wake_prompt`]).
-#[must_use]
-pub fn shown_prompt(prompt: Option<&str>) -> Option<&str> {
-    prompt.filter(|prompt| !external_wake_prompt(prompt))
-}
-
 /// Take `last_prompt` out of a serialized agent row (or every row of an
 /// array, or of an object's `agents`) when it is an external wake prompt
 /// ([`external_wake_prompt`]): the field is left out entirely, with no

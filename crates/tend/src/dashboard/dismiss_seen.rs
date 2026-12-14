@@ -190,6 +190,30 @@ mod tests {
         assert_eq!(undone.restored, 1);
     }
 
+    /// The owner's Dismiss-seen preview titles an Unknown agent from its
+    /// last prompt as on main, tend's external wake prompt included (owner
+    /// parity); a paired device's reads the generic title (the session id).
+    #[tokio::test]
+    async fn the_owners_dismiss_seen_title_is_the_last_prompt_as_on_main() {
+        let dash = dashboard();
+        let now = OffsetDateTime::now_utc();
+        let wake = "[tend] 2 external assignments have a new question from @muse.";
+        let mut agent = unknown(now);
+        agent.last_prompt = Some(wake.into());
+        dash.store.hydrate(vec![agent]).await;
+        for (device, expected) in [(false, wake), (true, "silent")] {
+            let preview = run(&dash, "owner", false, device, Request::Preview)
+                .await
+                .unwrap();
+            let title = preview
+                .items
+                .iter()
+                .find(|item| item.target.kind == Kind::Agent)
+                .and_then(|item| item.title.as_deref());
+            assert_eq!(title, Some(expected), "device {device}: {preview:?}");
+        }
+    }
+
     /// A Dismiss-seen title stored before the upgrade from an agent's raw
     /// last prompt (an external wake prompt), or naming an external row,
     /// reads on a device's Undo as the generic one (the session id); the

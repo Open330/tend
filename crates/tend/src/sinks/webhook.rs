@@ -423,7 +423,8 @@ fn format_message(transition: &Transition) -> String {
     };
 
     let snippet = agent
-        .shown_prompt()
+        .last_prompt
+        .as_deref()
         .or(agent.last_notification.as_deref())
         .map(truncate_snippet)
         .unwrap_or_default();
@@ -625,6 +626,20 @@ mod tests {
         assert_eq!(
             format_message(&t),
             "● → ▶ claude_code [main:2] needs input — \"do all\""
+        );
+    }
+
+    /// An owner-configured webhook previews the last prompt as on main,
+    /// tend's external wake prompt included (owner parity).
+    #[test]
+    fn format_message_previews_an_external_wake_for_the_owner() {
+        let wake = "[tend] 2 external assignments have a new question from @muse.";
+        let a = agent(AgentKind::Codex, Some("work:1"), Some(wake));
+        let t = transition(AgentState::Working, AgentState::WaitingInput, a);
+        assert!(
+            format_message(&t).contains("@muse"),
+            "{}",
+            format_message(&t)
         );
     }
 

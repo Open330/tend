@@ -401,13 +401,15 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
     }
 }
 
-/// The whole line a waiting agent's message is shortened from.
+/// The whole line a waiting agent's message is shortened from: for the
+/// owner as it always was, the last prompt included; a paired device reads
+/// it through [`device_message`].
 fn message_line(agent: &Agent) -> Option<&str> {
     agent
         .awaiting_reply()
         .map(|reply| reply.question.as_str())
         .or(agent.last_notification.as_deref())
-        .or(agent.shown_prompt())
+        .or(agent.last_prompt.as_deref())
         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
         .map(str::trim)
 }
@@ -429,6 +431,14 @@ fn device_message(agent: &Agent) -> Option<String> {
     } else {
         shorten_message(line)
     })
+}
+
+/// [`agent_entry`] as a paired device reads it ([`device_message`]).
+#[cfg(test)]
+pub(crate) fn device_agent_entry(agent: &Agent) -> AgentWaitingEntry {
+    let mut entry = agent_entry(agent);
+    entry.message = device_message(agent);
+    entry
 }
 
 pub(crate) fn agent_entry(agent: &Agent) -> AgentWaitingEntry {
@@ -1080,24 +1090,24 @@ mod tests {
         assert!(matches!(&history.items[1], DecidedItem::Review(r) if r.id == "rv_old"));
     }
 
-    /// A waiting agent whose last prompt is tend's external wake has no
-    /// message from it: the wake names the assignment and participant. An
-    /// ordinary prompt is still the message.
+    /// The owner's waiting message is the last prompt as on main, tend's
+    /// external wake included; a paired device reads a generic message
+    /// instead (the wake names the assignment and participant). An ordinary
+    /// prompt is the message for both.
     #[test]
     fn a_waiting_agents_message_is_never_an_external_wake() {
+        let wake =
+            "[tend:dispatch-secret-1] Completed reply from an external participant is ready.";
         let mut waiting = agent("w", "waiting_input", "2026-01-01T00:00:00Z");
         waiting.last_notification = None;
-        waiting.last_prompt = Some(
-            "[tend:dispatch-secret-1] Completed reply from an external participant is ready."
-                .into(),
-        );
-        let entry = agent_entry(&waiting);
-        assert!(entry.message.is_none(), "{entry:?}");
-        assert!(!serde_json::to_string(&entry).unwrap().contains("secret-1"));
+        waiting.last_prompt = Some(wake.into());
+        assert_eq!(agent_entry(&waiting).message.as_deref(), Some(wake));
+        let device = device_agent_entry(&waiting);
+        assert_eq!(device.message.as_deref(), Some(GENERIC_WAITING_MESSAGE));
+        assert!(!serde_json::to_string(&device).unwrap().contains("secret-1"));
         waiting.last_prompt = Some("port the parser".into());
-        assert_eq!(
-            agent_entry(&waiting).message.as_deref(),
-            Some("port the parser")
-        );
+        for entry in [agent_entry(&waiting), device_agent_entry(&waiting)] {
+            assert_eq!(entry.message.as_deref(), Some("port the parser"));
+        }
     }
 }

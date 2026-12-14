@@ -86,7 +86,8 @@ pub(crate) fn rows(
         .filter(|a| crate::home_board::dismiss::is_unknown(a))
     {
         let title = agent
-            .shown_prompt()
+            .last_prompt
+            .as_deref()
             .and_then(crate::home_board::first_line)
             .unwrap_or_else(|| agent.session_id.clone());
         rows.insert(
