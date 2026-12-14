@@ -201,3 +201,39 @@ macOS에서 방 헤더를 창 툴바로 옮겼다(얼굴, 제목·부제, 화면
 - 넘기기 시작에 옆 방 하나를 만드는 40~75 ms, 끝에 떠난 방을 해제하고 선택을 바꾸는 25~45 ms, 방 열기 40~80 ms. 방 하나를 새로 만드는 비용(텍스트 측정·그리기, 스크롤 뷰 설정)이다. 메시지를 30개로 줄여도 명령어 수가 같았으므로 메시지 수보다 뷰 구성과 텍스트 그리기가 크다. 옆 방을 미리 만들어 두면 사라지지만, 0.7.3에서 잰 것처럼 대기 CPU와 폴링 갱신이 커진다.
 - 세로 스크롤 한 프레임 5~10 ms: 지연 스택 배치(`LazySubviewPlacements`가 매번 앞에서부터 항목을 훑음)와 새로 보이는 행의 텍스트 그리기.
 - 화면에 보이는 실제 창, 실제 트랙패드, ProMotion(120 Hz, 8.3 ms 예산), iOS 기기는 미측정이다.
+
+## 0.7.6: 바쁜 Fleet의 갱신 요청률, 좁은 창
+
+### 갱신 요청률과 표시 지연 (실측)
+
+격리된 로컬 대시보드에 바쁜 합성 Fleet(컴퓨터 4대 × 에이전트 50, 50 ms마다 한 컴퓨터의 시각만 바뀜, 15초마다 실제 답 1건)을 띄우고, 실제 앱의 `ChatStore`를 화면 없이 붙여 3분씩 쟀다. 요청은 서버가, 답이 채팅에 나타난 시각은 앱이 같은 시계로 기록한다.
+
+```sh
+# 서버: 이 체크아웃의 무시된 테스트 live_bench_serve (예전 서버는 그 체크아웃에 덧붙인다)
+# 앱: macOS Release 빌드의 --bench-live
+xcodegen generate
+xcodebuild -project TendChat.xcodeproj -scheme TendChatMac -configuration Release \
+  -destination 'platform=macOS' -derivedDataPath /tmp/chat-bench build </dev/null
+app="/tmp/chat-bench/Build/Products/Release/Tend Chat.app/Contents/MacOS/Tend Chat"
+scripts/live-bench.zsh ../.. "$app" 180 /tmp/chat-bench/run
+```
+
+| 앱 + 서버 | Fleet 요청 | 답 표시 (중앙값 / 최악) |
+| --- | ---: | ---: |
+| 0.7.5 + v0.10.81 | 40.1/분 | 0.45 / 0.84 s |
+| 대기 1.5/3/4 s + v0.10.81 | 16.5/분 | 2.76 / 2.88 s |
+| 대기 1.5/2/2.5 s + v0.10.81 | 25.2/분 | 1.20 / 2.47 s |
+| **0.7.6 (대기 1.5/2.5/3 s) + v0.10.81** | **21.1/분** | **1.46 / 2.75 s** |
+| 0.7.5 또는 0.7.6 + 새 서버 | 4.7/분 | 0.02 / 0.03 s |
+
+- 새 서버는 시각만 바뀐 변화를 신호하지 않아 어느 앱이든 요청이 약 88% 줄고 표시는 오히려 빨라진다. 운영에 반영하려면 Tend 서버 릴리스가 필요하다.
+- 서버가 바뀌기 전에는 앱이 헛된 깨움마다 대기를 늘린다. 4 s까지 늘리면 표시가 3 s 가까이 늦어져 3 s로 낮췄다(요청은 0.7.5의 약 절반).
+- 손으로 페어링해 볼 서버는 `dev_serve`(페어링 자동 승인, 30초마다 질문·답·작업 시작): `DEV_PORT=18800 DEV_SECONDS=3600 cargo test --release -p tend --features dashboard --lib dev_serve -- --ignored --nocapture`, 앱에서 `http://127.0.0.1:18800`.
+
+### 좁은 창
+
+- Mac: 창을 좁히면 방 목록이 먼저 접히고(대화 420 pt, 패널을 열면 대화+패널 760 pt가 최소), 넓히면 다시 펼쳐진다. 접기에 애니메이션을 주면 창의 최소 폭이 접기 시작한 폭에 남아 끌기가 멈췄다(측정: 700 pt에서 3 s 동안 멈춤). 지금은 애니메이션 없이 접는다.
+- iPad(regular): Stage Manager 작은 창·Split View에서도 같은 방식으로 목록을 접는다. 패널은 시스템이 좁은 대화 위에 얹는다.
+- 확인 도구:
+  - `"$app" --render-resize <폴더>`: 실제 홈을 화면 밖 창에 띄워 20 pt씩 크기를 바꾸며 단계마다 PNG를 남기고, 창이 멈춘 시간을 출력한다. `RESIZE_STEPS="1100,700,480,900,toggle,1200,h480"`(폭, 패널 열고 닫기, 높이). 방 목록은 창 캡처에 그려지지 않아 따로 250·300 pt로 그린다.
+  - iPad: `.github/workflows/tend-chat-ipad-shots.yml`(수동 실행 또는 `ci/tend-chat-shots/` 브랜치 push). 호스팅 러너의 iPad 시뮬레이터에서 `--render-ipad`로 전체 화면부터 Split View 1/3까지 그려 아티팩트로 남긴다.
