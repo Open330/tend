@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.82] - 2026-12-14
+
 ### Added
 - `tend review decline ID[@GENERATION]… | --older-than DUR [--note TEXT] [--yes]`: decline open questions from the terminal even while their asker is still live, as the dashboard's Decline does. Before, the only way was the dashboard: `tend review close-older` keeps a question whose asker is live, `tend review close` takes only unanswerable ones, and `tend msg reply` is the asker's peer's. Without `--yes` it prints what it would decline (as `ID@GENERATION`) and changes nothing. With it, each asker gets `--note` or the standard declined reply, recorded as the operator console at the generation read (a question the asker added to since is refused, nothing recorded). `--older-than` leaves out FYIs and tend's own items. Local host only. A caller in or under an agent is refused, and each decline goes in the collaboration audit as `decision_decline`. New IPC request `decision_decline` (`decision_decline_v1`). `tend review close-older` now names this command, with the ids, when it keeps questions because their asker is still live.
 
