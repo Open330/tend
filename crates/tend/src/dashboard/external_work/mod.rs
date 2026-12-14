@@ -501,6 +501,13 @@ fn pending(error: std::io::Error) -> SendFailure {
     SendFailure::Pending(error.to_string())
 }
 
+/// The refusal of an assignment whose dispatch id holds another request.
+fn different_request(id: &str) -> SendFailure {
+    SendFailure::Refused(format!(
+        "the mailbox holds a different request under this assignment's dispatch id ({id}); nothing was sent"
+    ))
+}
+
 /// The refusal of an assignment the mailbox committed already cancelled.
 const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment could be sent";
 
@@ -793,27 +800,37 @@ impl Relay {
         })
     }
 
-    /// Open assignments on an engagement (its concurrency budget).
-    /// `Err` when it cannot be told (the outbound store or the mailbox
-    /// failed to read): never a full budget, so approved work is never
-    /// refused for it; a fresh proposal fails with the error instead.
+    /// Open assignments on an engagement (its concurrency budget): every
+    /// row on its way, every sent assignment whose request is still open,
+    /// however old (an engagement can outlive any follow-up window), and
+    /// every approved row still awaiting whose dispatch the mailbox already
+    /// holds open ([`Self::committed_request`]: a released build's
+    /// interrupted send that the sweep has not reconciled yet, for instance
+    /// because that failed). `Err` when it cannot be told (the outbound
+    /// store or the mailbox failed to read): never a full budget, so
+    /// approved work is never refused for it; a fresh proposal fails with
+    /// the error instead, and approved work stays pending, so the budget is
+    /// never exceeded either.
     async fn open_assignments(&self, engagement_id: &str) -> Result<usize, String> {
-        let rows = self
+        let sent = self
             .store
-            .recent(now_unix() - FOLLOW_WINDOW)
+            .in_state(State::Sent)
             .map_err(|e| e.to_string())?;
         // A row still on its way takes its slot whether or not the mailbox
         // has it yet (and however old it is).
         let sending = self.store.dispatching().map_err(|e| e.to_string())?;
+        let awaiting = self
+            .store
+            .in_state(State::AwaitingApproval)
+            .map_err(|e| e.to_string())?;
         let mut open = sending
             .iter()
             .filter(|r| r.engagement_id == engagement_id)
             .count();
-        for row in rows.iter().filter(|r| {
-            r.engagement_id == engagement_id
-                && r.state == State::Sent
-                && r.payload.kind() == "assignment"
-        }) {
+        for row in sent
+            .iter()
+            .filter(|r| r.engagement_id == engagement_id && r.payload.kind() == "assignment")
+        {
             let Some(id) = row.request_id.as_deref() else {
                 continue;
             };
@@ -822,6 +839,16 @@ impl Relay {
                 // Closed, or gone from the mailbox: no slot.
                 Ok(_) | Err(collaboration::CollaborationError::NotFound(_)) => {}
                 Err(error) => return Err(error.to_string()),
+            }
+        }
+        for row in awaiting.iter().filter(|r| {
+            r.engagement_id == engagement_id && matches!(r.payload, Payload::Assignment { .. })
+        }) {
+            match Box::pin(self.committed_request(row)).await {
+                Ok(Some(request)) if !request.status.is_terminal() => open += 1,
+                // Not sent, closed, or never this send: no slot.
+                Ok(_) | Err(SendFailure::Refused(_)) => {}
+                Err(SendFailure::Pending(error)) => return Err(error),
             }
         }
         Ok(open)
@@ -1594,20 +1621,36 @@ impl Relay {
     /// the budget beside an interrupted one. Rows on their way are
     /// reconciled by [`Self::recover_dispatching`] right after, before any
     /// new send too. A row whose dispatch is not there, or that is refused
-    /// or cannot be read now, is left for the sweep's ordinary handling.
+    /// or cannot be read now, is left for the sweep's ordinary handling; one
+    /// whose committed dispatch could not be finished keeps its budget slot
+    /// all the same ([`Self::open_assignments`] counts it, or fails, which
+    /// leaves new sends pending), so a failed reconciliation never lets a
+    /// send past the budget.
     async fn reconcile_committed(&self) {
-        let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
-            return;
+        let rows = match self.store.in_state(State::AwaitingApproval) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "awaiting assignments could not be read for reconciliation");
+                return;
+            }
         };
         for row in rows.iter().filter(|row| {
             matches!(row.payload, Payload::Assignment { .. }) && !row.engagement_id.is_empty()
         }) {
             let _sending = SENDING.lock().await;
-            if let Ok(Some(request_id)) = self.finish_committed_dispatch(row).await {
-                let mut done = row.clone();
-                done.state = State::Sent;
-                done.request_id = Some(request_id);
-                self.audit(&done, "recovery", "sent_recovered").await;
+            match self.finish_committed_dispatch(row).await {
+                Ok(Some(request_id)) => {
+                    let mut done = row.clone();
+                    done.state = State::Sent;
+                    done.request_id = Some(request_id);
+                    self.audit(&done, "recovery", "sent_recovered").await;
+                }
+                Ok(None) | Err(SendFailure::Refused(_)) => {}
+                // Still counted in the budget while it stays awaiting
+                // ([`Self::open_assignments`] reads its committed dispatch).
+                Err(SendFailure::Pending(error)) => {
+                    tracing::warn!(%error, row = %row.id, "a committed assignment could not be reconciled; it keeps its budget slot and stays pending");
+                }
             }
         }
     }
@@ -1636,15 +1679,33 @@ impl Relay {
     /// affirmatively holds neither. A request committed already cancelled
     /// because the deadline passed at the commit is a refused send (as the
     /// uninterrupted send refuses it); one closed after it was delivered is
-    /// a send that happened. A lookup error leaves the row pending.
+    /// a send that happened.
     async fn committed_dispatch(&self, row: &Row) -> Result<Option<String>, SendFailure> {
+        Ok(Box::pin(self.committed_request(row))
+            .await?
+            .map(|found| found.id))
+    }
+
+    /// [`Self::committed_dispatch`]'s request itself. The ids are read as
+    /// the relay console, which sees every request, so a request under the
+    /// id that the proposer is no party to is still read and refused below
+    /// instead of reading as a lookup failure; the proposer is what the
+    /// identity check compares. Lookup errors are classified: `NotFound`
+    /// means absent, a definitive answer (`NotParticipant`, any refusal)
+    /// means the id holds a request that is not this send, refused with the
+    /// reason, and only an unavailable or failing mailbox or store
+    /// ([`SendFailure::from`]) leaves the row pending.
+    async fn committed_request(
+        &self,
+        row: &Row,
+    ) -> Result<Option<collaboration::CollaborationRequest>, SendFailure> {
         let (proposer, request, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
         let to = Participant::external(&row.participant_id, &row.engagement_id);
         for id in [
             collaboration::dispatch_row_id(&uuid, true),
             collaboration::dispatch_row_id(&uuid, false),
         ] {
-            match self.collaboration.peek_for(&proposer, &id).await {
+            match self.collaboration.peek_for(&relay_console(), &id).await {
                 Ok(found) => {
                     // Only this very dispatch counts: a different request
                     // under the id is never taken for a send. It is refused
@@ -1653,10 +1714,7 @@ impl Relay {
                     if !collaboration::CollaborationStore::is_external_dispatch_of(
                         &found, &proposer, &to, &request,
                     ) {
-                        return Err(SendFailure::Refused(format!(
-                            "the mailbox holds a different request under this assignment's dispatch id ({}); nothing was sent",
-                            found.id
-                        )));
+                        return Err(different_request(&found.id));
                     }
                     if found.status.is_terminal()
                         && found.retirement.as_ref().is_some_and(|retirement| {
@@ -1665,11 +1723,14 @@ impl Relay {
                     {
                         return Err(SendFailure::Refused(EXPIRED_BEFORE_SENT.into()));
                     }
-                    return Ok(Some(found.id));
+                    return Ok(Some(found));
                 }
                 // Only an affirmative "not there" may lead to a send.
                 Err(collaboration::CollaborationError::NotFound(_)) => {}
-                Err(error) => return Err(SendFailure::Pending(error.to_string())),
+                Err(collaboration::CollaborationError::NotParticipant(_)) => {
+                    return Err(different_request(&id));
+                }
+                Err(error) => return Err(SendFailure::from(error)),
             }
         }
         Ok(None)
@@ -2084,7 +2145,8 @@ impl Relay {
     /// Tell local agents about new external updates on what they delegated
     /// (metadata only), and note owner answers to external messages.
     pub(in crate::dashboard) async fn process_follow_ups(&self) {
-        let Ok(rows) = self.store.recent(now_unix() - FOLLOW_WINDOW) else {
+        // Open work past the window too: an engagement can last longer.
+        let Ok(rows) = self.store.live(now_unix() - FOLLOW_WINDOW) else {
             return;
         };
         for row in rows {
@@ -2539,7 +2601,10 @@ fn line(text: &str, max: usize) -> String {
 /// A participant's own text is marked `untrusted`.
 pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::AppState) -> Value {
     const MAX: usize = 20;
-    let Ok(rows) = state.outbound.recent(now_unix() - FOLLOW_WINDOW) else {
+    // What is still open counts however old it is (an engagement can
+    // outlive the window); a closed assignment's result only within it.
+    let since = now_unix() - FOLLOW_WINDOW;
+    let Ok(rows) = state.outbound.live(since) else {
         return json!({ "count": 0 });
     };
     let console = relay_console();
@@ -2569,6 +2634,9 @@ pub(in crate::dashboard) async fn home_group(state: &crate::dashboard::server::A
                 let Ok(request) = state.collaboration.peek_for(&console, id).await else {
                     continue;
                 };
+                if row.updated_at < since && request.status.is_terminal() {
+                    continue;
+                }
                 if let Some(reply) = &request.reply {
                     results.push(json!({
                         "id": id, "recipient": row.participant_name, "status": reply.status,

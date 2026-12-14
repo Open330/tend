@@ -5656,3 +5656,280 @@ async fn a_different_request_under_the_dispatch_id_is_never_taken_for_the_send()
         Err(crate::collaboration::CollaborationError::NotFound(_))
     ));
 }
+
+/// An assignment a pane proposed, as an approved row with no card yet.
+fn pane_assignment_row(
+    pid: &str,
+    engagement: &crate::dashboard::external::Engagement,
+    proposer: &Participant,
+    url: &str,
+) -> super::store::Row {
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.to_owned(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo { url: url.into() }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
+    }
+}
+
+/// A pane's assignment whose dispatch id holds an unrelated request the
+/// pane is no party to (another agent's, to another participant): recovery
+/// reads it as the relay console, so it is refused with the reason instead
+/// of reading as a lookup failure that leaves the row pending forever.
+#[tokio::test]
+async fn an_unrelated_request_under_a_panes_dispatch_id_is_refused_not_left_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (other_pid, _) = env.participant("muse");
+    let other_engagement = env.engage(&other_pid, "local", WORK, InputLevel::Excerpts);
+    let mine = pane_assignment_row(&pid, &engagement, &agent(None), "https://example.test/mine");
+    env.state.outbound.insert(&mine).unwrap();
+    let mut stranger = agent(None);
+    stranger.agent_session_id = "sess-stranger".into();
+    stranger.pane = "%9".into();
+    let theirs = pane_assignment_row(
+        &other_pid,
+        &other_engagement,
+        &stranger,
+        "https://example.test/theirs",
+    );
+    env.state.outbound.insert(&theirs).unwrap();
+    let stray = env
+        .relay()
+        .dispatch_assignment(&theirs, &other_engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(mine.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&stray, &legacy_id)
+        .await;
+    // The pane cannot read it (the old lookup identity).
+    assert!(matches!(
+        env.state
+            .collaboration
+            .peek_for(&agent(None), &legacy_id)
+            .await,
+        Err(crate::collaboration::CollaborationError::NotParticipant(_))
+    ));
+    env.relay().recover_unlinked(&mine).await;
+    let after = env.state.outbound.get(&mine.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    assert!(
+        after
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different request"),
+        "{after:?}"
+    );
+    let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(matches!(
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &fresh)
+            .await,
+        Err(crate::collaboration::CollaborationError::NotFound(_))
+    ));
+}
+
+/// An approved row a released build already dispatched holds its budget
+/// slot even before (or without) the sweep's reconciliation: the budget
+/// count reads its committed dispatch, so a failed reconciliation never
+/// lets a new send past the budget.
+#[tokio::test]
+async fn an_unreconciled_committed_dispatch_counts_in_the_budget() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/legacy"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+    let current = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    env.state
+        .collaboration
+        .rekey_for_test(
+            &current,
+            &crate::collaboration::dispatch_row_id(&uuid, false),
+        )
+        .await;
+    // Not reconciled: the row is still awaiting, and still takes its slot.
+    let still = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(still.state, State::AwaitingApproval);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+    // Once it closes, the slot is free.
+    env.state
+        .collaboration
+        .cancel_in_memory_for_test(
+            &crate::collaboration::dispatch_row_id(&uuid, false),
+            "the participant finished it",
+        )
+        .await;
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+}
+
+/// An engagement can outlive the 30-day follow-up window: an assignment
+/// sent (and last touched) longer ago that is still open keeps its budget
+/// slot, and what still waits for the owner stays on Home's External group
+/// however old it is.
+#[tokio::test]
+async fn open_work_older_than_the_follow_up_window_still_counts() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let old = time::OffsetDateTime::now_utc().unix_timestamp() - 31 * 24 * 60 * 60;
+    let request_id = env.sent_assignment(&engagement.id).await;
+    let sent = env
+        .state
+        .outbound
+        .in_state(State::Sent)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.request_id.as_deref() == Some(request_id.as_str()))
+        .unwrap();
+    env.state.outbound.set_updated_at_for_test(&sent.id, old);
+    env.state.outbound.set_created_at_for_test(&sent.id, old);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(1));
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/waiting"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let outbound_id = receipt["outbound_id"].as_str().unwrap();
+    env.state.outbound.set_updated_at_for_test(outbound_id, old);
+    env.state.outbound.set_created_at_for_test(outbound_id, old);
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["pending"][0]["id"], outbound_id, "{group}");
+    assert_eq!(group["count"], 1, "{group}");
+    // The participant asks on the old assignment: Home lists the question.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": request_id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": request_id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": request_id, "attempt": attempt, "generation": 0, "key": "q", "body": "Which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["questions"][0]["id"], request_id.as_str(), "{group}");
+    assert_eq!(group["count"], 2, "{group}");
+    // Closed, it frees the slot.
+    env.state
+        .collaboration
+        .cancel_in_memory_for_test(&request_id, "the participant finished it")
+        .await;
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+    // Closed and older than the window, it leaves Home.
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["count"], 1, "{group}");
+    assert_eq!(group["questions"], json!([]), "{group}");
+}
+
+/// A pane's assignment sent longer ago than the follow-up window and still
+/// open: the pane is still told about the participant's new updates.
+#[tokio::test]
+async fn an_assignment_older_than_the_follow_up_window_still_gets_its_notices() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let row = pane_assignment_row(&pid, &engagement, &agent(None), "https://example.test/old");
+    env.state.outbound.insert(&row).unwrap();
+    let id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let old = time::OffsetDateTime::now_utc().unix_timestamp() - 31 * 24 * 60 * 60;
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&id),
+            None,
+            old
+        )
+        .unwrap());
+    env.state.outbound.set_updated_at_for_test(&row.id, old);
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "Which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    env.relay().process_follow_ups().await;
+    let inbox = env
+        .state
+        .collaboration
+        .list_for(
+            &agent(None),
+            crate::collaboration::RequestMailbox::Incoming,
+            crate::collaboration::MailboxScope::Caller,
+        )
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|r| r.body.contains(&format!("[tend:{id}]"))),
+        "a notice for the pane"
+    );
+}

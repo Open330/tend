@@ -507,6 +507,16 @@ impl Store {
             .unwrap();
     }
 
+    #[cfg(test)]
+    pub(in crate::dashboard) fn set_updated_at_for_test(&self, id: &str, at: i64) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET updated_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+    }
+
     /// Make every later read and write of the outbound rows fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn break_outbound_for_test(&self) {
@@ -515,7 +525,7 @@ impl Store {
             .unwrap();
     }
 
-    /// Make every later [`Self::recent`] read fail.
+    /// Make every later [`Self::recent`] and [`Self::in_state`] read fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn fail_recent_for_test(&self) {
         self.fail_recent
@@ -626,6 +636,10 @@ impl Store {
     /// The rows in `state` as this build reads it (`Sent` and `Sending`
     /// share their stored value; the note tells them apart).
     pub(in crate::dashboard) fn in_state(&self, state: State) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
         Ok(self
             .rows("state = ?1", &state.as_str())?
             .into_iter()
@@ -657,6 +671,21 @@ impl Store {
             return Err(io::Error::other("injected read failure"));
         }
         self.rows("updated_at >= ?1", &since)
+    }
+
+    /// Every row newer than `since`, and every older row that may still be
+    /// open: awaiting the owner, an inbound message, or sent (an engagement
+    /// can outlive any window, so what is open never drops out of a view or
+    /// a count by age). The caller tells an old sent row's request closed.
+    pub(in crate::dashboard) fn live(&self, since: i64) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        self.rows(
+            "updated_at >= ?1 OR state IN ('awaiting_approval', 'inbound', 'sent')",
+            &since,
+        )
     }
 
     /// Whether this engagement has sent anything yet: its first send always
