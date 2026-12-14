@@ -508,8 +508,8 @@ struct FleetOverview: View {
         let helpers = store.helpers
         let waiting = HelperOrder.sorted(helpers.filter { $0.state == .needsYou })
         VStack(alignment: .leading, spacing: 10) {
-            // In a narrow room the computers chip goes below rather than
-            // the words breaking mid-word.
+            // In a narrow room (or with large text) the chips go below one
+            // another rather than their words breaking mid-word.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) {
                     counts(helpers)
@@ -518,6 +518,11 @@ struct FleetOverview: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) { counts(helpers) }
+                    computers
+                }
+                // Large text: one chip a line.
+                VStack(alignment: .leading, spacing: 6) {
+                    counts(helpers)
                     computers
                 }
             }

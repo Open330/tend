@@ -57,7 +57,7 @@ jobs:
           xcrun simctl install "$UDID" "$app"
           bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
           xcrun simctl launch --console-pty "$UDID" "$bundle" --render-ipad > "$RUNNER_TEMP/shots.log" 2>&1 &
-          for _ in $(seq 1 180); do grep -q "ipad-shots done" "$RUNNER_TEMP/shots.log" && break; sleep 1; done
+          for _ in $(seq 1 180); do grep -qE "ipad-shots (done|failed)" "$RUNNER_TEMP/shots.log" && break; sleep 1; done
           cat "$RUNNER_TEMP/shots.log"
           grep -q "ipad-shots done" "$RUNNER_TEMP/shots.log"
           data=$(xcrun simctl get_app_container "$UDID" "$bundle" data)

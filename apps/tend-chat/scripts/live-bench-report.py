@@ -17,9 +17,12 @@ for line in open(os.path.join(out, "shown")):
         shown[parts[2]] = int(parts[0])
 fleet = [t for t, path in requests if path == "/api/device/fleet"]
 streams = sum(1 for _, path in requests if path == "/api/device/events")
+if len(fleet) < 2:
+    sys.exit(f"{os.path.basename(out)}: {len(fleet)} fleet fetch(es): too few to measure (see app.txt)")
 minutes = (fleet[-1] - fleet[0]) / 60000
 gaps = [(b - a) / 1000 for a, b in zip(fleet, fleet[1:])]
-print(f"{os.path.basename(out)}: {len(fleet)} fleet fetches in {minutes:.1f} min = {len(fleet) / minutes:.1f}/min, "
+# N fetches span N-1 gaps: the rate counts the gaps.
+print(f"{os.path.basename(out)}: {len(fleet)} fleet fetches in {minutes:.1f} min = {len(gaps) / minutes:.1f}/min, "
       f"median gap {statistics.median(gaps):.2f} s, {streams} event stream(s)")
 delays = sorted((shown[k] - answers[k]) / 1000 for k in answers if k in shown)
 # An answer in the last seconds may land after the app stopped.
@@ -28,3 +31,5 @@ if delays:
     p95 = delays[min(len(delays) - 1, int(0.95 * len(delays)))]
     print(f"  {len(delays)} of {len(answers)} answers shown: median {statistics.median(delays):.2f} s, "
           f"p95 {p95:.2f} s, worst {max(delays):.2f} s; missing {missing or 'none'}")
+else:
+    print(f"  0 of {len(answers)} answers shown; missing {missing or 'none'}")

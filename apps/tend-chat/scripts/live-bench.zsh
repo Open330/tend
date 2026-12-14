@@ -17,9 +17,17 @@ here=${0:A:h}
   cargo test -q --release -p tend --features dashboard --lib live_bench_serve -- --ignored --nocapture \
   > $out/server.txt 2>&1) &
 server=$!
-for _ in {1..6000}; do [ -s $out/token ] && break; sleep 0.1; done
-[ -s $out/token ] || { echo "the server did not start: $out/server.txt"; kill $server; exit 1; }
+# The server goes with the script, however it ends.
+trap 'kill $server 2>/dev/null; wait $server 2>/dev/null' INT TERM
+trap 'kill $server 2>/dev/null' EXIT
+for _ in {1..6000}; do
+  [ -s $out/token ] && break
+  kill -0 $server 2>/dev/null || { echo "the server stopped: $out/server.txt"; exit 1; }
+  sleep 0.1
+done
+[ -s $out/token ] || { echo "the server did not start: $out/server.txt"; exit 1; }
 sleep 1
 "$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $seconds $out/shown > $out/app.txt 2>&1
 wait $server
+trap - EXIT
 python3 $here/live-bench-report.py $out

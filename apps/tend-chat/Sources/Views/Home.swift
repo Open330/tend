@@ -31,6 +31,8 @@ struct ChatHome: View {
     /// beside the room: it comes back when the window is wide again.
     @State private var listFolded = false
     @State private var windowWidth: CGFloat = 0
+    /// iPad: the fold waiting for the split view to settle (see `settle`).
+    @State private var settling: Task<Void, Never>?
     @State private var showPairing = false
     @State private var showSettings = false
 
@@ -112,20 +114,16 @@ struct ChatHome: View {
             let narrowing = first || width < windowWidth
             windowWidth = width
             #if os(iOS)
-            // iPadOS sets the columns back to its own choice as it first
-            // lays the split view out (measured: a fold on the first look
-            // was undone at once), so that one waits for it.
-            if first {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(300))
-                    fold(narrowing: true)
-                }
-                return
-            }
+            if first || settling != nil { settle(); return }
             #endif
             fold(narrowing: narrowing)
         }
-        .onChange(of: columns) { _, now in if now != .detailOnly { listFolded = false } }
+        .onChange(of: columns) { _, now in
+            // The person (or a fold) moved the list: a waiting fold is stale.
+            settling?.cancel()
+            settling = nil
+            if now != .detailOnly { listFolded = false }
+        }
         #if os(iOS)
         .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
         #endif
@@ -138,6 +136,11 @@ struct ChatHome: View {
         }
         .onChange(of: compact) { _, now in
             if !now, selection == nil { selection = Self.tend }
+            #if os(iOS)
+            // From a phone-like width to a regular one: the split view is
+            // laid out anew, so this is a first look again.
+            if now { settling?.cancel(); settling = nil } else { settle() }
+            #endif
         }
         // A notification's room: links inside a window open there
         // directly; this is only for asks from outside (notifications).
@@ -254,6 +257,23 @@ struct ChatHome: View {
             unanimated { columns = .all }
         }
     }
+
+    #if os(iOS)
+    /// iPadOS sets the columns back to its own choice as it first lays the
+    /// split view out (measured: a fold on the first look was undone at
+    /// once), so a fold then waits for it to settle. A newer measurement
+    /// starts the wait again; a change to the columns meanwhile (the person
+    /// showing the list) cancels it.
+    private func settle() {
+        settling?.cancel()
+        settling = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            settling = nil
+            fold(narrowing: true)
+        }
+    }
+    #endif
 
     /// Folding or unfolding the list as the window moves goes without
     /// animation: an animated fold left the window's least width where the

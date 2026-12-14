@@ -20,6 +20,9 @@ enum IPadShots {
         /// The width the window opens at before it narrows to `size`, like
         /// a person dragging a Stage Manager window smaller.
         var from: CGFloat? = nil
+        /// Opens phone-like (compact, 375 pt) first, like a Split View
+        /// third dragged wider.
+        var fromCompact = false
     }
 
     /// iPad Pro 13" sizes: full screen, Split View 2/3, 1/2 and 1/3 in
@@ -34,6 +37,7 @@ enum IPadShots {
         Shape(name: "full-portrait-panel", size: CGSize(width: 1032, height: 1376), regular: true, panel: true),
         Shape(name: "split-half-panel", size: CGSize(width: 678, height: 1032), regular: true, panel: true),
         Shape(name: "stage-shrunk", size: CGSize(width: 600, height: 800), regular: true, panel: false, from: 1032),
+        Shape(name: "third-to-half", size: CGSize(width: 678, height: 1032), regular: true, panel: false, from: 375, fromCompact: true),
     ]
 
     static func run(in scene: UIWindowScene) async {
@@ -42,19 +46,21 @@ enum IPadShots {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()
         try? await Task.sleep(for: .seconds(3))
+        var failed: [String] = []
         for shape in shapes {
             let home = ChatHome(inspecting: shape.panel ? .computers : nil)
                 .environment(store)
                 .tendPreferences(store.prefs)
                 .tint(Theme.accent)
             let host = UIHostingController(rootView: home)
-            host.traitOverrides.horizontalSizeClass = shape.regular ? .regular : .compact
+            host.traitOverrides.horizontalSizeClass = shape.regular && !shape.fromCompact ? .regular : .compact
             let window = UIWindow(windowScene: scene)
             window.frame = CGRect(origin: .zero, size: CGSize(width: shape.from ?? shape.size.width, height: shape.size.height))
             window.rootViewController = host
             window.isHidden = false
             if shape.from != nil {
                 try? await Task.sleep(for: .seconds(2))
+                if shape.fromCompact { host.traitOverrides.horizontalSizeClass = .regular }
                 window.frame = CGRect(origin: .zero, size: shape.size)
             }
             // Long enough for the room's own fade-ins (the answer buttons).
@@ -64,11 +70,18 @@ enum IPadShots {
                 _ = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
             }
             let name = "\(shape.name)-\(Int(shape.size.width))x\(Int(shape.size.height)).png"
-            try? image.pngData()?.write(to: folder.appending(path: name))
-            print("wrote \(name)")
+            do {
+                guard let data = image.pngData() else { throw CocoaError(.fileWriteUnknown) }
+                try data.write(to: folder.appending(path: name))
+                print("wrote \(name)")
+            } catch {
+                print("could not write \(name): \(error)")
+                failed.append(name)
+            }
             window.isHidden = true
         }
-        print("ipad-shots done")
+        // The workflow waits for one of these two lines.
+        print(failed.isEmpty ? "ipad-shots done" : "ipad-shots failed: \(failed.joined(separator: ", "))")
     }
 }
 

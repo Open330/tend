@@ -3340,6 +3340,10 @@ async fn live_bench_serve() {
     let store = runtime.store.clone();
     let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
     let (token, _) = pair_with(&app, "bench", Some("operate"), Some("operate")).await;
+    // The port first: the token file is the script's sign the server is up.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
     std::fs::write(dir.join("token"), &token).unwrap();
     let logged = log.clone();
     let app = app.layer(axum::middleware::from_fn(
@@ -3354,9 +3358,6 @@ async fn live_bench_serve() {
             next.run(request)
         },
     ));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let started = std::time::Instant::now();
     let (mut tick, mut answers) = (0usize, 0u64);
