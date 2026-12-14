@@ -417,6 +417,26 @@ impl Client {
             "decision_close_unanswerable",
         )
     }
+
+    /// Decline one open question as the operator console
+    /// (`decision_decline_v1`), only while it is still at `generation`.
+    /// Its asker gets `note`, or the standard declined reply.
+    pub async fn decision_decline(
+        &self,
+        request_id: &str,
+        generation: u64,
+        note: Option<&str>,
+    ) -> Result<crate::decision_queue::DeclineReceipt, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_decline",
+            "request_id": request_id,
+            "generation": generation,
+            "note": note,
+            "origin": crate::decision_queue::operator_origin(),
+        });
+        field(&self.call_checked(&req).await?, "decision_decline")
+    }
 }
 
 /// Long enough for both Fleet round trips the daemon may make (read the

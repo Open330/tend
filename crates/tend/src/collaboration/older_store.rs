@@ -119,7 +119,7 @@ impl CollaborationStore {
                         }
                     }
                     Some(Verdict::Alive) => {
-                        receipt = older::Receipt::kept(receipt.item, "asker is still live");
+                        receipt = older::Receipt::kept(receipt.item, older::ASKER_LIVE);
                     }
                     _ => {
                         receipt = older::Receipt::kept(

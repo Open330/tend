@@ -76,6 +76,8 @@ pub enum CollaborationAuditOperation {
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
+    /// `decision_decline`: a person declined one open question.
+    DecisionDecline,
     /// Read-only inspection of an external participant's event feed
     /// (`external_participant_v1`). The mutating external operations are not on
     /// the socket, so they have no audit variant here.

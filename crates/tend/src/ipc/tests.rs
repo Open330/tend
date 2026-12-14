@@ -753,6 +753,7 @@ mod agents_and_collaboration;
 mod protocol_and_pane_control;
 mod server_lifecycle_and_services;
 
+mod decision_decline;
 mod history_invalidations;
 mod launch_identity;
 mod mutation_views;
