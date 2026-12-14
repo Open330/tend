@@ -104,7 +104,7 @@ async fn board_hosts_both(state: &AppState) -> (Vec<BoardHost>, Vec<BoardHost>) 
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
     let (hosts, decisions) = tokio::join!(
         board_hosts(state),
-        super::decisions::queue_sections(state, limit),
+        super::decisions::board_sections(state, limit, false),
     );
     let input = state.home_sources.gather(hosts, decisions).await;
     let draft = home_board::draft(&input);
@@ -154,8 +154,11 @@ pub(in crate::dashboard) async fn device_board_from_queue(
     state: &AppState,
     sections: &[Value],
 ) -> Value {
-    let hosts = board_hosts_both(state).await;
-    device_board_with(state, hosts, home_page(sections)).await
+    let (hosts, own) = tokio::join!(
+        board_hosts_both(state),
+        super::decisions::board_sections(state, DEFAULT_LIMIT, true)
+    );
+    device_board_with(state, hosts, own, home_page(sections)).await
 }
 
 /// The board for a read: the one built in the last
@@ -284,10 +287,9 @@ pub(crate) async fn scoped_board(
         .await
 }
 
-/// The board a paired device sees, unprojected: built like [`board`] but
-/// from queue sections without external cards (this host's left out at the
-/// source, a Fleet host's stripped), so its counts, coverage, `truncated`,
-/// project activity and groups are what they would be without them. With
+/// The board a paired device sees, unprojected: the operator's board,
+/// worded for the device ([`device_board_with`]). Its counts, coverage and
+/// `truncated` are its own queue read's, without external cards. With
 /// `count`, also the external cards' audiences to count from
 /// ([`super::decisions::device_queue_sections`]); writes pass `false`.
 pub(in crate::dashboard) async fn device_raw_board(
@@ -295,20 +297,32 @@ pub(in crate::dashboard) async fn device_raw_board(
     limit: usize,
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
-    let (hosts, (visible, full)) = tokio::join!(
+    let (hosts, own, (visible, full)) = tokio::join!(
         board_hosts_both(state),
+        super::decisions::board_sections(state, limit, true),
         super::decisions::device_queue_sections(state, limit, count)
     );
-    (device_board_with(state, hosts, visible).await, full)
+    (device_board_with(state, hosts, own, visible).await, full)
 }
 
-/// The one construction of a paired device's board from its hosts and its
-/// queue sections: device Home ([`device_raw_board`]) and the push sender's
-/// badges ([`device_board_from_queue`]) both build it here, so a badge
-/// never counts a card device Home leaves out.
+/// The one construction of a paired device's board: device Home
+/// ([`device_raw_board`]) and the push sender's badges
+/// ([`device_board_from_queue`]) both build it here, so a badge never counts
+/// a card device Home leaves out.
+///
+/// It is the operator's board, built from the same reads as
+/// [`board`] (`hosts.0`, the agents as they are; `own`, the queue as the
+/// operator reads it): one draft decides every unit, its lane, its focus,
+/// its helpers and which cards Your turn holds, and gives each unit its keys
+/// ([`home_board::unit_keys`]). Only then is it worded for the device
+/// ([`home_board::BoardDraft::finish_for_device`]): its cards from its own
+/// queue read (`visible`, without external cards; a card that read lacks is
+/// left out, so is a host it may not read) and its units' text from agent
+/// rows as a device reads them (`hosts.1`).
 async fn device_board_with(
     state: &AppState,
     (canonical, mut hosts): (Vec<BoardHost>, Vec<BoardHost>),
+    own: Vec<Value>,
     mut visible: Vec<Value>,
 ) -> Value {
     // A device's agent lines never read an external wake prompt (nor a
@@ -320,24 +334,38 @@ async fn device_board_with(
             crate::collaboration::omit_external_mentions(agent);
         }
     }
+    // An agent the device's rows lack (a field naming an external row took
+    // its session) reads as its structural row: never its text.
+    for host in &canonical {
+        let Some(shown) = hosts.iter_mut().find(|shown| shown.alias == host.alias) else {
+            continue;
+        };
+        for agent in &host.agents {
+            let session = agent.get("agent_session_id");
+            if session.is_some()
+                && !shown
+                    .agents
+                    .iter()
+                    .any(|row| row.get("agent_session_id") == session)
+            {
+                shown.agents.push(crate::fleet::structural_agent(agent));
+            }
+        }
+    }
     visible
         .iter_mut()
         .for_each(super::external_work::strip_external_from_section);
-    // Beside it, from the same snapshot and the same reads, the board of
-    // the hosts' agents as they are: the units' keys come from it
-    // ([`home_board::unit_keys`]), so they match the operator's whatever
-    // this board's projection drops. Read server-side only.
     let mut inputs = state
         .home_sources
-        .gather_each(vec![(canonical, false), (hosts, true)], visible)
+        .gather_each(vec![(canonical, own, false), (hosts, visible, true)])
         .await;
     let input = inputs.pop().expect("the device's input");
-    let canonical = inputs.pop().expect("the canonical input");
-    let draft = home_board::draft(&input);
+    let canonical = inputs.pop().expect("the board's input");
+    let draft = home_board::draft(&canonical);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    let mut board = draft.finish(reviewed.as_ref());
+    let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
     if let Some(key) = state.reviews.card_key().await {
-        let keys = home_board::unit_keys(&home_board::draft(&canonical).finish(None), &key);
+        let keys = home_board::unit_keys(&owner, &key);
         home_board::attach_unit_keys(&mut board, &keys);
     }
     board

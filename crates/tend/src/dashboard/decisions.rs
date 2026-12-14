@@ -429,6 +429,98 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
     hosts
 }
 
+/// The queue sections Home's board is built from, for the operator
+/// ([`super::home::board`]) and for the board a paired device's Home is
+/// worded from ([`super::home::device_raw_board`], `device`): each host's
+/// queue as the operator reads it, external cards included, but on a page
+/// of `limit` other cards ([`refilled`]), so external cards never push an
+/// ordinary card off either board. For `device`, a Fleet host whose relay
+/// cannot leave external cards out is not read at all
+/// ([`needs_update_section`]), so nothing of a device's board can vary with
+/// what it sends.
+pub(in crate::dashboard) async fn board_sections(
+    state: &AppState,
+    limit: usize,
+    device: bool,
+) -> Vec<serde_json::Value> {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let mut hosts = vec![
+        refilled(limit, |n| {
+            local_queue_section(state, alias.clone(), n, ExternalCards::Include)
+        })
+        .await,
+    ];
+    if let Some(fleet) = &state.fleet {
+        let sections =
+            futures::future::join_all(fleet_hosts.into_iter().filter(|host| !host.local).map(
+                |host| async move {
+                    if device && !filters_external(&host) {
+                        return needs_update_section(&host, "queue");
+                    }
+                    refilled(limit, |n| {
+                        remote_queue_section(state, fleet, host.clone(), n, ExternalCards::Include)
+                    })
+                    .await
+                },
+            ))
+            .await;
+        hosts.extend(sections);
+    }
+    hosts
+}
+
+/// A host's queue section with `limit` cards besides its external ones:
+/// read again larger (at most [`crate::decision_queue::MAX_QUEUE_LIMIT`], a
+/// few rounds) while external cards took page slots and the page was cut,
+/// then cut to `limit` other cards (`truncated` when any was cut).
+async fn refilled<F, Fut>(limit: usize, read: F) -> serde_json::Value
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    let max = crate::decision_queue::MAX_QUEUE_LIMIT;
+    let mut asked = limit;
+    let mut section = read(asked).await;
+    for _ in 0..4 {
+        let items = section["queue"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let external = items
+            .iter()
+            .filter(|item| super::external_work::is_external_item(item))
+            .count();
+        if external == 0
+            || section["queue"]["truncated"] != true
+            || items.len() - external >= limit
+            || asked >= max
+        {
+            break;
+        }
+        asked = (limit + external).max(asked + 1).min(max);
+        section = read(asked).await;
+    }
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let mut ordinary = 0;
+        let before = items.len();
+        items.retain(|item| {
+            if super::external_work::is_external_item(item) {
+                return true;
+            }
+            ordinary += 1;
+            ordinary <= limit
+        });
+        if items.len() < before {
+            section["queue"]["truncated"] = json!(true);
+        }
+    }
+    section
+}
+
 /// Per host alias whose number is known, the audience of each external card
 /// waiting there ([`super::external_work::external_audiences`]): all a paired
 /// device's count needs, and nothing else about them.
@@ -2758,6 +2850,48 @@ mod device_page_tests {
             .iter()
             .map(|i| i["request_id"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// Home's board sections ([`super::board_sections`]): external cards take
+    /// no slot of the page, the section is read again larger while they
+    /// pushed others off, and then cut to `limit` other cards.
+    #[tokio::test]
+    async fn a_board_section_holds_limit_ordinary_cards_beside_external_ones() {
+        // Queue order: two external cards, then three ordinary ones.
+        let all = [
+            item("h1", true),
+            item("h2", true),
+            item("v1", false),
+            item("v2", false),
+            item("v3", false),
+        ];
+        let asked = Mutex::new(Vec::new());
+        let page = super::refilled(2, |n| {
+            asked.lock().unwrap().push(n);
+            let items: Vec<Value> = all.iter().take(n).cloned().collect();
+            let truncated = n < all.len();
+            async move { section("h", items, truncated) }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), vec![2, 4]);
+        assert_eq!(ids(&page), vec!["h1", "h2", "v1", "v2"]);
+        assert_eq!(page["queue"]["truncated"], true);
+        // Read larger than needed: cut back to the page, marked cut.
+        let page = super::refilled(1, |n| {
+            let items: Vec<Value> = all.iter().take(n.max(4)).cloned().collect();
+            async move { section("h", items, true) }
+        })
+        .await;
+        assert_eq!(ids(&page), vec!["h1", "h2", "v1"]);
+        assert_eq!(page["queue"]["truncated"], true);
+        // Nothing cut and nothing more: as read.
+        let whole = super::refilled(5, |n| {
+            let items: Vec<Value> = all.iter().take(n).cloned().collect();
+            async move { section("h", items, false) }
+        })
+        .await;
+        assert_eq!(ids(&whole).len(), 5);
+        assert_eq!(whole["queue"]["truncated"], false);
     }
 
     /// Only the host that needs it is read again; the other host's first

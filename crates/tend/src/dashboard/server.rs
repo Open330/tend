@@ -6132,6 +6132,184 @@ mod tests {
         assert!(unit(&shown, "deferred").is_some(), "{shown}");
     }
 
+    /// A provider approval a device never gets (its input names an external
+    /// row) still counts in the unit's revision on both boards: one board
+    /// decides the unit, so the device's `later_revision` is the operator's,
+    /// and a second such approval changes it on both.
+    #[tokio::test]
+    async fn a_hidden_provider_approval_counts_in_the_units_revision_on_both_boards() {
+        use crate::collaboration::{Participant, RoomId};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::register;
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let id = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "approves".into(),
+            surface: None,
+            pane: Some("%41".into()),
+            tmux_socket: None,
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(2);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id: id.clone(),
+                level: NotificationLevel::NeedsChoice,
+                message: "Run cargo test?".into(),
+                at,
+            })
+            .await;
+        let _first = register(
+            id.clone(),
+            "Bash".into(),
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        let operate = matrix_device(&matrix.app, Some("operate")).await;
+        let unit = |board: &Value| {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| card["source"]["session_id"] == "approves")
+                .cloned()
+                .unwrap_or_else(|| panic!("{board}"))
+        };
+        let read = |token: String| {
+            let (app, sources) = (matrix.app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                unit(&home_as(&app, &token).await)
+            }
+        };
+        let (owner, shown) = (read(MATRIX_TOKEN.into()).await, read(operate.clone()).await);
+        assert!(!shown.to_string().contains(&external), "{shown}");
+        assert_eq!(shown["later_revision"], owner["later_revision"]);
+        assert_eq!(owner["has_provider_approval"], true, "{owner}");
+        assert_eq!(shown["has_provider_approval"], true, "{shown}");
+        let _second = register(
+            id,
+            "Bash".into(),
+            json!({"command": format!("rm result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        let (after, now) = (read(MATRIX_TOKEN.into()).await, read(operate).await);
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        assert_eq!(now["later_revision"], after["later_revision"]);
+        assert_ne!(now["later_revision"], shown["later_revision"]);
+    }
+
+    /// An ordinary helper waiting on an older Fleet host, which a device
+    /// reads without free text (so without the prompt that names its
+    /// parent): one board decides the units, so the device folds the helper
+    /// into its parent as the operator's board does, never a unit of its
+    /// own, and never shows the prompt.
+    #[tokio::test]
+    async fn an_older_hosts_waiting_helper_is_folded_on_a_device_too() {
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        for (session, pane) in [("lead", "%1"), ("helper", "%2")] {
+            remote_rows
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: session.into(),
+                        surface: None,
+                        pane: Some(pane.into()),
+                        cwd: None,
+                    },
+                    at: now,
+                })
+                .await;
+        }
+        let mut agents = remote_rows.snapshot().await;
+        let request = json!({"from": {"agent_session_id": "lead"}});
+        for agent in &mut agents {
+            if agent.session_id == "helper" {
+                agent.state = crate::AgentState::WaitingInput;
+                agent.last_prompt = Some(format!(
+                    "[tend] Claimed; secret review.\n--- peer request ---\n{request}\n--- end peer request ---"
+                ));
+            } else {
+                agent.state = crate::AgentState::Idle;
+            }
+        }
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // No relay answers: its queue read fails at once.
+        let (runtime, commands) = FleetRuntime::new(fleet);
+        drop(commands);
+        let app = router(
+            state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime)),
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let sessions = |board: &Value| -> Vec<(String, Vec<String>)> {
+            ["needs_you", "running", "finished"]
+                .into_iter()
+                .flat_map(|lane| {
+                    crate::home_board::cards(board, lane)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .filter(|card| card["source"]["kind"] == "agent")
+                .map(|card| {
+                    let helpers = card["helpers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|helper| helper["session_id"].as_str().map(str::to_owned))
+                        .collect();
+                    (
+                        card["source"]["session_id"].as_str().unwrap().to_owned(),
+                        helpers,
+                    )
+                })
+                .collect()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let shown = home_as(&app, &device).await;
+        let folded = vec![("lead".to_owned(), vec!["helper".to_owned()])];
+        assert_eq!(sessions(&owner), folded, "{owner}");
+        assert_eq!(sessions(&shown), folded, "{shown}");
+        assert!(!shown.to_string().contains("secret review"), "{shown}");
+    }
+
     /// An idle agent on an older Fleet host that asked its person something
     /// is Your Turn on a device's board too: the device reads the host's
     /// rows without free text, but that the agent waits for a reply is kept

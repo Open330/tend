@@ -555,10 +555,16 @@ const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
     "working_unverified_since",
 ];
 
-/// Set on a Fleet host's agent row that [`public_remote_agents`] reduced to
-/// [`STRUCTURAL_AGENT_FIELDS`] when the row carried a question it waits on
-/// (`awaiting_reply`): the question is left out, the fact kept.
-pub const REPLY_REQUIRED_FIELD: &str = "reply_required";
+/// `agent` with only [`STRUCTURAL_AGENT_FIELDS`]: no text an agent or a
+/// participant wrote.
+#[must_use]
+pub fn structural_agent(agent: &serde_json::Value) -> serde_json::Value {
+    let mut row = agent.clone();
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
+    }
+    row
+}
 
 /// A serialized Fleet snapshot (its `hosts`), or one host, as a reader other
 /// than the operator gets its other hosts' agents: from a host that
@@ -613,20 +619,7 @@ pub fn public_remote_agents(value: &mut serde_json::Value) {
                     row.remove(field);
                 }
             }
-            _ => {
-                // That the agent waits for a reply is structural; its
-                // question is not. Kept apart so a reader classifies the
-                // agent as the operator does.
-                let asked = row
-                    .get("awaiting_reply")
-                    .and_then(|marker| marker.get("question"))
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|question| !question.trim().is_empty());
-                row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
-                if asked {
-                    row.insert(REPLY_REQUIRED_FIELD.into(), serde_json::Value::Bool(true));
-                }
-            }
+            _ => row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str())),
         }
     }
 }

@@ -455,8 +455,18 @@ impl Activity {
             let before = mark.baseline.hosts.get(host).unwrap_or(&blank);
             let after = current.hosts.get(host).unwrap_or(&blank);
             // Missing rows aren't evidence of activity when coverage is
-            // partial, nor against a baseline that may hold external cards.
-            let whole = mark.quiet && !self.partial.contains(host);
+            // partial, nor against a baseline that may hold external cards:
+            // a host's part of a snooze saved before baselines left them out
+            // is compared whole once every event it holds was moved to an
+            // ordinary card's keyed one, whatever another host's part holds.
+            let migrated = !mark.quiet
+                && (!before.turn.is_empty() || !before.fyi.is_empty())
+                && before
+                    .turn
+                    .iter()
+                    .chain(&before.fyi)
+                    .all(|event| mark.moved.contains(event));
+            let whole = (mark.quiet || migrated) && !self.partial.contains(host);
             let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
                 !new.is_subset(old) || (whole && new != old)
             };
@@ -618,6 +628,54 @@ mod tests {
         let mark: Snooze = serde_json::from_value(serde_json::to_value(&mark).unwrap()).unwrap();
         let gone = Activity::read(&board(both, vec![card("a", "h1", true)]));
         assert_eq!(gone.wake_reason(&mark), Some("your_turn"));
+    }
+
+    /// A released snooze over two Fleet hosts whose second host stays
+    /// unmoved (its card is not shown with keys yet): the first host's part,
+    /// every event moved, is compared whole on its own, so its ordinary
+    /// card's removal wakes the snooze while the other host is unmigrated.
+    #[test]
+    fn a_moved_hosts_removal_wakes_while_another_host_is_unmoved() {
+        let card = |id: &str, host: &str, keys: bool| {
+            let mut card = json!({"type": "decision", "id": id, "project_id": "p", "host": host,
+                "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
+                          "summary": "Check"}});
+            if keys {
+                let legacy = super::legacy_revision(&card);
+                card["entry"]["card_keys"] =
+                    json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            }
+            card
+        };
+        let board = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h1", "covers": ["a", "b", "c"]},
+                                   {"alias": "h2", "covers": ["a", "b", "c"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let before = Activity::read(&board(vec![
+            card("a", "h1", false),
+            card("c", "h1", false),
+            card("b", "h2", false),
+        ]));
+        let mut mark = before.snooze("p").unwrap();
+        mark.observed = before.observed;
+        mark.quiet = false;
+        let moved = Activity::read(&board(vec![
+            card("a", "h1", true),
+            card("c", "h1", true),
+            card("b", "h2", false),
+        ]));
+        assert!(moved.rekey(&mut mark));
+        assert!(!mark.quiet);
+        assert_eq!(moved.wake_reason(&mark), None);
+        let gone = Activity::read(&board(vec![card("a", "h1", true), card("b", "h2", false)]));
+        assert_eq!(gone.wake_reason(&mark), Some("your_turn"));
+        // The unmoved host's removal alone still does not wake it.
+        let other = Activity::read(&board(vec![card("a", "h1", true), card("c", "h1", true)]));
+        assert_eq!(other.wake_reason(&mark), None);
     }
 
     /// A Fleet host the device board cannot read (`needs_update`) is sampled

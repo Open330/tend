@@ -4125,8 +4125,8 @@ async fn recovery_with_a_disabled_mailbox_does_not_refuse_the_row() {
 
 /// A device's single-card writes (`/api/decisions/later`,
 /// `/api/decisions/outside`) find the card on the board that device was
-/// shown, even when hidden external cards push it past the operator's page
-/// of 100.
+/// shown, even when 100 hidden external cards wait: they take no slot of
+/// the page of 100, on the operator's board or the device's.
 #[tokio::test]
 async fn device_card_writes_resolve_on_the_device_board() {
     let env = env().await;
@@ -4164,9 +4164,9 @@ async fn device_card_writes_resolve_on_the_device_board() {
                 .id,
         );
     }
-    // The setup: the operator's page of 100 holds only external cards.
+    // The operator's page of 100 holds the ordinary cards beside them.
     let owner = crate::dashboard::home::board(&env.state, 100).await;
-    assert!(!owner.to_string().contains(&ordinary[0]));
+    assert!(owner.to_string().contains(&ordinary[0]));
     let device = device_token(&env).await;
     let (status, turn) = env.get("/api/decisions/turn", &device).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
@@ -4325,11 +4325,10 @@ async fn bench_device_reads_with_many_external_cards() {
     }
 }
 
-/// An operator's snooze takes its baseline from the operator's own read
-/// only. With external cards crowding an ordinary card of the snoozed
-/// project off the operator's page (but not off the device's), the
-/// operator's reads keep it snoozed; a device, whose page holds that card,
-/// sees an ordinary card the snooze's baseline never held and returns it.
+/// An operator's snooze takes its baseline from the operator's own read,
+/// and a device's board is that board worded for it: external cards take
+/// no slot of either page, so an ordinary card of the same project behind
+/// 100 of them reads the same on both, and the snooze holds on both.
 #[tokio::test]
 async fn an_owner_snooze_is_based_on_the_owner_page_only() {
     let env = env().await;
@@ -4375,10 +4374,7 @@ async fn an_owner_snooze_is_based_on_the_owner_page_only() {
         .unwrap()
         .id;
     let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
-    assert!(
-        !owner.to_string().contains(&second),
-        "the setup: off the owner page"
-    );
+    assert!(owner.to_string().contains(&second), "on the owner page");
     let card = crate::home_board::cards(&owner, "needs_you")
         .find(|card| card["request_id"] == first)
         .unwrap_or_else(|| panic!("{owner}"))
@@ -4400,11 +4396,17 @@ async fn an_owner_snooze_is_based_on_the_owner_page_only() {
         .unwrap_or_else(|| panic!("woken for the operator: {owner}"));
     assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
     let (_, turn) = env.get("/api/decisions/turn", &device).await;
-    assert!(turn.to_string().contains(&second), "the device sees it");
-    let returned = crate::home_board::cards(&turn, "needs_you")
-        .find(|card| card["request_id"] == first)
-        .unwrap_or_else(|| panic!("{turn}"));
-    assert_eq!(returned["snooze_wake"]["reason"], "your_turn", "{returned}");
+    let held = crate::home_board::cards(&turn, "deferred")
+        .find(|card| card["request_id"] == first.as_str())
+        .unwrap_or_else(|| panic!("woken for the device: {turn}"));
+    assert!(held.get("snooze_wake").is_none(), "{held}");
+    // The card behind the external ones reads the same on both boards.
+    for board in [&owner, &turn] {
+        assert!(
+            crate::home_board::cards(board, "needs_you").any(|card| card["request_id"] == second),
+            "{board}"
+        );
+    }
 }
 
 /// A decision forgets the board kept for paired devices: an owner's answer

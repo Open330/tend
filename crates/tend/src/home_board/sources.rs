@@ -230,18 +230,17 @@ impl HomeSources {
         decisions: Vec<Value>,
         device: bool,
     ) -> BoardInput {
-        let mut inputs = self.gather_each(vec![(hosts, device)], decisions).await;
+        let mut inputs = self.gather_each(vec![(hosts, decisions, device)]).await;
         inputs.pop().expect("one input per host set")
     }
 
-    /// [`Self::gather_for`] once per host set (`hosts`, `device`), every
-    /// set read from the same reads of this host's stores, so boards built
-    /// from them describe one snapshot. The project roots are observed on
-    /// the first set's local host and given to every set's.
+    /// [`Self::gather_for`] once per set (`hosts`, `decisions`, `device`),
+    /// every set read from the same reads of this host's stores, so boards
+    /// built from them describe one snapshot. The project roots are observed
+    /// on the first set's local host and given to every set's.
     pub async fn gather_each(
         &self,
-        sets: Vec<(Vec<BoardHost>, bool)>,
-        decisions: Vec<Value>,
+        sets: Vec<(Vec<BoardHost>, Vec<Value>, bool)>,
     ) -> Vec<BoardInput> {
         let now = time::OffsetDateTime::now_utc();
         let runs: Vec<Value> = match &self.pipeline_runs {
@@ -273,7 +272,7 @@ impl HomeSources {
         let mut observed = None;
         if let Some(local) = sets
             .first_mut()
-            .and_then(|(hosts, _)| hosts.iter_mut().find(|host| host.local))
+            .and_then(|(hosts, _, _)| hosts.iter_mut().find(|host| host.local))
         {
             let paths = local
                 .agents
@@ -308,7 +307,7 @@ impl HomeSources {
         let backlog: Vec<Value> = backlog;
         let swap_ready = self.swap_ready().await;
         sets.into_iter()
-            .map(|(mut hosts, device)| {
+            .map(|(mut hosts, decisions, device)| {
                 if let (Some(observed), Some(local)) =
                     (&observed, hosts.iter_mut().find(|host| host.local))
                 {
@@ -317,7 +316,7 @@ impl HomeSources {
                 let mut input = BoardInput {
                     hosts,
                     runs: runs.clone(),
-                    decisions: decisions.clone(),
+                    decisions,
                     automation: automation.clone(),
                     swap_ready,
                     reviewed: None,
