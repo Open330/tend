@@ -1616,6 +1616,32 @@ fn redaction_slot(
 /// write is admitted before its handler runs, at most [`WRITE_SLOTS`] at
 /// once, and otherwise turned away before it changes anything. Event streams (not
 /// JSON) are never touched; they scrub each frame themselves.
+/// `"legacy_revision"` as it appears in a JSON answer.
+const LEGACY_REVISION_KEY: &str = "\"legacy_revision\"";
+
+fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Remove every queue card's [`crate::decision_queue::CardKeys::legacy_revision`].
+fn strip_legacy_revisions(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(keys) = fields
+                .get_mut("card_keys")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+            }
+            fields.values_mut().for_each(strip_legacy_revisions);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_legacy_revisions),
+        _ => {}
+    }
+}
+
 async fn external_redaction_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -1709,10 +1735,14 @@ async fn redact_through(
     };
     // Nothing shaped like an external id, nor like the end of one: sent as
     // it is. The test reads the answer alone.
-    if !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
+    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes());
+    if !legacy && !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
         return Response::from_parts(parts, Body::from(bytes));
     }
     let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        // A queue card's unkeyed digest of its stored text is the
+        // operator's alone.
+        strip_legacy_revisions(&mut value);
         // Any string that is one of tend's external wake prompts, in any
         // response (a decision write's echoed review, answer, receipt...),
         // classified whole before ids are redacted inside it.
@@ -5933,6 +5963,33 @@ mod tests {
             deferred_unwoken(&home_as(&app, token(reader)).await, &id);
             deferred_unwoken(&home_as(&app, token(snoozer)).await, &id);
             deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+        }
+    }
+
+    /// A queue card's legacy revision (an unkeyed digest of its stored
+    /// text) reaches the operator only: every answer to a paired device
+    /// leaves it out, the device's queue and boards included.
+    #[tokio::test]
+    async fn a_device_never_reads_a_cards_legacy_revision() {
+        let (app, device, _) = legacy_review_app().await;
+        let owner = matrix_call(
+            &app,
+            "GET",
+            "/api/decisions",
+            &as_bearer(MATRIX_TOKEN),
+            None,
+        )
+        .await;
+        assert!(body_json(owner)
+            .await
+            .to_string()
+            .contains("legacy_revision"));
+        for uri in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await.to_string();
+            assert!(body.contains("card_keys"), "{uri}: {body}");
+            assert!(!body.contains("legacy_revision"), "{uri}: {body}");
         }
     }
 

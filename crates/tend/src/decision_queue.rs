@@ -216,7 +216,20 @@ pub struct CardKeys {
     /// Over the question's listed updates (absent for a review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<String>,
+    /// The revision Home gave this card before cards carried keys: SHA-256
+    /// of [`revision_material`] over the card as stored, so a Later,
+    /// Dismiss seen or snooze mark saved then moves to the keyed revision on
+    /// any read, a device's included, whatever text that view shows. An
+    /// unkeyed digest of the stored text: only the operator may read it.
+    /// The dashboard takes it out of every answer to anyone else
+    /// ([`LEGACY_REVISION_FIELD`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_revision: Option<String>,
 }
+
+/// [`CardKeys::legacy_revision`]'s field name, which the dashboard removes
+/// from every answer to a reader other than the operator.
+pub const LEGACY_REVISION_FIELD: &str = "legacy_revision";
 
 /// What a card's revision covers, by kind, from its serialized entry: the
 /// one definition Home's revisions ([`crate::home_board`]) and
@@ -264,6 +277,7 @@ pub fn keyed_digest(key: &[u8], message: &[u8]) -> String {
 /// Attach [`CardKeys`] to every question and review on `items` that has
 /// none, from each one's serialized form as it stands now.
 fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
+    use sha2::{Digest, Sha256};
     for item in items {
         let Ok(entry) = serde_json::to_value(&*item) else {
             continue;
@@ -271,18 +285,36 @@ fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
         let Some(material) = revision_material(&entry) else {
             continue;
         };
-        let revision = keyed_digest(key, material.to_string().as_bytes());
+        // Bound to the card's kind and id: two cards with the same text
+        // never share a revision, so one a device can read never confirms
+        // what another it cannot read says. Another host keys its cards
+        // under its own key.
+        let id = match item {
+            PendingItem::HumanRequest(question) => question.request_id.clone(),
+            PendingItem::Review(review) => review.id.clone(),
+            PendingItem::AgentWaiting(_) => continue,
+        };
+        let bound = |part: &str, value: &serde_json::Value| {
+            serde_json::json!([part, entry["kind"], id, value]).to_string()
+        };
+        let revision = keyed_digest(key, bound("revision", &material).as_bytes());
+        let legacy_revision = Some(format!("{:x}", Sha256::digest(material.to_string())));
         match item {
             PendingItem::HumanRequest(question) if question.card_keys.is_none() => {
                 question.card_keys = Some(CardKeys {
                     revision,
-                    updates: Some(keyed_digest(key, entry["updates"].to_string().as_bytes())),
+                    updates: Some(keyed_digest(
+                        key,
+                        bound("updates", &entry["updates"]).as_bytes(),
+                    )),
+                    legacy_revision,
                 });
             }
             PendingItem::Review(review) if review.card_keys.is_none() => {
                 review.card_keys = Some(CardKeys {
                     revision,
                     updates: None,
+                    legacy_revision,
                 });
             }
             _ => {}
@@ -1052,6 +1084,28 @@ pub fn assemble_history_with_closures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two cards with the same text never share a keyed revision: each is
+    /// bound to its kind and id, so a card a device reads never confirms
+    /// what another it cannot read says. Their legacy revisions (the
+    /// unkeyed digest of the text) are equal, which is why only the
+    /// operator may read those.
+    #[test]
+    fn cards_with_the_same_text_get_different_keyed_revisions() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let mut items = vec![
+            PendingItem::Review(Box::new(review("rv_1", at, None))),
+            PendingItem::Review(Box::new(review("rv_2", at, None))),
+        ];
+        attach_card_keys(&mut items, &[7; 32]);
+        let keys = |item: &PendingItem| match item {
+            PendingItem::Review(review) => review.card_keys.clone().unwrap(),
+            _ => unreachable!(),
+        };
+        let (first, second) = (keys(&items[0]), keys(&items[1]));
+        assert_ne!(first.revision, second.revision);
+        assert_eq!(first.legacy_revision, second.legacy_revision);
+    }
 
     /// RFC 4231 test cases 1 and 2 (HMAC-SHA256).
     #[test]

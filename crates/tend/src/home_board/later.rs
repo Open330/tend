@@ -153,9 +153,10 @@ impl Store {
         }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
-        let changed = operators
-            .get_mut(actor)
-            .is_some_and(|marks| record_wakes(marks, &activity, now, false));
+        let changed = operators.get_mut(actor).is_some_and(|marks| {
+            let rekeyed = rekey_marks(marks, &board);
+            record_wakes(marks, &activity, now, false) | rekeyed
+        });
         apply_projection(
             &mut board,
             operators.get(actor),
@@ -406,10 +407,11 @@ impl Store {
     }
 }
 
-/// `operator`: the operator's own read: only it settles an older snooze's
-/// baseline ([`Activity::settle_quiet`]) and finishes moving one saved
-/// before cards carried keys ([`Activity::rekey`]); a device's read leaves
-/// such a snooze as it is until then.
+/// `operator`: the operator's own read, the one that settles an older
+/// snooze's baseline ([`Activity::settle_quiet`]). Every read moves a
+/// baseline saved before cards carried keys first ([`Activity::rekey`]) and
+/// then compares it as usual: an event it cannot move reads as a change,
+/// so a snooze wakes rather than misses activity.
 fn record_wakes(
     marks: &mut Marks,
     activity: &Activity,
@@ -425,14 +427,6 @@ fn record_wakes(
         changed |= activity.rekey(snooze);
         if operator {
             changed |= activity.settle_quiet(snooze);
-            if !snooze.keyed {
-                snooze.keyed = true;
-                changed = true;
-            }
-        } else if !snooze.keyed {
-            // Saved before cards carried keys: its events are the operator
-            // board's, which this read cannot map.
-            continue;
         }
         changed |= activity.observe_queues(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
@@ -522,16 +516,26 @@ fn deadline(card: &Value) -> Option<OffsetDateTime> {
 /// A card's revision: the keyed one its host attached from the card as
 /// stored ([`crate::decision_queue::CardKeys`]) when it carries one, so the
 /// operator's board and a device's agree whatever each view shows;
-/// otherwise (an older host, a work card) [`legacy_revision`].
+/// otherwise (an older host, a work card) [`shown_revision`].
 fn revision(card: &Value) -> String {
     card.pointer("/entry/card_keys/revision")
         .and_then(Value::as_str)
-        .map_or_else(|| legacy_revision(card), str::to_owned)
+        .map_or_else(|| shown_revision(card), str::to_owned)
+}
+
+/// The revision a mark saved before cards carried keys holds for this card:
+/// the one its host took from the card as stored
+/// ([`crate::decision_queue::CardKeys::legacy_revision`]), the same on
+/// every view; [`shown_revision`] for a card without one.
+fn legacy_revision(card: &Value) -> String {
+    card.pointer("/entry/card_keys/legacy_revision")
+        .and_then(Value::as_str)
+        .map_or_else(|| shown_revision(card), str::to_owned)
 }
 
 /// The revision taken from the card's fields as this board shows them:
-/// every revision before cards carried keys, and still a card's without one.
-fn legacy_revision(card: &Value) -> String {
+/// a card's without keys (an older host's, a work card).
+fn shown_revision(card: &Value) -> String {
     let entry = &card["entry"];
     let material = crate::decision_queue::revision_material(entry).unwrap_or_else(|| {
         json!([
@@ -548,16 +552,15 @@ fn legacy_revision(card: &Value) -> String {
 
 /// Whether a mark saved at `marked` still holds for `card`: its revision,
 /// or the one a mark saved before cards carried keys holds
-/// ([`legacy_revision`]) until the operator's next read moves it
-/// ([`rekey_marks`]).
+/// ([`legacy_revision`]), until a read moves it ([`rekey_marks`]).
 fn holds(marked: &str, card: &Value) -> bool {
     marked == revision(card) || marked == legacy_revision(card)
 }
 
 /// Marks saved before cards carried keys (Later and Dismiss seen) move to
-/// the card's keyed revision when they still hold its revision as this
-/// board shows it. Only the operator's read does this: its board shows each
-/// card as it was before keys, which is what those marks hold.
+/// the card's keyed revision when they hold the revision its host took from
+/// the card as stored. Any read does this, a device's included: that
+/// revision is the same whatever text the view shows.
 fn rekey_marks(marks: &mut Marks, board: &Value) -> bool {
     let mut changed = false;
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
@@ -857,6 +860,13 @@ fn apply_projection(
         }
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
+        // Read above; no reader needs it ([`crate::decision_queue::CardKeys`]).
+        if let Some(keys) = card
+            .pointer_mut("/entry/card_keys")
+            .and_then(Value::as_object_mut)
+        {
+            keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+        }
         if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
             if let Some(entry) = card["entry"].as_object_mut() {
                 entry.remove("can_wait_outside");
@@ -1347,36 +1357,51 @@ mod tests {
     /// An ordinary decision wakes a snoozed card while only a paired device
     /// reads Home, and is answered before the operator's next read: the
     /// wake the device saw was saved, so the card stays returned.
+    /// A review card as its host lists it after cards carry keys: on the
+    /// operator's board with its stored summary, on a device's with the
+    /// generic one, on both with the same keys, the legacy revision being
+    /// the one Home gave the stored card before keys.
+    fn keyed_review(id: &str, device: bool, revision: &str) -> Value {
+        let stored = json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
+            "host": "h", "actionable": true,
+            "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
+                      "summary": "Check the parser"}});
+        let legacy = shown_revision(&stored);
+        let mut card = stored;
+        if device {
+            card["entry"]["summary"] = json!("Result for review");
+        }
+        card["entry"]["card_keys"] = json!({"revision": revision, "legacy_revision": legacy});
+        card
+    }
+
+    fn one_lane_board(items: Vec<Value>) -> Value {
+        json!({
+            "generated_at": "2026-12-14T00:00:00Z",
+            "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+            "lanes": {"needs_you": {"groups": [{"items": items}]}},
+        })
+    }
+
     /// Later and Dismiss seen marks saved before cards carried keys hold the
-    /// card's revision as the board showed it: they still hold, and the
-    /// operator's read moves them to the keyed revision, which a device's
-    /// board carries too.
+    /// revision of the card as stored. A device's read, the first after the
+    /// upgrade and showing a generic summary, still honors them and moves
+    /// them to the keyed revision (its host's legacy revision of the stored
+    /// card, not the text the device is shown).
     #[tokio::test]
-    async fn marks_saved_before_cards_carried_keys_hold_and_move_on_the_operators_read() {
-        let card = |id: &str, keys: bool| {
-            let mut card = json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
-                "host": "h", "actionable": true,
-                "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
-                          "summary": "Check the parser"}});
-            if keys {
-                card["entry"]["card_keys"] = json!({"revision": format!("keyed-{id}")});
-            }
+    async fn marks_saved_before_cards_carried_keys_move_on_a_devices_first_read() {
+        let stored = |id: &str| {
+            let mut card = keyed_review(id, false, "unused");
+            card["entry"].as_object_mut().unwrap().remove("card_keys");
             card
-        };
-        let board = |keys: bool| {
-            json!({
-                "generated_at": "2026-12-14T00:00:00Z",
-                "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
-                "lanes": {"needs_you": {"groups": [{"items": [card("later", keys), card("seen", keys)]}]}},
-            })
         };
         let store = Store::open(None).unwrap();
         let later = Mark {
-            revision: revision(&card("later", false)),
+            revision: revision(&stored("later")),
             ..Mark::default()
         };
         let seen = Mark {
-            revision: revision(&card("seen", false)),
+            revision: revision(&stored("seen")),
             batch: Some("b".into()),
             ..Mark::default()
         };
@@ -1387,53 +1412,49 @@ mod tests {
                 (seen::card_key(&public_id("seen")), seen),
             ]),
         );
+        let device = || {
+            one_lane_board(vec![
+                keyed_review("later", true, "keyed-later"),
+                keyed_review("seen", true, "keyed-seen"),
+            ])
+        };
+        assert_ne!(
+            shown_revision(&keyed_review("later", true, "x")),
+            revision(&stored("later"))
+        );
         let lane = |shown: &Value, name: &str| -> Vec<String> {
             cards(shown, name)
                 .filter_map(|card| card["id"].as_str().map(str::to_owned))
                 .collect()
         };
-        // A device's read, before the operator's: the marks hold as saved.
-        let device = store.view(board(true), "owner", false, None).await;
-        assert_eq!(lane(&device, "deferred"), ["later"], "{device}");
-        assert!(lane(&device, "needs_you").is_empty(), "{device}");
-        let shown = store.apply(board(true), "owner", false, None).await;
+        let shown = store.view(device(), "owner", false, None).await;
         assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
         assert!(lane(&shown, "needs_you").is_empty(), "{shown}");
+        assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
         let marks = store.operators.lock().await["owner"].clone();
         assert_eq!(marks["later"].revision, "keyed-later");
         assert_eq!(
             marks[&seen::card_key(&public_id("seen"))].revision,
             "keyed-seen"
         );
+        let shown = store.view(device(), "owner", false, None).await;
+        assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
     }
 
-    /// A snooze saved before cards carried keys, on a review the device
-    /// reads generic: a device's read first records no wake (its events are
-    /// the operator board's), the operator's read moves the baseline to the
-    /// keyed events, and from then on neither view wakes until the review
-    /// changes.
+    /// A snooze saved before cards carried keys: a device's read moves its
+    /// baseline (its host's legacy revisions of the stored cards) and
+    /// compares as usual. Read alone it does not wake; a new ordinary
+    /// decision a device reads wakes it, and that wake stays after the
+    /// decision is answered, for the operator's read too.
     #[tokio::test]
-    async fn a_snooze_saved_before_cards_carried_keys_waits_for_the_operators_read() {
-        let card = |summary: &str, keys: Option<&str>| {
-            let mut card = json!({"type": "decision", "id": "r", "authority": "r", "project_id": "p",
-                "host": "h", "actionable": true,
-                "entry": {"kind": "review", "id": "r", "generation": 1, "status": "open",
-                          "summary": summary}});
-            if let Some(keys) = keys {
-                card["entry"]["card_keys"] = json!({"revision": keys});
-            }
+    async fn a_snooze_saved_before_cards_carried_keys_wakes_on_a_devices_read() {
+        let stored = {
+            let mut card = keyed_review("r", false, "unused");
+            card["entry"].as_object_mut().unwrap().remove("card_keys");
             card
         };
-        let board = |card: Value| {
-            json!({
-                "generated_at": "2026-12-14T00:00:00Z",
-                "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
-                "lanes": {"needs_you": {"groups": [{"items": [card]}]}},
-            })
-        };
-        let before = Activity::read(&board(card("Check the parser", None)));
-        let mut snooze = before.snooze("p").unwrap();
-        snooze.keyed = false;
+        let before = Activity::read(&one_lane_board(vec![stored]));
+        let snooze = before.snooze("p").unwrap();
         let key = format!("snooze:{}", public_id("r"));
         let store = Store::open(None).unwrap();
         store.operators.lock().await.insert(
@@ -1446,7 +1467,7 @@ mod tests {
                 },
             )]),
         );
-        let woken = |store: &Store| {
+        let wake = |store: &Store| {
             let store = store.clone();
             let key = key.clone();
             async move {
@@ -1455,32 +1476,34 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .wake
-                    .is_some()
+                    .as_ref()
+                    .map(|wake| wake.reason.clone())
             }
         };
-        let device = || board(card("Result for review", Some("k1")));
-        store.view(device(), "owner", false, None).await;
-        assert!(!woken(&store).await);
+        let review = |device| keyed_review("r", device, "k1");
         store
-            .apply(
-                board(card("Check the parser", Some("k1"))),
-                "owner",
-                false,
-                None,
-            )
+            .view(one_lane_board(vec![review(true)]), "owner", false, None)
             .await;
-        assert!(!woken(&store).await);
-        store.view(device(), "owner", false, None).await;
-        assert!(!woken(&store).await);
+        assert_eq!(wake(&store).await, None);
+        let mut asked = keyed_review("q", true, "kq");
+        asked["entry"] = json!({"kind": "human_request", "request_id": "q",
+            "from_session_id": "s", "body": "Merge it?",
+            "card_keys": {"revision": "kq", "updates": "uq"}});
         store
             .view(
-                board(card("Result for review", Some("k2"))),
+                one_lane_board(vec![review(true), asked]),
                 "owner",
                 false,
                 None,
             )
             .await;
-        assert!(woken(&store).await);
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+        // Answered before the operator reads: the wake stays.
+        let owner = store
+            .apply(one_lane_board(vec![review(false)]), "owner", false, None)
+            .await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+        assert!(owner.to_string().contains("snooze_wake"), "{owner}");
     }
 
     #[tokio::test]

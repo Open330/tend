@@ -39,13 +39,6 @@ pub(super) struct Snooze {
     /// operator's next read takes them out ([`Activity::settle_quiet`]).
     #[serde(default)]
     quiet: bool,
-    /// The baseline holds keyed events ([`crate::decision_queue::CardKeys`])
-    /// for every card that carries keys. A snooze saved before that holds
-    /// events as a board showed the cards, which only the operator's board
-    /// shows as they were: until the operator's read moves them
-    /// ([`Activity::rekey`]), a device's read records no wake for it.
-    #[serde(default)]
-    pub(super) keyed: bool,
 }
 
 /// The board field carrying the operator's board's own snooze sample
@@ -140,8 +133,8 @@ fn external_card(card: &Value) -> bool {
 
 /// A card's snooze event: keyed when the card carries keys (its updates
 /// as stored too), and then also the event a baseline saved before keys
-/// holds for it, taken from the card as this board shows it, when that
-/// differs.
+/// holds for it (its host's revision of the card as stored, with the
+/// updates as this board shows them), when that differs.
 fn card_event(card: &Value) -> (String, Option<String>) {
     let updates = card
         .pointer("/entry/card_keys/updates")
@@ -297,7 +290,6 @@ impl Activity {
                 .cloned()
                 .unwrap_or_default(),
             quiet: true,
-            keyed: true,
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,

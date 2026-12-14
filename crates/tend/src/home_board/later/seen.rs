@@ -90,13 +90,29 @@ pub(crate) fn rows(
         let Some(authority) = card["authority"].as_str() else {
             continue;
         };
-        let source = card["entry"]
+        let needed_or_body = card["entry"]
             .pointer("/decision/needed")
             .and_then(Value::as_str)
-            .or_else(|| card["entry"]["body"].as_str())
-            .or_else(|| card["entry"]["summary"].as_str())
+            .or_else(|| card["entry"]["body"].as_str());
+        let summary = needed_or_body
+            .is_none()
+            .then(|| card["entry"]["summary"].as_str())
+            .flatten();
+        let source = needed_or_body
+            .or(summary)
             .or_else(|| card["headline"].as_str());
-        let external = source.is_some_and(crate::collaboration::stale_external_text);
+        // A review's summary also carries how tendd classified it when it
+        // was stored: anything but `ordinary` (external, unknown, or stored
+        // before summaries were classified) counts as external, as a device
+        // reads the summary itself ([`crate::review::ReviewItem::hide_external_summary`]).
+        // A device's board already shows such a summary generic.
+        let unclassified_summary = summary.is_some_and(|summary| {
+            summary != crate::review::GENERIC_SUMMARY
+                && summary != crate::review::GENERIC_HOME_SUMMARY
+        }) && card["entry"]["kind"] == "review"
+            && card["entry"]["summary_external"] != "ordinary";
+        let external =
+            unclassified_summary || source.is_some_and(crate::collaboration::stale_external_text);
         let title = source
             .and_then(crate::home_board::first_line)
             .unwrap_or_else(|| "Older item".to_owned());
@@ -513,6 +529,36 @@ mod tests {
             .unwrap();
         let marks = store.update("p", |own| own.clone()).await.unwrap();
         assert!(!marks.contains_key(&key(Kind::Card, "a")));
+    }
+
+    /// An Older review's title comes from its summary: it counts as
+    /// external unless tendd stored the summary classified `ordinary`
+    /// (external, unknown, or stored before summaries were classified), and
+    /// when its text names an external row; a device's Undo then names no
+    /// title. A summary a device's board already shows generic is not.
+    #[test]
+    fn an_older_reviews_title_is_external_unless_its_summary_was_stored_ordinary() {
+        let board = |class: Option<&str>, summary: &str| {
+            let mut entry = json!({"kind": "review", "id": "r", "summary": summary});
+            if let Some(class) = class {
+                entry["summary_external"] = json!(class);
+            }
+            json!({"lanes": {"needs_you": {"groups": [{"items": [
+                {"type": "decision", "authority": "a", "older": true, "entry": entry}
+            ]}]}}})
+        };
+        let external = |class: Option<&str>, summary: &str| {
+            rows(&board(class, summary), None)[&(Kind::Card, "a".to_owned())].external
+        };
+        assert!(!external(Some("ordinary"), "Check the parser"));
+        assert!(external(Some("external"), "Check the parser"));
+        assert!(external(Some("unknown"), "Check the parser"));
+        assert!(external(None, "Check the parser"));
+        assert!(external(
+            Some("ordinary"),
+            "after xreq_18e7f3fc81ee47e8_36_x"
+        ));
+        assert!(!external(None, crate::review::GENERIC_SUMMARY));
     }
 
     /// A mark saved before the external flag was recorded may hold only a
