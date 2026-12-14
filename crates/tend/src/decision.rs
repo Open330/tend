@@ -534,4 +534,30 @@ mod tests {
         );
         assert!(check("tail", &tail, MAX_TAIL_BYTES, Text::Prose).is_ok());
     }
+
+    /// A review decision's recorded note puts the chosen option first: a
+    /// wake in the option or in the person's words is classified on that
+    /// part's whole text, so a device's receipt and history read it
+    /// generic; an ordinary note reads as it is.
+    #[test]
+    fn a_wake_in_either_part_of_a_decision_note_reads_generic_on_a_device() {
+        let wake = "[tend] a question from an external participant: which repo?";
+        let placeholder = crate::collaboration::redact::PLACEHOLDER;
+        for note in [
+            crate::review::decision_note(Some(wake), Some("fine")),
+            crate::review::decision_note(Some(wake), None),
+            crate::review::decision_note(Some("Approve"), Some(wake)),
+        ] {
+            let note = note.unwrap();
+            assert!(crate::collaboration::external_wake_prompt(&note), "{note}");
+            assert_eq!(receipt_excerpt_for(&note, true), placeholder, "{note}");
+            let mut value = serde_json::json!({ "note": note });
+            crate::collaboration::hide_external_wake_value(&mut value);
+            assert_eq!(value["note"], placeholder);
+            assert_eq!(receipt_excerpt_for(&note, false), receipt_excerpt(&note));
+        }
+        let ordinary = crate::review::decision_note(Some("Approve"), Some("looks right")).unwrap();
+        assert!(!crate::collaboration::external_wake_prompt(&ordinary));
+        assert_eq!(receipt_excerpt_for(&ordinary, true), ordinary);
+    }
 }

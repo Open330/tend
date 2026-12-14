@@ -742,6 +742,16 @@ fn new_row_external(from: &Participant, to: &Participant, kind: RequestKind, bod
 #[must_use]
 pub fn external_wake_prompt(prompt: &str) -> bool {
     let text = prompt.trim_start();
+    // A review decision's recorded note ([`crate::review::decision_note`]):
+    // `chose: <option>`, then the person's own words on the lines after.
+    // Each part is classified on its whole text, so a wake in either one
+    // is not hidden behind the prefix (notes already stored included).
+    if let Some(rest) = text.strip_prefix("chose: ") {
+        let (option, note) = rest.split_once('\n').unwrap_or((rest, ""));
+        if external_wake_prompt(option) || (!note.trim().is_empty() && external_wake_prompt(note)) {
+            return true;
+        }
+    }
     let line = text.lines().next().unwrap_or("");
     // A progress notice's body, anywhere in the prompt: the full and
     // operator-full transports carry it below the first line.

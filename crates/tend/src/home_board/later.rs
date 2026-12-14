@@ -130,9 +130,14 @@ impl Store {
         board
     }
 
-    /// [`Self::apply`] without writing operator state: a paired device's view,
-    /// built from a board without external cards. Its project activity is
-    /// not the operator's, so it must never record wakes from it.
+    /// A paired device's view, built from a board without external cards.
+    /// Wakes and baselines read only the board's sample without external
+    /// cards ([`Activity`]), which a device's board and the operator's agree
+    /// on, so an ordinary wake a device sees is recorded and saved exactly
+    /// as the operator's read saves it: a snoozed card an ordinary decision
+    /// woke stays returned even if that decision is answered before the
+    /// operator reads Home. Only settling an older snooze's baseline needs
+    /// the operator's own read ([`record_wakes`]).
     pub(super) async fn view(
         &self,
         mut board: Value,
@@ -146,23 +151,29 @@ impl Store {
             fields.remove(projects::QUIET_SAMPLE);
         }
         let now = OffsetDateTime::now_utc();
-        let mut marks = self
-            .operators
-            .lock()
-            .await
-            .get(actor)
-            .cloned()
-            .unwrap_or_default();
-        record_wakes(&mut marks, &activity, now, false);
+        let mut operators = self.operators.clone().lock_owned().await;
+        let changed = operators
+            .get_mut(actor)
+            .is_some_and(|marks| record_wakes(marks, &activity, now, false));
         apply_projection(
             &mut board,
-            Some(&marks),
+            operators.get(actor),
             decide_only,
             person,
             now,
             &activity,
             self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
         );
+        if changed {
+            // As in [`Self::apply`]: the lock is held through the write.
+            let store = self.clone();
+            let _ = tokio::spawn(async move {
+                if let Err(error) = store.persist(&operators).await {
+                    tracing::warn!(%error, "could not persist project snooze returns");
+                }
+            })
+            .await;
+        }
         board
     }
 
@@ -1276,6 +1287,120 @@ mod tests {
             .await
             .unwrap();
         assert!(receipts[0].error.is_none());
+    }
+
+    fn one_host() -> BoardInput {
+        let mut input = fleet_input(OffsetDateTime::now_utc());
+        input.hosts.truncate(1);
+        input.decisions.truncate(1);
+        input
+    }
+
+    /// An ordinary decision wakes a snoozed card while only a paired device
+    /// reads Home, and is answered before the operator's next read: the
+    /// wake the device saw was saved, so the card stays returned.
+    #[tokio::test]
+    async fn a_device_seen_ordinary_wake_survives_the_decision_being_answered() {
+        let quiet = one_host();
+        let store = Store::default();
+        snooze_card(&store, &quiet, "q0-0").await;
+        let mut changed = quiet.clone();
+        changed.decisions[0]["queue"]["items"][3]["body"] = json!("ordinary change");
+        let device = store.view(build(&changed), "alice", false, None).await;
+        assert_eq!(
+            card(&device, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+        // Answered: the change is gone before the operator reads.
+        let owner = store.apply(build(&quiet), "alice", false, None).await;
+        assert_eq!(
+            card(&owner, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+        let device = store.view(build(&quiet), "alice", false, None).await;
+        assert_eq!(
+            card(&device, "needs_you", "q0-0")["snooze_wake"]["reason"],
+            "your_turn"
+        );
+    }
+
+    /// With no external participants, a paired device's read does exactly
+    /// what it did before external cards existed (the operator's projection
+    /// read, saved): the same board and the same saved snoozes at each step.
+    #[tokio::test]
+    async fn without_external_participants_a_device_read_matches_the_operator_read() {
+        let quiet = one_host();
+        let mut changed = quiet.clone();
+        changed.decisions[0]["queue"]["items"][3]["body"] = json!("ordinary change");
+        let mut removed = quiet.clone();
+        removed.decisions[0]["queue"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .remove(5);
+        let device = Store::default();
+        let operator = Store::default();
+        snooze_card(&device, &quiet, "q0-0").await;
+        snooze_card(&operator, &quiet, "q0-0").await;
+        snooze_card(&device, &quiet, "q0-7").await;
+        snooze_card(&operator, &quiet, "q0-7").await;
+        let saved = |store: &Store| {
+            let store = store.clone();
+            async move {
+                let marks = store.operators.lock().await;
+                let mut snoozes: Vec<_> = marks
+                    .get("alice")
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, mark)| {
+                        let mut value = serde_json::to_value(mark).unwrap();
+                        // Times are read or snooze times, which differ
+                        // by microseconds between the two stores.
+                        if let Some(wake) = value.pointer_mut("/snooze/wake/at") {
+                            *wake = json!("at");
+                        }
+                        if let Some(observed) = value.pointer_mut("/snooze/observed") {
+                            *observed = json!("observed");
+                        }
+                        if let Some(until) = value.get_mut("until") {
+                            if !until.is_null() {
+                                *until = json!("until");
+                            }
+                        }
+                        (key.clone(), value)
+                    })
+                    .collect();
+                snoozes.sort_by(|a, b| a.0.cmp(&b.0));
+                snoozes
+            }
+        };
+        let strip = |mut board: Value| {
+            for lane in ["needs_you", "deferred", "fyi"] {
+                for group in board["lanes"][lane]["groups"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                {
+                    for item in group["items"].as_array_mut().into_iter().flatten() {
+                        if let Some(at) = item.pointer_mut("/snooze_wake/at") {
+                            *at = json!("at");
+                        }
+                        if let Some(until) = item.get_mut("deferred_until") {
+                            if !until.is_null() {
+                                *until = json!("until");
+                            }
+                        }
+                    }
+                }
+            }
+            board
+        };
+        for step in [&quiet, &changed, &removed, &quiet] {
+            let raw = build(step);
+            let shown = device.view(raw.clone(), "alice", false, None).await;
+            let expected = operator.apply(raw, "alice", false, None).await;
+            assert_eq!(strip(shown), strip(expected));
+            assert_eq!(saved(&device).await, saved(&operator).await);
+        }
     }
 
     /// The operator's board carries external participants' cards; a paired
