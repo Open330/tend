@@ -508,21 +508,18 @@ struct FleetOverview: View {
         let helpers = store.helpers
         let waiting = HelperOrder.sorted(helpers.filter { $0.state == .needsYou })
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                // One colour, for who needs you; the rest in plain text.
-                count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), alert: true)
-                count(helpers.filter { $0.state == .working }.count, String(localized: "working"))
-                count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"))
-                Spacer(minLength: 4)
-                Button { inspect(.computers) } label: {
-                    Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
-                        .font(.rounded(.caption, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Theme.hairline, in: Capsule())
+            // In a narrow room the computers chip goes below rather than
+            // the words breaking mid-word.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    counts(helpers)
+                    Spacer(minLength: 4)
+                    computers
                 }
-                .buttonStyle(Squishy())
-                .help("Computers online: see each one")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) { counts(helpers) }
+                    computers
+                }
             }
             ForEach(waiting.prefix(3)) { helper in
                 Button { go(helper.id) } label: {
@@ -544,12 +541,34 @@ struct FleetOverview: View {
         .accessibilityElement(children: .contain)
     }
 
+    /// One colour, for who needs you; the rest in plain text.
+    @ViewBuilder
+    private func counts(_ helpers: [Helper]) -> some View {
+        count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), alert: true)
+        count(helpers.filter { $0.state == .working }.count, String(localized: "working"))
+        count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"))
+    }
+
+    private var computers: some View {
+        Button { inspect(.computers) } label: {
+            Label("\(store.computers.filter(\.online).count)/\(store.computers.count)", systemImage: "desktopcomputer")
+                .font(.rounded(.caption, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Theme.hairline, in: Capsule())
+        }
+        .buttonStyle(Squishy())
+        .help("Computers online: see each one")
+    }
+
     private func count(_ value: Int, _ label: String, alert: Bool = false) -> some View {
         let lit = alert && value > 0
         return HStack(spacing: 4) {
             Text("\(value)").font(.rounded(.subheadline, weight: .bold)).foregroundStyle(lit ? Color.orange : value > 0 ? Color.primary : Color.secondary)
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
+        .lineLimit(1)
+        .fixedSize()
         .padding(.horizontal, 9).padding(.vertical, 5)
         .background(lit ? Color.orange.opacity(0.12) : Theme.hairline, in: Capsule())
     }

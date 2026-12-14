@@ -108,8 +108,21 @@ struct ChatHome: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
             // The first look counts as narrowing: a window restored too
             // narrow for the list folds it at once.
-            let narrowing = windowWidth == 0 || width < windowWidth
+            let first = windowWidth == 0
+            let narrowing = first || width < windowWidth
             windowWidth = width
+            #if os(iOS)
+            // iPadOS sets the columns back to its own choice as it first
+            // lays the split view out (measured: a fold on the first look
+            // was undone at once), so that one waits for it.
+            if first {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(300))
+                    fold(narrowing: true)
+                }
+                return
+            }
+            #endif
             fold(narrowing: narrowing)
         }
         .onChange(of: columns) { _, now in if now != .detailOnly { listFolded = false } }

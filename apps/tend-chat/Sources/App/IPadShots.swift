@@ -17,6 +17,9 @@ enum IPadShots {
         let size: CGSize
         let regular: Bool
         let panel: Bool
+        /// The width the window opens at before it narrows to `size`, like
+        /// a person dragging a Stage Manager window smaller.
+        var from: CGFloat? = nil
     }
 
     /// iPad Pro 13" sizes: full screen, Split View 2/3, 1/2 and 1/3 in
@@ -30,6 +33,7 @@ enum IPadShots {
         Shape(name: "split-third", size: CGSize(width: 375, height: 1032), regular: false, panel: false),
         Shape(name: "full-portrait-panel", size: CGSize(width: 1032, height: 1376), regular: true, panel: true),
         Shape(name: "split-half-panel", size: CGSize(width: 678, height: 1032), regular: true, panel: true),
+        Shape(name: "stage-shrunk", size: CGSize(width: 600, height: 800), regular: true, panel: false, from: 1032),
     ]
 
     static func run(in scene: UIWindowScene) async {
@@ -46,9 +50,13 @@ enum IPadShots {
             let host = UIHostingController(rootView: home)
             host.traitOverrides.horizontalSizeClass = shape.regular ? .regular : .compact
             let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(origin: .zero, size: shape.size)
+            window.frame = CGRect(origin: .zero, size: CGSize(width: shape.from ?? shape.size.width, height: shape.size.height))
             window.rootViewController = host
             window.isHidden = false
+            if shape.from != nil {
+                try? await Task.sleep(for: .seconds(2))
+                window.frame = CGRect(origin: .zero, size: shape.size)
+            }
             // Long enough for the room's own fade-ins (the answer buttons).
             try? await Task.sleep(for: .seconds(5))
             host.view.layoutIfNeeded()
