@@ -527,6 +527,22 @@ impl Blocked {
         self.all || (!engagement_id.is_empty() && self.engagements.contains(engagement_id))
     }
 
+    /// A sweep read of outbound rows: a failed read holds every engagement;
+    /// a row whose payload does not decode holds its own (every one, when
+    /// it is unbound), so no row vanishes from the sweep unnoticed.
+    fn hold_rows(
+        &mut self,
+        step: &str,
+        read: std::io::Result<(Vec<Row>, Vec<store::Undecodable>)>,
+    ) -> Option<Vec<Row>> {
+        let (rows, undecodable) = self.hold("", step, read)?;
+        for row in undecodable {
+            tracing::warn!(row = %row.id, engagement = %row.engagement_id, step, "an outbound row does not decode; its engagement sends nothing new");
+            self.block(&row.engagement_id);
+        }
+        Some(rows)
+    }
+
     /// Every fallible step of recovery and approval processing goes through
     /// here: on a failure the step is left for the next sweep (logged) and
     /// nothing new goes out for the engagement in this one.
@@ -563,12 +579,19 @@ const EXPIRED_BEFORE_SENT: &str = "the engagement expired before the assignment 
 
 /// The mailbox request an approved assignment row is dispatched as: its
 /// proposer, the request (its dispatch id the row's own uuid) and that uuid.
-fn assignment_request(row: &Row) -> Result<(Participant, NewRequest, uuid::Uuid), String> {
+/// A stored field that cannot be read (the proposer record, the row id) is
+/// no refusal of the approved work: it is left pending (and its engagement
+/// held for the sweep). Only a definitive semantic answer, the payload not
+/// making a valid task contract, refuses it.
+fn assignment_request(row: &Row) -> Result<(Participant, NewRequest, uuid::Uuid), SendFailure> {
     let proposer: Participant = serde_json::from_str(&row.proposer)
-        .map_err(|_| "the proposer record is unreadable".to_owned())?;
-    let contract = row.payload.contract(&row.id)?;
-    let uuid =
-        uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).map_err(|e| e.to_string())?;
+        .map_err(|_| SendFailure::Pending("the proposer record is unreadable".to_owned()))?;
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_"))
+        .map_err(|e| SendFailure::Pending(format!("the row id is unreadable: {e}")))?;
+    let contract = row
+        .payload
+        .contract(&row.id)
+        .map_err(SendFailure::Refused)?;
     let request = NewRequest {
         dispatch_id: Some(uuid.hyphenated().to_string()),
         kind: RequestKind::Task,
@@ -1269,7 +1292,7 @@ impl Relay {
     fn bind_open_engagement(&self, row: &Row) -> Result<Row, SendFailure> {
         let at = now_unix();
         let key = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_"))
-            .map_err(|e| SendFailure::Refused(e.to_string()))?;
+            .map_err(|e| SendFailure::Pending(format!("the row id is unreadable: {e}")))?;
         let engagement = self
             .external
             .open_engagement_once(
@@ -1583,6 +1606,26 @@ impl Relay {
                 .rev()
                 .find(|u| u.answers == Some(answers_seq))
                 .map(|u| u.sequence);
+            // The participant may already have consumed the event of the
+            // original append (and moved its cursor past it) while it could
+            // not read the answer: a new `Updated` event makes a poller read
+            // the request again. Announced before the record is written, so
+            // a failure in between announces again rather than never.
+            // An unavailable mailbox leaves the row pending; a definitive
+            // answer (the request no longer bound there) is no reason to
+            // refuse an answer that was delivered.
+            if let Err(error) = self
+                .collaboration
+                .external_announce_update(&endpoint, request_id)
+                .await
+            {
+                match SendFailure::from(error) {
+                    pending @ SendFailure::Pending(_) => return Err(pending),
+                    SendFailure::Refused(error) => {
+                        tracing::warn!(%error, request = %request_id, "a restored answer could not be announced");
+                    }
+                }
+            }
             self.store
                 .set_relayed(&row.id, request_id, answers_seq, appended, body)
                 .map_err(pending)?;
@@ -1613,7 +1656,7 @@ impl Relay {
         row: &Row,
         engagement: &Engagement,
     ) -> Result<String, SendFailure> {
-        let (proposer, request, _) = assignment_request(row).map_err(SendFailure::Refused)?;
+        let (proposer, request, _) = assignment_request(row)?;
         let dispatched = Box::pin(self.collaboration.external_dispatch(
             proposer,
             endpoint(engagement),
@@ -1648,8 +1691,10 @@ impl Relay {
     /// blocked sends nothing new, and one whose row is left pending here is
     /// blocked for the rest of the sweep.
     async fn recover_dispatching_in(&self, blocked: &mut Blocked) {
-        let Ok(rows) = self.store.dispatching() else {
-            blocked.all = true;
+        let Some(rows) = blocked.hold_rows(
+            "read the rows on their way",
+            self.store.dispatching_checked(),
+        ) else {
             return;
         };
         for row in rows {
@@ -1691,6 +1736,50 @@ impl Relay {
         }
     }
 
+    /// The approval bookkeeping of every engagement's confirmed sends,
+    /// finished where a released build stopped after writing `Sent` and
+    /// before fixing the first send's inputs and remembering the approved
+    /// payload ([`store::Store::repair_sent_bookkeeping`]; idempotent). The
+    /// first send is the confirmed one sent earliest (its row last moved
+    /// then). A failure holds the engagement for the sweep.
+    fn repair_sent_bookkeeping(&self, blocked: &mut Blocked) {
+        let Some(mut sent) = blocked.hold_rows(
+            "read the sent rows",
+            self.store.in_state_checked(State::Sent),
+        ) else {
+            return;
+        };
+        sent.retain(|row| {
+            !row.engagement_id.is_empty()
+                && matches!(
+                    row.payload,
+                    Payload::Assignment { .. } | Payload::Answer { .. }
+                )
+        });
+        sent.sort_by(|a, b| {
+            (a.engagement_id.as_str(), a.updated_at, a.id.as_str()).cmp(&(
+                b.engagement_id.as_str(),
+                b.updated_at,
+                b.id.as_str(),
+            ))
+        });
+        for rows in sent.chunk_by(|a, b| a.engagement_id == b.engagement_id) {
+            let engagement_id = &rows[0].engagement_id;
+            let first_keys: Vec<String> = rows[0].payload.inputs().iter().map(Input::key).collect();
+            let hashes: Vec<String> = rows
+                .iter()
+                .filter(|row| matches!(row.payload, Payload::Assignment { .. }))
+                .map(|row| row.payload.approval_hash())
+                .collect();
+            blocked.hold(
+                engagement_id,
+                "finish a sent row's approval bookkeeping",
+                self.store
+                    .repair_sent_bookkeeping(engagement_id, &first_keys, &hashes, now_unix()),
+            );
+        }
+    }
+
     /// Every awaiting or refused assignment row whose dispatch the mailbox
     /// already holds and matches ([`Self::committed_dispatch`]: a released
     /// build wrote it, then stopped before marking the row sent, or failed
@@ -1702,14 +1791,13 @@ impl Relay {
     /// (its dispatch not there, refused, or not readable now) never lets a
     /// send past the budget.
     async fn reconcile_committed(&self, blocked: &mut Blocked) {
+        self.repair_sent_bookkeeping(blocked);
         let mut rows = Vec::new();
         for state in [State::AwaitingApproval, State::Refused] {
-            match self.store.in_state(state) {
-                Ok(found) => rows.extend(found),
-                Err(error) => {
-                    blocked.all = true;
-                    tracing::warn!(%error, ?state, "rows could not be read for reconciliation");
-                }
+            if let Some(found) =
+                blocked.hold_rows("read rows to reconcile", self.store.in_state_checked(state))
+            {
+                rows.extend(found);
             }
         }
         for row in rows.iter().filter(|row| {
@@ -1831,7 +1919,7 @@ impl Relay {
         &self,
         row: &Row,
     ) -> Result<Option<collaboration::CollaborationRequest>, SendFailure> {
-        let (proposer, request, uuid) = assignment_request(row).map_err(SendFailure::Refused)?;
+        let (proposer, request, uuid) = assignment_request(row)?;
         let to = Participant::external(&row.participant_id, &row.engagement_id);
         for id in [
             collaboration::dispatch_row_id(&uuid, true),
@@ -2209,10 +2297,9 @@ impl Relay {
         Box::pin(self.reconcile_committed(&mut blocked)).await;
         Box::pin(self.recover_dispatching_in(&mut blocked)).await;
         // Unreadable rows: nothing goes out in this sweep.
-        let Some(rows) = blocked.hold(
-            "",
+        let Some(rows) = blocked.hold_rows(
             "read the awaiting rows",
-            self.store.in_state(State::AwaitingApproval),
+            self.store.in_state_checked(State::AwaitingApproval),
         ) else {
             return;
         };

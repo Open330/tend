@@ -6960,6 +6960,42 @@ impl CollaborationStore {
         Ok(cancelled)
     }
 
+    /// Append an `Updated` event for `request_id` to its external endpoint's
+    /// feed, with no new update: the relay restored a record the
+    /// participant reads (an owner answer it had committed earlier, whose
+    /// event a polling participant may already have consumed), so a poller
+    /// re-reads the request. Only for a request bound to that endpoint.
+    pub async fn external_announce_update(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+    ) -> Result<(), CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let bound = {
+            let requests = self.requests.read().await;
+            let request = requests
+                .get(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            request.to.external.as_ref().is_some_and(|live| {
+                external::endpoint_key(live) == external::endpoint_key(&external)
+            })
+        };
+        if !bound {
+            return Err(CollaborationError::NotParticipant(request_id.to_string()));
+        }
+        self.persist_requests_with_events(
+            &[],
+            &[(
+                external,
+                external::ExternalEventKind::Updated,
+                request_id.to_string(),
+            )],
+            &[],
+        )
+    }
+
     /// Read an external endpoint's event feed after cursor `after`, oldest
     /// first. The feed is the only way an external endpoint learns of mailbox
     /// changes: it is never woken. A cursor is valid while its request rows are

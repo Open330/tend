@@ -458,7 +458,8 @@ impl Store {
     /// The approved assignments marked `Sent` before their dispatch was
     /// confirmed ([`DISPATCHING_NOTE`]): the mailbox write may not have
     /// happened yet, so they are dispatched again (the mailbox dedupes by
-    /// dispatch id).
+    /// dispatch id). The sweep reads them with [`Self::dispatching_checked`].
+    #[cfg(test)]
     pub(in crate::dashboard) fn dispatching(&self) -> io::Result<Vec<Row>> {
         self.rows("state = 'sent' AND note = ?1", &DISPATCHING_NOTE)
     }
@@ -546,6 +547,51 @@ impl Store {
             .map_err(io::Error::other)?;
         transaction.commit().map_err(io::Error::other)?;
         Ok(cleared == 1)
+    }
+
+    /// Finish the approval bookkeeping of an engagement's confirmed sends,
+    /// idempotently and in one transaction (the rule `confirm_dispatch`
+    /// keeps): every sent assignment's payload hash remembered as approved,
+    /// and, when the engagement has no fixed input set yet, the first send's
+    /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
+    /// so a stop in between left it undone.
+    pub(in crate::dashboard) fn repair_sent_bookkeeping(
+        &self,
+        engagement_id: &str,
+        first_keys: &[String],
+        payload_hashes: &[String],
+        at: i64,
+    ) -> io::Result<()> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let existing: i64 = transaction
+            .query_row(
+                "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
+                params![engagement_id],
+                |row| row.get(0),
+            )
+            .map_err(io::Error::other)?;
+        if existing == 0 {
+            for key in first_keys {
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
+                         VALUES (?1, ?2, ?3)",
+                        params![engagement_id, key, at],
+                    )
+                    .map_err(io::Error::other)?;
+            }
+        }
+        for hash in payload_hashes {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                     VALUES (?1, ?2, ?3)",
+                    params![engagement_id, hash, at],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)
     }
 
     /// Move a row's creation time, for a sweep-order test.
@@ -639,6 +685,17 @@ impl Store {
             .unwrap();
     }
 
+    /// Store a proposer record no build can decode for a row.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn corrupt_proposer_for_test(&self, id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET proposer = '{not json' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+    }
+
     /// Store a payload no build can decode for a row.
     #[cfg(test)]
     pub(in crate::dashboard) fn corrupt_payload_for_test(&self, id: &str) {
@@ -699,6 +756,22 @@ impl Store {
         filter: &str,
         params: P,
     ) -> io::Result<Vec<Row>> {
+        let (rows, undecodable) = Self::rows_checked_in(connection, filter, params)?;
+        for row in &undecodable {
+            tracing::warn!(row = %row.id, engagement = %row.engagement_id, "an outbound row's payload does not decode; it is left out of this read");
+        }
+        Ok(rows)
+    }
+
+    /// [`Self::rows_in`], with every row whose payload does not decode
+    /// reported (its id and engagement, read from their own columns) instead
+    /// of only left out: what the approval sweep reads, so such a row holds
+    /// its engagement rather than vanishing from the read.
+    fn rows_checked_in<P: rusqlite::Params>(
+        connection: &Connection,
+        filter: &str,
+        params: P,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
         let mut statement = connection
             .prepare(&format!(
                 "SELECT id, engagement_id, participant_id, participant_name, proposer, \
@@ -741,15 +814,52 @@ impl Store {
             })
             .map_err(io::Error::other)?;
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for row in rows {
             let (mut row, payload) = row.map_err(io::Error::other)?;
             let Ok(payload) = serde_json::from_str(&payload) else {
+                undecodable.push(Undecodable {
+                    id: row.id,
+                    engagement_id: row.engagement_id,
+                });
                 continue;
             };
             row.payload = payload;
             out.push(row);
         }
-        Ok(out)
+        Ok((out, undecodable))
+    }
+
+    /// [`Self::in_state`] for the approval sweep: the rows whose payload
+    /// does not decode are reported, not dropped.
+    pub(in crate::dashboard) fn in_state_checked(
+        &self,
+        state: State,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        let (rows, undecodable) =
+            Self::rows_checked_in(&self.connection(), "state = ?1", [&state.as_str()])?;
+        // `Sent` and `Sending` share their stored value: an undecodable row
+        // of either is reported for both, which only holds more.
+        Ok((
+            rows.into_iter().filter(|row| row.state == state).collect(),
+            undecodable,
+        ))
+    }
+
+    /// [`Self::dispatching`] for the approval sweep: the rows whose payload
+    /// does not decode are reported, not dropped.
+    pub(in crate::dashboard) fn dispatching_checked(
+        &self,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
+        Self::rows_checked_in(
+            &self.connection(),
+            "state = 'sent' AND note = ?1",
+            [&DISPATCHING_NOTE],
+        )
     }
 
     pub(in crate::dashboard) fn get(&self, id: &str) -> io::Result<Option<Row>> {
@@ -1063,6 +1173,14 @@ impl Store {
             .filter(|answer| answer.answers_seq.is_none_or(|seq| seen.insert(seq)))
             .collect())
     }
+}
+
+/// An outbound row whose payload does not decode: its id and engagement
+/// (empty for an unbound row), read from their own columns.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct Undecodable {
+    pub id: String,
+    pub engagement_id: String,
 }
 
 /// One relay record from `sequence, body, answers_seq` columns.

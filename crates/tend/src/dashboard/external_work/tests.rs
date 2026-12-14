@@ -6609,3 +6609,183 @@ async fn an_unbound_row_bound_to_a_held_engagement_waits() {
     );
     assert_eq!(env.relay().open_assignments(&opened.id).await, Ok(0));
 }
+
+/// Approve `receipt`'s card as the owner, without running a sweep.
+async fn approve_only(env: &Env, receipt: &Value) {
+    env.state
+        .collaboration
+        .reply_with_operator_approval(
+            &relay_console(),
+            receipt["approval_request_id"].as_str().unwrap(),
+            "Recorded.".into(),
+            OperatorApproval {
+                decision: ApprovalDecision::Approved,
+                recorded_by: "owner".into(),
+                credential: ApprovalCredential::OperatorToken,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A proposed and approved assignment on `engagement` (no sweep yet).
+async fn approved_assignment(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    url: &str,
+) -> String {
+    let (_, receipt) = env
+        .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    approve_only(env, &receipt).await;
+    receipt["outbound_id"].as_str().unwrap().to_owned()
+}
+
+/// A row whose payload no longer decodes is not dropped from the sweep's
+/// read: it holds its engagement, so another approved row there waits.
+#[tokio::test]
+async fn an_undecodable_row_holds_its_engagement_in_the_sweep() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let broken = approved_assignment(&env, &engagement, "https://example.test/broken").await;
+    let waiting = approved_assignment(&env, &engagement, "https://example.test/waiting").await;
+    env.state.outbound.corrupt_payload_for_test(&broken);
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&waiting).unwrap().unwrap();
+    assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+}
+
+/// An approved row whose stored proposer cannot be read is left pending
+/// (never refused), and its engagement held for the sweep.
+#[tokio::test]
+async fn an_unreadable_proposer_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let unreadable = approved_assignment(&env, &engagement, "https://example.test/one").await;
+    let waiting = approved_assignment(&env, &engagement, "https://example.test/two").await;
+    env.state.outbound.corrupt_proposer_for_test(&unreadable);
+    env.relay().process_approvals().await;
+    let row = |id: &str| env.state.outbound.get(id).unwrap().unwrap();
+    assert_eq!(
+        row(&unreadable).state,
+        State::AwaitingApproval,
+        "{:?}",
+        row(&unreadable)
+    );
+    assert_eq!(row(&waiting).state, State::AwaitingApproval);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+}
+
+/// A released build wrote `Sent` before fixing the first send's inputs and
+/// remembering the approved payload; a stop in between left both undone.
+/// The sweep finishes them, idempotently.
+#[tokio::test]
+async fn a_released_builds_sent_row_gets_its_approval_bookkeeping() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/first"}]),
+        )
+        .await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let request_id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&request_id),
+            None,
+            row.created_at,
+        )
+        .unwrap());
+    let hash = row.payload.approval_hash();
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+    assert!(!env
+        .state
+        .outbound
+        .payload_approved(&engagement.id, &hash)
+        .unwrap());
+    let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        let mut fixed = env.state.outbound.fixed_inputs(&engagement.id).unwrap();
+        fixed.sort();
+        assert_eq!(fixed, keys);
+        assert!(env
+            .state
+            .outbound
+            .payload_approved(&engagement.id, &hash)
+            .unwrap());
+    }
+}
+
+/// The participant consumed the event of the owner answer's commit while it
+/// could not read the answer (the relay record was not written). Restoring
+/// the record announces a new `Updated` event, so polling from its cursor
+/// leads it to the answer.
+#[tokio::test]
+async fn a_restored_answer_is_announced_to_a_polling_participant() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // The participant polls through the commit's event and reads nothing.
+    let (feed, is_error) = env.tool(&token, "ext_events", json!({"after": 0})).await;
+    assert!(!is_error, "{feed}");
+    let cursor = feed["next_after"].as_u64().unwrap();
+    assert!(requester_answers(&env, &token, &id).await.is_empty());
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let (feed, is_error) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert!(!is_error, "{feed}");
+    let events = feed["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"] == "updated" && event["request_id"] == id.as_str()),
+        "{feed}"
+    );
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
