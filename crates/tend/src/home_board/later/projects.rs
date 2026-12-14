@@ -338,12 +338,14 @@ impl Activity {
     /// this read cannot map stays as it was.
     pub(super) fn rekey(&self, mark: &mut Snooze) -> bool {
         let mut changed = false;
+        let mut every_event_moved = true;
         for baseline in mark.baseline.hosts.values_mut() {
             for events in [&mut baseline.turn, &mut baseline.fyi] {
                 let moved: Vec<&String> = events
                     .iter()
                     .filter_map(|event| self.legacy.get(event))
                     .collect();
+                every_event_moved &= moved.len() == events.len();
                 if moved.is_empty() {
                     continue;
                 }
@@ -352,6 +354,13 @@ impl Activity {
                 events.extend(moved);
                 changed = true;
             }
+        }
+        // A snooze saved before baselines left external cards out
+        // (`quiet` false) whose every event this read moved to an ordinary
+        // card's keyed one holds no external card: it is compared whole from
+        // now on, so an ordinary card's removal wakes it on any view.
+        if changed && every_event_moved && !mark.quiet && mark.host_scoped {
+            mark.quiet = true;
         }
         changed
     }
@@ -484,6 +493,50 @@ mod tests {
         assert_eq!(Activity::read(&board(shown)).wake_reason(&mark), None);
         let changed = Activity::read(&board(card(Some(("k2", "u1")))));
         assert_eq!(changed.wake_reason(&mark), Some("your_turn"));
+    }
+
+    /// A released snooze (saved before baselines left external cards out,
+    /// so `quiet` is false) whose every event a device's read moves to an
+    /// ordinary card's keyed one is compared whole from then on: an
+    /// ordinary card that later disappears wakes it.
+    #[test]
+    fn a_released_snooze_moved_whole_wakes_when_an_ordinary_card_goes() {
+        let card = |id: &str, keys: bool| {
+            let mut card = json!({"type": "decision", "id": id, "project_id": "p", "host": "h",
+                "entry": {"kind": "review", "id": id, "generation": 1, "status": "open",
+                          "summary": "Check"}});
+            if keys {
+                let legacy = super::legacy_revision(&card);
+                card["entry"]["summary"] = json!("Result for review");
+                card["entry"]["card_keys"] =
+                    json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            }
+            card
+        };
+        let board = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let before = Activity::read(&board(vec![card("a", false), card("b", false)]));
+        let mut mark = before.snooze("p").unwrap();
+        mark.observed = before.observed;
+        mark.quiet = false;
+        let device = Activity::read(&board(vec![card("a", true), card("b", true)]));
+        assert!(device.rekey(&mut mark));
+        assert!(mark.quiet);
+        assert_eq!(device.wake_reason(&mark), None);
+        let gone = Activity::read(&board(vec![card("a", true)]));
+        assert_eq!(gone.wake_reason(&mark), Some("your_turn"));
+        // Not every event moved: it stays as it was.
+        let mut partly = before.snooze("p").unwrap();
+        partly.observed = before.observed;
+        partly.quiet = false;
+        let one = Activity::read(&board(vec![card("a", true)]));
+        assert!(one.rekey(&mut partly));
+        assert!(!partly.quiet);
     }
 
     /// A Fleet host the device board cannot read (`needs_update`) is sampled

@@ -227,6 +227,23 @@ pub struct CardKeys {
     pub legacy_revision: Option<String>,
 }
 
+impl PendingQueue {
+    /// Take out what only the operator may read
+    /// ([`CardKeys::legacy_revision`]), for any other reader of the queue.
+    pub fn strip_operator_fields(&mut self) {
+        for item in &mut self.items {
+            let keys = match item {
+                PendingItem::HumanRequest(question) => question.card_keys.as_mut(),
+                PendingItem::Review(review) => review.card_keys.as_mut(),
+                PendingItem::AgentWaiting(_) => None,
+            };
+            if let Some(keys) = keys {
+                keys.legacy_revision = None;
+            }
+        }
+    }
+}
+
 /// [`CardKeys::legacy_revision`]'s field name, which the dashboard removes
 /// from every answer to a reader other than the operator.
 pub const LEGACY_REVISION_FIELD: &str = "legacy_revision";

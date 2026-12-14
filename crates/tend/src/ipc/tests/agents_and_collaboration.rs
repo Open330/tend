@@ -2949,3 +2949,71 @@ async fn device_peek_and_reply_hide_external_wake_text() {
     shutdown.send(()).unwrap();
     serving.await.unwrap();
 }
+
+/// Only the operator console reads the decision queue and history whole.
+/// Any other IPC caller (an agent's pane) reads them as a paired device
+/// does, whatever it asks for: a review summary naming an external row
+/// reads generic, external cards stay out, and no card carries its
+/// operator-only legacy revision.
+#[tokio::test]
+async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-scope.sock");
+    let store = Store::shared();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let call = |request: serde_json::Value| {
+        let socket = socket.clone();
+        async move {
+            let mut full = serde_json::json!({"protocol": PROTOCOL_VERSION});
+            full.as_object_mut()
+                .unwrap()
+                .extend(request.as_object().unwrap().clone());
+            let reply = raw_call(&socket, &full).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply
+        }
+    };
+    let hidden = "Merged after xreq_18e7f3fc81ee47e8_36_x";
+    call(serde_json::json!({"kind": "review_create", "review": {
+        "target": {"kind": "session", "session_id": "s1"},
+        "summary": hidden,
+        "requested_by": {"kind": "agent"},
+    }}))
+    .await;
+    let console = serde_json::json!({"pane": "", "console": true});
+    let pane = serde_json::json!({"pane": "%1", "console": false});
+    let owner = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+        "origin": console}))
+    .await;
+    let owner = owner.to_string();
+    assert!(
+        owner.contains(hidden) && owner.contains("legacy_revision"),
+        "{owner}"
+    );
+    for external in ["include", "only", "hide"] {
+        let read = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+            "origin": pane, "external": external}))
+        .await;
+        let text = read.to_string();
+        assert!(!text.contains("xreq_"), "{external}: {text}");
+        assert!(!text.contains("legacy_revision"), "{external}: {text}");
+        assert!(text.contains("card_keys"), "{external}: {text}");
+    }
+    call(
+        serde_json::json!({"kind": "review_record", "disposition": "accepted",
+        "review": {"target": {"kind": "session", "session_id": "s2"}, "summary": hidden,
+                   "idempotency_key": "decided:1", "requested_by": {"kind": "agent"}}}),
+    )
+    .await;
+    let owner = call(serde_json::json!({"kind": "decision_history", "limit": 10,
+        "origin": console}))
+    .await;
+    assert!(owner.to_string().contains(hidden), "{owner}");
+    let history = call(serde_json::json!({"kind": "decision_history", "limit": 10,
+        "origin": pane}))
+    .await;
+    assert!(!history.to_string().contains("xreq_"), "{history}");
+    let _ = stop.send(());
+    serving.await.unwrap();
+}

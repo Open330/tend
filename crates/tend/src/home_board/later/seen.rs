@@ -378,11 +378,20 @@ impl Store {
                         Some(_) => Some("changed since; already showing"),
                         None => Some("no longer listed"),
                     };
+                    // A device reads the revision its own board shows, or
+                    // none: never the stored one, which for a mark saved
+                    // before cards carried keys is an unkeyed digest of the
+                    // card's stored text.
+                    let revision = if listed_only {
+                        current.get(&key).cloned().unwrap_or_default()
+                    } else {
+                        mark.revision
+                    };
                     items.push(Receipt {
                         target: Target {
                             kind,
                             id: id.to_owned(),
-                            revision: mark.revision,
+                            revision,
                         },
                         status: if reason.is_some() {
                             Status::Kept
@@ -529,6 +538,43 @@ mod tests {
             .unwrap();
         let marks = store.update("p", |own| own.clone()).await.unwrap();
         assert!(!marks.contains_key(&key(Kind::Card, "a")));
+    }
+
+    /// A Dismiss seen mark saved before cards carried keys holds an
+    /// unkeyed digest of the card's stored text. When the card changed
+    /// before any read could move the mark, a device's Undo names the
+    /// revision its own board shows, never the stored one; the operator's
+    /// Undo names the stored one as before.
+    #[tokio::test]
+    async fn a_devices_undo_never_returns_a_stored_unkeyed_revision() {
+        let stored = "0123456789abcdef-unkeyed-digest-of-the-stored-text";
+        let board = json!({"lanes": {"needs_you": {"groups": [{"items": [
+            {"type": "decision", "authority": "a", "later_revision": "keyed-now"}
+        ]}]}}});
+        for (device, expected) in [(true, "keyed-now"), (false, stored)] {
+            let store = Store::open(None).unwrap();
+            store.operators.lock().await.insert(
+                "p".into(),
+                HashMap::from([(
+                    key(Kind::Card, "a"),
+                    Mark {
+                        revision: stored.into(),
+                        batch: Some("b".into()),
+                        ..Mark::default()
+                    },
+                )]),
+            );
+            let undone = store
+                .undo_seen("p", current(&board, None), "b", device)
+                .await
+                .unwrap();
+            let receipt = serde_json::to_value(&undone).unwrap();
+            assert_eq!(receipt["items"][0]["revision"], expected, "{receipt}");
+            assert_eq!(receipt["items"][0]["status"], "kept", "{receipt}");
+            if device {
+                assert!(!receipt.to_string().contains(stored), "{receipt}");
+            }
+        }
     }
 
     /// An Older review's title comes from its summary: it counts as

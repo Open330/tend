@@ -68,6 +68,40 @@ fn operator_only(
         .then_some(crate::collaboration::CollaborationError::ScopeDenied)
 }
 
+/// `decision_queue` for `origin`. The whole queue is the operator
+/// console's alone; any other caller reads it as a paired device does
+/// (external cards out, their text and ids hidden) and without
+/// operator-only fields.
+async fn scoped_queue(
+    reviews: &ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    store: &super::SharedStore,
+    limit: usize,
+    origin: Option<crate::collaboration::CollaborationOrigin>,
+    external: crate::collaboration::ExternalCards,
+) -> crate::decision_queue::PendingQueue {
+    let operator = operator_only(origin.as_ref()).is_none();
+    let external = if operator {
+        external
+    } else {
+        crate::collaboration::ExternalCards::Hide
+    };
+    let agents = store.decision_agents().await;
+    let mut queue = crate::decision_queue::read_pending_for(
+        reviews,
+        collaboration,
+        &agents,
+        limit,
+        operator,
+        external,
+    )
+    .await;
+    if !operator {
+        queue.strip_operator_fields();
+    }
+    queue
+}
+
 /// Serve `decision_queue` and `decision_history`. A source that cannot be
 /// read is named in `unavailable` rather than failing the whole read, so
 /// the person still sees what the other sources hold.
@@ -83,17 +117,7 @@ pub(super) async fn decision_response(
             origin,
             external,
         } => {
-            let operator = operator_only(origin.as_ref()).is_none();
-            let agents = store.decision_agents().await;
-            let queue = crate::decision_queue::read_pending_for(
-                reviews,
-                collaboration,
-                &agents,
-                limit,
-                operator,
-                external,
-            )
-            .await;
+            let queue = scoped_queue(reviews, collaboration, store, limit, origin, external).await;
             (
                 "decision_queue",
                 Response {
@@ -109,13 +133,14 @@ pub(super) async fn decision_response(
             hide_external,
         } => {
             let operator = operator_only(origin.as_ref()).is_none();
+            // As the queue: only the operator console reads it unhidden.
             let history = crate::decision_queue::read_history_for(
                 reviews,
                 collaboration,
                 limit,
                 operator,
                 include_closures,
-                hide_external,
+                hide_external || !operator,
             )
             .await;
             (
