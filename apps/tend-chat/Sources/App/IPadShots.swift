@@ -23,6 +23,9 @@ enum IPadShots {
         /// Opens phone-like (compact, 375 pt) first, like a Split View
         /// third dragged wider.
         var fromCompact = false
+        /// Widths (and whether regular) it passes through before `size`,
+        /// 2 s each, after its first one.
+        var via: [(CGFloat, Bool)] = []
     }
 
     /// iPad Pro 13" sizes: full screen, Split View 2/3, 1/2 and 1/3 in
@@ -38,6 +41,9 @@ enum IPadShots {
         Shape(name: "split-half-panel", size: CGSize(width: 678, height: 1032), regular: true, panel: true),
         Shape(name: "stage-shrunk", size: CGSize(width: 600, height: 800), regular: true, panel: false, from: 1032),
         Shape(name: "third-to-half", size: CGSize(width: 678, height: 1032), regular: true, panel: false, from: 375, fromCompact: true),
+        // Folded at half, phone-like at a third, then two thirds: the list
+        // folded here comes back.
+        Shape(name: "half-third-wide", size: CGSize(width: 904, height: 1032), regular: true, panel: false, from: 678, via: [(375, false)]),
     ]
 
     static func run(in scene: UIWindowScene) async {
@@ -58,9 +64,14 @@ enum IPadShots {
             window.frame = CGRect(origin: .zero, size: CGSize(width: shape.from ?? shape.size.width, height: shape.size.height))
             window.rootViewController = host
             window.isHidden = false
+            for (width, regular) in shape.via {
+                try? await Task.sleep(for: .seconds(2))
+                host.traitOverrides.horizontalSizeClass = regular ? .regular : .compact
+                window.frame = CGRect(origin: .zero, size: CGSize(width: width, height: shape.size.height))
+            }
             if shape.from != nil {
                 try? await Task.sleep(for: .seconds(2))
-                if shape.fromCompact { host.traitOverrides.horizontalSizeClass = .regular }
+                host.traitOverrides.horizontalSizeClass = .regular
                 window.frame = CGRect(origin: .zero, size: shape.size)
             }
             // Long enough for the room's own fade-ins (the answer buttons).
