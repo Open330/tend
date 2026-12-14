@@ -85,7 +85,7 @@ struct ChatHome: View {
                         settle: { selection = $0 },
                         listHidden: !compact && columns == .detailOnly,
                         showList: { withAnimation { columns = .all } },
-                        inspecting: $inspecting,
+                        inspecting: inspectingBinding,
                         showSettings: { showSettings = true },
                         showPairing: { showPairing = true },
                         find: find
@@ -101,7 +101,9 @@ struct ChatHome: View {
         .navigationSplitViewStyle(.balanced)
         #if os(macOS)
         .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
-            let narrowing = width < windowWidth
+            // The first look counts as narrowing: a window restored too
+            // narrow for the list folds it at once.
+            let narrowing = windowWidth == 0 || width < windowWidth
             windowWidth = width
             fold(narrowing: narrowing)
         }
@@ -220,15 +222,25 @@ struct ChatHome: View {
     #endif
 
     private func toggle(_ item: Inspect) {
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspect(inspecting == item ? nil : item) }
+    }
+
+    /// Every way the side panel opens or closes (menus, the room's toolbar)
+    /// comes through here.
+    private func inspect(_ item: Inspect?) {
         #if os(macOS)
         // A panel opening in a window too narrow for the list, the room and
         // the panel: the list makes way first, so the window keeps its size.
-        if inspecting == nil, columns != .detailOnly, windowWidth > 0, windowWidth < 250 + 760 + 40 {
+        if inspecting == nil, item != nil, columns != .detailOnly, windowWidth > 0, windowWidth < 250 + 760 + 40 {
             columns = .detailOnly
             listFolded = true
         }
         #endif
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspecting = inspecting == item ? nil : item }
+        inspecting = item
+    }
+
+    private var inspectingBinding: Binding<Inspect?> {
+        Binding(get: { inspecting }, set: { inspect($0) })
     }
 
     private var currentTarget: Helper? {
