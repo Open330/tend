@@ -1262,11 +1262,6 @@ async fn collaboration_handler(
     };
 
     let details_included = dashboard_details_authorized(&state, &headers);
-    let external = if details_included {
-        std::collections::HashSet::new()
-    } else {
-        state.collaboration.external_request_ids().await
-    };
     let requests = page
         .requests
         .into_iter()
@@ -1275,7 +1270,7 @@ async fn collaboration_handler(
                 serde_json::to_value(request).expect("collaboration request serializes");
             if !details_included {
                 redact_collaboration_details(&mut value);
-                scrub_external_ids(&mut value, &external);
+                scrub_external_ids(&mut value);
             }
             value
         })
@@ -1714,31 +1709,33 @@ async fn redact_through(
     Response::from_parts(parts, Body::from(out))
 }
 
-/// Replace every external row's id in a row a reader who is not the
-/// operator gets, whatever field holds it (`parent_request_id`,
+/// Replace every value of the external shape in a row a reader who is not
+/// the operator gets, whatever field holds it (`parent_request_id`,
 /// `thread_id`, `withdrew_reply_wakes`, `system_ask.covers`,
-/// `superseded_by`, a sender follow's item, ...), by [`PLACEHOLDER`]: a
-/// value of the external shape, real or not, and a stored external row's
-/// legacy (`req_…`) id read alike, in place (an array keeps the element).
-/// The row's own `id` is never one (external rows are not returned).
+/// `superseded_by`, a sender follow's item, ...), by [`PLACEHOLDER`] in
+/// place (an array keeps the element). It reads the value alone, never
+/// which rows exist, so a real external id and a made-up one of the same
+/// shape read alike; an id of a row made before external ids had their own
+/// shape (`req_…`, `dispatch-…`) reads as any ordinary id does. The row's
+/// own `id` is never one (external rows are not returned).
 ///
 /// [`PLACEHOLDER`]: crate::collaboration::redact::PLACEHOLDER
-fn scrub_external_ids(value: &mut serde_json::Value, external: &std::collections::HashSet<String>) {
+fn scrub_external_ids(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(text) => {
-            if external.contains(text.as_str()) || crate::collaboration::external_id_shape(text) {
+            if crate::collaboration::external_id_shape(text) {
                 crate::collaboration::redact::PLACEHOLDER.clone_into(text);
             }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_external_ids(item, external);
+                scrub_external_ids(item);
             }
         }
         Value::Object(fields) => {
             for field in fields.values_mut() {
-                scrub_external_ids(field, external);
+                scrub_external_ids(field);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -3807,30 +3804,27 @@ mod tests {
         assert!(super::parse_collaboration_cursor("1700000000000000000:yreq_1_2").is_err());
     }
 
-    /// A stored external row's id in a link (a legacy `req_…` one
-    /// included) and a value of the external shape that names no row read
-    /// alike, as the placeholder in place: never `null` for one and
-    /// `[external]` for the other.
+    /// A link or field of the external shape reads as the placeholder in
+    /// place, real or made up alike; a legacy (`req_…`) id, stored external
+    /// row or not, reads as any ordinary id does: the scrub never asks which
+    /// rows exist.
     #[test]
     fn a_stored_external_link_and_a_same_shape_miss_read_alike() {
-        let external: std::collections::HashSet<String> = [
-            "req_00000000feedface_1".to_owned(),
-            "xreq_00000000feedface_2_x".to_owned(),
-        ]
-        .into();
         let mut value = serde_json::json!({
             "thread_id": "xreq_00000000feedface_2_x",
             "parent_request_id": "xreq_0123456789abcdef_9_x",
             "superseded_by": "req_00000000feedface_1",
-            "system_ask": {"covers": ["req_00000000feedface_1", "xreq_0123456789abcdef_8_x", "req_1_2"]},
+            "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
+            "system_ask": {"covers": ["xdispatch-2843585f-x", "xreq_0123456789abcdef_8_x", "req_1_2"]},
         });
-        super::scrub_external_ids(&mut value, &external);
+        super::scrub_external_ids(&mut value);
         assert_eq!(
             value,
             serde_json::json!({
                 "thread_id": "[external]",
                 "parent_request_id": "[external]",
-                "superseded_by": "[external]",
+                "superseded_by": "req_00000000feedface_1",
+                "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
                 "system_ask": {"covers": ["[external]", "[external]", "req_1_2"]},
             })
         );

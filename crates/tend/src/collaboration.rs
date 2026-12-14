@@ -5648,11 +5648,13 @@ impl CollaborationStore {
         // parent or thread filter of the external shape reads as one on an
         // unknown id whether or not such a row exists (an ordinary row may
         // not start such a thread, [`Self::create`], and its link under an
-        // external parent is left out), and any other filter runs
-        // as for an unknown id (the external rows themselves are left out
-        // of the query). An ordinary row's link to an external row (a human
-        // escalation under an external assignment, a legacy `req_…` one
-        // included) is left out.
+        // external parent is left out), and any other filter runs as usual
+        // (the external rows themselves are left out of the query). An
+        // ordinary row's link of the external shape (a human escalation
+        // under an external assignment) is left out. All by shape alone: a
+        // row made before external ids had their own shape (`req_…`,
+        // `dispatch-…`) is hidden itself, but a link to it or a filter on
+        // its id reads as for any ordinary id.
         let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
         if probes.into_iter().flatten().any(|id| external_id_shape(id)) {
             return Ok(CollaborationPage {
@@ -5662,11 +5664,7 @@ impl CollaborationStore {
                 next_cursor: None,
             });
         }
-        let linked = self.external_request_ids().await;
-        let hidden = |id: &Option<String>| {
-            id.as_ref()
-                .is_some_and(|id| linked.contains(id) || external_id_shape(id))
-        };
+        let hidden = |id: &Option<String>| id.as_deref().is_some_and(external_id_shape);
         let mut page = self
             .query_page_locked(caller, mailbox, scope, query, offset)
             .await?;

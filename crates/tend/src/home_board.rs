@@ -1345,7 +1345,7 @@ pub fn helper_request(prompt: &str) -> Option<HelperRequest> {
     })
 }
 
-/// `(tend msg accept|tend_inbox(request_id="?)\s*x?req_<hex8+>_<hex+>` plus a
+/// `(tend msg accept|tend_inbox(request_id="?)\s*(x?req_<hex8+>_<hex+>|x?dispatch-<hex8+>)` plus a
 /// pane token `%N` not glued to letters or hex: the pane number.
 fn regex_lite_handover(line: &str) -> Option<String> {
     let accept = [
@@ -1356,13 +1356,25 @@ fn regex_lite_handover(line: &str) -> Option<String> {
     .iter()
     .find_map(|marker| line.find(marker).map(|at| &line[at + marker.len()..]))?;
     let accept = accept.trim_start();
-    let id = accept
-        .strip_prefix("req_")
-        .or_else(|| accept.strip_prefix("xreq_"))?;
-    let (first, rest) = id.split_once('_')?;
-    let second: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-    if first.len() < 8 || !first.chars().all(|c| c.is_ascii_hexdigit()) || second.is_empty() {
-        return None;
+    if let Some(uuid) = accept
+        .strip_prefix("dispatch-")
+        .or_else(|| accept.strip_prefix("xdispatch-"))
+    {
+        // `dispatch-<uuid>` / `xdispatch-<uuid>-x`: at least the uuid's
+        // first group.
+        let first: String = uuid.chars().take_while(char::is_ascii_hexdigit).collect();
+        if first.len() < 8 {
+            return None;
+        }
+    } else {
+        let id = accept
+            .strip_prefix("req_")
+            .or_else(|| accept.strip_prefix("xreq_"))?;
+        let (first, rest) = id.split_once('_')?;
+        let second: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+        if first.len() < 8 || !first.chars().all(|c| c.is_ascii_hexdigit()) || second.is_empty() {
+            return None;
+        }
     }
     let bytes: Vec<char> = line.chars().collect();
     for (i, c) in bytes.iter().enumerate() {

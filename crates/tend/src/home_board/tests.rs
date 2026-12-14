@@ -1152,14 +1152,17 @@ fn titles_and_review_details_never_come_from_an_external_wake() {
     }
 }
 
-/// A typed handover names its pane whether the request is an ordinary one
-/// (`req_…`) or an external participant's (`xreq_…_x`).
+/// A typed handover names its pane whatever the request id's shape:
+/// ordinary (`req_…`, `dispatch-…`) or an external participant's
+/// (`xreq_…_x`, `xdispatch-…-x`).
 #[test]
 fn a_typed_handover_of_either_id_shape_names_its_pane() {
     for line in [
         "tend msg accept req_0123abcd_1f from %1",
         "tend msg accept xreq_0123abcd_1f_x from %1",
         "tend_inbox(request_id=\"xreq_0123abcd_1f_x\") for %1",
+        "tend_inbox(request_id=\"dispatch-b405b317-9b23-40c9-8b7d-f129aadf6974\") for %1",
+        "tend msg accept xdispatch-b405b317-9b23-40c9-8b7d-f129aadf6974-x from %1",
     ] {
         assert_eq!(
             super::regex_lite_handover(line).as_deref(),
@@ -1169,6 +1172,10 @@ fn a_typed_handover_of_either_id_shape_names_its_pane() {
     }
     assert_eq!(
         super::regex_lite_handover("tend msg accept yreq_0123abcd_1f from %1"),
+        None
+    );
+    assert_eq!(
+        super::regex_lite_handover("tend msg accept dispatch-b405 from %1"),
         None
     );
 }

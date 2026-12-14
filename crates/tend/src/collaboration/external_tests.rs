@@ -3413,3 +3413,124 @@ async fn device_text_naming_a_real_or_made_up_external_id_reads_alike() {
         "tend msg wait req_0123456789abcdef_9".into()
     )));
 }
+
+/// Links and filters read by shape alone. For a reader other than the
+/// operator, an ordinary escalation under an external dispatch of the new
+/// shape loses its link and a filter on that id finds nothing; under a
+/// dispatch stored before external ids had their own shape
+/// (`dispatch-<uuid>`) the dispatch itself stays hidden, but the link and a
+/// filter on it read exactly as for an ordinary parent (the documented
+/// residual: a legacy id may show).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted mailbox covers new, legacy and ordinary parents
+async fn legacy_external_links_and_filters_read_as_ordinary_ones() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let owner = pane("%1", "owner");
+    let console = Participant::console(owner.room.clone());
+    let endpoint = Participant::external("dots", "eng-1");
+    let escalate = |parent: String| {
+        let store = &store;
+        let owner = owner.clone();
+        let console = console.clone();
+        async move {
+            store
+                .create(
+                    owner,
+                    console,
+                    NewRequest {
+                        kind: RequestKind::Question,
+                        body: "which branch?".into(),
+                        expects_reply: true,
+                        human_action: Some(HumanAction::Information),
+                        parent_request_id: Some(parent),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let modern = store
+        .external_dispatch(owner.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap()
+        .id;
+    assert!(external_id_shape(&modern), "{modern}");
+    let legacy_row = store
+        .external_dispatch(owner.clone(), endpoint, dispatch_input(), None)
+        .await
+        .unwrap()
+        .id;
+    let legacy = format!("dispatch-{}", uuid::Uuid::new_v4());
+    store.rekey_for_test(&legacy_row, &legacy).await;
+    let ordinary = store
+        .create(
+            owner.clone(),
+            pane("%2", "peer"),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "ordinary".into(),
+                expects_reply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    escalate(modern.clone()).await;
+    escalate(legacy.clone()).await;
+    escalate(ordinary.clone()).await;
+    let by_parent = |parent: String| {
+        let store = &store;
+        let console = console.clone();
+        async move {
+            let query = CollaborationQuery {
+                parent_request_id: Some(parent),
+                hide_external: true,
+                ..CollaborationQuery::default()
+            };
+            store
+                .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                .await
+                .unwrap()
+        }
+    };
+    let legacy_page = by_parent(legacy.clone()).await;
+    let ordinary_page = by_parent(ordinary.clone()).await;
+    assert_eq!(legacy_page.total, ordinary_page.total);
+    assert_eq!(legacy_page.total, 1);
+    assert_eq!(
+        legacy_page.requests[0].parent_request_id.as_deref(),
+        Some(legacy.as_str())
+    );
+    assert_eq!(
+        ordinary_page.requests[0].parent_request_id.as_deref(),
+        Some(ordinary.as_str())
+    );
+    // The legacy dispatch itself stays hidden.
+    let all = store
+        .query_for_offset(
+            &console,
+            RequestMailbox::All,
+            MailboxScope::All,
+            &CollaborationQuery {
+                hide_external: true,
+                ..CollaborationQuery::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(all
+        .requests
+        .iter()
+        .all(|r| r.id != legacy && r.id != modern));
+    // The new shape: no filter result and no link, real or made up.
+    let modern_page = by_parent(modern.clone()).await;
+    let made_up = by_parent("xdispatch-00000000-0000-0000-0000-000000000000-x".into()).await;
+    assert_eq!((modern_page.total, made_up.total), (0, 0));
+    assert!(all
+        .requests
+        .iter()
+        .all(|r| r.parent_request_id.as_deref() != Some(modern.as_str())));
+}
