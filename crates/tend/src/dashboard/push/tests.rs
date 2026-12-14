@@ -1768,3 +1768,126 @@ async fn a_waiting_agents_push_never_names_an_external_row() {
         "{body}"
     );
 }
+
+/// The push badge and device Home are built by one construction: an idle
+/// agent whose waiting question was cut from an external wake response is
+/// no Your Turn item on device Home, and the badge for the same snapshot
+/// counts exactly what device Home's Your Turn counts.
+#[tokio::test]
+async fn the_badge_counts_exactly_device_homes_your_turn() {
+    use crate::event::{AgentEvent, AgentId, AgentKind};
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let (device, _) = pair(&h.app, "phone").await;
+    register(&h.app, &device, PHONE_A, "production", false).await;
+    let operate = pair_operate(&h.app).await;
+    register(&h.app, &operate, PHONE_B, "production", false).await;
+    let mut homes = Vec::new();
+    tick(&h, 0).await;
+    let id = AgentId {
+        tmux_socket: None,
+        kind: AgentKind::Codex,
+        session_id: "asked-from-wake".into(),
+        surface: None,
+        pane: Some("%31".into()),
+        cwd: Some("/w/asked".into()),
+    };
+    let at = time::OffsetDateTime::now_utc();
+    h.state
+        .store
+        .apply(&AgentEvent::Started { id: id.clone(), at })
+        .await;
+    h.state
+        .store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: id.clone(),
+            prompt: "check the branch".into(),
+            at,
+        })
+        .await;
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nShould I merge it now?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    assert!(crate::collaboration::external_wake_prompt(&wake));
+    h.state
+        .store
+        .apply(&AgentEvent::TurnStopped {
+            id,
+            response: Some(wake),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: true,
+            at,
+        })
+        .await;
+    let row = h
+        .state
+        .store
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|agent| agent.session_id == "asked-from-wake")
+        .unwrap();
+    assert!(row.awaiting_reply().is_some(), "{row:?}");
+    // An ordinary waiting agent is a Your Turn item for both.
+    waiting(&h.state, "plain", "Allow the edit?").await;
+    // A decide-only device reads its Home through `/api/decisions/turn`,
+    // an operate device through `/api/device/home`.
+    for (token, path) in [
+        (&device, "/api/decisions/turn"),
+        (&operate, "/api/device/home"),
+    ] {
+        let (status, home) = call(&h.app, "GET", path, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{path} {home}");
+        assert!(!home.to_string().contains("Should I merge"), "{home}");
+        homes.push(home["counts"]["your_turn"].as_u64().unwrap());
+    }
+    tick(&h, 15).await;
+    let sent = fake.take();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for (phone, your_turn) in [(PHONE_A, homes[0]), (PHONE_B, homes[1])] {
+        let request = sent
+            .iter()
+            .find(|r| {
+                r.path
+                    .to_ascii_lowercase()
+                    .contains(&phone.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| panic!("{phone} in {sent:?}"));
+        assert_eq!(request.body["aps"]["badge"], your_turn, "{phone}");
+        assert_eq!(your_turn, 1, "{phone}");
+    }
+}
+
+/// An `operate` device paired over HTTP; its bearer token.
+async fn pair_operate(app: &Router) -> String {
+    let (status, asked) = call(
+        app,
+        "POST",
+        "/auth/devices/request",
+        None,
+        Some(json!({"name": "tablet", "platform": "ios", "scope": "operate"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(
+        app,
+        "POST",
+        "/api/devices/approve",
+        Some(TOKEN),
+        Some(json!({"user_code": asked["user_code"], "scope": "operate"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, issued) = call(
+        app,
+        "POST",
+        "/auth/devices/token",
+        None,
+        Some(json!({"device_code": asked["device_code"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    issued["token"].as_str().unwrap().to_owned()
+}

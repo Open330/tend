@@ -275,6 +275,32 @@ pub struct ReviewDisposition {
     pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
+/// Whether `summary` was derived from the wake text `source`: a non-empty
+/// piece of it (a first line, a sentence, a prefix cut with or without an
+/// ellipsis), or a line that carries the first sentence of the source's
+/// first line (the whole line when that sentence is short).
+fn derived_from(summary: &str, source: &str) -> bool {
+    let core = summary.trim().trim_end_matches(['…', '.']).trim_end();
+    if core.is_empty() {
+        return false;
+    }
+    if source.contains(core) {
+        return true;
+    }
+    let Some(line) = source.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    // The line's first sentence (which the line itself contains), or the
+    // whole line when that sentence is too short to tell anything apart.
+    let sentence = line.split('.').next().unwrap_or(line).trim();
+    let piece = if sentence.chars().count() >= 8 {
+        sentence
+    } else {
+        line
+    };
+    summary.contains(piece)
+}
+
 /// The summary a paired device reads in place of one stored from an
 /// external wake prompt or naming an external row
 /// ([`ReviewItem::hide_external_summary`]).
@@ -553,6 +579,9 @@ fn nanos(at: OffsetDateTime) -> i64 {
 pub struct ReviewStore {
     inner: Result<Arc<Mutex<Connection>>, String>,
     works: Option<crate::dashboard::work_store::SharedWorkStore>,
+    /// The daemon's agent rows, whose stored text a filed summary is
+    /// classified against ([`Self::summary_external`]).
+    agents: Option<crate::state::SharedStore>,
 }
 
 impl std::fmt::Debug for ReviewStore {
@@ -560,6 +589,7 @@ impl std::fmt::Debug for ReviewStore {
         f.debug_struct("ReviewStore")
             .field("available", &self.inner.is_ok())
             .field("captures_patches", &self.works.is_some())
+            .field("classifies_summaries", &self.agents.is_some())
             .finish()
     }
 }
@@ -605,6 +635,7 @@ impl ReviewStore {
         Self {
             inner: Err(reason.into()),
             works: None,
+            agents: None,
         }
     }
 
@@ -628,6 +659,7 @@ impl ReviewStore {
         Ok(Self {
             inner: Ok(Arc::new(Mutex::new(connection))),
             works: None,
+            agents: None,
         })
     }
 
@@ -650,6 +682,50 @@ impl ReviewStore {
     pub fn with_work_store(mut self, works: crate::dashboard::work_store::SharedWorkStore) -> Self {
         self.works = Some(works);
         self
+    }
+
+    /// Classify every filed summary against the daemon's agent rows
+    /// ([`Self::summary_external`]).
+    #[must_use]
+    pub fn with_agents(mut self, agents: crate::state::SharedStore) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// Whether a summary being filed came from one of tend's external wake
+    /// prompts, decided here by tendd from the whole stored text, whatever
+    /// the client said: the summary itself is one (or names an external
+    /// row), or it was derived from one an agent row holds (a first line,
+    /// a sentence, a cut prefix of a wake prompt, response, recap, title or
+    /// notice, or a line built around such a wake's first line). Tend for
+    /// Mac and any other client send a summary they derived themselves
+    /// without a flag; this is what keeps a device from reading it.
+    /// Over-matching only makes a device read the summary generic.
+    pub(crate) async fn summary_external(&self, new: &NewReview) -> bool {
+        if crate::collaboration::stale_external_text(&new.summary)
+            || crate::collaboration::external_wake_prompt(&new.summary)
+        {
+            return true;
+        }
+        let Some(agents) = &self.agents else {
+            return false;
+        };
+        let rows = agents.snapshot().await;
+        let derived = rows
+            .iter()
+            .flat_map(|agent| {
+                [
+                    agent.last_prompt.as_deref(),
+                    agent.last_response.as_deref(),
+                    agent.recap.as_deref(),
+                    agent.ai_title.as_deref(),
+                    agent.last_notification.as_deref(),
+                ]
+            })
+            .flatten()
+            .filter(|source| crate::collaboration::external_wake_prompt(source))
+            .any(|source| derived_from(&new.summary, source));
+        derived
     }
 
     pub(crate) async fn capture_patch(
@@ -735,8 +811,8 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
+            summary_external: self.summary_external(&new).await,
             new,
-            summary_external: false,
         };
         self.with(move |connection| {
             create(
@@ -776,13 +852,14 @@ impl ReviewStore {
         patch: Option<crate::review_evidence::filed::FiledPatch>,
     ) -> Result<Option<ReviewItem>, ReviewError> {
         new.validate()?;
+        let summary_external = self.summary_external(&new).await;
         self.with(move |connection| {
             create_turn_result(
                 connection,
                 Filing {
                     new,
                     patch,
-                    summary_external: false,
+                    summary_external,
                 },
                 verification,
                 binding,
@@ -831,8 +908,8 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
+            summary_external: self.summary_external(&new).await,
             new,
-            summary_external: false,
         };
         self.with(move |connection| {
             create_superseding(
@@ -1023,6 +1100,9 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
+        // The caller's classification only adds: tendd classifies every
+        // summary itself.
+        let summary_external = summary_external || self.summary_external(&new).await;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,

@@ -114,10 +114,9 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     board
 }
 
-/// The push sender's broader queue read projected with the same page size
-/// as Home, so its app-icon badges can use the same scoped count.
-pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &[Value]) -> Value {
-    let sections = sections
+/// A queue read cut to Home's page size.
+fn home_page(sections: &[Value]) -> Vec<Value> {
+    sections
         .iter()
         .cloned()
         .map(|mut section| {
@@ -132,10 +131,27 @@ pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &
             }
             section
         })
-        .collect();
+        .collect()
+}
+
+/// The operator's board from a given queue read, at Home's page size.
+#[cfg(test)]
+pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &[Value]) -> Value {
     let hosts = board_hosts(state).await;
-    let input = state.home_sources.gather(hosts, sections).await;
+    let input = state.home_sources.gather(hosts, home_page(sections)).await;
     home_board::build(&input)
+}
+
+/// The push sender's broader device queue read, cut to Home's page size and
+/// built into the board exactly as a device's Home is
+/// ([`device_board_with`]), so its app-icon badges count what device Home
+/// shows, by construction.
+pub(in crate::dashboard) async fn device_board_from_queue(
+    state: &AppState,
+    sections: &[Value],
+) -> Value {
+    let hosts = board_hosts_for(state, true).await;
+    device_board_with(state, hosts, home_page(sections)).await
 }
 
 /// The board for a read: the one built in the last
@@ -275,12 +291,25 @@ pub(in crate::dashboard) async fn device_raw_board(
     limit: usize,
     count: bool,
 ) -> (Value, super::decisions::ExternalAudiences) {
-    let (mut hosts, (mut visible, full)) = tokio::join!(
+    let (hosts, (visible, full)) = tokio::join!(
         board_hosts_for(state, true),
         super::decisions::device_queue_sections(state, limit, count)
     );
-    // A device's agent lines never read an external wake prompt, nor any
-    // field naming an external row of this host.
+    (device_board_with(state, hosts, visible).await, full)
+}
+
+/// The one construction of a paired device's board from its hosts and its
+/// queue sections: device Home ([`device_raw_board`]) and the push sender's
+/// badges ([`device_board_from_queue`]) both build it here, so a badge
+/// never counts a card device Home leaves out.
+async fn device_board_with(
+    state: &AppState,
+    mut hosts: Vec<BoardHost>,
+    mut visible: Vec<Value>,
+) -> Value {
+    // A device's agent lines never read an external wake prompt (nor a
+    // question cut from one), nor any field naming an external row of this
+    // host.
     for host in &mut hosts {
         for agent in &mut host.agents {
             crate::collaboration::omit_external_wake(agent);
@@ -293,7 +322,7 @@ pub(in crate::dashboard) async fn device_raw_board(
     let input = state.home_sources.gather_for(hosts, visible, true).await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    (draft.finish(reviewed.as_ref()), full)
+    draft.finish(reviewed.as_ref())
 }
 
 /// The device board the operator's snooze sample is taken from: the one

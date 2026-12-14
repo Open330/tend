@@ -6424,10 +6424,6 @@ impl CollaborationStore {
             });
         }
         let _transaction = self.transaction_lock.lock().await;
-        // A closed or expired engagement refuses the answer under the same lock
-        // the close takes, so an approval that raced the close is refused once it
-        // committed, and an answer past the engagement window is refused too.
-        self.ensure_endpoint_live(expected, expires_at)?;
         let mut staged = self.stage_request_rows(&[request_id]).await;
         // Binding and liveness under the write lock.
         let recipient_key = {
@@ -6446,12 +6442,12 @@ impl CollaborationStore {
                     "request {request_id} is no longer assigned to the approved endpoint"
                 )));
             }
-            if request.status.is_terminal() {
-                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
-            }
             external::endpoint_key(live)
         };
-        // Durable at-most-one-answer-per-question check FIRST, comparing the
+        // Durable at-most-one-answer-per-question check FIRST (before the
+        // terminal and liveness checks: a retry of an answer that committed
+        // before a stop, on a question the participant has since finished or
+        // an engagement since closed, is that same answer, never a refusal), comparing the
         // stored payload fingerprint: an owner answer for this sequence with the
         // SAME body is an exact retry (return the current row, even after a newer
         // question arrived or the original question aged out); the same sequence
@@ -6485,6 +6481,17 @@ impl CollaborationStore {
                 });
             }
             external::UpdateKeyCheck::Fresh => {}
+        }
+        // A new answer: a closed or expired engagement refuses it under the
+        // same lock the close takes, so an approval that raced the close is
+        // refused once it committed, and an answer past the engagement window
+        // is refused too; so does a finished request.
+        self.ensure_endpoint_live(expected, expires_at)?;
+        if staged
+            .get(request_id)
+            .is_some_and(|request| request.status.is_terminal())
+        {
+            return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
         }
         // No prior answer: `answers_seq` must name a question update that is
         // still the latest one pending — it exists, is a question, and no later

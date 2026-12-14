@@ -361,7 +361,11 @@ async fn run() -> Result<()> {
         tend::dashboard::work_store::WorkStore::load(paths::default_dashboard_work_file()),
     ));
     // One review store for IPC and the dashboard's decision queue.
-    let reviews = build_reviews().with_work_store(work_store.clone());
+    // Every filed summary is classified against the agent rows, so no
+    // client's derived summary of an external wake reaches a device.
+    let reviews = build_reviews()
+        .with_work_store(work_store.clone())
+        .with_agents(store.clone());
     // A result filed with its completion that a crash interrupted: finish
     // it before IPC or the reconciler can touch the alias.
     recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;

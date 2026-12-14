@@ -4379,3 +4379,87 @@ async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
     let _ = tx.send(());
     handle.await.unwrap();
 }
+
+/// Tend for Mac records Looks Good and Send Back through `review_record`
+/// with a summary it derived itself (a first line, a sentence, a cut line,
+/// a line built around one) and no flag: tendd classifies the summary
+/// against the agent rows' whole stored text, so a summary taken from an
+/// external wake is stored flagged and a device reads it generic; an
+/// ordinary summary is stored as is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-review-wake.sock");
+    let store = Store::shared();
+    let server = Server::new(sock.clone(), store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let wake = format!(
+        "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let agent = AgentId {
+        kind: AgentKind::Codex,
+        session_id: "review-wake".into(),
+        surface: None,
+        pane: Some("%7".into()),
+        tmux_socket: Some("/nonexistent/review-wake/default".into()),
+        cwd: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: wake.clone(),
+            at: now,
+        })
+        .await;
+    let record = |key: &str, summary: &str| NewReview {
+        target: ReviewTarget::Session {
+            provider: Some("codex".into()),
+            session_id: "review-wake".into(),
+        },
+        summary: summary.into(),
+        anchor: None,
+        idempotency_key: Some(format!("home:{key}")),
+        requested_by: ReviewActor {
+            kind: ActorKind::User,
+            label: Some("mac".into()),
+        },
+        decision: None,
+    };
+    for (key, summary) in [
+        ("first-line", "[tend] Update on your delegated work"),
+        ("cut", "[tend] Update on your deleg…"),
+        (
+            "built",
+            "codex · mini: [tend] Update on your delegated work",
+        ),
+    ] {
+        let item = client
+            .review_record(&record(key, summary), DispositionKind::Accepted, None)
+            .await
+            .unwrap();
+        assert!(!crate::collaboration::stale_external_text(summary));
+        assert_eq!(item.summary_external, Some(true), "{summary}");
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+        assert_eq!(device.summary_external, None);
+    }
+    let plain = client
+        .review_record(
+            &record("plain", "port the parser"),
+            DispositionKind::Returned,
+            Some("more tests"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain.summary_external, None);
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}

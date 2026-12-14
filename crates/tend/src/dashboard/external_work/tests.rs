@@ -5156,3 +5156,104 @@ async fn an_approved_open_engagement_offer_opens_one_engagement_and_survives_a_s
         "{outcome:?}"
     );
 }
+
+/// An approved answer whose mailbox write committed before a stop (no
+/// relayed record yet), on a request the participant has since finished:
+/// the retry is that same answer (the durable answer key is checked before
+/// the terminal check), so the row is sent, the relay records it, and the
+/// participant's view shows the answer. Never refused.
+#[tokio::test]
+async fn an_answer_committed_before_a_stop_is_recorded_after_the_request_finished() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    let receipt = env
+        .relay()
+        .propose(
+            &relay_console(),
+            &engagement,
+            "dots",
+            Payload::Answer {
+                request_id: id.clone(),
+                body: "use main".into(),
+                answers_seq: question_seq,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    // The mailbox write of an earlier pass committed; the stop came before
+    // the relay recorded it.
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    assert!(env.state.outbound.relayed(&outbound_id).unwrap().is_none());
+    // The participant finishes the request.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let generation = view["generation"].as_u64().unwrap();
+    let (submitted, is_error) = env
+        .tool(
+            &token,
+            "ext_submit",
+            json!({
+                "id": id, "attempt": attempt, "key": "s1", "status": "failed",
+                "generation": generation, "summary": "Stopped",
+                "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
+            }),
+        )
+        .await;
+    assert!(!is_error, "{submitted}");
+    // The approval sweep retries the answer.
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert!(env.state.outbound.relayed(&outbound_id).unwrap().is_some());
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    assert!(view["thread"].to_string().contains("use main"), "{view}");
+}
