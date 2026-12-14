@@ -526,7 +526,30 @@ impl Blocked {
     fn blocks(&self, engagement_id: &str) -> bool {
         self.all || (!engagement_id.is_empty() && self.engagements.contains(engagement_id))
     }
+
+    /// Every fallible step of recovery and approval processing goes through
+    /// here: on a failure the step is left for the next sweep (logged) and
+    /// nothing new goes out for the engagement in this one.
+    fn hold<T, E: std::fmt::Display>(
+        &mut self,
+        engagement_id: &str,
+        step: &str,
+        result: Result<T, E>,
+    ) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(%error, step, engagement = engagement_id, "left for the next sweep; the engagement sends nothing new until then");
+                self.block(engagement_id);
+                None
+            }
+        }
+    }
 }
+
+/// The refusal of an answer to a question another answer already went to.
+const ANSWER_CONFLICT: &str =
+    "a different answer to this question was already sent; this one was not sent";
 
 /// The refusal of an assignment whose dispatch id holds another request.
 fn different_request(id: &str) -> SendFailure {
@@ -1292,7 +1315,7 @@ impl Relay {
     /// unbound row (the `@name` "open an engagement first" flow) opens the
     /// engagement here, under the same send lock, before anything leaves.
     #[allow(clippy::too_many_lines)] // bind-then-send is one atomic path under the lock
-    async fn execute(&self, row: &Row) -> Result<String, SendFailure> {
+    async fn execute(&self, row: &Row, blocked: &Blocked) -> Result<String, SendFailure> {
         // One send at a time, so the budget check and the dispatch it
         // guards cannot interleave with another send.
         let _sending = SENDING.lock().await;
@@ -1327,6 +1350,14 @@ impl Relay {
             if let Some(id) = self.finish_committed_dispatch(row).await? {
                 return Ok(id);
             }
+        }
+        // Checked again with the engagement resolved: an unbound row has
+        // just been bound (to a fresh engagement or one it adopted), and
+        // nothing new goes out for an engagement held in this sweep.
+        if blocked.blocks(&row.engagement_id) {
+            return Err(SendFailure::Pending(
+                "the engagement is held for this sweep".into(),
+            ));
         }
         let action = if row.payload.kind() == "answer" {
             Action::Converse
@@ -1383,14 +1414,18 @@ impl Relay {
                 match self.dispatch_assignment(row, &engagement).await {
                     Ok(id) => id,
                     Err(SendFailure::Refused(error)) => {
-                        let _ = self.store.transition(
-                            &row.id,
-                            State::Sending,
-                            State::Refused,
-                            None,
-                            Some(&error),
-                            now_unix(),
-                        );
+                        // A store failure here leaves the row on its way, for
+                        // recovery to refuse it again: pending, not refused.
+                        self.store
+                            .transition(
+                                &row.id,
+                                State::Sending,
+                                State::Refused,
+                                None,
+                                Some(&error),
+                                now_unix(),
+                            )
+                            .map_err(pending)?;
                         return Err(SendFailure::Refused(error));
                     }
                     // A transient failure (the mailbox unavailable, a storage
@@ -1410,12 +1445,7 @@ impl Relay {
                 // appending a second time, so a crash between the append and
                 // `set_relayed` is recovered by re-running this branch — the
                 // append is idempotent on `answers_seq` with no caller key.
-                if self
-                    .store
-                    .relayed_answer_to(request_id, *answers_seq)
-                    .map_err(pending)?
-                    .is_none()
-                {
+                if !self.answer_relayed(request_id, *answers_seq, body)? {
                     let updated = self
                         .collaboration
                         .external_owner_answer(
@@ -1502,6 +1532,28 @@ impl Relay {
         Ok(request_id)
     }
 
+    /// Whether this exact answer to question `answers_seq` on `request_id`
+    /// is already relayed (by whichever row): the body compared as the
+    /// mailbox normalizes it (trimmed). A different answer to the question
+    /// already relayed refuses this one with the reason; it is never taken
+    /// for delivered.
+    fn answer_relayed(
+        &self,
+        request_id: &str,
+        answers_seq: u64,
+        body: &str,
+    ) -> Result<bool, SendFailure> {
+        match self
+            .store
+            .relayed_answer_to(request_id, answers_seq)
+            .map_err(pending)?
+        {
+            None => Ok(false),
+            Some(relayed) if relayed.body.trim() == body.trim() => Ok(true),
+            Some(_) => Err(SendFailure::Refused(ANSWER_CONFLICT.into())),
+        }
+    }
+
     /// An approved answer row whose answer is already relayed or committed
     /// in the mailbox (its durable owner-answer key, with this exact body):
     /// recorded as relayed if no record has that mailbox answer identity
@@ -1515,12 +1567,7 @@ impl Relay {
         body: &str,
         answers_seq: u64,
     ) -> Result<Option<String>, SendFailure> {
-        if self
-            .store
-            .relayed_answer_to(request_id, answers_seq)
-            .map_err(pending)?
-            .is_none()
-        {
+        if !self.answer_relayed(request_id, answers_seq, body)? {
             let endpoint = Participant::external(&row.participant_id, &row.engagement_id);
             let Some(updated) = self
                 .collaboration
@@ -1617,16 +1664,24 @@ impl Relay {
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
                 Err(SendFailure::Refused(error)) => {
-                    let _ = self.store.transition(
-                        &row.id,
-                        State::Sending,
-                        State::Refused,
-                        None,
-                        Some(&error),
-                        now_unix(),
-                    );
-                    done.state = State::Refused;
-                    self.audit(&done, "recovery", "approved_refused").await;
+                    if blocked
+                        .hold(
+                            &row.engagement_id,
+                            "refuse an interrupted assignment",
+                            self.store.transition(
+                                &row.id,
+                                State::Sending,
+                                State::Refused,
+                                None,
+                                Some(&error),
+                                now_unix(),
+                            ),
+                        )
+                        .is_some()
+                    {
+                        done.state = State::Refused;
+                        self.audit(&done, "recovery", "approved_refused").await;
+                    }
                 }
                 Err(SendFailure::Pending(error)) => {
                     blocked.block(&row.engagement_id);
@@ -1716,19 +1771,37 @@ impl Relay {
 
     /// Record a resent direct send as `Sent`; an assignment already is, by
     /// its own send. Whether this call is the one that did.
-    fn mark_direct_sent(&self, row: &Row, request_id: &str) -> bool {
-        matches!(row.payload, Payload::Assignment { .. })
-            || self
-                .store
-                .transition(
+    fn mark_direct_sent(&self, row: &Row, request_id: &str) -> std::io::Result<bool> {
+        if matches!(row.payload, Payload::Assignment { .. }) {
+            return Ok(true);
+        }
+        self.store.transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(request_id),
+            None,
+            now_unix(),
+        )
+    }
+
+    /// Mark an awaiting row refused with `reason`; a store failure leaves it
+    /// for the next sweep and holds its engagement.
+    fn refuse_awaiting(&self, row: &Row, reason: &str, blocked: &mut Blocked) -> bool {
+        blocked
+            .hold(
+                &row.engagement_id,
+                "refuse a row",
+                self.store.transition(
                     &row.id,
                     State::AwaitingApproval,
-                    State::Sent,
-                    Some(request_id),
+                    State::Refused,
                     None,
+                    Some(reason),
                     now_unix(),
-                )
-                .unwrap_or(false)
+                ),
+            )
+            .is_some()
     }
 
     /// The mailbox request an assignment row was already dispatched as,
@@ -1968,32 +2041,36 @@ impl Relay {
                     // "already gone"), leave the row AwaitingApproval for the next
                     // sweep to retry — never Refuse behind a still-actionable card.
                     if !self.cancel_dangling_card(row).await {
+                        blocked.block(&row.engagement_id);
                         return;
                     }
-                    let _ = self.store.transition(
-                        &row.id,
-                        State::AwaitingApproval,
-                        State::Refused,
-                        None,
-                        Some(&error),
-                        now_unix(),
-                    );
+                    self.refuse_awaiting(row, &error, blocked);
                     return;
                 }
             }
             if let Some(card) = card_request(row) {
-                let Ok(approval) = Box::pin(self.collaboration.create(
+                let created = Box::pin(self.collaboration.create(
                     outbound_sender(),
                     relay_console(),
                     card,
                 ))
-                .await
+                .await;
+                let Some(approval) =
+                    blocked.hold(&row.engagement_id, "create an approval card", created)
                 else {
                     return;
                 };
-                let _ = self.store.set_approval(&row.id, &approval.id, now_unix());
-                self.audit(row, "recovery", "awaiting_approval_recovered")
-                    .await;
+                if blocked
+                    .hold(
+                        &row.engagement_id,
+                        "link an approval card",
+                        self.store.set_approval(&row.id, &approval.id, now_unix()),
+                    )
+                    .is_some()
+                {
+                    self.audit(row, "recovery", "awaiting_approval_recovered")
+                        .await;
+                }
             }
             return;
         }
@@ -2022,22 +2099,19 @@ impl Relay {
             &row.workspace_id,
             &row.work_id,
         ) {
-            let _ = self.store.transition(
-                &row.id,
-                State::AwaitingApproval,
-                State::Refused,
-                None,
-                Some(&error),
-                now_unix(),
-            );
+            self.refuse_awaiting(row, &error, blocked);
             return;
         }
         // Resend the direct send. The mailbox dedupes by dispatch id, so an
         // interrupted send is completed, not doubled.
         let mut done = row.clone();
-        match self.execute(row).await {
+        match self.execute(row, blocked).await {
             Ok(request_id) => {
-                if self.mark_direct_sent(row, &request_id) {
+                let marked = self.mark_direct_sent(row, &request_id);
+                if blocked
+                    .hold(&row.engagement_id, "record a direct send", marked)
+                    .unwrap_or(false)
+                {
                     done.state = State::Sent;
                     done.request_id = Some(request_id);
                     self.audit(&done, "recovery", "sent_recovered").await;
@@ -2047,14 +2121,7 @@ impl Relay {
             // nothing new goes out for the engagement in this one.
             Err(SendFailure::Pending(_)) => blocked.block(&row.engagement_id),
             Err(SendFailure::Refused(error)) => {
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some(&error),
-                    now_unix(),
-                );
+                self.refuse_awaiting(row, &error, blocked);
             }
         }
     }
@@ -2076,19 +2143,12 @@ impl Relay {
                 true
             }
             Err(SendFailure::Refused(error)) => {
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some(&error),
-                    now_unix(),
-                );
+                self.refuse_awaiting(row, &error, blocked);
                 true
             }
             Ok(true) => {
                 let mut done = row.clone();
-                match self.execute(row).await {
+                match self.execute(row, blocked).await {
                     Ok(request_id) => {
                         done.state = State::Sent;
                         done.request_id = Some(request_id);
@@ -2112,7 +2172,7 @@ impl Relay {
             return;
         }
         let mut done = row.clone();
-        match self.execute(row).await {
+        match self.execute(row, blocked).await {
             Ok(request_id) => {
                 done.state = State::Sent;
                 done.request_id = Some(request_id);
@@ -2122,20 +2182,20 @@ impl Relay {
                 // A transient failure: the row is left as it is (still
                 // awaiting, or on its way) and the next sweep carries it out
                 // ([`Self::recover_dispatching_in`]); nothing new goes out
-                // for its engagement before.
-                blocked.block(&row.engagement_id);
+                // for its engagement before. An unbound row may have been
+                // bound meanwhile: the engagement it is bound to is held (all
+                // of them, when that cannot be read).
+                let engagement_id = match self.store.get(&row.id) {
+                    Ok(Some(stored)) => stored.engagement_id,
+                    _ => String::new(),
+                };
+                blocked.block(&engagement_id);
             }
             Err(SendFailure::Refused(error)) => {
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some(&error),
-                    now_unix(),
-                );
-                done.state = State::Refused;
-                self.audit(&done, "owner", "approved_refused").await;
+                if self.refuse_awaiting(row, &error, blocked) {
+                    done.state = State::Refused;
+                    self.audit(&done, "owner", "approved_refused").await;
+                }
             }
         }
     }
@@ -2148,7 +2208,12 @@ impl Relay {
         let mut blocked = Blocked::default();
         Box::pin(self.reconcile_committed(&mut blocked)).await;
         Box::pin(self.recover_dispatching_in(&mut blocked)).await;
-        let Ok(rows) = self.store.in_state(State::AwaitingApproval) else {
+        // Unreadable rows: nothing goes out in this sweep.
+        let Some(rows) = blocked.hold(
+            "",
+            "read the awaiting rows",
+            self.store.in_state(State::AwaitingApproval),
+        ) else {
             return;
         };
         for row in rows {
@@ -2162,12 +2227,19 @@ impl Relay {
                 Box::pin(self.recover_unlinked_in(&row, &mut blocked)).await;
                 continue;
             };
-            let Ok(card) = self
+            let card = match self
                 .collaboration
                 .peek_for(&relay_console(), approval_id)
                 .await
-            else {
-                continue;
+            {
+                Ok(card) => card,
+                // The card is gone: nothing to carry out, and nothing left
+                // pending that could go out.
+                Err(collaboration::CollaborationError::NotFound(_)) => continue,
+                Err(error) => {
+                    blocked.hold::<(), _>(&row.engagement_id, "read an approval card", Err(error));
+                    continue;
+                }
             };
             // Only the relay's own card, never one a pane composed.
             if card.from.agent_session_id != OUTBOUND_SESSION || !card.to.console {
@@ -2184,18 +2256,16 @@ impl Relay {
                 a.decision == collaboration::ApprovalDecision::Approved
                     && a.credential == collaboration::ApprovalCredential::PairedDevice
             }) {
-                let _ = self.store.transition(
-                    &row.id,
-                    State::AwaitingApproval,
-                    State::Refused,
-                    None,
-                    Some("approved from a paired device; outbound sends are approved on the dashboard or with the dashboard token"),
-                    now_unix(),
-                );
-                let mut done = row.clone();
-                done.state = State::Refused;
-                self.audit(&done, "paired-device", "device_approval_refused")
-                    .await;
+                if self.refuse_awaiting(
+                    &row,
+                    "approved from a paired device; outbound sends are approved on the dashboard or with the dashboard token",
+                    &mut blocked,
+                ) {
+                    let mut done = row.clone();
+                    done.state = State::Refused;
+                    self.audit(&done, "paired-device", "device_approval_refused")
+                        .await;
+                }
                 continue;
             }
             let decision = approval.map(|approval| approval.decision);
@@ -2204,7 +2274,7 @@ impl Relay {
                     Box::pin(self.send_approved(&row, &mut blocked)).await;
                 }
                 Some(collaboration::ApprovalDecision::Declined) => {
-                    let _ = self.store.transition(
+                    let declined = self.store.transition(
                         &row.id,
                         State::AwaitingApproval,
                         State::Declined,
@@ -2212,15 +2282,20 @@ impl Relay {
                         Some("declined by the owner"),
                         now_unix(),
                     );
-                    let mut done = row.clone();
-                    done.state = State::Declined;
-                    self.audit(&done, "owner", "declined").await;
+                    if blocked
+                        .hold(&row.engagement_id, "record a decline", declined)
+                        .is_some()
+                    {
+                        let mut done = row.clone();
+                        done.state = State::Declined;
+                        self.audit(&done, "owner", "declined").await;
+                    }
                 }
                 None if card.status.is_terminal() => {
                     // Terminal with no owner decision — the card was withdrawn,
                     // superseded, or expired. Record `Expired`, NOT `Declined`,
                     // so the receipt never attributes it to an owner decline.
-                    let _ = self.store.transition(
+                    let expired = self.store.transition(
                         &row.id,
                         State::AwaitingApproval,
                         State::Expired,
@@ -2228,6 +2303,7 @@ impl Relay {
                         Some("the approval card closed without a decision"),
                         now_unix(),
                     );
+                    blocked.hold(&row.engagement_id, "record a closed card", expired);
                 }
                 None => {}
             }
@@ -2249,14 +2325,16 @@ impl Relay {
                 (State::Sent, "assignment") => self.notify_updates(&row, request_id).await,
                 (State::Inbound, "message") => {
                     if let Ok(true) = self.collaboration.external_note_reply(request_id).await {
-                        let _ = self.store.transition(
+                        if let Err(error) = self.store.transition(
                             &row.id,
                             State::Inbound,
                             State::Sent,
                             None,
                             Some("answered by the owner"),
                             now_unix(),
-                        );
+                        ) {
+                            tracing::warn!(%error, row = %row.id, "an answered message could not be marked; retried next sweep");
+                        }
                     }
                 }
                 _ => {}
@@ -2314,7 +2392,9 @@ impl Relay {
             .await
         {
             Ok(_) => {
-                let _ = self.store.set_notified(request_id, last);
+                if let Err(error) = self.store.set_notified(request_id, last) {
+                    tracing::warn!(%error, request = %request_id, "an update notice was sent but not recorded; it may be sent again");
+                }
             }
             Err(error) => {
                 tracing::debug!(%error, request = %request_id, "external update notice not sent");

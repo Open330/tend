@@ -3231,7 +3231,11 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
     };
     env.state.outbound.insert(&row).unwrap();
     // First send succeeds and dispatches the request.
-    let request_id = env.relay().execute(&row).await.unwrap();
+    let request_id = env
+        .relay()
+        .execute(&row, &super::Blocked::default())
+        .await
+        .unwrap();
     // The request as the mailbox commits a dispatch whose window closed
     // before it landed: cancelled at the deadline, with that evidence — the
     // finding-7 case (B returns a committed-but-terminal request, not an
@@ -3266,7 +3270,7 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
     // The retry: B returns the Cancelled request. The relay must treat it as a
     // failed send — not Sent again, and the guard must not re-approve a payload
     // for a terminal dispatch.
-    let result = env.relay().execute(&row).await;
+    let result = env.relay().execute(&row, &super::Blocked::default()).await;
     assert!(
         result.is_err(),
         "a dispatch B returns terminal must be a failed send, not Sent: {result:?}"
@@ -5151,7 +5155,7 @@ async fn an_approved_open_engagement_offer_opens_one_engagement_and_survives_a_s
         .unwrap()
         .unwrap();
     env.state.outbound.break_outbound_for_test();
-    let outcome = env.relay().execute(&row).await;
+    let outcome = env.relay().execute(&row, &super::Blocked::default()).await;
     assert!(
         matches!(outcome, Err(super::SendFailure::Pending(_))),
         "{outcome:?}"
@@ -6451,4 +6455,157 @@ async fn the_projection_shows_one_answer_per_identity() {
         .filter(|item| item["from"] == "requester")
         .count();
     assert_eq!(answers, 1, "{view}");
+}
+
+/// Two different approved answers to one question: the first goes out; the
+/// second is refused with the reason, never taken for delivered (also by a
+/// later sweep's reconciliation), and the participant sees only the first.
+#[tokio::test]
+async fn a_different_answer_to_an_answered_question_is_refused_not_sent() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use dev").await;
+    let state_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    env.decide(
+        first["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    assert_eq!(state_of(&first).state, State::Sent);
+    env.decide(
+        second["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let refused = state_of(&second);
+    assert_eq!(refused.state, State::Refused, "{refused:?}");
+    assert!(
+        refused
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different answer"),
+        "{refused:?}"
+    );
+    env.relay().process_approvals().await;
+    assert_eq!(state_of(&second).state, State::Refused);
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// A store failure while recovering one row (linking its approval card)
+/// holds the engagement for the rest of the sweep: a later approved row on
+/// it waits too; the next sweep carries out both.
+#[tokio::test]
+async fn a_store_failure_in_recovery_holds_the_engagements_later_sends() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, approved) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/approved"}]),
+        )
+        .await;
+    assert_eq!(approved["state"], "awaiting_approval", "{approved}");
+    env.state
+        .collaboration
+        .reply_with_operator_approval(
+            &relay_console(),
+            approved["approval_request_id"].as_str().unwrap(),
+            "Recorded.".into(),
+            OperatorApproval {
+                decision: ApprovalDecision::Approved,
+                recorded_by: "owner".into(),
+                credential: ApprovalCredential::OperatorToken,
+            },
+        )
+        .await
+        .unwrap();
+    let approved_id = approved["outbound_id"].as_str().unwrap().to_owned();
+    // A row interrupted before its card was linked, older than the other.
+    let mut unlinked = pane_assignment_row(
+        &pid,
+        &engagement,
+        &agent(None),
+        "https://example.test/unlinked",
+    );
+    unlinked.card_body = Some("Send to external participant @dots?".into());
+    unlinked.created_at = 1;
+    env.state.outbound.insert(&unlinked).unwrap();
+    env.state.outbound.fail_set_approval_for_test();
+    env.relay().process_approvals().await;
+    let row = |id: &str| env.state.outbound.get(id).unwrap().unwrap();
+    assert!(row(&unlinked.id).approval_request_id.is_none());
+    assert_eq!(row(&approved_id).state, State::AwaitingApproval);
+    env.relay().process_approvals().await;
+    assert!(row(&unlinked.id).approval_request_id.is_some());
+    assert_eq!(row(&approved_id).state, State::Sent);
+}
+
+/// An unbound `@name` row whose engagement an interrupted pass already
+/// opened: once bound, it is checked against the sweep's held engagements
+/// before anything is sent.
+#[tokio::test]
+async fn an_unbound_row_bound_to_a_held_engagement_waits() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let receipt = env
+        .relay()
+        .propose_from_agent(ExternalProposal {
+            from: agent(None),
+            workspace_id: WS.into(),
+            work_id: WORK.into(),
+            kind: ExternalProposalKind::Assign {
+                recipient: "dots".into(),
+                request: Box::new(NewRequest {
+                    body: "Read notes".into(),
+                    task_contract: Some(
+                        crate::collaboration::TaskContract::from_input(json!({
+                            "version": 1, "task_id": "t1", "objective": "Read notes",
+                            "acceptance_criteria": ["Quote line two"], "inputs": [],
+                        }))
+                        .unwrap(),
+                    ),
+                    ..NewRequest::default()
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let key = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+    let opened = env
+        .external
+        .open_engagement_once(
+            &key,
+            &pid,
+            "local",
+            WS,
+            WORK,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+            vec![Action::Converse, Action::TextResult],
+            InputLevel::Excerpts,
+            "interrupted pass",
+        )
+        .unwrap()
+        .unwrap();
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert!(row.engagement_id.is_empty());
+    let mut blocked = super::Blocked::default();
+    blocked.block(&opened.id);
+    let outcome = env.relay().execute(&row, &blocked).await;
+    assert!(
+        matches!(outcome, Err(super::SendFailure::Pending(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(env.relay().open_assignments(&opened.id).await, Ok(0));
 }

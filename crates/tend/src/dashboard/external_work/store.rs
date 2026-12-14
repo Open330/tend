@@ -173,6 +173,9 @@ pub(in crate::dashboard) struct Store {
     /// How many next budget reads ([`Self::sending_assignment_ids`]) fail.
     #[cfg(test)]
     fail_budget_reads: std::sync::atomic::AtomicUsize,
+    /// Makes the next [`Self::set_approval`] fail.
+    #[cfg(test)]
+    fail_set_approval: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -193,6 +196,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -259,6 +264,8 @@ impl Store {
             fail_recent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -411,6 +418,13 @@ impl Store {
         approval_request_id: &str,
         at: i64,
     ) -> io::Result<bool> {
+        #[cfg(test)]
+        if self
+            .fail_set_approval
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected write failure"));
+        }
         self.connection()
             .execute(
                 "UPDATE outbound SET approval_request_id = ?2, updated_at = ?3 \
@@ -565,6 +579,13 @@ impl Store {
                 .fail_budget_reads
                 .compare_exchange(left, left - 1, SeqCst, SeqCst)
                 .is_ok()
+    }
+
+    /// Make the next approval-card link fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_set_approval_for_test(&self) {
+        self.fail_set_approval
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make the next `count` budget reads fail.
