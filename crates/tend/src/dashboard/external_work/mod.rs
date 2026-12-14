@@ -800,58 +800,34 @@ impl Relay {
         })
     }
 
-    /// Open assignments on an engagement (its concurrency budget): every
-    /// row on its way, every sent assignment whose request is still open,
-    /// however old (an engagement can outlive any follow-up window), and
-    /// every approved row still awaiting whose dispatch the mailbox already
-    /// holds open ([`Self::committed_request`]: a released build's
-    /// interrupted send that the sweep has not reconciled yet, for instance
-    /// because that failed). `Err` when it cannot be told (the outbound
-    /// store or the mailbox failed to read): never a full budget, so
-    /// approved work is never refused for it; a fresh proposal fails with
-    /// the error instead, and approved work stays pending, so the budget is
-    /// never exceeded either.
+    /// Open assignments on an engagement (its concurrency budget), counted
+    /// from the mailbox, which is what decides whether an assignment is open:
+    /// every open task request bound to the engagement under either
+    /// dispatch id shape, whatever the outbound row says (a row a released
+    /// build marked refused after its dispatch committed, a row whose
+    /// payload no longer decodes, a row older than any window), plus each
+    /// assignment row on its way that the mailbox holds under neither shape
+    /// yet ([`collaboration::CollaborationStore::external_open_assignments`]).
+    /// Rows on their way are read by id alone, so their payload does not
+    /// matter either. `Err` when anything cannot be read or decoded: never a
+    /// full budget, so approved work is never refused for it, but nothing
+    /// new is sent for the engagement either (approved work stays pending, a
+    /// fresh proposal fails with the error), so the budget is never exceeded.
     async fn open_assignments(&self, engagement_id: &str) -> Result<usize, String> {
-        let sent = self
+        let unwritten = self
             .store
-            .in_state(State::Sent)
-            .map_err(|e| e.to_string())?;
-        // A row still on its way takes its slot whether or not the mailbox
-        // has it yet (and however old it is).
-        let sending = self.store.dispatching().map_err(|e| e.to_string())?;
-        let awaiting = self
-            .store
-            .in_state(State::AwaitingApproval)
-            .map_err(|e| e.to_string())?;
-        let mut open = sending
+            .sending_assignment_ids(engagement_id)
+            .map_err(|e| e.to_string())?
             .iter()
-            .filter(|r| r.engagement_id == engagement_id)
-            .count();
-        for row in sent
-            .iter()
-            .filter(|r| r.engagement_id == engagement_id && r.payload.kind() == "assignment")
-        {
-            let Some(id) = row.request_id.as_deref() else {
-                continue;
-            };
-            match self.collaboration.peek_for(&relay_console(), id).await {
-                Ok(request) if !request.status.is_terminal() => open += 1,
-                // Closed, or gone from the mailbox: no slot.
-                Ok(_) | Err(collaboration::CollaborationError::NotFound(_)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        for row in awaiting.iter().filter(|r| {
-            r.engagement_id == engagement_id && matches!(r.payload, Payload::Assignment { .. })
-        }) {
-            match Box::pin(self.committed_request(row)).await {
-                Ok(Some(request)) if !request.status.is_terminal() => open += 1,
-                // Not sent, closed, or never this send: no slot.
-                Ok(_) | Err(SendFailure::Refused(_)) => {}
-                Err(SendFailure::Pending(error)) => return Err(error),
-            }
-        }
-        Ok(open)
+            .map(|id| {
+                uuid::Uuid::parse_str(id.trim_start_matches("xo_"))
+                    .map_err(|_| format!("an outbound row on its way has an unreadable id ({id})"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.collaboration
+            .external_open_assignments(engagement_id, &unwritten)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Why this payload needs the owner, if it does.
@@ -1614,26 +1590,26 @@ impl Relay {
         }
     }
 
-    /// Every awaiting assignment row whose dispatch the mailbox already holds
-    /// and matches ([`Self::committed_dispatch`]: a released build wrote it
-    /// before marking the row sent) is finished as sent at the start of a
-    /// sweep, before any budget is counted, so a new send never goes past
-    /// the budget beside an interrupted one. Rows on their way are
-    /// reconciled by [`Self::recover_dispatching`] right after, before any
-    /// new send too. A row whose dispatch is not there, or that is refused
-    /// or cannot be read now, is left for the sweep's ordinary handling; one
-    /// whose committed dispatch could not be finished keeps its budget slot
-    /// all the same ([`Self::open_assignments`] counts it, or fails, which
-    /// leaves new sends pending), so a failed reconciliation never lets a
+    /// Every awaiting or refused assignment row whose dispatch the mailbox
+    /// already holds and matches ([`Self::committed_dispatch`]: a released
+    /// build wrote it, then stopped before marking the row sent, or failed
+    /// that write and marked the row refused) is finished as sent at the
+    /// start of a sweep, so the owner's view shows what was sent. Rows on
+    /// their way are reconciled by [`Self::recover_dispatching`] right
+    /// after. The budget does not depend on any of it: it is counted from
+    /// the mailbox ([`Self::open_assignments`]), so a row left as it is
+    /// (its dispatch not there, refused, or not readable now) never lets a
     /// send past the budget.
     async fn reconcile_committed(&self) {
-        let rows = match self.store.in_state(State::AwaitingApproval) {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "awaiting assignments could not be read for reconciliation");
-                return;
+        let mut rows = Vec::new();
+        for state in [State::AwaitingApproval, State::Refused] {
+            match self.store.in_state(state) {
+                Ok(found) => rows.extend(found),
+                Err(error) => {
+                    tracing::warn!(%error, ?state, "assignments could not be read for reconciliation");
+                }
             }
-        };
+        }
         for row in rows.iter().filter(|row| {
             matches!(row.payload, Payload::Assignment { .. }) && !row.engagement_id.is_empty()
         }) {
@@ -1646,8 +1622,8 @@ impl Relay {
                     self.audit(&done, "recovery", "sent_recovered").await;
                 }
                 Ok(None) | Err(SendFailure::Refused(_)) => {}
-                // Still counted in the budget while it stays awaiting
-                // ([`Self::open_assignments`] reads its committed dispatch).
+                // Still counted in the budget while it stays as it is
+                // ([`Self::open_assignments`] counts the mailbox's request).
                 Err(SendFailure::Pending(error)) => {
                     tracing::warn!(%error, row = %row.id, "a committed assignment could not be reconciled; it keeps its budget slot and stays pending");
                 }
@@ -1744,14 +1720,16 @@ impl Relay {
         let Some(request_id) = self.committed_dispatch(row).await? else {
             return Ok(None);
         };
-        // An awaiting row (a released build's interrupted send) is marked on
-        // its way first, so a stop before the confirmation below leaves it
-        // for [`Self::recover_dispatching`].
-        if row.state == State::AwaitingApproval {
+        // An awaiting row (a released build's interrupted send), or one a
+        // released build marked refused after its dispatch committed (its
+        // write of `Sent` failed), is marked on its way first, so a stop
+        // before the confirmation below leaves it for
+        // [`Self::recover_dispatching`].
+        if matches!(row.state, State::AwaitingApproval | State::Refused) {
             self.store
                 .transition(
                     &row.id,
-                    State::AwaitingApproval,
+                    row.state,
                     State::Sending,
                     Some(&request_id),
                     None,

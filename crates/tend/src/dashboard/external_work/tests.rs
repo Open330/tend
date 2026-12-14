@@ -5933,3 +5933,211 @@ async fn an_assignment_older_than_the_follow_up_window_still_gets_its_notices() 
         "a notice for the pane"
     );
 }
+
+/// A released build could commit an assignment's dispatch, fail to write
+/// the row's `Sent`, and then mark the row refused. The budget is counted
+/// from the mailbox, so that open assignment holds its slot whatever the
+/// row says; the sweep then reconciles the row to sent (under the legacy
+/// id) and refuses the new approval for the budget.
+#[tokio::test]
+async fn a_released_builds_refused_row_with_a_committed_dispatch_holds_its_slot() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    assert_eq!(engagement.max_concurrent, 3);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let awaiting = |url: &'static str| {
+        let (env, engagement) = (&env, engagement.clone());
+        async move {
+            let (_, receipt) = env
+                .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+                .await;
+            assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+            receipt
+        }
+    };
+    let legacy = awaiting("https://example.test/legacy").await;
+    let new = awaiting("https://example.test/new").await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let legacy_row = row_of(&legacy);
+    let current = env
+        .relay()
+        .dispatch_assignment(&legacy_row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(legacy_row.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy_id)
+        .await;
+    // The released build's write of `Sent` failed; it marked the row refused.
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &legacy_row.id,
+            State::AwaitingApproval,
+            State::Refused,
+            None,
+            Some("storage error"),
+            legacy_row.created_at,
+        )
+        .unwrap());
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+    env.decide(
+        new["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let legacy_after = row_of(&legacy);
+    assert_eq!(legacy_after.state, State::Sent, "{legacy_after:?}");
+    assert_eq!(legacy_after.request_id.as_deref(), Some(legacy_id.as_str()));
+    let new_after = row_of(&new);
+    assert_eq!(new_after.state, State::Refused, "{new_after:?}");
+    assert!(
+        new_after.note.as_deref().unwrap_or("").contains("budget"),
+        "{new_after:?}"
+    );
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+}
+
+/// A row whose payload no longer decodes still holds its slot: a sent one
+/// through the mailbox's open request, one on its way by its id alone.
+#[tokio::test]
+async fn a_row_whose_payload_does_not_decode_still_holds_its_slot() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let request_id = env.sent_assignment(&engagement.id).await;
+    let sent = env.state.outbound.by_request(&request_id).unwrap().unwrap();
+    env.state.outbound.corrupt_payload_for_test(&sent.id);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(1));
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/on-its-way"}]),
+        )
+        .await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap();
+    let minted = crate::collaboration::dispatch_row_id(
+        &uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap(),
+        true,
+    );
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            outbound_id,
+            State::AwaitingApproval,
+            State::Sending,
+            Some(&minted),
+            None,
+            0,
+        )
+        .unwrap());
+    env.state.outbound.corrupt_payload_for_test(outbound_id);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+}
+
+/// A delivered assignment whose confirmation failed, finished by the
+/// participant while still on its way, and whose sender then followed its
+/// slot to a successor: recovery matches it against the sender it was
+/// dispatched by and records it sent, never refused.
+#[tokio::test]
+async fn a_rebound_sender_still_matches_its_dispatch_in_recovery() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let row = pane_assignment_row(
+        &pid,
+        &engagement,
+        &agent(None),
+        "https://example.test/rebound",
+    );
+    env.state.outbound.insert(&row).unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    let minted = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sending,
+            Some(&minted),
+            None,
+            row.created_at,
+        )
+        .unwrap());
+    let id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    // The confirmation failed: the row is still on its way. The
+    // participant finishes the assignment.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let generation = view["generation"].as_u64().unwrap();
+    let (submitted, is_error) = env
+        .tool(
+            &token,
+            "ext_submit",
+            json!({
+                "id": id, "attempt": attempt, "key": "s1", "status": "failed",
+                "generation": generation, "summary": "Could not finish",
+                "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
+            }),
+        )
+        .await;
+    assert!(!is_error, "{submitted}");
+    // The sender's slot moved to a successor session.
+    let mut successor = agent(None);
+    successor.agent_session_id = "sess-successor".into();
+    successor.pane = "%4".into();
+    let rebound = env
+        .state
+        .collaboration
+        .rebind_sender(&id, &agent(None), successor.clone())
+        .await
+        .unwrap()
+        .expect("the owed reply follows the slot");
+    assert!(rebound.from.same_session(&successor));
+    // Only the sender it was dispatched by matches: not another session.
+    let (_, request, _) = super::assignment_request(&row).unwrap();
+    let to = super::endpoint(&engagement);
+    let mut stranger = agent(None);
+    stranger.agent_session_id = "sess-stranger".into();
+    assert!(
+        !crate::collaboration::CollaborationStore::is_external_dispatch_of(
+            &rebound, &stranger, &to, &request
+        )
+    );
+    assert!(
+        crate::collaboration::CollaborationStore::is_external_dispatch_of(
+            &rebound,
+            &agent(None),
+            &to,
+            &request
+        )
+    );
+    env.relay().recover_dispatching().await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent, "{after:?}");
+    assert_eq!(after.request_id.as_deref(), Some(id.as_str()));
+}

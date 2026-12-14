@@ -440,6 +440,34 @@ impl Store {
         self.rows("state = 'sent' AND note = ?1", &DISPATCHING_NOTE)
     }
 
+    /// The ids of an engagement's assignment rows on their way, read by id
+    /// alone (no payload decoding, so a row whose payload no longer decodes
+    /// is still one): the budget's rows the mailbox may not hold yet.
+    pub(in crate::dashboard) fn sending_assignment_ids(
+        &self,
+        engagement_id: &str,
+    ) -> io::Result<Vec<String>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT id FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
+                 AND note = ?2 AND kind = 'assignment' ORDER BY created_at, id",
+            )
+            .map_err(io::Error::other)?;
+        let ids = statement
+            .query_map(params![engagement_id, DISPATCHING_NOTE], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        ids
+    }
+
     /// The dispatch of a row marked `Sent` ahead of it is confirmed, in one
     /// transaction: the engagement's inputs fixed (`fix_keys`, given for its
     /// first send; nothing changes when a set is already fixed), the payload
@@ -517,6 +545,17 @@ impl Store {
             .unwrap();
     }
 
+    /// Store a payload no build can decode for a row.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn corrupt_payload_for_test(&self, id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET payload = '{not json' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+    }
+
     /// Make every later read and write of the outbound rows fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn break_outbound_for_test(&self) {
@@ -525,7 +564,8 @@ impl Store {
             .unwrap();
     }
 
-    /// Make every later [`Self::recent`] and [`Self::in_state`] read fail.
+    /// Make every later [`Self::recent`], [`Self::in_state`],
+    /// [`Self::live`] and [`Self::sending_assignment_ids`] read fail.
     #[cfg(test)]
     pub(in crate::dashboard) fn fail_recent_for_test(&self) {
         self.fail_recent

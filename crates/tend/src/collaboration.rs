@@ -6149,7 +6149,61 @@ impl CollaborationStore {
         input.paths.clear();
         input.allow_path_overlap = false;
         let body = input.body.trim().to_string();
+        // A request whose sender followed its slot ([`Self::rebind_sender`])
+        // is matched against the sender it was dispatched by: the first
+        // session it followed away from. Its present sender is a successor.
+        let original = existing
+            .sender_follow
+            .as_ref()
+            .and_then(|follow| follow.rebound_from.first());
+        if !from.console
+            && !existing.from.same_endpoint(from)
+            && original == Some(&from.agent_session_id)
+        {
+            let mut as_dispatched = existing.clone();
+            as_dispatched.from = from.clone();
+            return dispatch_matches(&as_dispatched, from, endpoint, &input, &body);
+        }
         dispatch_matches(existing, from, endpoint, &input, &body)
+    }
+
+    /// How many assignments an external engagement holds open: the open
+    /// task requests the mailbox has bound to it under either dispatch id
+    /// shape (`xdispatch-<uuid>-x`, or `dispatch-<uuid>` as a released build
+    /// wrote it), whatever any outbound row says about them, plus each of
+    /// `unwritten` (dispatch uuids of rows on their way) the mailbox holds
+    /// under neither shape yet. Read in one pass under the transaction
+    /// lock, so a dispatch committing meanwhile is never missed.
+    pub async fn external_open_assignments(
+        &self,
+        engagement_id: &str,
+        unwritten: &[uuid::Uuid],
+    ) -> Result<usize, CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let requests = self.requests.read().await;
+        let open = requests
+            .values()
+            .filter(|request| {
+                !request.status.is_terminal()
+                    && request.kind == RequestKind::Task
+                    && request
+                        .to
+                        .external
+                        .as_ref()
+                        .is_some_and(|endpoint| endpoint.engagement_id == engagement_id)
+                    && (request.id.starts_with("dispatch-")
+                        || (request.id.starts_with("xdispatch-") && request.id.ends_with("-x")))
+            })
+            .count();
+        let pending = unwritten
+            .iter()
+            .filter(|uuid| {
+                !requests.contains_key(&dispatch_row_id(uuid, true))
+                    && !requests.contains_key(&dispatch_row_id(uuid, false))
+            })
+            .count();
+        Ok(open + pending)
     }
 
     pub async fn external_dispatch(
