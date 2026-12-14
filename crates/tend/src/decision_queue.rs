@@ -196,6 +196,98 @@ pub struct HumanRequestEntry {
         with = "time::serde::rfc3339::option"
     )]
     pub source_wait_since: Option<OffsetDateTime>,
+    /// This card's keyed digests ([`CardKeys`]), taken from the question as
+    /// stored, before a paired device's or a public reader's view changes
+    /// any of its text. Absent from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_keys: Option<CardKeys>,
+}
+
+/// A queue card's revision and update digests, each an HMAC-SHA256 under
+/// this install's own key ([`crate::review::ReviewStore::card_key`]) of the
+/// card as stored, taken before any view (a paired device's, a public
+/// reader's) rewrites its text. Home's Later, Dismiss seen and snooze marks
+/// compare only these when a card carries them, so the operator's board and
+/// a device's board, built separately, agree on every card exactly; the key
+/// keeps a device from confirming a guess about text it is not shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardKeys {
+    pub revision: String,
+    /// Over the question's listed updates (absent for a review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<String>,
+}
+
+/// What a card's revision covers, by kind, from its serialized entry: the
+/// one definition Home's revisions ([`crate::home_board`]) and
+/// [`CardKeys::revision`] both read. `None` for any other kind.
+#[must_use]
+pub fn revision_material(entry: &serde_json::Value) -> Option<serde_json::Value> {
+    match entry["kind"].as_str() {
+        Some("human_request") => Some(serde_json::json!([
+            entry["generation"],
+            entry["body"],
+            entry["decision"],
+            entry["unanswerable"].is_object(),
+            entry["attention"],
+        ])),
+        Some("review") => Some(serde_json::json!([
+            entry["generation"],
+            entry["status"],
+            entry["decision"],
+            entry["summary"]
+        ])),
+        _ => None,
+    }
+}
+
+/// HMAC-SHA256 (RFC 2104) of `message` under `key`, lower-case hex.
+#[must_use]
+pub fn keyed_digest(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut inner = Sha256::new();
+    let mut outer = Sha256::new();
+    let mut pad = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        pad[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        pad[..key.len()].copy_from_slice(key);
+    }
+    inner.update(pad.map(|byte| byte ^ 0x36));
+    outer.update(pad.map(|byte| byte ^ 0x5c));
+    inner.update(message);
+    outer.update(inner.finalize());
+    format!("{:x}", outer.finalize())
+}
+
+/// Attach [`CardKeys`] to every question and review on `items` that has
+/// none, from each one's serialized form as it stands now.
+fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
+    for item in items {
+        let Ok(entry) = serde_json::to_value(&*item) else {
+            continue;
+        };
+        let Some(material) = revision_material(&entry) else {
+            continue;
+        };
+        let revision = keyed_digest(key, material.to_string().as_bytes());
+        match item {
+            PendingItem::HumanRequest(question) if question.card_keys.is_none() => {
+                question.card_keys = Some(CardKeys {
+                    revision,
+                    updates: Some(keyed_digest(key, entry["updates"].to_string().as_bytes())),
+                });
+            }
+            PendingItem::Review(review) if review.card_keys.is_none() => {
+                review.card_keys = Some(CardKeys {
+                    revision,
+                    updates: None,
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The most updates a queue entry lists.
@@ -285,6 +377,7 @@ impl HumanRequestEntry {
             waiting_on_you: request.waiting_on_you.clone().map(Box::new),
             from_socket: request.from.socket.clone(),
             source_wait_since: request.source_wait_since,
+            card_keys: None,
         }
     }
 }
@@ -588,6 +681,7 @@ pub async fn read_pending_for(
     // and no waiting agents.
     let only = external == ExternalCards::Only;
     let agents = if only { &[] } else { agents };
+    let card_key = reviews.card_key().await;
     // A paired device's queue: stored and live text classified by the
     // external shape alone.
     let device = external == ExternalCards::Hide;
@@ -604,13 +698,8 @@ pub async fn read_pending_for(
             .await
     };
     let reviews = match page {
-        Ok(mut page) => {
+        Ok(page) => {
             truncated |= page.has_more;
-            if device {
-                page.items
-                    .iter_mut()
-                    .for_each(crate::review::ReviewItem::hide_external_summary);
-            }
             page.items
         }
         Err(error) => {
@@ -640,7 +729,16 @@ pub async fn read_pending_for(
     }
     queue.truncated |= truncated;
     queue.unavailable = unavailable;
+    // Before any view below rewrites a card's text.
+    if let Some(key) = card_key {
+        attach_card_keys(&mut queue.items, &key);
+    }
     if device {
+        for item in &mut queue.items {
+            if let PendingItem::Review(review) = item {
+                review.hide_external_summary();
+            }
+        }
         // Messages classified on their whole lines, before shortening.
         for item in &mut queue.items {
             if let PendingItem::AgentWaiting(entry) = item {
@@ -954,6 +1052,19 @@ pub fn assemble_history_with_closures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 4231 test cases 1 and 2 (HMAC-SHA256).
+    #[test]
+    fn keyed_digest_is_hmac_sha256() {
+        assert_eq!(
+            keyed_digest(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            keyed_digest(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
     use crate::review::{ActorKind, DispositionKind, ReviewActor, ReviewDisposition, ReviewTarget};
     use time::macros::datetime;
 
@@ -977,6 +1088,7 @@ mod tests {
             patch_incomplete: None,
             summary: "check".into(),
             summary_external: None,
+            card_keys: None,
             anchor: None,
             idempotency_key: None,
             requested_at: at,

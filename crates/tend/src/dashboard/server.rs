@@ -5803,6 +5803,158 @@ mod tests {
         still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &asked);
     }
 
+    /// This host with one ordinary review in project `ws`, stored before
+    /// summaries were classified (no `summary_external`): a paired device
+    /// reads its summary generic, the operator reads it as stored. Returns
+    /// the router, a paired `operate` device's token and the review id.
+    async fn legacy_review_app() -> (Router, String, String) {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
+        let reviews = ReviewStore::in_memory();
+        let id = reviews
+            .create(NewReview {
+                target: ReviewTarget::Work {
+                    workspace: "ws".into(),
+                    work: "w1".into(),
+                    alias: None,
+                    pipeline_generation: None,
+                },
+                summary: "Check the parser change".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        reviews.forget_summary_class(&id).await;
+        let app = router(state_with_token(MATRIX_TOKEN).with_reviews(reviews));
+        let device = matrix_device(&app, Some("operate")).await;
+        (app, device, id)
+    }
+
+    fn as_bearer(token: &str) -> [(header::HeaderName, String); 1] {
+        [(header::AUTHORIZATION, format!("Bearer {token}"))]
+    }
+
+    /// `/api/home` for the operator (`MATRIX_TOKEN`), `/api/device/home`
+    /// for a device.
+    async fn home_as(app: &Router, token: &str) -> Value {
+        let uri = if token == MATRIX_TOKEN {
+            "/api/home"
+        } else {
+            "/api/device/home"
+        };
+        let response = matrix_call(app, "GET", uri, &as_bearer(token), None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        body_json(response).await
+    }
+
+    fn review_card<'a>(board: &'a Value, lane: &str, id: &str) -> Option<&'a Value> {
+        // A device's board lists a card's entry fields on the card itself.
+        crate::home_board::cards(board, lane).find(|card| {
+            card["entry"]["id"] == id || (card["kind"] == "review" && card["id"] == id)
+        })
+    }
+
+    async fn snooze_review_as(app: &Router, token: &str, id: &str) {
+        let board = home_as(app, token).await;
+        let card = review_card(&board, "needs_you", id).unwrap_or_else(|| panic!("{board}"));
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(token),
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+    }
+
+    async fn later_review_as(app: &Router, token: &str, id: &str) {
+        let board = home_as(app, token).await;
+        let card = review_card(&board, "needs_you", id).unwrap_or_else(|| panic!("{board}"));
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/later",
+            &as_bearer(token),
+            Some(
+                json!({"id": card["authority"], "revision": card["later_revision"],
+                        "choice": "until_change"}),
+            ),
+        )
+        .await;
+        let status = response.status();
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            body_json(response).await
+        );
+    }
+
+    fn deferred_unwoken(board: &Value, id: &str) {
+        let card =
+            review_card(board, "deferred", id).unwrap_or_else(|| panic!("returned: {board}"));
+        assert!(card.get("snooze_wake").is_none(), "{card}");
+        assert!(review_card(board, "needs_you", id).is_none(), "{board}");
+    }
+
+    /// An ordinary review stored before summaries were classified reads
+    /// generic on a device, yet the operator's board and a device's board,
+    /// each built on its own, give it the same revision and snooze event
+    /// (the keyed ones its host attached from the review as stored): a
+    /// snooze on either side stays snoozed on the other.
+    #[tokio::test]
+    async fn a_legacy_review_snoozed_on_one_side_stays_snoozed_on_the_other() {
+        for (snoozer, reader) in [(true, false), (false, true)] {
+            let (app, device, id) = legacy_review_app().await;
+            let token = |operator: bool| {
+                if operator {
+                    MATRIX_TOKEN
+                } else {
+                    device.as_str()
+                }
+            };
+            let shown = home_as(&app, &device).await;
+            let card = review_card(&shown, "needs_you", &id).unwrap_or_else(|| panic!("{shown}"));
+            assert_eq!(card["summary"], "Result for review", "{card}");
+            let owner = home_as(&app, MATRIX_TOKEN).await;
+            let owner_card = review_card(&owner, "needs_you", &id).unwrap();
+            assert_eq!(owner_card["entry"]["summary"], "Check the parser change");
+            assert_eq!(card["later_revision"], owner_card["later_revision"]);
+            snooze_review_as(&app, token(snoozer), &id).await;
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+            deferred_unwoken(&home_as(&app, token(snoozer)).await, &id);
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+        }
+    }
+
+    /// The same review deferred with Later on one side stays deferred on the
+    /// other: the mark holds the keyed revision both boards carry.
+    #[tokio::test]
+    async fn a_legacy_review_put_off_on_one_side_stays_put_off_on_the_other() {
+        for (marker, reader) in [(true, false), (false, true)] {
+            let (app, device, id) = legacy_review_app().await;
+            let token = |operator: bool| {
+                if operator {
+                    MATRIX_TOKEN
+                } else {
+                    device.as_str()
+                }
+            };
+            later_review_as(&app, token(marker), &id).await;
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+            deferred_unwoken(&home_as(&app, token(marker)).await, &id);
+        }
+    }
+
     async fn older_fixture_relay(
         mut commands: crate::fleet::FleetCommandReceiver,
         expected: BTreeMap<&str, crate::NodeId>,

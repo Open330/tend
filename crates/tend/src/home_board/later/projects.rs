@@ -1,5 +1,7 @@
 //! Activity that can put a decision back in the operator's hands. Running output is deliberately absent.
-use super::{cards, identity, incomplete_decision_host, public_id, revision, str_of};
+use super::{
+    cards, identity, incomplete_decision_host, legacy_revision, public_id, revision, str_of,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,6 +39,13 @@ pub(super) struct Snooze {
     /// operator's next read takes them out ([`Activity::settle_quiet`]).
     #[serde(default)]
     quiet: bool,
+    /// The baseline holds keyed events ([`crate::decision_queue::CardKeys`])
+    /// for every card that carries keys. A snooze saved before that holds
+    /// events as a board showed the cards, which only the operator's board
+    /// shows as they were: until the operator's read moves them
+    /// ([`Activity::rekey`]), a device's read records no wake for it.
+    #[serde(default)]
+    pub(super) keyed: bool,
 }
 
 /// The board field carrying the operator's board's own snooze sample
@@ -97,6 +106,10 @@ pub(super) struct Activity {
     backlog_observed: HashSet<String>,
     scheduled_observed: HashSet<String>,
     card_projects: HashMap<String, String>,
+    /// For each ordinary card that carries keys, the event a baseline saved
+    /// before cards carried keys holds for it (taken from the card as this
+    /// board shows it), and its keyed event now ([`Activity::rekey`]).
+    legacy: HashMap<String, String>,
     observed: OffsetDateTime,
 }
 
@@ -125,6 +138,29 @@ fn external_card(card: &Value) -> bool {
     crate::home_board::is_external_item(card)
 }
 
+/// A card's snooze event: keyed when the card carries keys (its updates
+/// as stored too), and then also the event a baseline saved before keys
+/// holds for it, taken from the card as this board shows it, when that
+/// differs.
+fn card_event(card: &Value) -> (String, Option<String>) {
+    let updates = card
+        .pointer("/entry/card_keys/updates")
+        .unwrap_or(&card["entry"]["updates"]);
+    let event = public_id(&json!([identity(card), revision(card), updates]).to_string());
+    let shown = card.pointer("/entry/card_keys").and_then(|_| {
+        let shown = public_id(
+            &json!([
+                identity(card),
+                legacy_revision(card),
+                card["entry"]["updates"]
+            ])
+            .to_string(),
+        );
+        (shown != event).then_some(shown)
+    });
+    (event, shown)
+}
+
 impl Snooze {
     pub(super) fn returned(&mut self, wake: Wake) {
         self.wake = Some(wake);
@@ -139,6 +175,7 @@ impl Activity {
         let mut projects: HashMap<String, Sample> = HashMap::new();
         let mut quiet: HashMap<String, Sample> = HashMap::new();
         let mut card_projects = HashMap::new();
+        let mut legacy = HashMap::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
         for lane in ["needs_you", "fyi"] {
             for card in cards(board, lane) {
@@ -152,12 +189,13 @@ impl Activity {
                     .or_else(|| str_of(&card["focus"], "host"))
                     .or_else(|| card["host_aliases"].get(0)?.as_str())
                     .unwrap_or("");
-                let event = public_id(
-                    &json!([identity(card), revision(card), card["entry"]["updates"]]).to_string(),
-                );
+                let (event, shown) = card_event(card);
                 let mut targets = vec![&mut projects];
                 if !external_card(card) {
                     targets.push(&mut quiet);
+                    if let Some(shown) = shown {
+                        legacy.insert(shown, event.clone());
+                    }
                 }
                 for samples in targets {
                     let sample = samples
@@ -231,6 +269,7 @@ impl Activity {
             backlog_observed,
             scheduled_observed,
             card_projects,
+            legacy,
             observed: super::parse_time(str_of(board, "generated_at"))
                 .unwrap_or_else(OffsetDateTime::now_utc),
         }
@@ -258,6 +297,7 @@ impl Activity {
                 .cloned()
                 .unwrap_or_default(),
             quiet: true,
+            keyed: true,
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
@@ -297,6 +337,31 @@ impl Activity {
         }
         mark.quiet = true;
         true
+    }
+
+    /// A baseline saved before cards carried keys holds each card's event
+    /// as a board showed it: each one this read maps ([`Self::legacy`])
+    /// becomes that card's keyed event, so the change alone neither wakes
+    /// the snooze nor leaves a stale event to count as a removal. An event
+    /// this read cannot map stays as it was.
+    pub(super) fn rekey(&self, mark: &mut Snooze) -> bool {
+        let mut changed = false;
+        for baseline in mark.baseline.hosts.values_mut() {
+            for events in [&mut baseline.turn, &mut baseline.fyi] {
+                let moved: Vec<&String> = events
+                    .iter()
+                    .filter_map(|event| self.legacy.get(event))
+                    .collect();
+                if moved.is_empty() {
+                    continue;
+                }
+                let moved: Vec<String> = moved.into_iter().cloned().collect();
+                events.retain(|event| !self.legacy.contains_key(event));
+                events.extend(moved);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Older snoozes used a display name and an unscoped local queue sample.
@@ -388,6 +453,46 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A snooze baseline saved before cards carried keys holds each card's
+    /// event as the board showed it. The first read of the card with keys
+    /// moves those events to the keyed ones ([`Activity::rekey`]): the
+    /// change of hash alone does not wake it, a later change still does.
+    #[test]
+    fn a_baseline_saved_before_cards_carried_keys_moves_to_them_without_waking() {
+        let card = |keys: Option<(&str, &str)>| {
+            let mut card = json!({"type": "decision", "id": "a", "project_id": "p", "host": "h",
+                "entry": {"kind": "human_request", "request_id": "a", "from_session_id": "s",
+                          "body": "Merge it?", "generation": 2,
+                          "updates": [{"sequence": 1, "body": "more", "at": "2026-12-14T00:00:00Z"}]}});
+            if let Some((revision, updates)) = keys {
+                card["entry"]["card_keys"] = json!({"revision": revision, "updates": updates});
+            }
+            card
+        };
+        let board = |card: Value| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+                "lanes": {"needs_you": {"groups": [{"items": [card]}]}},
+            })
+        };
+        let before = Activity::read(&board(card(None)));
+        let mut mark = before.snooze("p").unwrap();
+        mark.observed = before.observed;
+        let keyed = Activity::read(&board(card(Some(("k1", "u1")))));
+        // Compared as saved, the new hash reads as a change.
+        assert_eq!(keyed.wake_reason(&mark), Some("your_turn"));
+        assert!(keyed.rekey(&mut mark));
+        assert_eq!(keyed.wake_reason(&mark), None);
+        assert!(!keyed.rekey(&mut mark));
+        // Another view's text for the updates: the keyed event is the same.
+        let mut shown = card(Some(("k1", "u1")));
+        shown["entry"]["updates"][0]["body"] = json!("[external]");
+        assert_eq!(Activity::read(&board(shown)).wake_reason(&mark), None);
+        let changed = Activity::read(&board(card(Some(("k2", "u1")))));
+        assert_eq!(changed.wake_reason(&mark), Some("your_turn"));
+    }
 
     /// A Fleet host the device board cannot read (`needs_update`) is sampled
     /// from the operator's ordinary cards: a new ordinary decision there

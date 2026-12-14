@@ -2,11 +2,14 @@
   "decision_queue": {
     "items": [
       {
+        "card_keys": {
+          "revision": "254f95f359bde7eecc8d21ffa970460b5bcbf8a0013042bd0312a1515ef56350"
+        },
         "generation": 1,
-        "id": "rv_09748a6915534c29bc3d4a03a07c5fea",
+        "id": "rv_4aa148fd9fbe462aaf80a09d93271b67",
         "idempotency_key": "fixture:1",
         "kind": "review",
-        "requested_at": "2026-11-12T14:49:39.836376Z",
+        "requested_at": "2026-12-14T15:14:57.752311Z",
         "requested_by": {
           "kind": "agent",
           "label": "impl"

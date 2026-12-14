@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 const CARD: &str = "seen:";
 const AGENT: &str = "seen-agent:";
 
+/// The mark key of a card's dismissal, by its public authority.
+pub(super) fn card_key(authority: &str) -> String {
+    key(Kind::Card, authority)
+}
+
 fn key(kind: Kind, id: &str) -> String {
     match kind {
         Kind::Card => format!("{CARD}{id}"),
@@ -27,7 +32,7 @@ pub(super) fn hides(marks: Option<&Marks>, card: &Value) -> bool {
     };
     marks
         .and_then(|marks| marks.get(&key(Kind::Card, &authority)))
-        .is_some_and(|mark| mark.revision == revision(card))
+        .is_some_and(|mark| super::holds(&mark.revision, card))
 }
 
 /// The dismissed agents' revisions by session, for `tend status` to match

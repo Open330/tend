@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS review_events (
 -- was written and the Work is being put back. `applied_at_ns` is set once
 -- the Work and the outcome agree, so a crash anywhere is finished at the
 -- next start, never lost, applied twice, or left contradicting itself.
+-- This install's own secrets, by name, made once and never sent anywhere:
+-- `card_key` keys the queue's card digests (`decision_queue::CardKeys`).
+CREATE TABLE IF NOT EXISTS install_keys (
+    name TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS work_closures (
     item_id TEXT PRIMARY KEY,
     at_ns INTEGER NOT NULL,
@@ -376,6 +382,11 @@ pub struct ReviewItem {
     /// shows: a device reads such a summary generic. Set only by tendd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_external: Option<SummaryExternal>,
+    /// Only on a queue card: its keyed digests
+    /// ([`crate::decision_queue::CardKeys`]), from the item as stored. Never
+    /// stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_keys: Option<crate::decision_queue::CardKeys>,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
     /// path, a transcript locator). Recorded, never opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,6 +612,8 @@ pub struct ReviewStore {
     agents: Option<crate::state::SharedStore>,
     /// Remote Fleet hosts' agent rows ([`Self::attach_fleet`]).
     fleet: Arc<std::sync::OnceLock<Arc<crate::fleet::FleetStore>>>,
+    /// [`Self::card_key`], once read.
+    card_key: Arc<std::sync::OnceLock<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for ReviewStore {
@@ -610,6 +623,7 @@ impl std::fmt::Debug for ReviewStore {
             .field("captures_patches", &self.works.is_some())
             .field("classifies_summaries", &self.agents.is_some())
             .field("reads_fleet", &self.fleet.get().is_some())
+            .field("card_key_read", &self.card_key.get().is_some())
             .finish()
     }
 }
@@ -657,6 +671,7 @@ impl ReviewStore {
             works: None,
             agents: None,
             fleet: Arc::default(),
+            card_key: Arc::default(),
         }
     }
 
@@ -682,7 +697,68 @@ impl ReviewStore {
             works: None,
             agents: None,
             fleet: Arc::default(),
+            card_key: Arc::default(),
         })
+    }
+
+    /// This install's key for the queue's card digests
+    /// ([`crate::decision_queue::CardKeys`]): 32 random bytes made the first
+    /// time it is asked for and kept in this store, so every reader of this
+    /// host's queue (its dashboard, a Fleet controller, a restart) keys the
+    /// same card alike. `None` while the store cannot be read: cards then
+    /// carry no keys and Home compares them as an older host's.
+    pub async fn card_key(&self) -> Option<[u8; 32]> {
+        if let Some(key) = self.card_key.get() {
+            return Some(*key);
+        }
+        let fresh: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+            .iter()
+            .flat_map(|id| *id.as_bytes())
+            .collect();
+        let stored = self
+            .with(move |connection| {
+                connection.execute(
+                    "INSERT OR IGNORE INTO install_keys (name, value) VALUES ('card_key', ?1)",
+                    [&fresh],
+                )?;
+                Ok(connection.query_row(
+                    "SELECT value FROM install_keys WHERE name = 'card_key'",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?)
+            })
+            .await;
+        let key: [u8; 32] = match stored {
+            Ok(value) => value.try_into().ok()?,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the card digest key");
+                return None;
+            }
+        };
+        Some(*self.card_key.get_or_init(|| key))
+    }
+
+    /// A review as a build before summaries were classified stored it:
+    /// without `summary_external`.
+    #[cfg(all(test, feature = "dashboard"))]
+    pub(crate) async fn forget_summary_class(&self, id: &str) {
+        let id = id.to_owned();
+        self.with(move |connection| {
+            let body: String = connection.query_row(
+                "SELECT body FROM review_items WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let mut item: ReviewItem = serde_json::from_str(&body)?;
+            item.summary_external = None;
+            connection.execute(
+                "UPDATE review_items SET body = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&item)?],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     async fn with<T: Send + 'static>(
@@ -1825,6 +1901,7 @@ fn insert(
         }),
         summary: new.summary,
         summary_external,
+        card_keys: None,
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
         requested_at: now,
