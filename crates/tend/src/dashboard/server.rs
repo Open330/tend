@@ -9815,6 +9815,110 @@ mod tests {
         );
     }
 
+    /// A finished agent whose only text is tend's external wake prompt: a
+    /// paired device's Looks Good records and returns a summary that never
+    /// comes from it (its board has no such prompt), and its history reads
+    /// the same; the owner's Looks Good on such an agent summarizes it from
+    /// the prompt as on main.
+    #[tokio::test]
+    async fn a_device_looks_good_never_summarizes_an_external_wake() {
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let wake = "[tend:dispatch-secret-1] An external participant posted a question on your assignment to unknown@.";
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        for (session, pane) in [("by-device", "%4"), ("by-owner", "%5")] {
+            let id = AgentId {
+                tmux_socket: None,
+                kind: AgentKind::Codex,
+                session_id: session.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                cwd: Some(format!("/w/{session}")),
+            };
+            let store = &matrix.state.store;
+            store
+                .apply(&AgentEvent::Started { id: id.clone(), at })
+                .await;
+            store
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: id.clone(),
+                    prompt: wake.into(),
+                    at,
+                })
+                .await;
+            store
+                .apply(&AgentEvent::TurnStopped {
+                    id,
+                    response: None,
+                    recap: None,
+                    ai_title: None,
+                    idle_confirmed: true,
+                    at,
+                })
+                .await;
+        }
+        let device = matrix
+            .credentials
+            .iter()
+            .find(|(p, _)| *p == OperateDevice)
+            .map(|(_, h)| h.clone())
+            .unwrap();
+        let operator = vec![(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let unit_of = |board: &Value, session: &str| {
+            board["lanes"]["finished"]["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+                .find(|unit| unit["source"]["session_id"] == session)
+                .unwrap_or_else(|| panic!("{session} in {board}"))
+        };
+        let mark = |who: Vec<(header::HeaderName, String)>, path: &'static str, unit: Value| {
+            let app = matrix.app.clone();
+            async move {
+                let response = matrix_call(
+                    &app,
+                    "POST",
+                    path,
+                    &who,
+                    Some(json!({"id": unit["id"], "review_key": unit["review_key"]})),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let device_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/device/home", &device, None).await)
+                .await;
+        let marked = mark(
+            device.clone(),
+            "/api/device/home/reviewed",
+            unit_of(&device_board, "by-device"),
+        )
+        .await;
+        let leaked = |text: String| text.contains("unknown@") || text.contains("secret-1");
+        assert!(!leaked(marked.to_string()), "{marked}");
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        assert!(!leaked(history.to_string()), "{history}");
+        let owner_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
+        let owned = mark(
+            operator.clone(),
+            "/api/home/reviewed",
+            unit_of(&owner_board, "by-owner"),
+        )
+        .await;
+        assert!(
+            owned["review"]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("unknown@")),
+            "{owned}"
+        );
+    }
+
     /// The pages hold no data: everyone gets them, under the same headers.
     /// Home's names serve `home.html` under the strict policy, and so do
     /// `/welcome` (`welcome.html`, the landing) and `/workbench` (the shell,

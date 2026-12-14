@@ -3611,3 +3611,98 @@ async fn public_search_and_filters_never_confirm_a_masked_field() {
         assert_eq!(total(operator).await.0, 1);
     }
 }
+
+/// Every filter a reader who is not the operator sends is covered: a thread
+/// holding an external-shaped word anywhere (`review xreq_…`), a tmux
+/// session name or socket, a room, a window: each stored value of the shape
+/// is found neither by itself nor by a made-up one of the same shape (both
+/// match nothing), in the stored and in-memory mailbox alike, while the
+/// operator still finds it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted row per mailbox, every filter
+async fn every_public_filter_holding_the_external_shape_matches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = CollaborationStore::load(CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let memory = CollaborationStore::in_memory(CollaborationOptions::default());
+    let real = "xreq_0123456789abcdef_7_x";
+    let made_up = "xreq_fedcba9876543210_7_x";
+    for store in [&stored, &memory] {
+        let mut owner = pane("%1", "owner");
+        owner.tmux_session_name = Some(format!("build {real}"));
+        owner.socket = Some(format!("/tmp/{real}"));
+        owner.room.socket = Some(format!("/tmp/{real}"));
+        owner.window_name = Some(format!("w {real}"));
+        let console = Participant::console(pane("%1", "owner").room);
+        let mut peer = pane("%2", "peer");
+        peer.room = owner.room.clone();
+        store
+            .create(
+                owner.clone(),
+                peer,
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    thread_id: Some(format!("review {real}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let total = |query: CollaborationQuery| {
+            let console = console.clone();
+            async move {
+                let page = store
+                    .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                    .await
+                    .unwrap();
+                (page.total, page.requests.len(), page.has_more)
+            }
+        };
+        let queries = |token: &str, hide_external: bool| {
+            let base = CollaborationQuery {
+                hide_external,
+                ..CollaborationQuery::default()
+            };
+            vec![
+                CollaborationQuery {
+                    thread_id: Some(format!("review {token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    tmux_session_name: Some(format!("build {token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    tmux_socket: Some(format!("/tmp/{token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    room: Some(RoomId {
+                        socket: Some(format!("/tmp/{token}")),
+                        ..owner.room.clone()
+                    }),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    window: Some(format!("w {token}")),
+                    ..base
+                },
+            ]
+        };
+        for (named, guessed) in queries(real, true).into_iter().zip(queries(made_up, true)) {
+            let found = total(named.clone()).await;
+            assert_eq!(found, total(guessed).await, "{named:?}");
+            assert_eq!(found.0, 0, "{named:?}");
+        }
+        // The operator's thread filter finds it.
+        let mut operator = queries(real, false).remove(0);
+        operator.hide_external = false;
+        assert_eq!(total(operator).await.0, 1);
+    }
+}

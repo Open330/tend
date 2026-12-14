@@ -488,7 +488,15 @@ pub(super) async fn reviewed_handler(
     Json(body): Json<Reviewed>,
 ) -> Response {
     let (by, account) = super::decisions::operator_identity(&state, &headers, device.as_deref());
-    let board = board(&state, DEFAULT_LIMIT).await;
+    // A paired device marks what its own board shows: built from agent rows
+    // without tend's external wake prompts, so the review it records (and
+    // reads back, here and in history) never takes its summary from one.
+    // The owner's board is as before.
+    let board = if device.is_some() {
+        device_raw_board(&state, DEFAULT_LIMIT, false).await.0
+    } else {
+        board(&state, DEFAULT_LIMIT).await
+    };
     let (status, outcome, result) = match finished_unit(&board, &body.id) {
         None => (
             StatusCode::NOT_FOUND,

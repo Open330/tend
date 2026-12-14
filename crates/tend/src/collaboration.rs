@@ -3195,6 +3195,22 @@ fn may_hold_external(field: &str) -> bool {
         .any(|marker| field.contains(marker))
 }
 
+/// Whether any value `query` carries may hold a word of the external shape
+/// ([`may_hold_external`]): every string of its serialized form, so a new
+/// filter is covered without being listed here. A query that cannot be
+/// read whole counts as one that may.
+fn query_may_name_external(query: &CollaborationQuery) -> bool {
+    fn any_string(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => may_hold_external(text),
+            serde_json::Value::Array(items) => items.iter().any(any_string),
+            serde_json::Value::Object(fields) => fields.values().any(any_string),
+            _ => false,
+        }
+    }
+    serde_json::to_value(query).map_or(true, |value| any_string(&value))
+}
+
 /// [`may_hold_external`] over a SQL text expression.
 fn masked_search_field_sql(expr: &str) -> String {
     format!(
@@ -5694,33 +5710,21 @@ impl CollaborationStore {
                 .query_page_locked(caller, mailbox, scope, query, offset)
                 .await;
         }
-        // A reader who is not the operator learns no external row's id: a
-        // parent or thread filter of the external shape reads as one on an
-        // unknown id whether or not such a row exists (an ordinary row may
-        // not start such a thread, [`Self::create`], and its link under an
-        // external parent is left out), and any other filter runs as usual
-        // (the external rows themselves are left out of the query). An
+        // A reader who is not the operator learns no external row's id, and
+        // no filter confirms a value the response masks: when any value the
+        // query carries (every filter, the search text included, read off
+        // its serialized form, so a filter added later is covered too) may
+        // hold a word of the external shape ([`may_hold_external`]), it
+        // matches nothing, whether or not a row with such a value exists.
+        // Every other value can only equal or contain stored text that is
+        // shown as it is (the response masks only the external shape). The
+        // external rows themselves are left out of the query, and an
         // ordinary row's link of the external shape (a human escalation
-        // under an external assignment) is left out. All by shape alone: a
-        // row made before external ids had their own shape (`req_…`,
-        // `dispatch-…`) is hidden itself, but a link to it or a filter on
-        // its id reads as for any ordinary id.
-        // Likewise an exact filter whose value may hold a word of the
-        // external shape: such a field is masked in the response, so the
-        // filter matches nothing rather than confirm it
-        // ([`may_hold_external`]).
-        let probes = [query.parent_request_id.as_ref(), query.thread_id.as_ref()];
-        let exact = [
-            query.request_id.as_ref(),
-            query.workspace_id.as_ref(),
-            query.work_id.as_ref(),
-        ];
-        if probes.into_iter().flatten().any(|id| external_id_shape(id))
-            || exact
-                .into_iter()
-                .flatten()
-                .any(|value| may_hold_external(value))
-        {
+        // under an external assignment) is left out of what it returns. All
+        // by shape alone: a row made before external ids had their own
+        // shape (`req_…`, `dispatch-…`) is hidden itself, but a link to it
+        // or a filter on its id reads as for any ordinary id.
+        if query_may_name_external(query) {
             return Ok(CollaborationPage {
                 requests: Vec::new(),
                 total: 0,
