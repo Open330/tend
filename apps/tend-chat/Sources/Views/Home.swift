@@ -27,6 +27,12 @@ struct ChatHome: View {
     @State private var onComputer: String?
     @FocusState private var searching: Bool
     @State private var inspecting: Inspect?
+    #if os(macOS)
+    /// The list was folded away because the window got too narrow for it
+    /// beside the room: it comes back when the window is wide again.
+    @State private var listFolded = false
+    @State private var windowWidth: CGFloat = 0
+    #endif
     @State private var showPairing = false
     @State private var showSettings = false
 
@@ -89,10 +95,18 @@ struct ChatHome: View {
                 }
             }
             #if os(macOS)
-            .navigationSplitViewColumnWidth(min: inspecting == nil ? 420 : 760, ideal: inspecting == nil ? 680 : 1020)
+            .navigationSplitViewColumnWidth(min: roomMin, ideal: inspecting == nil ? 680 : 1020)
             #endif
         }
         .navigationSplitViewStyle(.balanced)
+        #if os(macOS)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { width in
+            let narrowing = width < windowWidth
+            windowWidth = width
+            fold(narrowing: narrowing)
+        }
+        .onChange(of: columns) { _, now in if now != .detailOnly { listFolded = false } }
+        #endif
         #if os(iOS)
         .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
         #endif
@@ -185,7 +199,35 @@ struct ChatHome: View {
         searching = true
     }
 
+    #if os(macOS)
+    /// The least the room keeps: its own, and the side panel's when open.
+    private var roomMin: CGFloat { inspecting == nil ? 420 : 760 }
+
+    /// Folds the list away as the window narrows past what the list and
+    /// the room need side by side (a little before, so the drag goes on
+    /// instead of stopping at the window's least width), and unfolds it,
+    /// if it was folded here, as the window widens again. Only a narrowing
+    /// folds: a list the person shows in a narrow window stays.
+    private func fold(narrowing: Bool) {
+        let both = 250 + roomMin
+        if narrowing, columns != .detailOnly, windowWidth > 0, windowWidth < both + 40 {
+            withAnimation(.snappy) { columns = .detailOnly }
+            listFolded = true
+        } else if !narrowing, listFolded, columns == .detailOnly, windowWidth >= both + 120 {
+            withAnimation(.snappy) { columns = .all }
+        }
+    }
+    #endif
+
     private func toggle(_ item: Inspect) {
+        #if os(macOS)
+        // A panel opening in a window too narrow for the list, the room and
+        // the panel: the list makes way first, so the window keeps its size.
+        if inspecting == nil, columns != .detailOnly, windowWidth > 0, windowWidth < 250 + 760 + 40 {
+            columns = .detailOnly
+            listFolded = true
+        }
+        #endif
         withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) { inspecting = inspecting == item ? nil : item }
     }
 
