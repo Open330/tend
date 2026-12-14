@@ -94,8 +94,10 @@ async fn board_hosts_for(state: &AppState, public: bool) -> Vec<BoardHost> {
 /// It carries the snooze sample of the board a paired device is shown
 /// (`snooze_sample`, taken out by the projection): snoozes are shared with
 /// the operator's devices, so both views compare the same ordinary cards,
-/// even where external cards crowd the operator's page. The sample never
-/// waits for the devices' external counts ([`sample_board`]).
+/// even where external cards crowd the operator's page. A host the device
+/// board could not read (an older Fleet host, `needs_update`) is sampled
+/// from the operator's own ordinary cards instead. The sample never waits
+/// for the devices' external counts ([`sample_board`]).
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
     let (hosts, decisions, device) = tokio::join!(
         board_hosts(state),
@@ -106,7 +108,9 @@ pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
     let mut board = draft.finish(reviewed.as_ref());
-    board["snooze_sample"] = home_board::quiet_sample(&device);
+    // A host the device board could not read (`needs_update`) is sampled
+    // from this board's ordinary cards ([`home_board::quiet_sample_with`]).
+    board["snooze_sample"] = home_board::quiet_sample_with(&device, &board);
     board
 }
 

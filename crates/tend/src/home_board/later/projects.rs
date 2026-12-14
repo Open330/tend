@@ -67,6 +67,59 @@ pub(crate) fn quiet_sample(board: &Value) -> Value {
     .unwrap_or_default()
 }
 
+/// The snooze sample for the operator's board: `device`'s
+/// ([`quiet_sample`]), except for each decision host that board could not
+/// read (a Fleet host whose relay lacks the device filter: `needs_update`,
+/// no cards), whose samples and coverage come from `owner`'s ordinary cards
+/// (external ones left out, as always). The operator's board reads that
+/// host's queue in full, so a new ordinary decision there still wakes the
+/// operator's snooze; only event hashes go into the sample, it never reaches
+/// a device (the projection removes it), and a device's own read keeps that
+/// host partial (no cards, so nothing there wakes or is compared for it).
+pub(crate) fn quiet_sample_with(device: &Value, owner: &Value) -> Value {
+    let mut sample = QuietSample::deserialize(quiet_sample(device)).unwrap_or_default();
+    let stale: Vec<&str> = device["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| host["needs_update"] == true)
+        .filter_map(|host| str_of(host, "alias"))
+        .collect();
+    if !stale.is_empty() {
+        let mut owner = owner.clone();
+        if let Some(fields) = owner.as_object_mut() {
+            fields.remove(QUIET_SAMPLE);
+        }
+        let owner = Activity::read(&owner);
+        for alias in stale {
+            sample.partial.remove(alias);
+            sample.read.remove(alias);
+            if owner.partial.contains(alias) {
+                sample.partial.insert(alias.to_owned());
+            } else if owner.read.contains(alias) {
+                sample.read.insert(alias.to_owned());
+            }
+            for project in sample.projects.values_mut() {
+                project.hosts.remove(alias);
+            }
+            for (project, quiet) in &owner.quiet {
+                if let Some(host) = quiet.hosts.get(alias) {
+                    sample
+                        .projects
+                        .entry(project.clone())
+                        .or_default()
+                        .hosts
+                        .insert(alias.to_owned(), host.clone());
+                }
+            }
+        }
+        sample
+            .projects
+            .retain(|_, project| !project.hosts.is_empty());
+    }
+    serde_json::to_value(sample).unwrap_or_default()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Wake {
     pub(super) reason: String,
@@ -382,6 +435,45 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Fleet host the device board cannot read (`needs_update`) is sampled
+    /// from the operator's ordinary cards: a new ordinary decision there
+    /// wakes the operator's snooze, a new external one does not, and the
+    /// device board's own read never wakes on it.
+    #[test]
+    fn an_older_hosts_ordinary_decision_still_wakes_the_operators_snooze() {
+        let card = |id: &str, from: &str| {
+            json!({"type": "decision", "id": id, "project_id": "p", "host": "old",
+                   "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
+        };
+        let owner = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "old", "covers": ["a", "b", "c"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let device = json!({
+            "generated_at": "2026-12-14T00:00:00Z",
+            "decision_hosts": [{"alias": "old", "needs_update": true, "covers": []}],
+            "lanes": {"needs_you": {"groups": [{"items": []}]}},
+        });
+        let read = |board: Value| {
+            let mut board = board;
+            board[QUIET_SAMPLE] = quiet_sample_with(&device, &board);
+            Activity::read(&board)
+        };
+        let first = read(owner(vec![card("a", "sess")]));
+        let mut mark = first.snooze("p").unwrap();
+        mark.observed = first.observed;
+        assert_eq!(first.wake_reason(&mark), None);
+        let external = read(owner(vec![card("a", "sess"), card("x", "external:p1:e1")]));
+        assert_eq!(external.wake_reason(&mark), None);
+        let ordinary = read(owner(vec![card("a", "sess"), card("b", "sess")]));
+        assert_eq!(ordinary.wake_reason(&mark), Some("your_turn"));
+        // The device's own read keeps the host partial with nothing in it.
+        assert_eq!(Activity::read(&device).wake_reason(&mark), None);
+    }
 
     /// A snooze saved before baselines left external cards out holds their
     /// events. It does not wake because the external-free sample lacks them,

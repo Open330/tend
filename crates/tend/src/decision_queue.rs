@@ -405,13 +405,18 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
 /// owner as it always was, the last prompt included; a paired device reads
 /// it through [`device_message`].
 fn message_line(agent: &Agent) -> Option<&str> {
+    message_source(agent)
+        .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+        .map(str::trim)
+}
+
+/// The whole text [`message_line`] takes its first line from.
+fn message_source(agent: &Agent) -> Option<&str> {
     agent
         .awaiting_reply()
         .map(|reply| reply.question.as_str())
         .or(agent.last_notification.as_deref())
         .or(agent.last_prompt.as_deref())
-        .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
-        .map(str::trim)
 }
 
 fn shorten_message(line: &str) -> String {
@@ -422,11 +427,14 @@ fn shorten_message(line: &str) -> String {
 }
 
 /// A waiting agent's message as a paired device reads it, classified on the
-/// whole line before it is shortened: generic when the line is an external
-/// wake prompt or names an id of the external shape, otherwise shortened.
+/// whole text before its first line is taken or shortened (a stored
+/// full-format progress wake carries its marker below the first line):
+/// generic when the text is an external wake prompt or names an id of the
+/// external shape, otherwise the first line shortened.
 fn device_message(agent: &Agent) -> Option<String> {
     let line = message_line(agent)?;
-    Some(if crate::collaboration::stale_external_text(line) {
+    let whole = message_source(agent).unwrap_or(line);
+    Some(if crate::collaboration::stale_external_text(whole) {
         GENERIC_WAITING_MESSAGE.to_owned()
     } else {
         shorten_message(line)
@@ -1109,5 +1117,25 @@ mod tests {
         for entry in [agent_entry(&waiting), device_agent_entry(&waiting)] {
             assert_eq!(entry.message.as_deref(), Some("port the parser"));
         }
+    }
+
+    /// A stored full-format progress wake carries its external marker below
+    /// the first line: the device's message is classified on the whole
+    /// prompt, so it reads generic, not the wake's header line.
+    #[test]
+    fn a_full_format_external_wake_is_classified_on_its_whole_text() {
+        let header = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).";
+        let wake = format!(
+            "{header}\n\n[tend:dispatch-secret-1] @muse (external participant) posted an update: done"
+        );
+        let mut waiting = agent("w", "waiting_input", "2026-01-01T00:00:00Z");
+        waiting.last_notification = None;
+        waiting.last_prompt = Some(wake);
+        assert_eq!(agent_entry(&waiting).message.as_deref(), Some(header));
+        let device = device_agent_entry(&waiting);
+        assert_eq!(device.message.as_deref(), Some(GENERIC_WAITING_MESSAGE));
+        assert!(!serde_json::to_string(&device)
+            .unwrap()
+            .contains("Notice from"));
     }
 }

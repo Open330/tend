@@ -2637,7 +2637,7 @@ pub mod dismiss;
 mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::{cards, queue_counts, quiet_sample, scope_queue};
+pub(crate) use later::{cards, queue_counts, quiet_sample_with, scope_queue};
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod observation;

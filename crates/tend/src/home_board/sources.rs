@@ -166,7 +166,7 @@ impl HomeSources {
         let rows = super::later::seen_rows(board, agents);
         let current = super::later::seen_current(board, agents);
         match request {
-            Request::Preview => Ok(super::later::seen_preview(&rows)),
+            Request::Preview => Ok(super::later::seen_preview(&rows, listed_only)),
             Request::Dismiss { targets } => {
                 self.later
                     .dismiss_seen(actor, &rows, current, targets, listed_only)

@@ -16,7 +16,7 @@ mod projects;
 mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
-pub(crate) use projects::quiet_sample;
+pub(crate) use projects::quiet_sample_with;
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
@@ -57,6 +57,10 @@ struct Mark {
     /// Dismiss seen: the row's title when it was dismissed, for receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    /// Dismiss seen: the title came from external text (an external wake
+    /// prompt, an external id), so a paired device's receipt never shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
 }
 
 type Marks = HashMap<String, Mark>;
@@ -1605,7 +1609,7 @@ mod tests {
         let agents = vec![silent.clone(), busy];
 
         let rows = seen_rows(&shown, Some(&agents));
-        let preview = seen_preview(&rows);
+        let preview = seen_preview(&rows, false);
         let mut targets = preview.eligible();
         assert_eq!(targets.len(), usize::try_from(older).unwrap() + 1);
         assert!(targets
@@ -1739,7 +1743,7 @@ mod tests {
         let shown = store.apply(board.clone(), "owner", false, None).await;
         let older = shown["counts"]["older"].clone();
         let rows = seen_rows(&shown, Some(&agents));
-        let cards_only: Vec<_> = seen_preview(&rows)
+        let cards_only: Vec<_> = seen_preview(&rows, false)
             .eligible()
             .into_iter()
             .filter(|t| t.kind == Kind::Card)
@@ -1764,7 +1768,7 @@ mod tests {
                 "owner",
                 &rows,
                 seen_current(&folded, Some(&agents)),
-                seen_preview(&rows).eligible(),
+                seen_preview(&rows, false).eligible(),
                 false,
             )
             .await

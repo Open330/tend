@@ -41,11 +41,34 @@ pub(super) fn agents(marks: Option<&Marks>) -> Value {
     Value::Object(map)
 }
 
-/// A row Dismiss seen may take now: its revision and title.
+/// A row Dismiss seen may take now: its revision and title, and whether
+/// the text the title comes from is external
+/// ([`crate::collaboration::stale_external_text`] on the whole text, before
+/// a first line is taken or it is cut: a stored full-format progress wake
+/// carries its marker below the first line). The operator reads the title
+/// as it always was; a paired device reads a generic one ([`shown_title`]).
 #[derive(Clone)]
 pub(crate) struct Row {
     pub revision: String,
     pub title: String,
+    pub external: bool,
+}
+
+/// The title a receipt carries: for a paired device (`listed_only`), none
+/// for an external card and the session id for an external agent row;
+/// otherwise the title as taken.
+fn shown_title(
+    kind: Kind,
+    id: &str,
+    title: Option<String>,
+    external: bool,
+    listed_only: bool,
+) -> Option<String> {
+    if listed_only && external {
+        (kind == Kind::Agent).then(|| id.to_owned())
+    } else {
+        title
+    }
 }
 
 /// What Dismiss seen offers on this projected board: the Older cards in
@@ -62,12 +85,14 @@ pub(crate) fn rows(
         let Some(authority) = card["authority"].as_str() else {
             continue;
         };
-        let title = card["entry"]
+        let source = card["entry"]
             .pointer("/decision/needed")
             .and_then(Value::as_str)
             .or_else(|| card["entry"]["body"].as_str())
             .or_else(|| card["entry"]["summary"].as_str())
-            .or_else(|| card["headline"].as_str())
+            .or_else(|| card["headline"].as_str());
+        let external = source.is_some_and(crate::collaboration::stale_external_text);
+        let title = source
             .and_then(crate::home_board::first_line)
             .unwrap_or_else(|| "Older item".to_owned());
         rows.insert(
@@ -77,6 +102,7 @@ pub(crate) fn rows(
                     .as_str()
                     .map_or_else(|| revision(card), str::to_owned),
                 title,
+                external,
             },
         );
     }
@@ -85,6 +111,10 @@ pub(crate) fn rows(
         .iter()
         .filter(|a| crate::home_board::dismiss::is_unknown(a))
     {
+        let external = agent
+            .last_prompt
+            .as_deref()
+            .is_some_and(crate::collaboration::stale_external_text);
         let title = agent
             .last_prompt
             .as_deref()
@@ -98,13 +128,14 @@ pub(crate) fn rows(
                     .chars()
                     .take(240)
                     .collect(),
+                external,
             },
         );
     }
     rows
 }
 
-pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>) -> Outcome {
+pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>, listed_only: bool) -> Outcome {
     Outcome::new(
         None,
         rows.iter()
@@ -115,7 +146,13 @@ pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>) -> Outcome {
                     revision: row.revision.clone(),
                 },
                 status: Status::Eligible,
-                title: Some(row.title.clone()),
+                title: shown_title(
+                    *kind,
+                    id,
+                    Some(row.title.clone()),
+                    row.external,
+                    listed_only,
+                ),
                 reason: None,
             })
             .collect(),
@@ -218,7 +255,15 @@ impl Store {
         let items = self
             .update(actor, move |own| {
                 // A mark is done once its row is known at another revision.
-                own.retain(|key, mark| split(key).is_none() || !current.moved(key, mark));
+                // Only the operator's own board prunes: a paired device's
+                // board is redacted (a card's body or decision naming an
+                // external id, a generic review summary, agent rows without
+                // external wake prompts), so its revision of an unchanged
+                // card can differ from the operator's, and its dismissal
+                // must never drop a mark the operator's board still matches.
+                if !listed_only {
+                    own.retain(|key, mark| split(key).is_none() || !current.moved(key, mark));
+                }
                 let mut items = Vec::with_capacity(wanted.len());
                 for (target, row) in wanted {
                     let key = key(target.kind, &target.id);
@@ -244,6 +289,7 @@ impl Store {
                                     revision: row.revision.clone(),
                                     batch: Some(id.clone()),
                                     title: Some(row.title.clone()),
+                                    external: row.external,
                                     ..Mark::default()
                                 },
                             );
@@ -251,7 +297,15 @@ impl Store {
                         }
                     };
                     items.push(Receipt {
-                        title: row.map(|row| row.title),
+                        title: row.and_then(|row| {
+                            shown_title(
+                                target.kind,
+                                &target.id,
+                                Some(row.title),
+                                row.external,
+                                listed_only,
+                            )
+                        }),
                         status: if reason.is_some() {
                             Status::Kept
                         } else {
@@ -314,7 +368,7 @@ impl Store {
                         } else {
                             Status::Restored
                         },
-                        title: mark.title,
+                        title: shown_title(kind, id, mark.title, mark.external, listed_only),
                         reason: reason.map(str::to_owned),
                     });
                 }
@@ -366,5 +420,134 @@ impl Store {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device's dismissal reads its own, redacted board: an unchanged
+    /// card the operator dismissed can carry another revision there, and
+    /// that mark stays.
+    #[tokio::test]
+    async fn a_device_dismissal_never_prunes_a_mark_its_redacted_board_misreads() {
+        let store = Store::open(None).unwrap();
+        let row = |revision: &str| Row {
+            revision: revision.into(),
+            title: "t".into(),
+            external: false,
+        };
+        let target = |id: &str, revision: &str| Target {
+            kind: Kind::Card,
+            id: id.into(),
+            revision: revision.into(),
+        };
+        let current = |a: &str, b: &str| Current {
+            revisions: HashMap::from([
+                (key(Kind::Card, "a"), a.to_owned()),
+                (key(Kind::Card, "b"), b.to_owned()),
+            ]),
+            agents_known: false,
+        };
+        // The operator dismisses card a at its revision.
+        let rows = BTreeMap::from([((Kind::Card, "a".to_owned()), row("owner-a"))]);
+        let out = store
+            .dismiss_seen(
+                "p",
+                &rows,
+                current("owner-a", "b1"),
+                vec![target("a", "owner-a")],
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.dismissed, 1);
+        // A device whose board shows card a redacted (another revision)
+        // dismisses card b: a's mark stays.
+        let rows = BTreeMap::from([((Kind::Card, "b".to_owned()), row("b1"))]);
+        let out = store
+            .dismiss_seen(
+                "p",
+                &rows,
+                current("device-a", "b1"),
+                vec![target("b", "b1")],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.dismissed, 1);
+        let marks = store.update("p", |own| own.clone()).await.unwrap();
+        assert_eq!(
+            marks
+                .get(&key(Kind::Card, "a"))
+                .map(|m| m.revision.as_str()),
+            Some("owner-a")
+        );
+        // The operator's own next dismissal still prunes a mark whose card
+        // moved on its board.
+        let rows = BTreeMap::from([((Kind::Card, "b".to_owned()), row("b2"))]);
+        store
+            .dismiss_seen(
+                "p",
+                &rows,
+                current("owner-a2", "b2"),
+                vec![target("b", "b2")],
+                false,
+            )
+            .await
+            .unwrap();
+        let marks = store.update("p", |own| own.clone()).await.unwrap();
+        assert!(!marks.contains_key(&key(Kind::Card, "a")));
+    }
+
+    /// An Unknown agent whose last prompt is a stored full-format progress
+    /// wake (its external marker below the first line): the operator's
+    /// preview, dismissal and Undo name the prompt's first line as before; a
+    /// paired device's name only the session id, the stored title included.
+    #[tokio::test]
+    async fn a_full_format_external_wake_never_titles_a_devices_dismiss_seen_row() {
+        let header = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).";
+        let now = time::OffsetDateTime::now_utc();
+        let mut agent = crate::agent_locator::tests::agent("silent", None);
+        agent.state_entered_at = now - time::Duration::hours(50);
+        agent.last_activity_at = now - time::Duration::hours(50);
+        agent.working_unverified_since = Some(now - time::Duration::hours(1));
+        agent.last_prompt = Some(format!(
+            "{header}\n\n[tend:dispatch-secret-1] @muse (external participant) posted an update: done"
+        ));
+        let agents = vec![agent];
+        let board = json!({});
+        let rows = rows(&board, Some(&agents));
+        let title = |outcome: &Outcome| outcome.items[0].title.clone();
+        assert_eq!(title(&preview(&rows, false)).as_deref(), Some(header));
+        assert_eq!(title(&preview(&rows, true)).as_deref(), Some("silent"));
+        let store = Store::open(None).unwrap();
+        let targets = preview(&rows, false).eligible();
+        // The operator dismisses: its receipt names the header as before.
+        let owner = store
+            .dismiss_seen("p", &rows, current(&board, Some(&agents)), targets, false)
+            .await
+            .unwrap();
+        assert_eq!(title(&owner).as_deref(), Some(header));
+        // A device undoes that batch: the stored title is not returned.
+        let undone = store
+            .undo_seen(
+                "p",
+                current(&board, Some(&agents)),
+                owner.batch.as_deref().unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(title(&undone).as_deref(), Some("silent"));
+        // A device dismisses: its receipt names the session id.
+        let targets = preview(&rows, true).eligible();
+        let device = store
+            .dismiss_seen("p", &rows, current(&board, Some(&agents)), targets, true)
+            .await
+            .unwrap();
+        assert_eq!(device.dismissed, 1);
+        assert_eq!(title(&device).as_deref(), Some("silent"));
     }
 }
