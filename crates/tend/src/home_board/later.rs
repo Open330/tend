@@ -768,19 +768,27 @@ fn unit_material(card: &Value) -> Value {
 /// host's only mark `has_provider_approval`, which a device's board cannot
 /// know for an older host whose queue it never reads), its last turn, and
 /// each agent's ask as that copy words it
-/// ([`crate::home_board::REVISION_SOURCES`]), and the generation of each
-/// pipeline run it shows (by host), so a newer run with the same stages is
-/// another revision. Nothing else: a moment the copy does not show never
-/// moves it.
+/// ([`crate::home_board::REVISION_SOURCES`]), every pipeline run it shows
+/// as shown (host, generation, checkout, branch, terminals), and the
+/// unit's other rendered fields that are not a reading of the clock (its
+/// source, repo, lane, hosts, agent kinds and flags). Nothing else: a
+/// moment the copy does not show never moves it, nor does the time of the
+/// read (`recent`, `age_group`); whether it has a provider approval only
+/// as the sources say (an older host's, which a device's board never
+/// reads, stays out of both).
 fn card_material(card: &Value) -> Value {
-    let runs: Vec<Value> = card["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|run| json!([run["host"], run["generation"]]))
-        .collect();
     json!([
-        runs,
+        card["runs"],
+        card["source"],
+        card["repo"],
+        card["lane"],
+        card["host_aliases"],
+        card["agent_kinds"],
+        card["handled_limit"],
+        card["orphan_helper"],
+        card["probable_helper"],
+        card["empty_session"],
+        card["requested_by_person"],
         card["title"],
         card["headline"],
         card["focus"],
@@ -1620,6 +1628,181 @@ mod tests {
                 "covers":["questions","waiting agents","review items"],"queue":{"items":items,"turn_people":people}}));
         }
         input
+    }
+
+    /// Every rendered field a unit's revision covers moves it: a copy that
+    /// differs in any one of them is another material.
+    #[test]
+    fn every_rendered_unit_field_moves_its_material() {
+        let base = json!({"type": "unit", "runs": [{"host": "h", "generation": 1,
+            "checkout": "/w/tend", "branch": "b", "terminals": ["s:1.0"]}],
+            "source": {"kind": "work"}, "repo": "tend", "lane": "finished",
+            "host_aliases": ["h"], "agent_kinds": ["codex"], "handled_limit": false,
+            "orphan_helper": false, "probable_helper": false, "empty_session": false,
+            "requested_by_person": true, "title": "t", "headline": "h", "focus": null,
+            "agents": [], "helpers": [], "provider_approvals": [], "stages": [],
+            "last_turn": null, "needs_account": false, "external_text": null,
+            "revision_sources": []});
+        let changes = [
+            ("/runs/0/checkout", json!("/srv/tend")),
+            ("/runs/0/branch", json!("c")),
+            ("/runs/0/terminals", json!(["s:2.0"])),
+            ("/runs/0/generation", json!(2)),
+            ("/source/kind", json!("agent")),
+            ("/repo", json!("site")),
+            ("/lane", json!("needs_you")),
+            ("/host_aliases", json!(["h", "i"])),
+            ("/agent_kinds", json!(["claude"])),
+            ("/handled_limit", json!(true)),
+            ("/orphan_helper", json!(true)),
+            ("/probable_helper", json!(true)),
+            ("/empty_session", json!(true)),
+            ("/requested_by_person", json!(false)),
+            ("/title", json!("u")),
+            ("/needs_account", json!(true)),
+        ];
+        for (at, value) in changes {
+            let mut moved = base.clone();
+            *moved.pointer_mut(at).unwrap() = value;
+            assert_ne!(card_material(&base), card_material(&moved), "{at}");
+        }
+        // A reading of the clock does not.
+        let mut later = base.clone();
+        later["recent"] = json!(false);
+        later["age_group"] = json!("older");
+        assert_eq!(card_material(&base), card_material(&later));
+    }
+
+    /// The operator's board for `input` as the dashboard builds it: units
+    /// keyed from both copies, with its own snooze sample.
+    fn keyed_owner(input: &BoardInput) -> Value {
+        let draft = crate::home_board::draft(input);
+        let parts = draft.external_parts();
+        let (mut owner, mut device) = draft.finish_for_device(None, input);
+        let keys = unit_keys(&owner, Some(&device), &parts, &[9; 32]);
+        attach_unit_keys(&mut owner, &keys, false);
+        attach_unit_keys(&mut device, &keys, true);
+        owner[projects::QUIET_SAMPLE] = owner_sample(&owner);
+        owner
+    }
+
+    /// A Fleet host's queue section: read with `items`, or failed.
+    fn fleet_section(alias: &str, items: Option<Vec<Value>>) -> Value {
+        match items {
+            Some(items) => json!({"alias": alias, "local": false, "control": true,
+                "covers": ["questions", "waiting agents", "review items"],
+                "queue": {"items": items}}),
+            None => json!({"alias": alias, "local": false, "control": true, "covers": [],
+                "unavailable": ["decision queue: timed out"], "queue": {"items": []}}),
+        }
+    }
+
+    fn question(id: &str) -> Value {
+        json!({"kind": "human_request", "request_id": id, "generation": 0, "body": id,
+            "from_session_id": format!("s-{id}"), "action": "information",
+            "workspace_id": "tend", "work_id": "w", "created_at": "2026-12-14T00:00:00Z"})
+    }
+
+    /// Snooze `id` through the handler from the operator's board of `raw`.
+    async fn snooze_through_handler(store: &Store, raw: &Value, id: &str) {
+        let visible = store.apply(raw.clone(), "alice", false, None).await;
+        let shown = cards(&visible, "needs_you")
+            .find(|card| card["id"] == id || card["authority"] == id)
+            .unwrap_or_else(|| panic!("{visible}"))
+            .clone();
+        assert!(shown["triage"]["project_revision"].is_string(), "{shown}");
+        let target = serde_json::from_value(shown["triage"].clone()).unwrap();
+        let receipts = store
+            .snooze(&visible, "alice", vec![target], raw, false)
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+    }
+
+    /// Whether `id` is back on the operator's board with a snooze wake.
+    async fn woken(store: &Store, raw: &Value, id: &str) -> bool {
+        let shown = store.apply(raw.clone(), "alice", false, None).await;
+        let back = cards(&shown, "needs_you").any(|card| {
+            (card["id"] == id || card["authority"] == id)
+                && card.get("snooze_wake").is_some_and(|wake| !wake.is_null())
+        });
+        back
+    }
+
+    /// A local question is snoozed while a Fleet host's queue read fails;
+    /// that host already holds an ordinary question for the same project.
+    /// It reads again unchanged: the snooze holds (its part was unknown, so
+    /// it is taken in as it is). A new question there after that wakes it.
+    #[tokio::test]
+    async fn a_fleet_hosts_decisions_taken_in_on_recovery_wake_no_snooze() {
+        let input = |remote: Option<Vec<Value>>| BoardInput {
+            hosts: Vec::new(),
+            decisions: vec![
+                json!({"alias": "mba", "local": true, "control": true,
+                    "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": [question("local")]}}),
+                fleet_section("mini", remote),
+            ],
+            now: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        let store = Store::open(None).unwrap();
+        snooze_through_handler(&store, &build(&input(None)), "human:mba:local").await;
+        assert!(!woken(&store, &build(&input(None)), "human:mba:local").await);
+        let recovered = build(&input(Some(vec![question("remote")])));
+        assert!(!woken(&store, &recovered, "human:mba:local").await);
+        assert!(!woken(&store, &recovered, "human:mba:local").await);
+        let changed = build(&input(Some(vec![question("remote"), question("newer")])));
+        assert!(woken(&store, &changed, "human:mba:local").await);
+    }
+
+    /// A project whose only card is a unit with an agent on a Fleet host
+    /// whose queue read failed: the snooze handler still snoozes it (the
+    /// project has a revision). The host reads again unchanged: the snooze
+    /// holds; the agent then waits anew and it wakes.
+    #[tokio::test]
+    async fn a_project_of_unread_units_snoozes_through_the_handler() {
+        let input = |read: bool, entered: &str| {
+            let mut agent = json!({"agent_session_id": "b", "kind": "codex", "pane": "%2",
+                "tmux_socket": "s", "state": "waiting_input", "state_entered_at": entered});
+            agent["cwd"] = json!("/w/tend");
+            let pane = json!({"pane_id": "%2", "socket": "s", "window_id": "@1",
+                "current_path": "/w/tend", "workspace_id": "tend", "work_id": "w"});
+            let waiting = json!({"kind": "agent_waiting", "session_id": "b",
+                "state": "waiting_input", "since": entered});
+            BoardInput {
+                hosts: vec![crate::home_board::BoardHost {
+                    alias: "mini".into(),
+                    node_id: None,
+                    local: false,
+                    state: "online".into(),
+                    error: None,
+                    mode: None,
+                    tend_version: None,
+                    agents: vec![agent],
+                    panes: vec![pane],
+                    projects: crate::home_board::ProjectObservation::default(),
+                }],
+                decisions: vec![
+                    json!({"alias": "mba", "local": true, "control": true,
+                        "covers": ["questions", "waiting agents", "review items"],
+                        "queue": {"items": []}}),
+                    fleet_section("mini", read.then(|| vec![waiting])),
+                ],
+                now: Some(OffsetDateTime::now_utc()),
+                ..Default::default()
+            }
+        };
+        let first = "2026-12-14T00:00:00Z";
+        let store = Store::open(None).unwrap();
+        let failed = keyed_owner(&input(false, first));
+        snooze_through_handler(&store, &failed, "work:tend/w").await;
+        assert!(!woken(&store, &failed, "work:tend/w").await);
+        let recovered = keyed_owner(&input(true, first));
+        assert!(!woken(&store, &recovered, "work:tend/w").await);
+        assert!(!woken(&store, &recovered, "work:tend/w").await);
+        let changed = keyed_owner(&input(true, "2026-12-14T00:05:00Z"));
+        assert!(woken(&store, &changed, "work:tend/w").await);
     }
 
     async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {

@@ -1610,18 +1610,19 @@ fn an_external_agents_moment_leaves_a_devices_review_key_alone() {
 }
 
 /// A pipeline run finished with nobody left on it, then a newer generation
-/// of it finished the same stages: the unit's revision and a device's Looks
-/// Good key differ between the two, so a key shown for the first is refused
-/// for the second.
+/// of it finished the same stages, or the same generation moved to another
+/// checkout: the unit's revision and a device's Looks Good key differ each
+/// time, so a key shown before is refused after.
 #[cfg(feature = "dashboard")]
 #[test]
 fn a_newer_run_generation_is_another_devices_review_key() {
-    let keyed = |generation: u64| {
+    let keyed = |generation: u64, checkout: &str| {
         let mut finished = run(
             json!([{"alias": "impl", "program": "claude"}]),
             json!({"impl": {"alias": "impl", "status": "done"}}),
         );
         finished["generation"] = json!(generation);
+        finished["cwd"] = json!(checkout);
         let input = BoardInput {
             hosts: vec![host("mba", true, vec![], vec![])],
             runs: vec![finished],
@@ -1643,8 +1644,13 @@ fn a_newer_run_generation_is_another_devices_review_key() {
             unit["card_keys"]["revision"].clone(),
         )
     };
-    let (first_key, first_revision) = keyed(1);
-    let (second_key, second_revision) = keyed(2);
+    let (first_key, first_revision) = keyed(1, "/w/tend");
+    let (second_key, second_revision) = keyed(2, "/w/tend");
     assert_ne!(first_key, second_key);
     assert_ne!(first_revision, second_revision);
+    // The same generation, its checkout moved: the device shows the new
+    // checkout, so its key and revision are new too.
+    let (moved_key, moved_revision) = keyed(1, "/srv/tend");
+    assert_ne!(first_key, moved_key);
+    assert_ne!(first_revision, moved_revision);
 }
