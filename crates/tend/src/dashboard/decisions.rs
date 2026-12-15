@@ -408,12 +408,18 @@ pub(super) async fn queue_handler(
             }
         }
     }
-    Json(json!({
+    let answer = json!({
         "person_targeting": person.is_some(),
         "hosts": hosts,
         "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
-    }))
-    .into_response()
+    });
+    if device.is_some() {
+        // Every host's page combined (each bounded on its own): projected
+        // here, never read back by the middleware, so no total bound turns
+        // a valid page into an error.
+        return super::server::projected_json(answer);
+    }
+    Json(answer).into_response()
 }
 
 /// The decision queue, one section per host, as `GET /api/decisions`
@@ -1340,7 +1346,10 @@ pub(super) async fn history_handler(
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
     if device.is_some() {
-        return Json(device_history_json(&state, limit, query.closures).await).into_response();
+        // Every host's page combined: projected here, never read back.
+        return super::server::projected_json(
+            device_history_json(&state, limit, query.closures).await,
+        );
     }
     Json(history_json(&state, limit, query.closures).await).into_response()
 }

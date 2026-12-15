@@ -98,10 +98,26 @@ fn identity_part(word: &str, min: usize) -> bool {
     })
 }
 
+/// Whether `rest` starts with a whole generated id: one of
+/// [`IDENTITY_PARTS`] and all [`IDENTITY_HEX`] hex digits (ASCII case
+/// ignored), whatever follows.
+fn whole_identity(rest: &str) -> bool {
+    IDENTITY_PARTS.iter().any(|prefix| {
+        rest.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && rest[prefix.len()..]
+                .bytes()
+                .take_while(u8::is_ascii_hexdigit)
+                .count()
+                >= IDENTITY_HEX
+    })
+}
+
 /// Where in `word` a generated participant or engagement id
-/// ([`IDENTITY_PARTS`]: whole, with or without anything after it, or cut
-/// off at the word's end after at least [`MIN_IDENTITY_HEX`] hex digits)
-/// starts: at the word's start, or right after a `_`/`-` in it.
+/// ([`IDENTITY_PARTS`]) starts: a whole one anywhere in it, glued to
+/// letters before and after or not (`myexternal_<32 hex>x`); one cut off at
+/// the word's end after at least [`MIN_IDENTITY_HEX`] hex digits only at
+/// the word's start or right after a `_`/`-` in it.
 fn identity_part_at(word: &str) -> Option<usize> {
     let starts = std::iter::once(0).chain(
         word.bytes()
@@ -109,9 +125,16 @@ fn identity_part_at(word: &str) -> Option<usize> {
             .filter(|&(_, b)| matches!(b, b'_' | b'-'))
             .map(|(at, _)| at + 1),
     );
-    starts
+    let bounded = starts
         .filter(|&at| word.is_char_boundary(at))
-        .find(|&at| identity_part(&word[at..], MIN_IDENTITY_HEX))
+        .find(|&at| identity_part(&word[at..], MIN_IDENTITY_HEX));
+    let whole = (0..word.len())
+        .filter(|&at| word.is_char_boundary(at))
+        .find(|&at| whole_identity(&word[at..]));
+    match (bounded, whole) {
+        (Some(bounded), Some(whole)) => Some(bounded.min(whole)),
+        (bounded, whole) => bounded.or(whole),
+    }
 }
 
 /// Where an external endpoint's identity starts and ends in `text`, when
@@ -454,6 +477,21 @@ mod tests {
                     "out/run-[external].txt".to_owned(),
                 ),
                 (format!("x_{part}_y"), "x_[external]".to_owned()),
+                // Glued to a word before it, after it, or both.
+                (format!("my{part}"), "my[external]".to_owned()),
+                (format!("run{part}-report"), "run[external]".to_owned()),
+                (
+                    format!("see x{part}y now"),
+                    "see x[external] now".to_owned(),
+                ),
+                (
+                    format!("build/my{part}.log"),
+                    "build/my[external].log".to_owned(),
+                ),
+                (
+                    format!("MY{}", part.to_uppercase()),
+                    "MY[external]".to_owned(),
+                ),
             ] {
                 assert_eq!(
                     redact_text(&text).as_deref(),
@@ -491,8 +529,9 @@ mod tests {
             "external_cafe-report",
             "external_3f2a9c1e5b7d-report",
             "engagement_9b8a7c6d5e4f3021_v2",
-            "myexternal_3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
-            "xengagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b-report",
+            "myexternal_3f2a9c1e5b7d",
+            "xengagement_9b8a7c6d5e4f3021-report",
+            "notexternal_true",
         ] {
             assert_eq!(redact_text(text), None, "{text}");
             assert!(!names_external_session(text), "{text}");

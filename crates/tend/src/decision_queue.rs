@@ -2010,6 +2010,13 @@ mod tests {
             approval(
                 serde_json::json!({"file_path": format!("/tmp/{engagement}_v2.log")}).to_string(),
             ),
+            // Glued to letters before it, and on both sides.
+            approval(
+                serde_json::json!({"command": format!("cat out/my{participant}.txt")}).to_string(),
+            ),
+            approval(
+                serde_json::json!({"file_path": format!("/tmp/x{engagement}y.log")}).to_string(),
+            ),
             approval(serde_json::json!({"command": "deploy --flag external:true"}).to_string()),
         ];
         let mut device = PendingQueue {

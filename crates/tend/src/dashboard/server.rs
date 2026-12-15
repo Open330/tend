@@ -1497,6 +1497,35 @@ fn may_hold_external_wake(bytes: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::dashboard) struct ScopedExternalResult;
 
+/// Marks a JSON response its handler already projected for the reader who
+/// is not the operator ([`projected_json`]): the redactor's pass, run on the
+/// handler's own value, so the middleware sends it without reading it back.
+/// A paired device's decision queue and history, which combine every host's
+/// page (each bounded on its own), so their total has no bound the
+/// middleware's [`REDACTION_RESPONSE_LIMIT`] could hold.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct ProjectedAtSource;
+
+/// The redactor's pass over a JSON value for a reader who is not the
+/// operator: the operator's unkeyed digests taken out, any string that is
+/// one of tend's external wake prompts classified whole, then every
+/// external id redacted ([`redact_through`] runs exactly this).
+pub(in crate::dashboard) fn project_for_reader(value: &mut serde_json::Value) {
+    strip_legacy_revisions(value);
+    crate::collaboration::hide_external_wake_value(value);
+    crate::collaboration::redact::redact_value(value);
+}
+
+/// `value` projected for a reader who is not the operator
+/// ([`project_for_reader`]) and marked so the middleware sends it as it is
+/// ([`ProjectedAtSource`]).
+pub(in crate::dashboard) fn projected_json(mut value: serde_json::Value) -> Response {
+    project_for_reader(&mut value);
+    let mut response = Json(value).into_response();
+    response.extensions_mut().insert(ProjectedAtSource);
+    response
+}
+
 /// The most of a non-operator's request body read before the route runs:
 /// the routes' own body limit (a sized or chunked body alike). A larger one
 /// is refused, as every route behind the middleware would refuse it.
@@ -1718,6 +1747,10 @@ async fn redact_through(
     {
         return response;
     }
+    // Projected by its handler already: nothing left to read back.
+    if response.extensions().get::<ProjectedAtSource>().is_some() {
+        return response;
+    }
     let json = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1753,13 +1786,11 @@ async fn redact_through(
     }
     let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         // A queue card's unkeyed digest of its stored text is the
-        // operator's alone.
-        strip_legacy_revisions(&mut value);
-        // Any string that is one of tend's external wake prompts, in any
-        // response (a decision write's echoed review, answer, receipt...),
-        // classified whole before ids are redacted inside it.
-        crate::collaboration::hide_external_wake_value(&mut value);
-        crate::collaboration::redact::redact_value(&mut value);
+        // operator's alone; any string that is one of tend's external wake
+        // prompts, in any response (a decision write's echoed review,
+        // answer, receipt...), classified whole before ids are redacted
+        // inside it.
+        project_for_reader(&mut value);
         let Ok(out) = serde_json::to_vec(&value) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -5928,6 +5959,153 @@ mod tests {
             .with_reviews(crate::review::ReviewStore::in_memory());
         let app = router(state.clone());
         (state, app, remote, timing_out)
+    }
+
+    /// Five filtering Fleet hosts answering from one store of 240 ordinary
+    /// questions of 15 KiB (each host's page within its own byte budget),
+    /// and the same questions answered for history.
+    async fn five_full_hosts() -> (Router, Vec<String>) {
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        for n in 0..5 {
+            let mut host = fleet_host(&format!("h{n}"), "dev");
+            host.mode = HostAccessMode::Control;
+            host.state = FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+            ];
+            fleet.upsert_host(host).await;
+        }
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let body = "q".repeat(15 * 1024);
+        let mut ids = Vec::new();
+        for n in 0..240 {
+            ids.push(ask_on(&remote, &format!("sess-{n}"), &body).await);
+        }
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        Ok(FleetCommandResult::decision_queue(
+                            crate::decision_queue::read_pending_for(
+                                &reviews,
+                                &store,
+                                &[],
+                                limit,
+                                true,
+                                external,
+                            )
+                            .await,
+                        ))
+                    }
+                    FleetOperation::DecisionHistory { limit, .. } => {
+                        let queue = crate::decision_queue::read_pending_for(
+                            &reviews,
+                            &store,
+                            &[],
+                            limit,
+                            true,
+                            crate::collaboration::ExternalCards::Hide,
+                        )
+                        .await;
+                        let items: Vec<Value> = queue
+                            .items
+                            .iter()
+                            .map(|item| {
+                                let mut item = serde_json::to_value(item).unwrap();
+                                item["kind"] = json!("human_answer");
+                                item["status"] = json!("completed");
+                                item["answer"] = json!("a".repeat(64));
+                                item["answered_at"] = json!("2026-01-01T00:00:00Z");
+                                item
+                            })
+                            .collect();
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(
+                                json!({"items": items, "truncated": queue.truncated}),
+                            )
+                            .unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        (router(state), ids)
+    }
+
+    /// [`five_full_hosts`]: each host's page fits its own budget, all five
+    /// together are past the redactor's read-back limit (about 18 MB). A
+    /// paired device's queue and history answer 200 with every host whole
+    /// and not `truncated`, projected for it (no legacy digest); the
+    /// operator's queue holds them all, as before.
+    #[tokio::test]
+    async fn a_devices_combined_pages_past_the_read_back_limit_answer_whole() {
+        let (app, ids) = five_full_hosts().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        for path in [
+            "/api/decisions?limit=500",
+            "/api/decisions/history?limit=500",
+        ] {
+            let response = matrix_call(&app, "GET", path, &phone, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                bytes.len() > REDACTION_RESPONSE_LIMIT,
+                "{path}: {}",
+                bytes.len()
+            );
+            assert!(
+                !memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes()),
+                "{path}"
+            );
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            let list = if path.contains("history") {
+                "history"
+            } else {
+                "queue"
+            };
+            let hosts = answer["hosts"].as_array().unwrap();
+            for n in 0..5 {
+                let alias = format!("h{n}");
+                let host = hosts
+                    .iter()
+                    .find(|host| host["alias"] == alias.as_str())
+                    .unwrap_or_else(|| panic!("{path} {alias}"));
+                let section = &host[list];
+                assert_eq!(section["truncated"], false, "{path} {alias}");
+                assert_eq!(
+                    section["items"].as_array().unwrap().len(),
+                    240,
+                    "{path} {alias}"
+                );
+            }
+        }
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(&app, "GET", "/api/decisions?limit=500", &bearer, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(ids.iter().all(|id| text.contains(id.as_str())));
     }
 
     /// An ordinary question on the fixture's Fleet host, in project `ws`.
