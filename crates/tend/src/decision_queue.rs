@@ -896,23 +896,26 @@ async fn read_pending_views(
             Vec::new()
         }
     };
-    // Each reader's order, every item finished as it is delivered
-    // (provider approvals, card keys), then bounded on that delivered size:
-    // the operator's page as on main, a device's on what the device reads.
-    let finish = |device_order: bool| {
-        let mut items = queue_candidates(
+    // Each reader's order and bound. The operator's page is main's: its
+    // candidates bounded on their own size, then provider approvals and
+    // card keys attached to what was kept (neither enters its size). A
+    // device's items are finished as it gets them (approvals, keys), then
+    // bounded on what the device reads.
+    let candidates = |device_order: bool| {
+        queue_candidates(
             &human.requests,
             agents,
             reviews.clone(),
             &human.folded,
             device_order,
-        );
+        )
+    };
+    let finish = |items: &mut Vec<PendingItem>| {
         if operator {
-            attach_provider_approvals(&mut items, agents);
+            attach_provider_approvals(items, agents);
         }
         // Before any view below rewrites a card's text.
-        attach_card_keys(&mut items, &card_key);
-        items
+        attach_card_keys(items, &card_key);
     };
     let page = |items: Vec<PendingItem>, cut: bool| PendingQueue {
         turn_people: std::collections::BTreeMap::new(),
@@ -921,7 +924,9 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    let (owner, owner_cut) = bounded_by(finish(false).into_iter(), limit, budget, encoded_len);
+    let (mut owner, owner_cut) =
+        bounded_by(candidates(false).into_iter(), limit, budget, encoded_len);
+    finish(&mut owner);
     if !device {
         return QueueViews {
             owner: page(owner, owner_cut),
@@ -930,8 +935,10 @@ async fn read_pending_views(
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
     let owner_shown = owner.iter().map(shown).collect();
+    let mut device_items = candidates(true);
+    finish(&mut device_items);
     let (pairs, device_cut) = bounded_by(
-        finish(true).into_iter().map(|item| {
+        device_items.into_iter().map(|item| {
             let seen = shown(&item);
             (item, seen)
         }),
@@ -949,8 +956,9 @@ async fn read_pending_views(
 }
 
 /// One queue read without external participants' cards, as each reader
-/// gets it: `owner`, the operator's page (as stored, ordered and bounded on
-/// the delivered entries as on main); for a device's read also `device`,
+/// gets it: `owner`, the operator's page (as stored, ordered and bounded as
+/// on main: card keys and provider approvals attached after the bound);
+/// for a device's read also `device`,
 /// a paired device's page (ordered by the moments it reads, bounded on the
 /// entries as it receives them). The two pages can hold different cards at
 /// their cut: `owner_shown` is each `owner` item in a device's words, and
@@ -2041,6 +2049,54 @@ mod tests {
         items.iter().map(encoded_len).sum()
     }
 
+    /// An item's size as main measures the operator's page: without card
+    /// keys (main had none) and without provider approvals (main attaches
+    /// them after the bound).
+    #[cfg(feature = "dashboard")]
+    fn main_len(item: &PendingItem) -> usize {
+        let mut value = serde_json::to_value(item).unwrap();
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("card_keys");
+            fields.remove("provider_approvals");
+        }
+        serde_json::to_vec(&value).unwrap().len()
+    }
+
+    #[cfg(feature = "dashboard")]
+    fn main_bytes(items: &[PendingItem]) -> usize {
+        items.iter().map(main_len).sum()
+    }
+
+    /// Questions whose page fits the budget exactly as main sizes it, and
+    /// does not once card keys are counted: the operator's page holds them
+    /// all, not `truncated`, as on main; one more question is cut there and
+    /// the page `truncated`, as on main.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn the_operators_page_is_sized_as_on_main() {
+        let reviews = crate::review::ReviewStore::in_memory();
+        let body = "q".repeat(16 * 1024);
+        let one = asked(1, &body).await;
+        let read = read_pending_both(&reviews, &one, &[], 10).await.owner.items;
+        let question = main_bytes(&read);
+        assert!(page_bytes(&read) > question, "card keys are delivered");
+        let count = MAX_QUEUE_BYTES / question;
+        assert!(count * page_bytes(&read) > MAX_QUEUE_BYTES);
+        let collaboration = asked(count, &body).await;
+        let owner = read_pending_both(&reviews, &collaboration, &[], 500)
+            .await
+            .owner;
+        assert_eq!(owner.items.len(), count);
+        assert!(!owner.truncated);
+        assert!(main_bytes(&owner.items) <= MAX_QUEUE_BYTES);
+        let collaboration = asked(count + 1, &body).await;
+        let owner = read_pending_both(&reviews, &collaboration, &[], 500)
+            .await
+            .owner;
+        assert_eq!(owner.items.len(), count);
+        assert!(owner.truncated);
+    }
+
     /// 300 questions of 16 KiB whose body is one external row's id (a
     /// device reads it as `[external]`): the device's page holds all 300,
     /// whole; the operator's is bounded on the stored bodies as on main
@@ -2061,7 +2117,7 @@ mod tests {
         assert!(views.owner.truncated);
         assert!(views.owner.items.len() < 300, "{}", views.owner.items.len());
         assert!(views.owner.items.len() > 200, "{}", views.owner.items.len());
-        assert!(page_bytes(&views.owner.items) <= MAX_QUEUE_BYTES);
+        assert!(main_bytes(&views.owner.items) <= MAX_QUEUE_BYTES);
         let plain = read_pending_for(
             &reviews,
             &collaboration,
@@ -2081,12 +2137,14 @@ mod tests {
     }
 
     /// A page filled by questions to just under the budget, then three
-    /// waits, each with a 12 KiB provider approval: each page is bounded on
-    /// its entries as delivered (approvals and card keys attached), so
-    /// neither goes over the budget without saying it was cut.
+    /// waits, each with a 12 KiB provider approval: a device's page is
+    /// bounded on its entries as delivered (approvals and card keys
+    /// attached), so it never goes over the budget without saying it was
+    /// cut; the operator's is bounded as main bounds it (approvals attached
+    /// after), so it keeps every wait.
     #[cfg(feature = "dashboard")]
     #[tokio::test]
-    async fn a_page_is_bounded_on_its_entries_as_delivered() {
+    async fn a_devices_page_is_bounded_on_its_entries_as_delivered() {
         let reviews = crate::review::ReviewStore::in_memory();
         let body = "q".repeat(16 * 1024);
         let one = asked(1, &body).await;
@@ -2130,16 +2188,17 @@ mod tests {
         assert!(bare < room, "{bare} {room}");
         assert!(room < 12 * 1024, "{room}");
         let views = read_pending_both(&reviews, &collaboration, &agents, 500).await;
+        // A device's page is bounded on what it receives: cut.
         let device = views.device.unwrap();
         let delivered: usize = device.items.iter().map(device_len).sum();
-        for (page, bytes) in [
-            (&views.owner, page_bytes(&views.owner.items)),
-            (&device, delivered),
-        ] {
-            assert!(bytes <= MAX_QUEUE_BYTES, "{bytes}");
-            assert!(page.truncated);
-            assert!(page.items.len() < count + 3);
-        }
+        assert!(delivered <= MAX_QUEUE_BYTES, "{delivered}");
+        assert!(device.truncated);
+        assert!(device.items.len() < count + 3);
+        // The operator's is bounded as main bounds it (approvals attached
+        // after): every wait kept, not cut.
+        assert_eq!(views.owner.items.len(), count + 3);
+        assert!(!views.owner.truncated);
+        assert!(main_bytes(&views.owner.items) <= MAX_QUEUE_BYTES);
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {

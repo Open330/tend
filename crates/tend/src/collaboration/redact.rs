@@ -175,8 +175,26 @@ fn external_session(text: &str, from: usize, to: usize) -> Option<(usize, usize)
 /// ([`external_session`]). It reads the text alone, never which rows exist, so a
 /// value a caller sent and gets back reads the same whether or not such a
 /// row exists. `None` when nothing changed.
+///
+/// A word is replaced from the earliest place any shape starts in it to its
+/// end, so every id in it goes, whatever their order; the pass then runs
+/// again on its own result until nothing more changes.
 #[must_use]
 pub fn redact_text(text: &str) -> Option<String> {
+    let mut out = redact_once(text)?;
+    // Each pass replaces what it finds with the placeholder, which no shape
+    // matches: one more pass finds nothing, and the bound is only a guard.
+    for _ in 0..8 {
+        match redact_once(&out) {
+            Some(again) => out = again,
+            None => break,
+        }
+    }
+    Some(out)
+}
+
+/// One pass of [`redact_text`].
+fn redact_once(text: &str) -> Option<String> {
     let words = words(text);
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
@@ -202,7 +220,12 @@ pub fn redact_text(text: &str) -> Option<String> {
             Some(newline) => cut_filler(&before[newline + 1..]),
             None => index == 0 && cut_filler(before),
         };
-        if let Some(at) = external_start(word).or_else(|| identity_part_at(word)) {
+        // The earliest place any shape starts in the word.
+        let earliest = match (external_start(word), identity_part_at(word)) {
+            (Some(row), Some(identity)) => Some(row.min(identity)),
+            (row, identity) => row.or(identity),
+        };
+        if let Some(at) = earliest {
             out.push_str(&text[copied..from + at]);
             out.push_str(PLACEHOLDER);
             copied = to;
@@ -455,6 +478,50 @@ mod tests {
     /// of its word read as the placeholder, alone, after a `_`/`-` part,
     /// and inside an endpoint's identity. A cut-off id is taken only where
     /// the cut ends its word, and an id must start a word or a `_`/`-` part.
+    /// An endpoint's generated id and an external row's id in one word,
+    /// in either order, and three in one word: the word is replaced from
+    /// the earliest of them, so none is left, after one call.
+    #[test]
+    fn every_id_in_one_word_goes_whatever_their_order() {
+        let id = SAMPLE_IDENTITY;
+        let participant = &id["external:".len()..id.rfind(':').unwrap()];
+        let engagement = &id[id.rfind(':').unwrap() + 1..];
+        let row = "xreq_18f16a13f0f4cec8_6_x";
+        // What the first pass leaves of a word can be a shape of its own:
+        // the cut-off end of an external id starting a line, before an id.
+        let prefix = "18f16a13f0_x";
+        let once = redact_once(&format!("{prefix}{participant}")).unwrap();
+        assert_eq!(once, format!("{prefix}[external]"));
+        assert_eq!(
+            redact_text(&format!("{prefix}{participant}")).as_deref(),
+            Some("[external][external]")
+        );
+        for (text, redacted) in [
+            (format!("{participant}-{row}"), "[external]".to_owned()),
+            (format!("{row}-{participant}"), "[external]".to_owned()),
+            (
+                format!("see {engagement}_{row} now"),
+                "see [external] now".to_owned(),
+            ),
+            (format!("my{participant}-{row}"), "my[external]".to_owned()),
+            (
+                format!("{participant}-{row}-{engagement}"),
+                "[external]".to_owned(),
+            ),
+            (
+                format!("out/{row}_{engagement}x{participant}.log"),
+                "out/[external].log".to_owned(),
+            ),
+        ] {
+            let once = redact_text(&text);
+            assert_eq!(once.as_deref(), Some(redacted.as_str()), "{text}");
+            assert_eq!(redact_text(&redacted), None, "{redacted}");
+            for hex in ["3f2a9c1e", "9b8a7c6d", "18f16a13"] {
+                assert!(!redacted.contains(hex));
+            }
+        }
+    }
+
     #[test]
     fn a_whole_generated_id_with_a_suffix_becomes_the_placeholder() {
         let id = SAMPLE_IDENTITY;

@@ -3698,7 +3698,15 @@ mod per_view_page_tests {
         assert!(own[0].get(super::DEVICE_PAGE).is_none());
         let owner_items = own[0]["queue"]["items"].as_array().unwrap();
         assert!(owner_items.len() < 300, "{}", owner_items.len());
-        let bytes: usize = owner_items.iter().map(|item| item.to_string().len()).sum();
+        // Sized as main sizes the operator's page: without card keys.
+        let bytes: usize = owner_items
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                item.as_object_mut().unwrap().remove("card_keys");
+                item.to_string().len()
+            })
+            .sum();
         assert!(bytes <= crate::decision_queue::MAX_QUEUE_BYTES, "{bytes}");
         assert_eq!(own[0]["queue"]["truncated"], true);
         let (drafted, visible) = super::device_page_sections(&sections);

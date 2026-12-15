@@ -5961,16 +5961,19 @@ mod tests {
         (state, app, remote, timing_out)
     }
 
-    /// Five filtering Fleet hosts answering from one store of 240 ordinary
-    /// questions of 15 KiB (each host's page within its own byte budget),
-    /// and the same questions answered for history.
-    async fn five_full_hosts() -> (Router, Vec<String>) {
+    /// `hosts` filtering Fleet hosts answering from one store of
+    /// `questions` ordinary questions of 15 KiB (each host's page within
+    /// its own byte budget), and the same questions answered for history.
+    /// Each read is built once per limit and filter and answered from that
+    /// copy, so many hosts answer in time.
+    async fn full_hosts(hosts: usize, questions: usize) -> (Router, Vec<String>) {
+        use crate::collaboration::ExternalCards;
         use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
         let fleet = Arc::new(FleetStore::new());
         let mut here = fleet_host("here", "dev");
         here.local = true;
         fleet.upsert_host(here).await;
-        for n in 0..5 {
+        for n in 0..hosts {
             let mut host = fleet_host(&format!("h{n}"), "dev");
             host.mode = HostAccessMode::Control;
             host.state = FleetHostState::Online;
@@ -5986,38 +5989,44 @@ mod tests {
         let remote = CollaborationStore::in_memory(CollaborationOptions::default());
         let body = "q".repeat(15 * 1024);
         let mut ids = Vec::new();
-        for n in 0..240 {
+        for n in 0..questions {
             ids.push(ask_on(&remote, &format!("sess-{n}"), &body).await);
         }
         let (runtime, mut commands) = FleetRuntime::new(fleet);
         let store = Arc::clone(&remote);
+        let reads: Arc<
+            tokio::sync::Mutex<HashMap<(usize, String), crate::decision_queue::PendingQueue>>,
+        > = Arc::default();
         tokio::spawn(async move {
             let reviews = crate::review::ReviewStore::in_memory();
+            let read = |limit: usize, external: ExternalCards| {
+                let (reads, store, reviews) =
+                    (Arc::clone(&reads), Arc::clone(&store), reviews.clone());
+                async move {
+                    let key = (limit, format!("{external:?}"));
+                    if let Some(queue) = reads.lock().await.get(&key) {
+                        return queue.clone();
+                    }
+                    let queue = crate::decision_queue::read_pending_for(
+                        &reviews,
+                        &store,
+                        &[],
+                        limit,
+                        true,
+                        external,
+                    )
+                    .await;
+                    reads.lock().await.insert(key, queue.clone());
+                    queue
+                }
+            };
             while let Some(command) = commands.recv().await {
                 let result = match command.operation {
-                    FleetOperation::DecisionQueue { limit, external } => {
-                        Ok(FleetCommandResult::decision_queue(
-                            crate::decision_queue::read_pending_for(
-                                &reviews,
-                                &store,
-                                &[],
-                                limit,
-                                true,
-                                external,
-                            )
-                            .await,
-                        ))
-                    }
+                    FleetOperation::DecisionQueue { limit, external } => Ok(
+                        FleetCommandResult::decision_queue(read(limit, external).await),
+                    ),
                     FleetOperation::DecisionHistory { limit, .. } => {
-                        let queue = crate::decision_queue::read_pending_for(
-                            &reviews,
-                            &store,
-                            &[],
-                            limit,
-                            true,
-                            crate::collaboration::ExternalCards::Hide,
-                        )
-                        .await;
+                        let queue = read(limit, ExternalCards::Hide).await;
                         let items: Vec<Value> = queue
                             .items
                             .iter()
@@ -6048,14 +6057,40 @@ mod tests {
         (router(state), ids)
     }
 
-    /// [`five_full_hosts`]: each host's page fits its own budget, all five
+    /// Twelve Fleet hosts of 100 questions of 15 KiB each: a paired
+    /// device's Home and Your turn combine every host's cards past the
+    /// redactor's read-back limit, and answer 200, projected for it.
+    #[tokio::test]
+    async fn a_devices_home_and_turn_past_the_read_back_limit_answer() {
+        let (app, _) = full_hosts(12, 100).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        for path in ["/api/device/home", "/api/decisions/turn"] {
+            let response = matrix_call(&app, "GET", path, &phone, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                bytes.len() > REDACTION_RESPONSE_LIMIT,
+                "{path}: {}",
+                bytes.len()
+            );
+            assert!(
+                !memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes()),
+                "{path}"
+            );
+        }
+    }
+
+    /// Five hosts of 240 ([`full_hosts`]): each host's page fits its own budget, all five
     /// together are past the redactor's read-back limit (about 18 MB). A
     /// paired device's queue and history answer 200 with every host whole
     /// and not `truncated`, projected for it (no legacy digest); the
     /// operator's queue holds them all, as before.
     #[tokio::test]
     async fn a_devices_combined_pages_past_the_read_back_limit_answer_whole() {
-        let (app, ids) = five_full_hosts().await;
+        let (app, ids) = full_hosts(5, 240).await;
         let device = matrix_device(&app, Some("operate")).await;
         let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
         for path in [

@@ -224,7 +224,9 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
     match serde_json::to_value(&snapshot) {
-        Ok(value) => Json(device_fleet(value)).into_response(),
+        // Every host's agents combined: projected here, never read back by
+        // the redactor (whose read-back limit would refuse a large one).
+        Ok(value) => crate::dashboard::server::projected_json(device_fleet(value)),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
@@ -1418,7 +1420,35 @@ pub(super) async fn home(
         crate::dashboard::home::device_board_source(&state, 100, &actor, false, person.as_deref()),
         crate::dashboard::decisions::device_history_json(&state, 100, false)
     );
-    Json(device_board(&board, Some(&history))).into_response()
+    // Every host's cards and history combined: projected here, never read
+    // back by the redactor (whose read-back limit would refuse a large one).
+    crate::dashboard::server::projected_json(device_board(&board, Some(&history)))
+}
+
+#[cfg(test)]
+mod projected_tests {
+    /// A paired device's Fleet snapshot combines every host's agents: it is
+    /// projected by its handler and sent without the redactor's read-back.
+    #[tokio::test]
+    async fn a_devices_fleet_snapshot_is_projected_at_source() {
+        let (runtime, _commands) =
+            crate::fleet::FleetRuntime::new(std::sync::Arc::new(crate::fleet::FleetStore::new()));
+        let state = crate::dashboard::server::AppState::new(
+            crate::Store::shared(),
+            std::sync::Arc::new(crate::dashboard::DashboardConfig::loopback_default()),
+            std::sync::Arc::new(crate::tmux::scanner::PaneCache::new(
+                std::time::Duration::from_secs(1),
+            )),
+            crate::session::PtySessionBackend::shared(),
+        )
+        .with_fleet(Some(runtime));
+        let response = super::fleet(axum::extract::State(state)).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(response
+            .extensions()
+            .get::<crate::dashboard::server::ProjectedAtSource>()
+            .is_some());
+    }
 }
 
 #[cfg(test)]

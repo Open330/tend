@@ -2928,6 +2928,35 @@ async fn device_peek_and_reply_hide_external_wake_text() {
         .await
         .unwrap();
     assert_eq!(peek.body, placeholder);
+    // An endpoint's generated id glued to an external row's id, in either
+    // order, and three in one word: none is left in a device's peek.
+    let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+    let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+    let engagement = &identity[identity.rfind(':').unwrap() + 1..];
+    let row = "xreq_18f16a13f0f4cec8_6_x";
+    let glued = mailbox
+        .create(
+            context.peers[0].clone(),
+            context.current.clone(),
+            collaboration::NewRequest {
+                body: format!(
+                    "see {participant}-{row} and {row}-{engagement} and {participant}-{row}-{engagement}"
+                ),
+                kind: collaboration::RequestKind::Question,
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let peek = client
+        .collaboration_peek_for_device(&origin, &glued.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        peek.body,
+        format!("see {placeholder} and {placeholder} and {placeholder}")
+    );
     let replied = raw_call(
         &socket,
         &serde_json::json!({

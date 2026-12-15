@@ -583,6 +583,11 @@ pub(super) async fn turn_handler(
             .expect("counts object")
             .remove(key);
     }
+    if device.is_some() {
+        // Every host's cards combined: projected here, never read back by
+        // the redactor (whose read-back limit would refuse a large one).
+        return super::server::projected_json(response);
+    }
     Json(response).into_response()
 }
 
