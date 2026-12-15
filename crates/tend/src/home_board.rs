@@ -3456,8 +3456,7 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, external_snooze_events, needs_device_copy, owner_sample, queue_counts,
-    scope_queue, unit_keys, SNOOZE_EXTERNAL,
+    attach_unit_keys, cards, needs_device_copy, owner_sample, queue_counts, scope_queue, unit_keys,
 };
 
 /// True when a queue item is one a paired device never receives: the items

@@ -919,6 +919,13 @@ pub fn omit_external_mentions(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Object(row) => {
+            // A waiting question is cut from the last response, its context
+            // cut at the front: when that whole response names an external
+            // row or identity, the question goes with it, whatever part of
+            // the name the cut left.
+            if row.get("last_response").is_some_and(named) {
+                row.remove("awaiting_reply");
+            }
             row.retain(|_, field| !named(field));
             for field in row.values_mut() {
                 omit_external_mentions(field);
@@ -3287,8 +3294,9 @@ fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
 }
 
 /// Whether a searched field may hold a word of the external shape (an
-/// `xreq_`/`xdispatch-` id, an `_x`/`-x` tail, or an external endpoint's
-/// `external:` identity; case ignored): for a
+/// `xreq_`/`xdispatch-` id, an `_x`/`-x` tail, or a generated external
+/// participant or engagement id, `external_`/`engagement_`; case
+/// ignored): for a
 /// reader who is not the operator such a field is matched as the
 /// placeholder alone ([`redact::PLACEHOLDER`]), never by what it holds, so
 /// neither a match nor a total confirms text the response masks. Broader
@@ -3297,9 +3305,16 @@ fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
 /// only harder to find, by its own visible content, never by what exists.
 fn may_hold_external(field: &str) -> bool {
     let field = field.to_ascii_lowercase();
-    ["xreq_", "xdispatch-", "_x", "-x", EXTERNAL_SESSION_PREFIX]
-        .iter()
-        .any(|marker| field.contains(marker))
+    [
+        "xreq_",
+        "xdispatch-",
+        "_x",
+        "-x",
+        "external_",
+        "engagement_",
+    ]
+    .iter()
+    .any(|marker| field.contains(marker))
 }
 
 /// Whether any value `query` carries may hold a word of the external shape
@@ -3323,10 +3338,9 @@ fn masked_search_field_sql(expr: &str) -> String {
     format!(
         "CASE WHEN instr(lower({expr}), 'xreq_') > 0 OR instr(lower({expr}), 'xdispatch-') > 0 \
          OR instr(lower({expr}), '_x') > 0 OR instr(lower({expr}), '-x') > 0 \
-         OR instr(lower({expr}), '{session}') > 0 \
+         OR instr(lower({expr}), 'external_') > 0 OR instr(lower({expr}), 'engagement_') > 0 \
          THEN '{placeholder}' ELSE {expr} END",
         placeholder = redact::PLACEHOLDER,
-        session = EXTERNAL_SESSION_PREFIX,
     )
 }
 

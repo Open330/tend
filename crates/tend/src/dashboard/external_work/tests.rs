@@ -2718,13 +2718,6 @@ async fn device_boards_never_carry_an_external_card() {
             !board.to_string().contains(super::OUTBOUND_SESSION),
             "{route} leaked an external card: {board}"
         );
-        // Nor the external cards' snooze events the server reads.
-        assert!(
-            !board
-                .to_string()
-                .contains(crate::home_board::SNOOZE_EXTERNAL),
-            "{route} leaked the snooze list: {board}"
-        );
     }
     // Each board carries the number of waiting external cards per host, and
     // only the number.

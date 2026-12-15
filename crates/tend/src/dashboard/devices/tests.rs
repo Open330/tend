@@ -822,8 +822,8 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
              "awaiting_reply": {"question": "Merge xreq_0123456789abcdef_9_x now?", "since": moment}},
             {"agent_session_id": "endpoint", "state": "waiting_input", "last_prompt": "fix toast",
              "started_at": "2026-11-16T00:00:00Z",
-             "last_notification": "Reply to external:p1:e1?",
-             "awaiting_reply": {"question": "Tell EXTERNAL:p1:e1 the branch?", "since": moment}},
+             "last_notification": format!("Reply to {}?", crate::collaboration::redact::SAMPLE_IDENTITY),
+             "awaiting_reply": {"question": format!("Tell {} the branch?", crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase()), "since": moment}},
         ]);
         json!({
             "generated_at": "2026-11-16T01:00:00Z",
@@ -864,7 +864,14 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
         assert!(endpoint.get("awaiting_reply").is_none(), "{before}");
         assert!(endpoint.get("last_notification").is_none(), "{before}");
     }
-    assert!(!before.to_string().contains("p1:e1"), "{before}");
+    assert!(!before.to_string().contains("engagement_9b8a"), "{before}");
+    assert!(
+        !before
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("external_3f2a"),
+        "{before}"
+    );
 }
 
 #[tokio::test]

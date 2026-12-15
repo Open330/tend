@@ -722,19 +722,20 @@ async fn a_content_preview_never_reads_an_external_endpoints_identity() {
     let (asks, _) = pair(&h.app, "asks").await;
     register(&h.app, &asks, PHONE_A, "production", true).await;
     tick(&h, 0).await;
-    let id = review(&h.state, "Reply to external:p1:e1 now?").await;
+    let asked = format!(
+        "Reply to {} now?",
+        crate::collaboration::redact::SAMPLE_IDENTITY
+    );
+    let id = review(&h.state, &asked).await;
     tick(&h, 15).await;
     let sent = fake.take();
     assert_eq!(sent.len(), 1);
     let raw = sent[0].body.to_string();
-    assert!(!raw.contains("p1:e1"), "{raw}");
-    assert!(!raw.to_ascii_lowercase().contains("external:"), "{raw}");
+    assert!(!raw.contains("engagement_9b8a"), "{raw}");
+    assert!(!raw.to_ascii_lowercase().contains("external_3f2a"), "{raw}");
     let (status, owner) = call(&h.app, "GET", "/api/decisions", Some(TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{owner}");
-    assert!(
-        owner.to_string().contains("Reply to external:p1:e1 now?"),
-        "{owner}"
-    );
+    assert!(owner.to_string().contains(&asked), "{owner}");
     assert!(owner.to_string().contains(&id), "{owner}");
 }
 

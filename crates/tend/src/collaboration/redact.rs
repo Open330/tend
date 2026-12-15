@@ -1,10 +1,10 @@
 //! One redactor for every response a reader other than the operator gets:
 //! every word shaped like an external row's id (`xreq_…`, `xdispatch-…`,
 //! [`crate::collaboration::EXTERNAL_ID_PREFIXES`]), whole or cut off at a
-//! line's edge, and every external endpoint's identity
-//! (`external:<participant>:<engagement>`,
-//! [`crate::collaboration::EXTERNAL_SESSION_PREFIX`]), in any string at any
-//! depth, becomes [`PLACEHOLDER`]. It
+//! line's edge, and every external endpoint's identity in the format the
+//! registry generates (`external:external_<hex>:engagement_<hex>`, or one
+//! of those ids alone, [`IDENTITY_PARTS`]), in any string at any depth,
+//! becomes [`PLACEHOLDER`]. It
 //! reads the shape alone, never the store, so no answer can tell whether a
 //! value names a row that exists. It backs up the per-field rules
 //! (cards and fields left out, generic titles), so free text that names an
@@ -62,14 +62,62 @@ fn external_end(word: &str) -> bool {
 /// ([`crate::collaboration::EXTERNAL_SESSION_PREFIX`]).
 const SESSION_WORD: &str = "external";
 
-/// Where an external endpoint's identity (`external:<participant>`,
-/// `external:<participant>:<engagement>`, every further `:<id>` too) starts
-/// and ends in `text`, when the word at `from..to` begins one: the word is
-/// `external` (ASCII case ignored), whole or as its last `_`/`-` part
-/// (`to-external`), right before a `:` and an id character. The identity
-/// runs on through each `:` followed by an id character, so a text cut
-/// after its second `:` still loses the first part. `external: text` and a
-/// bare `external` are ordinary words.
+/// How the dashboard's registry names an external participant and an
+/// engagement (`new_id("external_")`, `new_id("engagement_")`, and
+/// `engagement_<uuid>` for a keyed one: the prefix, then a UUID's 32
+/// lowercase hex digits). An endpoint's identity is
+/// `external:<participant>:<engagement>`
+/// ([`crate::collaboration::Participant::external`]).
+const IDENTITY_PARTS: [&str; 2] = ["external_", "engagement_"];
+
+/// A generated id's hex digits: a UUID's 32.
+const IDENTITY_HEX: usize = 32;
+
+/// An endpoint identity as the registry generates it, for tests.
+#[cfg(test)]
+pub(crate) const SAMPLE_IDENTITY: &str =
+    "external:external_3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7:engagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b";
+
+/// Fewer hex digits than this after a part's prefix are never taken for a
+/// cut-off generated id (`external_cafe` is an ordinary word).
+const MIN_IDENTITY_HEX: usize = 8;
+
+/// Whether `word` is one of [`IDENTITY_PARTS`] followed by hex digits only,
+/// at most [`IDENTITY_HEX`] of them and at least `min` (ASCII case ignored).
+fn identity_part(word: &str, min: usize) -> bool {
+    IDENTITY_PARTS.iter().any(|prefix| {
+        word.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && word.get(prefix.len()..).is_some_and(|hex| {
+                (min..=IDENTITY_HEX).contains(&hex.len())
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    })
+}
+
+/// Where in `word` a generated participant or engagement id
+/// ([`IDENTITY_PARTS`], at least [`MIN_IDENTITY_HEX`] hex digits, so also
+/// one cut off at its end) starts: the whole word, or its end after a
+/// `_`/`-` part.
+fn identity_part_at(word: &str) -> Option<usize> {
+    let starts = std::iter::once(0).chain(
+        word.bytes()
+            .enumerate()
+            .filter(|&(_, b)| matches!(b, b'_' | b'-'))
+            .map(|(at, _)| at + 1),
+    );
+    starts
+        .filter(|&at| word.is_char_boundary(at))
+        .find(|&at| identity_part(&word[at..], MIN_IDENTITY_HEX))
+}
+
+/// Where an external endpoint's identity starts and ends in `text`, when
+/// the word at `from..to` begins one: the word is `external` (ASCII case
+/// ignored), whole or as its last `_`/`-` part (`to-external`), right before
+/// `:` and a generated participant id ([`IDENTITY_PARTS`], cut off or
+/// whole), then optionally `:` and a generated engagement id. Only that
+/// generated format: `external:true`, `external: text` and a bare
+/// `external` are ordinary words.
 fn external_session(text: &str, from: usize, to: usize) -> Option<(usize, usize)> {
     let word = &text[from..to];
     let at = word.len().checked_sub(SESSION_WORD.len())?;
@@ -79,15 +127,17 @@ fn external_session(text: &str, from: usize, to: usize) -> Option<(usize, usize)
     {
         return None;
     }
-    let segment = |start: usize| -> Option<usize> {
+    let segment = |start: usize, prefix: &str| -> Option<usize> {
         let rest = text.get(start..)?.strip_prefix(':')?;
         let len = rest.find(|c: char| !id_char(c)).unwrap_or(rest.len());
-        (len > 0).then_some(start + 1 + len)
+        let id = &rest[..len];
+        (id.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && identity_part(id, 0))
+        .then_some(start + 1 + len)
     };
-    let mut end = segment(to)?;
-    while let Some(next) = segment(end) {
-        end = next;
-    }
+    let participant = segment(to, IDENTITY_PARTS[0])?;
+    let end = segment(participant, IDENTITY_PARTS[1]).unwrap_or(participant);
     Some((from + at, end))
 }
 
@@ -125,7 +175,7 @@ pub fn redact_text(text: &str) -> Option<String> {
             Some(newline) => cut_filler(&before[newline + 1..]),
             None => index == 0 && cut_filler(before),
         };
-        if let Some(at) = external_start(word) {
+        if let Some(at) = external_start(word).or_else(|| identity_part_at(word)) {
             out.push_str(&text[copied..from + at]);
             out.push_str(PLACEHOLDER);
             copied = to;
@@ -142,12 +192,13 @@ pub fn redact_text(text: &str) -> Option<String> {
 }
 
 /// Whether `text` holds an external endpoint's identity
-/// (`external:<participant>[:<engagement>]`, [`external_session`]).
+/// (`external:<participant>[:<engagement>]`, [`external_session`]) or one
+/// of its generated ids ([`IDENTITY_PARTS`]).
 #[must_use]
 pub fn names_external_session(text: &str) -> bool {
-    words(text)
-        .iter()
-        .any(|&(from, to)| external_session(text, from, to).is_some())
+    words(text).iter().any(|&(from, to)| {
+        external_session(text, from, to).is_some() || identity_part_at(&text[from..to]).is_some()
+    })
 }
 
 fn words(text: &str) -> Vec<(usize, usize)> {
@@ -234,48 +285,72 @@ mod tests {
         assert_eq!(redact_text("cargo test — 한국어도"), None);
     }
 
-    /// An external endpoint's identity, `external:<participant>:<engagement>`
-    /// ([`crate::collaboration::EXTERNAL_SESSION_PREFIX`]), reads as the
-    /// placeholder whole, in any case, after a `_`/`-` part, and cut after
-    /// either `:`; the classifier and the row projection take it as they
-    /// take a row id. `external` as an ordinary word, before `: ` or
-    /// inside a longer word, stays.
+    /// An external endpoint's identity in the format the registry generates
+    /// (`external:external_<32 hex>:engagement_<32 hex>`), whole, in any
+    /// case, after a `_`/`-` part, cut after either `:` or inside an id, and
+    /// either generated id alone, reads as the placeholder; the classifier
+    /// and the row projection take it as they take a row id. Any other
+    /// `external:<word>` (`external:true`, a hand-named endpoint), `external`
+    /// as an ordinary word and a short `external_<hex>` stay.
     #[test]
     fn an_external_endpoints_identity_becomes_the_placeholder() {
+        let id = SAMPLE_IDENTITY;
+        let participant = &id["external:".len()..id.rfind(':').unwrap()];
+        let engagement = &id[id.rfind(':').unwrap() + 1..];
+        let upper = id.to_ascii_uppercase();
+        let cut_inside = &id[..id.len() - 20];
+        let after_first = &id[..=id.rfind(':').unwrap()];
         for (text, redacted) in [
-            ("Ask external:p1:e1 next", "Ask [external] next"),
-            ("external:p1:e1", "[external]"),
-            ("(EXTERNAL:P1:E1)", "([external])"),
+            (format!("Ask {id} next"), "Ask [external] next".to_owned()),
+            (id.to_owned(), "[external]".to_owned()),
+            (format!("({upper})"), "([external])".to_owned()),
             (
-                "Ext from External:dots-participant:eng-secret.",
-                "Ext from [external].",
+                format!("to-{id} and x_{id}"),
+                "to-[external] and x_[external]".to_owned(),
             ),
             (
-                "to-external:p1:e1 and x_external:p2",
-                "to-[external] and x_[external]",
+                format!("waiting on {after_first}"),
+                "waiting on [external]:".to_owned(),
             ),
-            ("waiting on external:p1", "waiting on [external]"),
-            ("waiting on external:p1:", "waiting on [external]:"),
-            ("waiting on external:p1:e…", "waiting on [external]…"),
-            ("a external:p1:e1:more b", "a [external] b"),
             (
-                "{\"session\":\"external:p1:e1\"}",
-                "{\"session\":\"[external]\"}",
+                format!("waiting on {cut_inside}…"),
+                "waiting on [external]…".to_owned(),
+            ),
+            (
+                format!("{{\"session\":\"{id}\"}}"),
+                "{\"session\":\"[external]\"}".to_owned(),
+            ),
+            (
+                format!("…al:{participant}:{engagement}"),
+                "…al:[external]:[external]".to_owned(),
+            ),
+            (format!("nal:{participant}"), "nal:[external]".to_owned()),
+            (
+                format!("engagement {engagement}."),
+                "engagement [external].".to_owned(),
             ),
         ] {
-            assert_eq!(redact_text(text).as_deref(), Some(redacted), "{text}");
-            assert!(names_external_session(text), "{text}");
-            assert!(crate::collaboration::stale_external_text(text), "{text}");
+            assert_eq!(
+                redact_text(&text).as_deref(),
+                Some(redacted.as_str()),
+                "{text}"
+            );
+            assert!(names_external_session(&text), "{text}");
+            assert!(crate::collaboration::stale_external_text(&text), "{text}");
         }
         for text in [
             "external: see the doc",
             "an external participant",
             "external",
             "external:",
-            "external: p1",
+            "external:true",
+            "use external:true in the config",
+            "EXTERNAL:dots-participant:eng-secret",
+            "external:p1:e1",
+            "external:external_api",
+            "external_cafe and engagement_beef",
+            "engagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b9b8a7c6d",
             "myexternal:p1:e1",
-            "externals:p1",
-            "external;p1",
             "tend:external-outbound",
         ] {
             assert_eq!(redact_text(text), None, "{text}");
@@ -284,7 +359,7 @@ mod tests {
         }
         let mut row = serde_json::json!({
             "agent_session_id": "s1",
-            "last_notification": "Reply to external:p1:e1",
+            "last_notification": format!("Reply to {id}"),
             "recap": "plain",
         });
         assert_eq!(

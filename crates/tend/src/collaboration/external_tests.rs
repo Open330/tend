@@ -3635,13 +3635,21 @@ async fn public_search_and_filters_never_confirm_a_masked_field() {
                     kind: RequestKind::Question,
                     body: "ordinary".into(),
                     expects_reply: true,
-                    work_id: Some("External:pt9secret:eng9secret".into()),
+                    work_id: Some(
+                        crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase(),
+                    ),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        for part in ["pt9secret", "eng9secret"] {
+        for part in [
+            "external_3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
+            "engagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b",
+            // An id's digits alone: only the field's mask hides them.
+            "3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
+            "9b8a7c6d5e4f30211a2b3c4d5e6f7a8b",
+        ] {
             assert_eq!(total(public(Some(part), None)).await.0, 0, "{part}");
             assert_eq!(
                 total(public(Some(part), None)).await,

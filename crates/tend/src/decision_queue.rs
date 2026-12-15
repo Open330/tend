@@ -241,16 +241,6 @@ pub struct CardKeys {
     /// ([`LEGACY_REVISION_FIELD`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_revision: Option<String>,
-    /// On a paired device's copy of a question whose listed updates its
-    /// rewrite changed ([`device_view`]: an external wake prompt made
-    /// generic, an external id made `[external]`): the updates as stored,
-    /// which the event a snooze baseline saved before cards carried keys
-    /// holds was taken over, so a device's read moves that event exactly
-    /// as the operator's does. Server-side only: the dashboard takes it out
-    /// of every answer with [`CardKeys::legacy_revision`]
-    /// ([`LEGACY_UPDATES_FIELD`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_updates: Option<serde_json::Value>,
 }
 
 impl PendingQueue {
@@ -265,7 +255,6 @@ impl PendingQueue {
             };
             if let Some(keys) = keys {
                 keys.legacy_revision = None;
-                keys.legacy_updates = None;
             }
         }
     }
@@ -274,10 +263,6 @@ impl PendingQueue {
 /// [`CardKeys::legacy_revision`]'s field name, which the dashboard removes
 /// from every answer to a reader other than the operator.
 pub const LEGACY_REVISION_FIELD: &str = "legacy_revision";
-
-/// [`CardKeys::legacy_updates`]'s field name, removed with
-/// [`LEGACY_REVISION_FIELD`] from every answer.
-pub const LEGACY_UPDATES_FIELD: &str = "legacy_updates";
 
 /// What a card's revision covers, by kind, from its serialized entry: the
 /// one definition Home's revisions ([`crate::home_board`]) and
@@ -373,7 +358,6 @@ fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
                         bound("updates", &entry["updates"]).as_bytes(),
                     )),
                     legacy_revision,
-                    legacy_updates: None,
                 });
             }
             PendingItem::Review(review) if review.card_keys.is_none() => {
@@ -381,7 +365,6 @@ fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
                     revision,
                     updates: None,
                     legacy_revision,
-                    legacy_updates: None,
                 });
             }
             _ => {}
@@ -695,13 +678,15 @@ fn device_message(agent: &Agent) -> Option<String> {
 fn device_message_parts(agent: &Agent) -> Option<(String, bool)> {
     let line = message_line(agent)?;
     let whole = message_source(agent).unwrap_or(line);
-    // A waiting question is cut from the end of the agent's last response:
-    // when that whole response was a wake, the question is one too.
+    // A waiting question is cut from the agent's last response (its context
+    // cut at the front): it is classified on that whole response, so a wake,
+    // or an external id or identity the cut left only part of, makes it
+    // generic.
     let asked_from_wake = agent.awaiting_reply().is_some()
         && agent
             .last_response
             .as_deref()
-            .is_some_and(crate::collaboration::external_wake_prompt);
+            .is_some_and(crate::collaboration::stale_external_text);
     Some(
         if asked_from_wake || crate::collaboration::stale_external_text(whole) {
             (GENERIC_WAITING_MESSAGE.to_owned(), true)
@@ -983,20 +968,6 @@ fn attach_provider_approvals(items: &mut [PendingItem], agents: &[Agent]) {
     }
 }
 
-/// `requests` as the operator's queue holds them (keyed under a test key)
-/// and as a paired device reads them: the production key attachment and
-/// [`device_view`].
-#[cfg(test)]
-pub(crate) fn keyed_views_for_test(
-    requests: &[CollaborationRequest],
-) -> (PendingQueue, PendingQueue) {
-    let mut queue = assemble_queue(requests, &[], Vec::new(), 10);
-    attach_card_keys(&mut queue.items, &[7; 32]);
-    let raw = queue.clone();
-    device_view(&mut queue, &[], requests);
-    (raw, queue)
-}
-
 /// `queue` as a paired device reads it: each source's text a device may not
 /// read hidden or made generic, a wait a device reads generic since its
 /// agent started (`agents`, the rows the queue was read from), a question's
@@ -1008,15 +979,6 @@ pub(crate) fn device_view(
     agents: &[Agent],
     requests: &[crate::collaboration::CollaborationRequest],
 ) {
-    // Each question's listed updates as stored, before any rewrite below.
-    let stored: Vec<Option<serde_json::Value>> = queue
-        .items
-        .iter()
-        .map(|item| match item {
-            PendingItem::HumanRequest(entry) => serde_json::to_value(&entry.updates).ok(),
-            _ => None,
-        })
-        .collect();
     for item in &mut queue.items {
         if let PendingItem::Review(review) = item {
             review.hide_external_summary();
@@ -1053,26 +1015,12 @@ pub(crate) fn device_view(
     // Then every text left (a question's body, `decision.needed`, its
     // updates) loses any external row's id, cut short or whole.
     crate::collaboration::redact::redact_typed(queue);
-    // After every rewrite (they would rewrite it too): a question whose
-    // updates now read otherwise keeps the stored ones beside its keys, for
-    // the event a snooze baseline saved before keys holds
-    // ([`CardKeys::legacy_updates`]; never sent).
-    for (item, stored) in queue.items.iter_mut().zip(stored) {
-        if let PendingItem::HumanRequest(entry) = item {
-            let shown = serde_json::to_value(&entry.updates).ok();
-            if let (Some(keys), Some(stored)) = (entry.card_keys.as_mut(), stored) {
-                if shown.as_ref() != Some(&stored) {
-                    keys.legacy_updates = Some(stored);
-                }
-            }
-        }
-    }
 }
 
 /// The size of `item` (a device's copy, [`device_item`]) as a paired
 /// device receives it: without what only the server keeps
-/// ([`PendingQueue::strip_operator_fields`]: the legacy revision and the
-/// stored updates), so hidden text kept there never counts.
+/// ([`PendingQueue::strip_operator_fields`]: the legacy revision), so
+/// what a device never gets never counts.
 fn device_len(item: &PendingItem) -> usize {
     let mut queue = PendingQueue {
         items: vec![item.clone()],
@@ -1536,36 +1484,6 @@ fn history_items(
 mod tests {
     use super::*;
 
-    /// A device's copy of a question keeps its stored updates beside its
-    /// keys only when its rewrite changed them, and a reader other than the
-    /// operator over the socket never gets them.
-    #[test]
-    fn a_devices_stored_updates_stay_with_the_operator() {
-        let mut request = human("q", "2026-12-14T00:00:00Z", None);
-        let update = |body: &str| -> crate::collaboration::CollaborationUpdate {
-            serde_json::from_value(serde_json::json!({"sequence": 1,
-                "author": serde_json::to_value(&request.from).unwrap(), "body": body,
-                "at": "2026-12-14T00:10:00Z"}))
-            .unwrap()
-        };
-        let plain = update("One more thing");
-        let woken = update("[tend] 2 external assignments have a new question from @muse.");
-        let kept = |queue: &PendingQueue| {
-            serde_json::to_string(queue)
-                .unwrap()
-                .contains(LEGACY_UPDATES_FIELD)
-        };
-        request.updates = vec![plain];
-        let (_, device) = keyed_views_for_test(std::slice::from_ref(&request));
-        assert!(!kept(&device));
-        request.updates = vec![woken];
-        let (owner, mut device) = keyed_views_for_test(std::slice::from_ref(&request));
-        assert!(!kept(&owner));
-        assert!(kept(&device));
-        device.strip_operator_fields();
-        assert!(!kept(&device));
-    }
-
     /// Two cards with the same text never share a keyed revision: each is
     /// bound to its kind and id, so a card a device reads never confirms
     /// what another it cannot read says. Their legacy revisions (the
@@ -1871,11 +1789,11 @@ mod tests {
     }
 
     /// Three questions, each with an update naming an external row whose
-    /// id is short or long (a device reads `[external]`, and its copy keeps
-    /// the stored updates server-side for an old snooze's event): read
-    /// through the production path with a budget that fits two as a
-    /// device receives them, both reads give a device the same two cards
-    /// and the same `truncated`.
+    /// id is short or long (a device reads `[external]`): read through the
+    /// production path with a budget that fits exactly two as a device
+    /// receives them (without the legacy revision only the server keeps),
+    /// both reads give a device the same two cards and the same
+    /// `truncated`.
     #[cfg(feature = "dashboard")]
     #[tokio::test]
     async fn stored_updates_never_bound_a_devices_page() {
@@ -1917,11 +1835,10 @@ mod tests {
         };
         let whole = read(0, MAX_QUEUE_BYTES).await;
         assert_eq!(whole.items.len(), 3);
-        assert!(serde_json::to_string(&whole)
-            .unwrap()
-            .contains(LEGACY_UPDATES_FIELD));
         let shown = device_len(&whole.items[0]);
-        let budget = shown * 2 + shown / 2;
+        // Two as a device receives them, with less room than the legacy
+        // revisions only the server keeps would take.
+        let budget = shown * 2 + 16;
         let page = |queue: &PendingQueue| (queue.items.len(), queue.truncated);
         assert_eq!(page(&read(0, budget).await), (2, true));
         assert_eq!(page(&read(500, budget).await), (2, true));
@@ -2311,7 +2228,109 @@ mod tests {
         );
     }
 
-    /// An external endpoint's identity (`external:p1:e1`) in an ordinary
+    /// A waiting question cut from a long response whose context named an
+    /// external endpoint's identity: the cut leaves a fragment no shape
+    /// matches (the engagement id's tail). A device classifies the whole
+    /// response, so its wait reads generic and its agent row has no
+    /// question, on this host and in the device's Fleet answer; the
+    /// operator keeps the question.
+    #[test]
+    fn a_question_cut_from_an_identity_never_shows_its_fragment() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        // The filler length whose front cut lands inside the engagement
+        // id's prefix.
+        let (response, question) = (100..200)
+            .map(|n| format!("I sent it to {identity} {}. Proceed now?", "w".repeat(n)))
+            .map(|response| {
+                let question = crate::awaiting_reply::classify(&response).unwrap();
+                (response, question)
+            })
+            .find(|(_, question)| {
+                question.contains("gement_9b8a7c6d") && !question.contains("ngagement_")
+            })
+            .expect("a cut inside the engagement id");
+        assert!(
+            !crate::collaboration::stale_external_text(&question),
+            "{question}"
+        );
+        let mut idle = agent("a1", "idle", "2026-12-14T00:00:00Z");
+        idle.last_notification = None;
+        idle.last_response = Some(response);
+        idle.awaiting_reply = Some(crate::state::AwaitingReply {
+            question: question.clone(),
+            since: idle.started_at,
+        });
+        let owner = PendingQueue {
+            items: vec![PendingItem::AgentWaiting(agent_entry(&idle))],
+            ..PendingQueue::default()
+        };
+        assert!(serde_json::to_string(&owner)
+            .unwrap()
+            .contains("gement_9b8a7c6d"));
+        let mut device = owner.clone();
+        device_view(&mut device, std::slice::from_ref(&idle), &[]);
+        let shown = serde_json::to_string(&device).unwrap();
+        assert!(!shown.contains("9b8a7c6d"), "{shown}");
+        let PendingItem::AgentWaiting(wait) = &device.items[0] else {
+            panic!("{device:?}");
+        };
+        assert_eq!(wait.message.as_deref(), Some(GENERIC_WAITING_MESSAGE));
+        let row = serde_json::to_value(&idle).unwrap();
+        let mut public = row.clone();
+        crate::home_board::device_row(&mut public);
+        assert!(!public.to_string().contains("9b8a7c6d"), "{public}");
+        assert!(public.get("awaiting_reply").is_none(), "{public}");
+        assert!(crate::collaboration::public_omissions(&row).contains(&"awaiting_reply".to_owned()));
+        assert!(row["awaiting_reply"]["question"]
+            .as_str()
+            .unwrap()
+            .contains("gement_9b8a"));
+    }
+
+    /// `external:true` and other ordinary `external:<word>` text in a
+    /// provider approval's tool input is no endpoint identity: the approval
+    /// stays on a device's wait, decidable; one naming a generated identity
+    /// is still left out.
+    #[test]
+    fn an_ordinary_external_word_leaves_an_approval_decidable() {
+        let waiting = agent("w1", "waiting_input", "2026-12-14T00:00:00Z");
+        let approval = |detail: String| crate::provider_approval::Card {
+            id: uuid::Uuid::new_v4(),
+            session_id: "w1".into(),
+            tool: "Bash".into(),
+            detail,
+        };
+        let mut entry = agent_entry(&waiting);
+        entry.provider_approvals = vec![
+            approval(serde_json::json!({"command": "deploy --flag external:true"}).to_string()),
+            approval(serde_json::json!({"env": {"mode": "external:staging"}}).to_string()),
+            approval(
+                serde_json::json!({"command": format!(
+                    "notify {}",
+                    crate::collaboration::redact::SAMPLE_IDENTITY
+                )})
+                .to_string(),
+            ),
+        ];
+        let mut device = PendingQueue {
+            items: vec![PendingItem::AgentWaiting(entry.clone())],
+            ..PendingQueue::default()
+        };
+        device_view(&mut device, std::slice::from_ref(&waiting), &[]);
+        let PendingItem::AgentWaiting(wait) = &device.items[0] else {
+            panic!("{device:?}");
+        };
+        assert_eq!(wait.provider_approvals.len(), 2, "{wait:?}");
+        assert!(wait
+            .provider_approvals
+            .iter()
+            .all(|card| !crate::provider_approval::names_external(card)));
+        assert!(serde_json::to_string(wait)
+            .unwrap()
+            .contains("external:true"));
+    }
+
+    /// An external endpoint's identity (as the registry generates it) in an ordinary
     /// question's body, a waiting agent's notification and a provider
     /// approval's nested tool input: the operator's queue keeps every word;
     /// a device's reads neither part of it (the body says `[external]`, the
@@ -2319,7 +2338,7 @@ mod tests {
     /// projection records each as the entry's hidden part.
     #[test]
     fn an_external_endpoints_identity_never_reaches_a_device_queue() {
-        let identity = "external:p1:e1";
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
         let mut asked = human("q1", "2026-12-14T00:00:00Z", None);
         asked.body = format!("Ask {identity} which branch?");
         let mut waiting = agent("w1", "waiting_input", "2026-12-14T00:00:00Z");
@@ -2351,7 +2370,7 @@ mod tests {
         assert_eq!(stored.matches(identity).count(), 3, "{stored}");
         let shown = serde_json::to_string(&device).unwrap();
         assert!(
-            !shown.contains("p1:e1") && !shown.contains("external:p1"),
+            !shown.contains("engagement_9b8a") && !shown.contains("external_3f2a"),
             "{shown}"
         );
         let PendingItem::HumanRequest(question) = &device.items[0] else {

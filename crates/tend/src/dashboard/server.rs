@@ -1475,7 +1475,8 @@ fn may_name_external(bytes: &[u8]) -> bool {
         || has(b"xdispatch-")
         || has(b"_x")
         || has(b"-x")
-        || has(b"external:")
+        || has(b"external_")
+        || has(b"engagement_")
         || has(b"\\u")
 }
 
@@ -1623,8 +1624,6 @@ fn redaction_slot(
 /// JSON) are never touched; they scrub each frame themselves.
 /// `"legacy_revision"` as it appears in a JSON answer.
 const LEGACY_REVISION_KEY: &str = "\"legacy_revision\"";
-/// `"legacy_updates"` as it appears in a JSON answer.
-const LEGACY_UPDATES_KEY: &str = "\"legacy_updates\"";
 
 fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
@@ -1641,7 +1640,6 @@ fn strip_legacy_revisions(value: &mut serde_json::Value) {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
-                keys.remove(crate::decision_queue::LEGACY_UPDATES_FIELD);
                 // A unit's other revision (the operator's on a device's
                 // copy, the device's on the operator's): read before any
                 // answer, never part of one.
@@ -1749,8 +1747,7 @@ async fn redact_through(
     };
     // Nothing shaped like an external id, nor like the end of one: sent as
     // it is. The test reads the answer alone.
-    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes())
-        || memchr_contains(&bytes, LEGACY_UPDATES_KEY.as_bytes());
+    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes());
     if !legacy && !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
         return Response::from_parts(parts, Body::from(bytes));
     }
@@ -3915,8 +3912,9 @@ mod tests {
             "superseded_by": "req_00000000feedface_1",
             "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
             "system_ask": {"covers": ["xdispatch-2843585f-x", "xreq_0123456789abcdef_8_x", "req_1_2"]},
-            "to_session": "external:p1:e1",
+            "to_session": crate::collaboration::redact::SAMPLE_IDENTITY,
             "from_session": "external review",
+            "flag": "external:true",
         });
         super::scrub_external_ids(&mut value);
         assert_eq!(
@@ -3929,6 +3927,7 @@ mod tests {
                 "system_ask": {"covers": ["[external]", "[external]", "req_1_2"]},
                 "to_session": "[external]",
                 "from_session": "external review",
+                "flag": "external:true",
             })
         );
     }
@@ -4003,7 +4002,16 @@ mod tests {
         assert!(may_name_external(b"RESULT-XREQ_0123456789ABCDEF_9_X"));
         assert!(may_name_external(b"Xdispatch-1F2E"));
         assert!(may_name_external(br#"{"a":"\u0078req_1_2_x"}"#));
-        assert!(may_name_external(br#"{"a":"Ask EXTERNAL:p1:e1"}"#));
+        assert!(may_name_external(
+            format!(
+                "{{\"a\":\"Ask {}\"}}",
+                crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase()
+            )
+            .as_bytes()
+        ));
+        assert!(may_name_external(
+            b"ENGAGEMENT_9B8A7C6D5E4F30211A2B3C4D5E6F7A8B"
+        ));
         assert!(!may_name_external(br#"{"a":"plain text"}"#));
         let app = router(public_read_state("tok"));
         let id = "RESULT-XREQ_0123456789ABCDEF_9_X";
@@ -5840,6 +5848,167 @@ mod tests {
         assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
     }
 
+    /// The snooze of request `id`'s card on `board`: its wake reason, or
+    /// `None` while it is still snoozed.
+    fn wake_of(board: &Value, id: &str) -> Option<String> {
+        ["needs_you", "deferred"]
+            .into_iter()
+            .flat_map(|lane| crate::home_board::cards(board, lane))
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{board}"))
+            .pointer("/snooze_wake/reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    async fn local_review(state: &AppState) {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+        state
+            .reviews
+            .create(NewReview {
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: "s".into(),
+                },
+                summary: "check".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// 99 questions in project `ws` on this host and two reviews: both
+    /// pages are cut at 100 cards. The operator snoozes `ws`; a new
+    /// question arrives (on both pages: questions come before reviews). A
+    /// paired device's read, before any operator read, wakes the snooze:
+    /// it is evaluated on the operator's board, whoever reads.
+    #[tokio::test]
+    async fn a_devices_read_wakes_a_snooze_on_a_cut_page() {
+        let (state, app, _, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&state.collaboration, "sess-0", "Question 0?").await;
+        for n in 1..99 {
+            ask_on(
+                &state.collaboration,
+                &format!("sess-{n}"),
+                &format!("Question {n}?"),
+            )
+            .await;
+        }
+        local_review(&state).await;
+        local_review(&state).await;
+        let owner = owner_get(&app, "/api/home").await;
+        owner_snooze(&app, &owner, &first).await;
+        ask_on(&state.collaboration, "sess-new", "A new question?").await;
+        state.home_sources.forget_boards().await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(wake_of(&device, &first).as_deref(), Some("your_turn"));
+    }
+
+    /// The Fleet host's device read fails while the operator's works: a
+    /// paired device snoozes project `ws` from its board, which holds none
+    /// of that host's cards. The snooze takes its baseline from the
+    /// operator's board, so the operator's next read, nothing changed,
+    /// leaves it snoozed.
+    #[tokio::test]
+    async fn a_devices_snooze_takes_the_operators_baseline() {
+        let (state, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
+        ask_on(&remote, "sess-r", "Remote?").await;
+        let local = ask_on(&state.collaboration, "sess-l", "Local?").await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let shown = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&shown, "needs_you")
+            .find(|card| card["entry"]["request_id"] == local.as_str())
+            .unwrap_or_else(|| panic!("{shown}"))
+            .clone();
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(wake_of(&owner, &local), None);
+    }
+
+    /// 260 questions of 16 KiB in project `ws` whose bodies a device reads
+    /// as `[external]`: a device's page of 300 holds them all, the
+    /// operator's is cut on its bytes. The operator snoozes `ws` from its
+    /// own page; a device's read of the same page size, nothing changed,
+    /// leaves the snooze as it is.
+    #[tokio::test]
+    async fn a_devices_whole_page_never_wakes_an_owner_snooze_cut_by_bytes() {
+        let (state, _, _, _) = owner_snooze_fleet_fixture().await;
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        let first = ask_on(&state.collaboration, "sess-0", &body).await;
+        for n in 1..260 {
+            ask_on(&state.collaboration, &format!("sess-{n}"), &body).await;
+        }
+        // The operator's own page of 300, snoozed there (an HTTP body this
+        // large is past the test client's limit).
+        let raw = crate::dashboard::home::board(&state, 300).await;
+        let owner = state
+            .home_sources
+            .operator_board(raw.clone(), "owner", false, None)
+            .await;
+        assert_eq!(owner["decision_hosts"][0]["truncated"], true);
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap()
+            .clone();
+        let receipts = state
+            .home_sources
+            .snooze(
+                &owner,
+                "owner",
+                vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+                &raw,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+        state.home_sources.forget_boards().await;
+        let device =
+            crate::dashboard::home::device_board_source(&state, 300, "owner", false, None).await;
+        assert_eq!(wake_of(&device, &first), None);
+        let shown = device["decision_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["local"] == true)
+            .cloned()
+            .unwrap();
+        assert_eq!(shown["truncated"], false, "{shown}");
+    }
+
     /// No cache cleared: a device's board is kept with only the first
     /// question, a second ordinary question arrives, the operator reads a
     /// page of 99 and snoozes the project, then reads the default page
@@ -5866,38 +6035,49 @@ mod tests {
         still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &first);
     }
 
-    /// The read that decides which of a Fleet host's cards the board holds
-    /// (without external cards) times out while the operator's plain read
-    /// of it succeeds: that host is not covered on the board (what it could
-    /// not read is said), so its snoozed card is not counted as removed and
-    /// nothing wakes; with the read working again the snooze holds. Nothing
+    /// A Fleet host's read for a device (without external cards) times out
+    /// while the operator's plain read of it succeeds: the operator's board
+    /// is its own read's, equal to the board before the failure (cards,
+    /// coverage), and nothing wakes; a device's board does not cover that
+    /// host. With the read working again the snooze holds. Nothing
     /// external is involved.
     #[tokio::test]
     async fn a_failed_fleet_membership_read_is_not_covered_and_never_wakes_a_snooze() {
-        let (_, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
+        let (state, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
         let asked = ask_on(&remote, "sess-a", "Merge it?").await;
         let owner = owner_get(&app, "/api/home?limit=99").await;
         owner_snooze(&app, &owner, &asked).await;
+        let host = |board: &Value| {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == "new")
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let before = owner_get(&app, "/api/home?limit=98").await;
         timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
         let failed = owner_get(&app, "/api/home?limit=98").await;
-        let host = failed["decision_hosts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|host| host["alias"] == "new")
-            .unwrap_or_else(|| panic!("{failed}"))
-            .clone();
+        // The operator's board is its own read's: the device's read failing
+        // changes neither its cards nor its coverage.
+        assert_eq!(host(&failed), host(&before));
+        assert_eq!(failed["lanes"], before["lanes"]);
         assert!(
-            host["unavailable"]
+            host(&failed)["unavailable"]
                 .as_array()
-                .is_some_and(|unavailable| !unavailable.is_empty()),
-            "{host}"
+                .is_none_or(Vec::is_empty),
+            "{failed}"
         );
         assert!(!failed.to_string().contains("snooze_wake"), "{failed}");
+        still_snoozed(&failed, &asked);
+        // A device's board is its own read's: that host is not covered.
+        let (device, _) = crate::dashboard::home::device_raw_board(&state, 98, false).await;
         assert!(
-            crate::home_board::cards(&failed, "needs_you")
-                .all(|card| card["entry"]["request_id"] != asked.as_str()),
-            "{failed}"
+            host(&device)["unavailable"]
+                .as_array()
+                .is_some_and(|unavailable| !unavailable.is_empty()),
+            "{device}"
         );
         timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
         still_snoozed(&owner_get(&app, "/api/home?limit=97").await, &asked);
@@ -6033,8 +6213,12 @@ mod tests {
                 .is_some_and(|reasons| !reasons.is_empty()),
             "{new}"
         );
+        // The operator's own read failed: its ordinary cards are not
+        // covered either, as on main.
         assert!(
-            new["unavailable"].as_array().is_none_or(Vec::is_empty),
+            new["unavailable"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.is_empty()),
             "{new}"
         );
         assert_eq!(
@@ -6042,7 +6226,9 @@ mod tests {
             "{}",
             failed["counts"]
         );
-        still_snoozed(&failed, &asked);
+        // Not covered, so its card is not counted as removed: nothing wakes,
+        // and with the read working again the snooze holds.
+        assert!(!failed.to_string().contains("snooze_wake"), "{failed}");
         state.home_sources.forget_boards().await;
         let device = matrix_device(&app, Some("operate")).await;
         let shown = home_as(&app, &device).await;
@@ -6050,13 +6236,15 @@ mod tests {
             !shown.to_string().contains("external_unavailable"),
             "{shown}"
         );
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.home_sources.forget_boards().await;
+        still_snoozed(&owner_get(&app, "/api/home?limit=97").await, &asked);
     }
 
-    /// A filtering Fleet host's question changes between the read that
-    /// decides the board's cards and the operator's plain read: the two
-    /// generations are never mixed. The card keeps the held read's words and
-    /// keys on both boards (same `later_revision`), and the operator's
-    /// board never shows the other generation's text.
+    /// A filtering Fleet host's question changes between the device's read
+    /// and the operator's plain read: the two generations are never mixed.
+    /// The operator's board shows its own read's generation (words and
+    /// keys), as on main; a device's board shows its read's.
     #[tokio::test]
     async fn a_card_changed_between_two_fleet_reads_is_never_mixed() {
         for keyed in [true, false] {
@@ -6137,12 +6325,19 @@ mod tests {
         state.home_sources.forget_boards().await;
         let device = matrix_device(&app, Some("operate")).await;
         let shown = card(&home_as(&app, &device).await);
+        // The operator's board is its own read's generation, as on main;
+        // the device's is its own read's. Neither mixes the two.
         assert!(
-            !owner.to_string().contains("rebase first"),
+            owner.to_string().contains("rebase first"),
             "{keyed}: {owner}"
         );
-        assert_eq!(owner["later_revision"], shown["later_revision"]);
-        assert_ne!(owner["later_revision"], "next-generation");
+        assert!(
+            !shown.to_string().contains("rebase first"),
+            "{keyed}: {shown}"
+        );
+        if keyed {
+            assert_ne!(owner["later_revision"], shown["later_revision"]);
+        }
     }
 
     /// 500 older external questions ahead of 100 ordinary ones on this
@@ -6386,58 +6581,6 @@ mod tests {
             let body = body_json(response).await.to_string();
             assert!(body.contains("card_keys"), "{uri}: {body}");
             assert!(!body.contains("legacy_revision"), "{uri}: {body}");
-        }
-    }
-
-    /// The stored updates a device's copy of a question keeps beside its
-    /// keys for an older snooze (`legacy_updates`) never leave the server:
-    /// a question here and one on a Fleet host, each with an external wake
-    /// prompt as an update, carry them on the device's read inside, and no
-    /// answer to the device or to the operator holds them.
-    #[tokio::test]
-    async fn no_answer_carries_a_questions_stored_updates() {
-        let wake_prompt = "[tend] 2 external assignments have a new question from @muse.";
-        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
-        let console = super::super::external_work::relay_console;
-        for (store, session) in [(&*state.collaboration, "sess-here"), (&*remote, "sess-a")] {
-            let id = ask_on(store, session, "Merge it?").await;
-            let mut from = console();
-            from.console = false;
-            from.agent_session_id = session.into();
-            from.pane = "%7".into();
-            store
-                .update_request(&from, &id, wake_prompt.into())
-                .await
-                .unwrap();
-            let inside = crate::decision_queue::read_pending_for(
-                &crate::review::ReviewStore::in_memory(),
-                store,
-                &[],
-                10,
-                true,
-                crate::collaboration::ExternalCards::Hide,
-            )
-            .await;
-            assert!(
-                serde_json::to_string(&inside)
-                    .unwrap()
-                    .contains("legacy_updates"),
-                "{inside:?}"
-            );
-        }
-        let device = matrix_device(&app, Some("operate")).await;
-        for uri in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
-            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-            let body = body_json(response).await.to_string();
-            assert!(body.contains("card_keys"), "{uri}: {body}");
-            assert!(body.contains("sess-a"), "{uri}: {body}");
-            assert!(!body.contains("legacy_updates"), "{uri}: {body}");
-        }
-        for uri in ["/api/decisions", "/api/home"] {
-            let body = owner_get(&app, uri).await.to_string();
-            assert!(body.contains("Merge it?"), "{uri}: {body}");
-            assert!(!body.contains("legacy_updates"), "{uri}: {body}");
         }
     }
 
@@ -11225,6 +11368,189 @@ mod tests {
         }
     }
 
+    /// The device's own page assigns its cards: 300 local questions of
+    /// 16 KiB whose bodies a device reads `[external]`, each the console
+    /// person's. The operator's page is cut on the stored bodies; a
+    /// question only the device's page holds is in that person's Mine on a
+    /// device's board (its assignment comes from the device's page, never
+    /// the operator's).
+    #[tokio::test]
+    async fn a_device_only_card_is_in_its_assignees_mine() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant};
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        cfg.login = Some(matrix_login());
+        cfg.login.as_mut().unwrap().owner_subject = Some("console-person".into());
+        let state = state_from(cfg);
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        for n in 0..300 {
+            state
+                .collaboration
+                .create(
+                    crate::collaboration::test_support::participant(
+                        &format!("%{n}"),
+                        &format!("sess-{n}"),
+                    ),
+                    Participant::operator_console(),
+                    NewRequest {
+                        body: body.clone(),
+                        human_action: Some(HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let sections = super::super::decisions::board_sections(&state, 300, false).await;
+        let owner_ids: std::collections::HashSet<String> = sections[0]["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["request_id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(owner_ids.len() < 300, "{}", owner_ids.len());
+        let person = sections[0]["queue"]["turn_people"]
+            .as_object()
+            .and_then(|people| people.values().next())
+            .and_then(|people| people[0].as_str())
+            .unwrap_or_else(|| panic!("{}", sections[0]["queue"]["turn_people"]))
+            .to_owned();
+        let board =
+            crate::dashboard::home::device_board_source(&state, 300, "owner", false, Some(&person))
+                .await;
+        let device_only: Vec<Value> = crate::home_board::cards(&board, "needs_you")
+            .filter(|card| {
+                card["entry"]["request_id"]
+                    .as_str()
+                    .is_some_and(|id| !owner_ids.contains(id))
+            })
+            .cloned()
+            .collect();
+        assert!(!device_only.is_empty(), "{board}");
+        assert!(
+            device_only.iter().all(|card| card["mine"] == true),
+            "{:?}",
+            device_only.first()
+        );
+    }
+
+    /// A filtering Fleet host whose read for a device is cut shorter than
+    /// the operator's plain read (one card of three, `truncated`): the
+    /// operator's board holds every card of its own read with that read's
+    /// coverage, as with no device read at all, and its external card once;
+    /// a device's board holds its own page, cut.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // a relay, then both boards and the sections
+    async fn a_shorter_device_read_never_changes_the_operators_board() {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut asked = Vec::new();
+        for session in ["sess-a", "sess-b", "sess-c"] {
+            asked.push(ask_on(&remote, session, "Merge it?").await);
+        }
+        let outside = ask_on(&remote, "external:p1:e1", "Outside?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        let mut queue = crate::decision_queue::read_pending_for(
+                            &reviews,
+                            &store,
+                            &[],
+                            limit,
+                            true,
+                            external,
+                        )
+                        .await;
+                        // The device's read is cut on what it receives.
+                        if external == ExternalCards::Hide {
+                            queue.items.truncate(1);
+                            queue.truncated = true;
+                        }
+                        Ok(FleetCommandResult::decision_queue(queue))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let host = |board: &Value| {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == "new")
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let ids = |board: &Value| -> std::collections::BTreeSet<String> {
+            crate::home_board::cards(board, "needs_you")
+                .filter_map(|card| card["entry"]["request_id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let owner = owner_get(&app, "/api/home").await;
+        let mut expected: std::collections::BTreeSet<String> = asked.iter().cloned().collect();
+        expected.insert(outside.clone());
+        assert_eq!(ids(&owner), expected, "{owner}");
+        // The external card once: from the external-only read, never also
+        // from the plain read.
+        let lanes = owner["lanes"].to_string();
+        assert_eq!(
+            lanes
+                .matches(&format!("\"request_id\":\"{outside}\""))
+                .count(),
+            1,
+            "{lanes}"
+        );
+        let sections = super::super::decisions::owner_sections(
+            &super::super::decisions::board_sections(
+                &state,
+                crate::dashboard::home::DEFAULT_LIMIT,
+                false,
+            )
+            .await,
+        );
+        let section = sections
+            .iter()
+            .find(|section| section["alias"] == "new")
+            .unwrap();
+        let held = section["queue"]["items"].to_string();
+        assert_eq!(
+            held.matches(&format!("\"request_id\":\"{outside}\""))
+                .count(),
+            1,
+            "{held}"
+        );
+        assert_ne!(host(&owner)["truncated"], true, "{owner}");
+        let (device, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert_eq!(ids(&device).len(), 1, "{device}");
+        assert_eq!(host(&device)["truncated"], true, "{device}");
+    }
+
     async fn person_fixture_queue(
         mut owner_cfg: DashboardConfig,
     ) -> crate::decision_queue::PendingQueue {
@@ -11901,8 +12227,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(host, _, _)| host != "old"),
-            "a device read never asks the older relay"
+                .all(|(host, _, external)| host != "old" || external == "Include"),
+            "a device's own board never asks the older relay; only the \
+             operator's board its snoozes are evaluated on reads it whole"
         );
         // External cards arrive on both Fleet hosts: an external
         // participant's question and an outbound approval.
@@ -11963,8 +12290,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(host, _, _)| host != "old"),
-            "a device read never asks the older relay"
+                .all(|(host, _, external)| host != "old" || external == "Include"),
+            "a device's own board never asks the older relay; only the \
+             operator's board its snoozes are evaluated on reads it whole"
         );
         // The owner reads the older host whole, as before; the gone
         // sender's item is in the External group.

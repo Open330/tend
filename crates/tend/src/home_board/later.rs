@@ -16,9 +16,7 @@ mod projects;
 mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
-pub(crate) use projects::{
-    external_events as external_snooze_events, owner_sample, SNOOZE_EXTERNAL,
-};
+pub(crate) use projects::owner_sample;
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
@@ -109,13 +107,12 @@ impl Store {
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
             fields.remove(projects::QUIET_SAMPLE);
-            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators.get_mut(actor).is_some_and(|marks| {
             let rekeyed = rekey_marks(marks, &board);
-            record_wakes(marks, &activity, now, true, false) | rekeyed
+            record_wakes(marks, &activity, now, true) | rekeyed
         });
         apply_projection(
             &mut board,
@@ -140,16 +137,11 @@ impl Store {
     }
 
     /// A paired device's view, built from a board without external cards.
-    /// Wakes and baselines read only the board's sample without external
-    /// cards ([`Activity`]), which a device's board and the operator's agree
-    /// on, so an ordinary wake a device sees is recorded and saved exactly
-    /// as the operator's read saves it: a snoozed card an ordinary decision
-    /// woke stays returned even if that decision is answered before the
-    /// operator reads Home. A host whose queue the device's read did not
-    /// read in full (one that needs an update) is left to the operator's
-    /// read ([`Activity::device_wake_reason`]), and settling an older
-    /// snooze's baseline needs the operator's read or the canonical list
-    /// ([`record_wakes`]).
+    /// It decides and saves no wake: every snooze is evaluated on the
+    /// operator's board ([`Self::apply`]), whoever reads, and a device's
+    /// read runs that evaluation first (`home::device_board_source`), so its
+    /// own page, cut and baseline never decide one. It shows the marks as
+    /// they are.
     pub(super) async fn view(
         &self,
         mut board: Value,
@@ -161,14 +153,9 @@ impl Store {
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
             fields.remove(projects::QUIET_SAMPLE);
-            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
-        let mut operators = self.operators.clone().lock_owned().await;
-        let changed = operators.get_mut(actor).is_some_and(|marks| {
-            let rekeyed = rekey_marks(marks, &board);
-            record_wakes(marks, &activity, now, false, true) | rekeyed
-        });
+        let operators = self.operators.lock().await;
         apply_projection(
             &mut board,
             operators.get(actor),
@@ -178,16 +165,6 @@ impl Store {
             &activity,
             self.stale_after.unwrap_or(DEFAULT_STALE_AGE),
         );
-        if changed {
-            // As in [`Self::apply`]: the lock is held through the write.
-            let store = self.clone();
-            let _ = tokio::spawn(async move {
-                if let Err(error) = store.persist(&operators).await {
-                    tracing::warn!(%error, "could not persist project snooze returns");
-                }
-            })
-            .await;
-        }
         board
     }
 
@@ -196,7 +173,6 @@ impl Store {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
             fields.remove(projects::QUIET_SAMPLE);
-            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
         let mut marks = self
@@ -206,7 +182,7 @@ impl Store {
             .get(actor)
             .cloned()
             .unwrap_or_default();
-        record_wakes(&mut marks, &activity, now, false, false);
+        record_wakes(&mut marks, &activity, now, false);
         apply_projection(
             &mut board,
             Some(&marks),
@@ -432,7 +408,6 @@ fn record_wakes(
     activity: &Activity,
     now: OffsetDateTime,
     operator: bool,
-    device: bool,
 ) -> bool {
     let mut changed = false;
     for (key, mark) in marks {
@@ -446,12 +421,7 @@ fn record_wakes(
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
-            if device {
-                activity.device_wake_reason(snooze)
-            } else {
-                activity.wake_reason(snooze)
-            }
-            .map(|reason| (reason, now))
+            activity.wake_reason(snooze).map(|reason| (reason, now))
         };
         if let Some((reason, at)) = wake {
             snooze.returned(Wake {
@@ -1191,11 +1161,10 @@ fn apply_projection(
         }
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
-        // Read above; no reader needs them ([`crate::decision_queue::CardKeys`]).
+        // Read above; no reader needs it ([`crate::decision_queue::CardKeys`]).
         for keys in ["/entry/card_keys", "/card_keys"] {
             if let Some(keys) = card.pointer_mut(keys).and_then(Value::as_object_mut) {
                 keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
-                keys.remove(crate::decision_queue::LEGACY_UPDATES_FIELD);
             }
         }
         if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
@@ -1846,15 +1815,13 @@ mod tests {
             asked
         };
         // The device route's boards: both built from the reads a device
-        // gets, the device's copy carrying the canonical external list.
+        // gets.
         let device_board = |input: &BoardInput| {
             let draft = crate::home_board::draft(input);
             let parts = draft.external_parts();
-            let (mut owner, mut device) = draft.finish_for_device(None, input);
+            let (owner, mut device) = draft.finish_for_device(None, input);
             let keys = unit_keys(&owner, Some(&device), &parts, &[9; 32]);
-            attach_unit_keys(&mut owner, &keys, false);
             attach_unit_keys(&mut device, &keys, true);
-            device[projects::SNOOZE_EXTERNAL] = projects::external_events(&owner);
             device
         };
         let woke = |store: &Store| {
@@ -2140,87 +2107,6 @@ mod tests {
         );
         let added = keyed_owner(&input(vec![question("first"), question_after("second", 1)]));
         assert!(woken(&store, &added, "human:mba:first").await);
-    }
-
-    /// A snooze main saved holds an ordinary question and an external
-    /// card's. A paired device's board alone (no external card on it) never
-    /// settles it: no wake. With the canonical list the server puts on a
-    /// device's board ([`projects::SNOOZE_EXTERNAL`]) a device's read drops
-    /// the external hash and settles it: still no wake. The ordinary
-    /// question answered after that wakes it on a device's read.
-    #[tokio::test]
-    async fn a_devices_read_settles_an_upgraded_snooze_only_from_canonical_data() {
-        let card = |id: &str, from: &str| {
-            json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
-                "host": "h", "actionable": true,
-                "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
-        };
-        let board = |items: Vec<Value>| {
-            json!({
-                "generated_at": "2026-12-14T00:00:00Z",
-                "decision_hosts": [{"alias": "h",
-                    "covers": ["questions", "waiting agents", "review items"]}],
-                "lanes": {"needs_you": {"groups": [{"items": items}]}},
-            })
-        };
-        // Upgraded boards carry keys; main's baseline holds each card's
-        // event as main hashed it.
-        let keyed = |mut card: Value| {
-            let legacy = shown_revision(&card);
-            let id = card["id"].as_str().unwrap().to_owned();
-            card["entry"]["card_keys"] =
-                json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
-            card
-        };
-        let ordinary = || keyed(card("a", "sess"));
-        let external = || keyed(card("x", "external:p1:e1"));
-        let main = Activity::read(&board(vec![card("a", "sess"), card("x", "external:p1:e1")]));
-        let mut saved = main.snooze("p").unwrap().released();
-        saved = {
-            let mut value = serde_json::to_value(&saved).unwrap();
-            value["baseline"] = serde_json::to_value(main.projects_of("p")).unwrap();
-            serde_json::from_value(value).unwrap()
-        };
-        let key = format!("snooze:{}", public_id("a"));
-        let store = Store::open(None).unwrap();
-        store.operators.lock().await.insert(
-            "owner".into(),
-            HashMap::from([(
-                key.clone(),
-                Mark {
-                    snooze: Some(saved),
-                    ..Mark::default()
-                },
-            )]),
-        );
-        let woke = |store: &Store| {
-            let store = store.clone();
-            let key = key.clone();
-            async move {
-                store.operators.lock().await["owner"][&key]
-                    .snooze
-                    .as_ref()
-                    .unwrap()
-                    .wake
-                    .is_some()
-            }
-        };
-        let device = |items: Vec<Value>| {
-            let mut shown = board(items);
-            shown[projects::SNOOZE_EXTERNAL] =
-                projects::external_events(&board(vec![ordinary(), external()]));
-            shown
-        };
-        store
-            .view(board(vec![ordinary()]), "owner", false, None)
-            .await;
-        assert!(!woke(&store).await);
-        store
-            .view(device(vec![ordinary()]), "owner", false, None)
-            .await;
-        assert!(!woke(&store).await);
-        store.view(device(Vec::new()), "owner", false, None).await;
-        assert!(woke(&store).await);
     }
 
     /// Main's project-snooze rule, as origin/main has it: each card's event
@@ -2666,9 +2552,9 @@ mod tests {
 
     /// Later and Dismiss seen marks saved before cards carried keys hold the
     /// revision of the card as stored. A device's read, the first after the
-    /// upgrade and showing a generic summary, still honors them and moves
-    /// them to the keyed revision (its host's legacy revision of the stored
-    /// card, not the text the device is shown).
+    /// upgrade and showing a generic summary, still honors them: the
+    /// operator's board of the same reads, evaluated first, moves them to
+    /// the keyed revision.
     #[tokio::test]
     async fn marks_saved_before_cards_carried_keys_move_on_a_devices_first_read() {
         let stored = |id: &str| {
@@ -2699,6 +2585,12 @@ mod tests {
                 keyed_review("seen", true, "keyed-seen"),
             ])
         };
+        let owner = || {
+            one_lane_board(vec![
+                keyed_review("later", false, "keyed-later"),
+                keyed_review("seen", false, "keyed-seen"),
+            ])
+        };
         assert_ne!(
             shown_revision(&keyed_review("later", true, "x")),
             revision(&stored("later"))
@@ -2708,7 +2600,7 @@ mod tests {
                 .filter_map(|card| card["id"].as_str().map(str::to_owned))
                 .collect()
         };
-        let shown = store.view(device(), "owner", false, None).await;
+        let shown = device_read(&store, owner(), device(), "owner").await;
         assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
         assert!(lane(&shown, "needs_you").is_empty(), "{shown}");
         assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
@@ -2722,9 +2614,8 @@ mod tests {
         assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
     }
 
-    /// A snooze saved before cards carried keys: a device's read moves its
-    /// baseline (its host's legacy revisions of the stored cards) and
-    /// compares as usual. Read alone it does not wake; a new ordinary
+    /// A snooze saved before cards carried keys: a device's read (evaluated
+    /// on the operator's board) moves its baseline and compares as usual. Read alone it does not wake; a new ordinary
     /// decision a device reads wakes it, and that wake stays after the
     /// decision is answered, for the operator's read too.
     #[tokio::test]
@@ -2762,22 +2653,25 @@ mod tests {
             }
         };
         let review = |device| keyed_review("r", device, "k1");
-        store
-            .view(one_lane_board(vec![review(true)]), "owner", false, None)
-            .await;
+        device_read(
+            &store,
+            one_lane_board(vec![review(false)]),
+            one_lane_board(vec![review(true)]),
+            "owner",
+        )
+        .await;
         assert_eq!(wake(&store).await, None);
         let mut asked = keyed_review("q", true, "kq");
         asked["entry"] = json!({"kind": "human_request", "request_id": "q",
             "from_session_id": "s", "body": "Merge it?",
             "card_keys": {"revision": "kq", "updates": "uq"}});
-        store
-            .view(
-                one_lane_board(vec![review(true), asked]),
-                "owner",
-                false,
-                None,
-            )
-            .await;
+        device_read(
+            &store,
+            one_lane_board(vec![review(false), asked.clone()]),
+            one_lane_board(vec![review(true), asked]),
+            "owner",
+        )
+        .await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
         // Answered before the operator reads: the wake stays.
         let owner = store
@@ -2787,130 +2681,11 @@ mod tests {
         assert!(owner.to_string().contains("snooze_wake"), "{owner}");
     }
 
-    /// A released snooze (saved before cards carried keys) over an ordinary
-    /// question one of whose listed updates is an external wake prompt: the
-    /// baseline holds the event over the updates as stored. A paired
-    /// device's copy reads that update generic, and carries the stored
-    /// updates beside its keys, so the device's first read moves the event
-    /// as the operator's does: neither order wakes the snooze. A new update
-    /// still wakes it. Without anything external the device's copy carries
-    /// nothing extra (as on main).
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn a_released_snooze_over_an_external_update_wakes_on_neither_read() {
-        let wake_prompt = "[tend] 2 external assignments have a new question from @muse.";
-        let request = |updates: &[&str]| -> crate::collaboration::CollaborationRequest {
-            let author = json!({"agent_kind":"codex","agent_session_id":"a","pane":"%1",
-                "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"});
-            let updates: Vec<Value> = updates
-                .iter()
-                .enumerate()
-                .map(|(n, body)| {
-                    json!({"sequence": n + 1, "author": author, "body": body,
-                           "at": "2026-12-14T00:10:00Z"})
-                })
-                .collect();
-            serde_json::from_value(json!({
-                "id": "q", "kind": "question", "body": "Merge?", "expects_reply": true,
-                "work_mode": "read_only", "status": "queued",
-                "created_at": "2026-12-14T00:00:00Z", "human_action": "choice",
-                "from": author,
-                "to": {"agent_kind":"codex","agent_session_id":"console","pane":"console","console":true,
-                       "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"},
-                "updates": updates,
-            }))
-            .unwrap()
-        };
-        let card = |entry: &crate::decision_queue::PendingItem| {
-            json!({"type": "decision", "id": "q", "authority": "q", "project_id": "p",
-                   "host": "h", "actionable": true,
-                   "entry": serde_json::to_value(entry).unwrap()})
-        };
-        let board = |card: Value| {
-            json!({
-                "generated_at": "2026-12-14T00:00:00Z",
-                "decision_hosts": [{"alias": "h", "covers": ["questions", "waiting agents", "review items"]}],
-                "lanes": {"needs_you": {"groups": [{"items": [card]}]}},
-            })
-        };
-        let boards = |updates: &[&str]| {
-            let (owner, device) = crate::decision_queue::keyed_views_for_test(&[request(updates)]);
-            (board(card(&owner.items[0])), board(card(&device.items[0])))
-        };
-        let (owner, device) = boards(&[wake_prompt]);
-        let shown = &device["lanes"]["needs_you"]["groups"][0]["items"][0]["entry"];
-        assert_eq!(
-            shown["updates"][0]["body"],
-            crate::decision_queue::GENERIC_QUESTION_TEXT
-        );
-        assert!(shown["card_keys"]["legacy_updates"].is_array(), "{shown}");
-        // The released build's board: the card as stored, without keys.
-        let mut released = owner.clone();
-        released["lanes"]["needs_you"]["groups"][0]["items"][0]["entry"]
-            .as_object_mut()
-            .unwrap()
-            .remove("card_keys");
-        let before = Activity::read(&released);
-        let snooze = before.snooze("p").unwrap().released();
-        let key = format!("snooze:{}", public_id("q"));
-        let seeded = || {
-            let store = Store::open(None).unwrap();
-            let snooze = snooze.clone();
-            let key = key.clone();
-            async move {
-                store.operators.lock().await.insert(
-                    "owner".into(),
-                    HashMap::from([(
-                        key,
-                        Mark {
-                            snooze: Some(snooze),
-                            ..Mark::default()
-                        },
-                    )]),
-                );
-                store
-            }
-        };
-        let wake = |store: &Store| {
-            let store = store.clone();
-            let key = key.clone();
-            async move {
-                store.operators.lock().await["owner"][&key]
-                    .snooze
-                    .as_ref()
-                    .unwrap()
-                    .wake
-                    .as_ref()
-                    .map(|wake| wake.reason.clone())
-            }
-        };
-        // A device's read first, then the operator's.
-        let store = seeded().await;
-        store.view(device.clone(), "owner", false, None).await;
-        assert_eq!(wake(&store).await, None, "device first");
-        store.apply(owner.clone(), "owner", false, None).await;
-        assert_eq!(wake(&store).await, None, "then the operator");
-        store.view(device.clone(), "owner", false, None).await;
-        assert_eq!(wake(&store).await, None, "then a device again");
-        // The operator's read first, then a device's.
-        let store = seeded().await;
-        store.apply(owner.clone(), "owner", false, None).await;
-        assert_eq!(wake(&store).await, None, "operator first");
-        store.view(device.clone(), "owner", false, None).await;
-        assert_eq!(wake(&store).await, None, "then a device");
-        // A new update wakes it on a device's read.
-        let (_, newer) = boards(&[wake_prompt, "One more thing"]);
-        store.view(newer, "owner", false, None).await;
-        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
-        // Nothing external: the device's copy is the operator's, keys and all.
-        let (owner, device) = boards(&["One more thing"]);
-        assert_eq!(owner, device);
-    }
-
-    /// A released snooze over two Fleet hosts: a device's read with one host
-    /// offline moves part of it, a later device read with the host back
-    /// finishes it, and then an ordinary card's removal wakes it on a
-    /// device's read; the operator's read keeps that wake.
+    /// A released snooze over two Fleet hosts: a device's read (evaluated on
+    /// the operator's board of the same reads) with one host offline moves
+    /// part of it, a later one with the host back finishes it, and then an
+    /// ordinary card's removal wakes it; the operator's read keeps that
+    /// wake.
     #[tokio::test]
     async fn a_released_snooze_moved_over_device_reads_wakes_and_the_wake_stays() {
         let stored = |id: &str, host: &str| {
@@ -2970,35 +2745,35 @@ mod tests {
                     .map(|wake| wake.reason.clone())
             }
         };
-        store
-            .view(
-                board(offline, vec![keyed("a", "h1", true)]),
-                "owner",
-                false,
-                None,
-            )
-            .await;
+        device_read(
+            &store,
+            board(offline.clone(), vec![keyed("a", "h1", false)]),
+            board(offline, vec![keyed("a", "h1", true)]),
+            "owner",
+        )
+        .await;
         assert_eq!(wake(&store).await, None);
-        store
-            .view(
-                board(
-                    both.clone(),
-                    vec![keyed("a", "h1", true), keyed("b", "h2", true)],
-                ),
-                "owner",
-                false,
-                None,
-            )
-            .await;
+        device_read(
+            &store,
+            board(
+                both.clone(),
+                vec![keyed("a", "h1", false), keyed("b", "h2", false)],
+            ),
+            board(
+                both.clone(),
+                vec![keyed("a", "h1", true), keyed("b", "h2", true)],
+            ),
+            "owner",
+        )
+        .await;
         assert_eq!(wake(&store).await, None);
-        store
-            .view(
-                board(both.clone(), vec![keyed("a", "h1", true)]),
-                "owner",
-                false,
-                None,
-            )
-            .await;
+        device_read(
+            &store,
+            board(both.clone(), vec![keyed("a", "h1", false)]),
+            board(both.clone(), vec![keyed("a", "h1", true)]),
+            "owner",
+        )
+        .await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
         store
             .apply(
@@ -3252,15 +3027,23 @@ mod tests {
             }
             keyed_unit_boards(owner, device)
         };
-        let (_, device) = boards(true);
-        store.view(device, "owner", false, None).await;
+        let (owner, device) = boards(true);
+        device_read(&store, owner, device, "owner").await;
         assert_eq!(wake(&store).await, None);
-        let (_, device) = boards(false);
-        store.view(device, "owner", false, None).await;
+        let (owner, device) = boards(false);
+        device_read(&store, owner, device, "owner").await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
         let (owner, _) = boards(false);
         store.apply(owner, "owner", false, None).await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+    }
+
+    /// A paired device's read as the server runs it: every snooze evaluated
+    /// on the operator's board of the same reads (`owner`), then the
+    /// device's own view, which decides nothing.
+    async fn device_read(store: &Store, owner: Value, device: Value, actor: &str) -> Value {
+        store.apply(owner, actor, false, None).await;
+        store.view(device, actor, false, None).await
     }
 
     #[tokio::test]
@@ -3270,7 +3053,7 @@ mod tests {
         snooze_card(&store, &quiet, "q0-0").await;
         let mut changed = quiet.clone();
         changed.decisions[0]["queue"]["items"][3]["body"] = json!("ordinary change");
-        let device = store.view(build(&changed), "alice", false, None).await;
+        let device = device_read(&store, build(&changed), build(&changed), "alice").await;
         assert_eq!(
             card(&device, "needs_you", "q0-0")["snooze_wake"]["reason"],
             "your_turn"
@@ -3363,7 +3146,7 @@ mod tests {
         };
         for step in [&quiet, &changed, &removed, &quiet] {
             let raw = build(step);
-            let shown = device.view(raw.clone(), "alice", false, None).await;
+            let shown = device_read(&device, raw.clone(), raw.clone(), "alice").await;
             let expected = operator.apply(raw, "alice", false, None).await;
             assert_eq!(strip(shown), strip(expected));
             assert_eq!(saved(&device).await, saved(&operator).await);
@@ -3401,7 +3184,13 @@ mod tests {
             .await;
         assert_eq!(card(&owner, "deferred", "q0-0")["snooze_wake"], Value::Null);
         assert!(cards(&owner, "needs_you").any(|c| c["entry"]["request_id"] == "ext-1"));
-        let device = store.view(build(&quiet), "alice", false, None).await;
+        let device = device_read(
+            &store,
+            build(&with_external(&quiet)),
+            build(&quiet),
+            "alice",
+        )
+        .await;
         assert_eq!(
             card(&device, "deferred", "q0-0")["snooze_wake"],
             Value::Null
@@ -3409,7 +3198,13 @@ mod tests {
         // An ordinary change still wakes it, in both views.
         let mut changed = quiet.clone();
         changed.decisions[0]["queue"]["items"][3]["body"] = json!("ordinary change");
-        let device = store.view(build(&changed), "alice", false, None).await;
+        let device = device_read(
+            &store,
+            build(&with_external(&changed)),
+            build(&changed),
+            "alice",
+        )
+        .await;
         assert_eq!(
             card(&device, "needs_you", "q0-0")["snooze_wake"]["reason"],
             "your_turn"

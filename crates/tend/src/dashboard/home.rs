@@ -366,13 +366,6 @@ async fn device_board_with(
     let key = unit_key(state).await;
     let keys = home_board::unit_keys(&owner, Some(&board), &parts, &key);
     home_board::attach_unit_keys(&mut board, &keys, true);
-    // Which old snooze events were external participants' cards, from the
-    // operator's board of the same reads (hashes only; the projection takes
-    // it out): a device's read settles an older snooze from these, never
-    // from what the device sees.
-    let mut owner = owner;
-    home_board::attach_unit_keys(&mut owner, &keys, false);
-    board[home_board::SNOOZE_EXTERNAL] = home_board::external_snooze_events(&owner);
     board
 }
 
@@ -448,9 +441,27 @@ async fn shared_device_board(
     built
 }
 
+/// The operator's board a device's read evaluates snoozes on: the one the
+/// operator's own read built within [`home_board::BOARD_REUSE`] when there
+/// is one, else built now. It never stores what it builds, so a device's
+/// read never makes the operator's next read older.
+async fn owner_board_for_device(state: &AppState, limit: usize) -> Value {
+    {
+        let last = state.home_sources.last_board.lock().await;
+        if let Some((at, board)) = last.as_ref() {
+            if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
+                return board.clone();
+            }
+        }
+    }
+    board(state, limit).await
+}
+
 /// The board for a paired device's `/api/device/home` and
-/// `/api/decisions/turn`: [`device_raw_board`] projected for the device's
-/// person without writing operator state, plus how many external cards wait
+/// `/api/decisions/turn`: first every snooze evaluated on the operator's
+/// board (the one write, as the operator's own read makes it), then
+/// [`device_raw_board`] projected for the device's person, which decides
+/// nothing, plus how many external cards wait
 /// per host for this device (`external_counts`, read only by the device
 /// projection, which never copies it out).
 pub(in crate::dashboard) async fn device_board_source(
@@ -460,6 +471,16 @@ pub(in crate::dashboard) async fn device_board_source(
     decide_only: bool,
     person: Option<&str>,
 ) -> Value {
+    // Every snooze is evaluated on the operator's board, whoever reads
+    // (main's evaluation, as the operator's own read makes it): the
+    // device's page, cut and baseline never decide a wake. This is one
+    // operator board per device read, of the same page size
+    // ([`owner_board_for_device`]).
+    let owner = owner_board_for_device(state, limit).await;
+    let _ = state
+        .home_sources
+        .operator_board(owner, actor, false, None)
+        .await;
     let (board, counted) = shared_device_board(state, limit).await;
     let counts = super::decisions::external_counts(&counted, person);
     let mut scoped = state

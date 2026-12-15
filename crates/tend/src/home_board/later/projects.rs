@@ -56,14 +56,6 @@ pub(super) struct Snooze {
 /// ([`owner_sample`]); read and removed by the projection.
 pub(super) const QUIET_SAMPLE: &str = "snooze_sample";
 
-/// The board field a paired device's board carries (server-side, read and
-/// removed by the projection like [`QUIET_SAMPLE`]): the snooze events of
-/// the external participants' cards the operator's board, built from the
-/// same reads, shows ([`external_events`]). With it a device's read tells an
-/// external card's old event from an ordinary one from the canonical data,
-/// never from what the device sees.
-pub(crate) const SNOOZE_EXTERNAL: &str = "snooze_external";
-
 /// The sample a board gives snoozes, without external cards, and the hosts
 /// whose decisions it saw only in part.
 #[derive(Default, Deserialize, Serialize)]
@@ -119,20 +111,6 @@ fn flag_external(value: &mut Value) {
     }
 }
 
-/// The snooze events (current and as a baseline saved before cards carried
-/// keys holds them) of every external participant's card `owner` (the
-/// operator's board) shows: what a paired device's board built from the
-/// same reads carries as [`SNOOZE_EXTERNAL`]. Hashes only.
-pub(crate) fn external_events(owner: &Value) -> Value {
-    let events: BTreeSet<String> = ["needs_you", "fyi"]
-        .into_iter()
-        .flat_map(|lane| cards(owner, lane))
-        .filter(|card| external_card(card))
-        .flat_map(|card| [card_event(card).0, legacy_event(card)])
-        .collect();
-    json!(events)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Wake {
     pub(super) reason: String,
@@ -160,42 +138,9 @@ pub(super) struct Activity {
     /// board shows it), and its keyed event now ([`Activity::rekey`]).
     legacy: HashMap<String, String>,
     /// The events of the external participants' cards the operator's board
-    /// shows, current and legacy: this board's own (the operator's), or the
-    /// canonical list a device's board carries ([`SNOOZE_EXTERNAL`]).
+    /// shows, current and legacy.
     external: HashSet<String>,
-    /// Whether `external` came from the canonical list on a device's board.
-    canonical: bool,
-    /// The hosts whose queue this board did not read in full or read cut
-    /// ([`unread_queues`]): the board may not fold an agent into its
-    /// question there, or its page may hold other cards than the
-    /// operator's, so a device's read decides nothing for them
-    /// ([`Activity::device_wake_reason`]).
-    unread_queues: HashSet<String>,
     observed: OffsetDateTime,
-}
-
-/// The board's decision hosts it did not read in full: one that needs an
-/// update, failed, or left a source out (`covers` short, or an
-/// `unavailable` note such as a failed human-request read), or whose page
-/// was cut (`truncated`: a device's page is cut on what the device
-/// receives, so it can hold cards the operator's page does not, and the
-/// other way round).
-fn unread_queues(board: &Value) -> HashSet<String> {
-    board["decision_hosts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|host| {
-            host["truncated"] == true
-                || host["covers"]
-                    .as_array()
-                    .is_none_or(|covers| covers.len() < 3)
-                || host["unavailable"]
-                    .as_array()
-                    .is_some_and(|reasons| !reasons.is_empty())
-        })
-        .filter_map(|host| str_of(host, "alias").map(str::to_owned))
-        .collect()
 }
 
 /// The board's decision hosts read only in part, and those read in full.
@@ -224,16 +169,17 @@ fn external_card(card: &Value) -> bool {
 }
 
 /// The event a baseline saved before cards carried keys holds for a card:
-/// main's, from its revision and its updates as stored. A paired device's
-/// copy of a question whose updates its rewrite changed carries the stored
-/// ones beside its keys ([`crate::decision_queue::CardKeys::legacy_updates`],
-/// server-side only), so its read and the operator's compute the same event;
-/// any other card's updates are as stored on this board.
+/// main's, from its revision as stored, with its updates as this board
+/// shows them.
 fn legacy_event(card: &Value) -> String {
-    let updates = super::card_keys(card)
-        .and_then(|keys| keys.get(crate::decision_queue::LEGACY_UPDATES_FIELD))
-        .unwrap_or(&card["entry"]["updates"]);
-    public_id(&json!([identity(card), legacy_revision(card), updates]).to_string())
+    public_id(
+        &json!([
+            identity(card),
+            legacy_revision(card),
+            card["entry"]["updates"]
+        ])
+        .to_string(),
+    )
 }
 
 /// A card's snooze event: keyed when the card carries keys (a unit's from
@@ -372,11 +318,6 @@ impl Activity {
                 partial,
                 read,
             });
-        // A device's board shows no external card: the canonical list it
-        // carries says which events were.
-        let canonical = board
-            .get(SNOOZE_EXTERNAL)
-            .and_then(|events| BTreeSet::<String>::deserialize(events).ok());
         Self {
             projects,
             quiet: sample.projects,
@@ -386,19 +327,10 @@ impl Activity {
             scheduled_observed,
             card_projects,
             legacy,
-            canonical: canonical.is_some(),
-            unread_queues: unread_queues(board),
-            external: canonical.map_or(external, |events| events.into_iter().collect()),
+            external,
             observed: super::parse_time(str_of(board, "generated_at"))
                 .unwrap_or_else(OffsetDateTime::now_utc),
         }
-    }
-
-    /// The full sample of `project` (external cards included), as main's
-    /// baselines held it.
-    #[cfg(test)]
-    pub(super) fn projects_of(&self, project: &str) -> Sample {
-        self.projects.get(project).cloned().unwrap_or_default()
     }
 
     pub(super) fn stamps(&self) -> HashMap<&str, String> {
@@ -441,13 +373,12 @@ impl Activity {
     /// compared whole from then on. Any other event it cannot map to an
     /// ordinary card's ([`Self::rekey`]) stays, so it counts as a removal
     /// and wakes the snooze as main would. A host read in part waits; it
-    /// never holds another host back. Only a read that can tell external
-    /// cards apart does this: the operator's, or a device's carrying the
-    /// canonical list ([`SNOOZE_EXTERNAL`]); a device's board alone never
-    /// drops or settles anything. Once every host's part is settled the
+    /// never holds another host back. Only the operator's board, which can
+    /// tell external cards apart, does this (every snooze is evaluated on
+    /// it, whoever reads). Once every host's part is settled the
     /// snooze is quiet. It is saved like any other change.
     pub(super) fn settle_quiet(&self, mark: &mut Snooze, operator: bool) -> bool {
-        if mark.quiet || !mark.host_scoped || !(operator || self.canonical) {
+        if mark.quiet || !mark.host_scoped || !operator {
             return false;
         }
         let empty = Sample::default();
@@ -585,25 +516,6 @@ impl Activity {
     /// whole only once that part is settled or every event in it was moved
     /// to an ordinary card's keyed one.
     pub(super) fn wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
-        self.wake_reason_skipping(mark, &HashSet::new())
-    }
-
-    /// [`Activity::wake_reason`] for a paired device's read, which leaves out
-    /// the queue of a Fleet host that needs an update (or reads it in part):
-    /// the operator's board folds an idle agent into the question it waits
-    /// on, a board without that question shows the agent on its own, so a
-    /// device's read compares no decision card on a host whose queue it did
-    /// not read in full. The operator's read decides those hosts, as main
-    /// does.
-    pub(super) fn device_wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
-        self.wake_reason_skipping(mark, &self.unread_queues)
-    }
-
-    fn wake_reason_skipping(
-        &self,
-        mark: &Snooze,
-        unread: &HashSet<String>,
-    ) -> Option<&'static str> {
         if !mark.host_scoped || self.observed < mark.observed {
             return None;
         }
@@ -625,13 +537,11 @@ impl Activity {
             let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
                 !new.is_subset(old) || (whole && new != old)
             };
-            if !unread.contains(host) {
-                if changed(&before.turn, &after.turn) {
-                    return Some("your_turn");
-                }
-                if changed(&before.fyi, &after.fyi) {
-                    return Some("fyi");
-                }
+            if changed(&before.turn, &after.turn) {
+                return Some("your_turn");
+            }
+            if changed(&before.fyi, &after.fyi) {
+                return Some("fyi");
             }
             if self.backlog_observed.contains(host) && before.backlog != after.backlog {
                 return Some("backlog");
@@ -651,9 +561,9 @@ mod tests {
     /// A snooze saved by main holds questions A and B on one host; B is
     /// answered before the first upgraded read. The operator's read maps A
     /// to its keyed event, keeps B (no external card it shows) and wakes,
-    /// as main does. A paired device's read carrying the canonical list
-    /// ([`SNOOZE_EXTERNAL`]) wakes the same way; a device's board without it
-    /// neither settles nor drops B and does not wake.
+    /// as main does. A read that is not the operator's neither settles nor
+    /// drops B and does not wake (a device's read is evaluated on the
+    /// operator's board).
     #[test]
     fn an_upgraded_snooze_wakes_on_a_removal_its_first_read_cannot_map() {
         let stored = |id: &str| {
@@ -680,9 +590,6 @@ mod tests {
         let main = Activity::read(&board(vec![stored("a"), stored("b")]));
         let saved = main.snooze("p").unwrap().released();
         let upgraded = Activity::read(&board(vec![keyed("a")]));
-        let mut canonical = board(vec![keyed("a")]);
-        canonical[SNOOZE_EXTERNAL] = external_events(&board(vec![keyed("a")]));
-        let device = Activity::read(&canonical);
         let step = |read: &Activity, mark: &mut Snooze, operator: bool| {
             read.rekey(mark);
             read.settle_quiet(mark, operator);
@@ -693,8 +600,6 @@ mod tests {
             step(&upgraded, &mut operator_first, true),
             Some("your_turn")
         );
-        let mut device_first = saved.clone();
-        assert_eq!(step(&device, &mut device_first, false), Some("your_turn"));
         let mut bare = saved.clone();
         assert_eq!(step(&upgraded, &mut bare, false), None);
         assert!(!bare.quiet);
@@ -1060,7 +965,7 @@ mod tests {
             let mut marks = HashMap::from([("snooze:tend".to_owned(), mark)]);
             let mut step = |read: &Value| {
                 let now = OffsetDateTime::now_utc();
-                super::super::record_wakes(&mut marks, &Activity::read(read), now, true, false);
+                super::super::record_wakes(&mut marks, &Activity::read(read), now, true);
                 marks["snooze:tend"]
                     .snooze
                     .as_ref()

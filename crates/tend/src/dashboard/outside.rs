@@ -163,9 +163,17 @@ pub(crate) async fn batch(
         (raw, board)
     };
     let Action::Waiting(plan) = request.action else {
+        // A snooze's baseline is the operator's board, whoever sets it:
+        // every snooze is evaluated on that board, so a device's page, cut
+        // or wording never seeds one.
+        let baseline = if device {
+            home::board(state, home::DEFAULT_LIMIT).await
+        } else {
+            raw
+        };
         return state
             .home_sources
-            .snooze(&board, actor, request.cards, &raw, device)
+            .snooze(&board, actor, request.cards, &baseline, device)
             .await;
     };
     let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")

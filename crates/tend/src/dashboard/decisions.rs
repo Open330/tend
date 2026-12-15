@@ -506,7 +506,7 @@ pub(in crate::dashboard) async fn board_sections(
                         ),
                     );
                     let started = started_at(&host);
-                    let mut section = with_operator_words(held, &plain, &started);
+                    let mut section = owner_section(plain, &held, &started);
                     add_external_cards(&mut section, &external);
                     section
                 },
@@ -565,11 +565,14 @@ async fn local_board_section(state: &AppState, alias: String, limit: usize) -> s
             item["device_view"] = json(shown);
         }
     }
-    // A device's own page (ordered and bounded on what it receives), each
-    // card as stored with the device's words as `device_view`: the device's
-    // copy of the board is drafted from these ([`device_page_sections`]).
-    let mut page = serde_json::to_value(&device).unwrap_or_default();
-    page["items"] = device_stored
+    // A device's own page (ordered and bounded on what it receives, with
+    // its own assignments, coverage and counts), each card as stored with
+    // the device's words as `device_view`: the device's copy of the board
+    // is drafted from these ([`device_page_sections`]).
+    let mut page = section.clone();
+    page["unavailable"] = json!(device.unavailable);
+    page["queue"] = serde_json::to_value(&device).unwrap_or_default();
+    page["queue"]["items"] = device_stored
         .iter()
         .zip(&device.items)
         .map(|(stored, shown)| {
@@ -583,9 +586,11 @@ async fn local_board_section(state: &AppState, alias: String, limit: usize) -> s
     section
 }
 
-/// A section's own page for a paired device, where it differs from the
-/// operator's ([`local_board_section`]): taken out of the operator's
-/// sections, it replaces the queue in [`device_page_sections`].
+/// A section's own page for a paired device: the whole section as the
+/// device's read gives it (its cards, `truncated`, assignments
+/// (`turn_people`), counts, `covers` and `unavailable`). Taken out of the
+/// operator's sections, it replaces the section in
+/// [`device_page_sections`]; it is never a source of the operator's.
 const DEVICE_PAGE: &str = "device_page";
 
 /// A queue item's identity within its host: kind and id.
@@ -597,16 +602,59 @@ fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
     Some((kind.to_owned(), id.to_owned()))
 }
 
-/// A filtering Fleet host's [`board_sections`] entry: `held` (read without
-/// external cards) decides the items and the coverage; each item is the
-/// operator's plain read of it when `plain` has it (as a device reads it
-/// otherwise), with the device's as `device_view`; `plain`'s external cards
-/// are added beside them.
-fn with_operator_words(
-    mut held: serde_json::Value,
+/// A filtering Fleet host's [`board_sections`] entry: the operator's own
+/// read (`plain`, [`refilled`]) decides its ordinary cards and coverage,
+/// as on main; its external cards are left for [`add_external_cards`] (the
+/// external-only read). `held` (the read without external cards, in a
+/// device's words) never changes them: it gives each card the device's
+/// words (`device_view`) where it holds the same generation of it, and is
+/// the device's own page ([`DEVICE_PAGE`], [`fleet_device_page`]). A card
+/// `held` lacks, or holds in another generation, has no device words: the
+/// operator's board's copy for a device leaves it out, as the device's own
+/// board (drafted from `held`) does.
+fn owner_section(
+    mut plain: serde_json::Value,
+    held: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
+) -> serde_json::Value {
+    let shown: HashMap<(String, String), &serde_json::Value> = held
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Some((item_identity(item)?, item)))
+        .collect();
+    let page = fleet_device_page(held, &plain, started);
+    if let Some(items) = plain
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.retain(|item| !super::external_work::is_external_item(item));
+        for item in items.iter_mut() {
+            if let Some(seen) = item_identity(item)
+                .and_then(|id| shown.get(&id))
+                .filter(|seen| same_generation(item, seen, started))
+            {
+                item["device_view"] = (*seen).clone();
+            }
+        }
+    }
+    plain[DEVICE_PAGE] = page;
+    plain
+}
+
+/// A filtering Fleet host's page for a paired device ([`DEVICE_PAGE`]):
+/// `held`, the read without external cards, whole (its cards, coverage,
+/// assignments and counts, a failed read's `unavailable` included). Each
+/// card is the operator's words of it when `plain` holds the same
+/// generation (for the device board's draft), the device's otherwise,
+/// with the device's as `device_view`.
+fn fleet_device_page(
+    held: &serde_json::Value,
     plain: &serde_json::Value,
     started: &HashMap<String, time::OffsetDateTime>,
 ) -> serde_json::Value {
+    let mut page = held.clone();
     let words: HashMap<(String, String), &serde_json::Value> = plain
         .pointer("/queue/items")
         .and_then(serde_json::Value::as_array)
@@ -615,7 +663,7 @@ fn with_operator_words(
         .filter(|item| !super::external_work::is_external_item(item))
         .filter_map(|item| Some((item_identity(item)?, item)))
         .collect();
-    if let Some(items) = held
+    if let Some(items) = page
         .pointer_mut("/queue/items")
         .and_then(serde_json::Value::as_array_mut)
     {
@@ -623,8 +671,8 @@ fn with_operator_words(
             let shown = item.clone();
             // Only the same generation of the card, shown by both reads: one
             // changed between them, or that neither read can show the
-            // generation of, keeps the device's words on both boards, never
-            // two generations' keys.
+            // generation of, keeps the device's words, never two
+            // generations' keys.
             if let Some(own) = item_identity(item)
                 .and_then(|id| words.get(&id))
                 .filter(|own| same_generation(own, item, started))
@@ -634,7 +682,7 @@ fn with_operator_words(
             item["device_view"] = shown;
         }
     }
-    held
+    page
 }
 
 /// When each agent of `host`'s Fleet snapshot started, by session: what
@@ -834,8 +882,9 @@ pub(in crate::dashboard) fn device_page_sections(
             else {
                 return section;
             };
-            // The operator's external cards stay for the operator's words
-            // ([`device_sections`] drops them).
+            // The operator's external cards stay for the draft's owner copy
+            // ([`device_sections`] drops them), with what that read says of
+            // them; everything else is the device's page.
             let external: Vec<serde_json::Value> = section
                 .pointer("/queue/items")
                 .and_then(serde_json::Value::as_array)
@@ -844,11 +893,22 @@ pub(in crate::dashboard) fn device_page_sections(
                 .filter(|item| super::external_work::is_external_item(item))
                 .cloned()
                 .collect();
-            let mut items = page["items"].as_array().cloned().unwrap_or_default();
+            let mut paged = page;
+            for key in ["external_truncated", "external_unavailable"] {
+                if let Some(value) = section.get(key) {
+                    paged[key] = value.clone();
+                }
+            }
+            if !paged["queue"].is_object() {
+                paged["queue"] = json!({"items": []});
+            }
+            let mut items = paged["queue"]["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             items.extend(external);
-            section["queue"]["items"] = json!(items);
-            section["queue"]["truncated"] = page["truncated"].clone();
-            section
+            paged["queue"]["items"] = json!(items);
+            paged
         })
         .collect();
     let visible = device_sections(&paged);
