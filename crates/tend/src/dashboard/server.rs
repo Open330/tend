@@ -7227,6 +7227,14 @@ mod tests {
         let mut agents = remote_rows.snapshot().await;
         agents[0].state = crate::AgentState::WaitingInput;
         agents[0].pending_command = pending_command.map(str::to_owned);
+        // Its notification is the same text: a device's read of the wait
+        // words it generic when that names an external row.
+        agents[0].last_notification = pending_command.map(str::to_owned);
+        // Waiting since a minute after it started: a device's read of a
+        // wait it words generic says since the start instead.
+        let waited = now + time::Duration::minutes(1);
+        agents[0].state_entered_at = waited;
+        let relay_rows = agents.clone();
         let mut host = fleet_host("new", "dev");
         host.mode = crate::fleet::HostAccessMode::Control;
         host.state = crate::fleet::FleetHostState::Online;
@@ -7253,7 +7261,7 @@ mod tests {
         let (runtime, mut commands) = FleetRuntime::new(fleet);
         let approvals = Arc::new(std::sync::Mutex::new(json!([])));
         let cell = Arc::clone(&approvals);
-        let since = now
+        let since = waited
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap();
         tokio::spawn(async move {
@@ -7269,9 +7277,9 @@ mod tests {
                         };
                         let mut queue: crate::decision_queue::PendingQueue =
                             serde_json::from_value(json!({"items": items})).unwrap();
-                        // The relay's own device redaction.
+                        // The relay's own device rewrite, as it reads it.
                         if external == ExternalCards::Hide {
-                            crate::decision_queue::hide_external_agent_text(&mut queue);
+                            crate::decision_queue::device_view(&mut queue, &relay_rows, &[]);
                         }
                         Ok(crate::fleet::FleetCommandResult::decision_queue(queue))
                     }
@@ -12052,8 +12060,10 @@ mod tests {
     }
 
     /// An `operate` device marks Looks Good the way Home does: the key
-    /// comes from its own board, a stale key is refused, and the mark is
-    /// the Mac's record, so the operator's board shows it reviewed.
+    /// comes from its own board (of what its copy renders), a stale key is
+    /// refused, and the mark is the Mac's record at the unit's own key, so
+    /// it replays onto an earlier one and the operator's board shows it
+    /// reviewed.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one scenario: earlier record, mark, history
     async fn an_operate_device_marks_looks_good_on_the_boards_key() {
@@ -12111,7 +12121,10 @@ mod tests {
             crate::dashboard::home::board(&matrix.state, crate::dashboard::home::DEFAULT_LIMIT)
                 .await;
         let owner_unit = owner_board["lanes"]["finished"]["groups"][0]["items"][0].clone();
-        let mut earlier = crate::dashboard::home::new_review(&owner_unit, key, "web:token");
+        // The device's key is of its own copy; the record is the unit's.
+        let owner_key = owner_unit["review_key"].as_str().unwrap();
+        assert_ne!(owner_key, key);
+        let mut earlier = crate::dashboard::home::new_review(&owner_unit, owner_key, "web:token");
         earlier.summary = wake.into();
         matrix
             .state

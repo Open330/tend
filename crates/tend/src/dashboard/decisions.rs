@@ -78,7 +78,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -505,7 +505,8 @@ pub(in crate::dashboard) async fn board_sections(
                             ExternalCards::Only
                         ),
                     );
-                    let mut section = with_operator_words(held, &plain);
+                    let started = started_at(&host);
+                    let mut section = with_operator_words(held, &plain, &started);
                     add_external_cards(&mut section, &external);
                     section
                 },
@@ -581,6 +582,7 @@ fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
 fn with_operator_words(
     mut held: serde_json::Value,
     plain: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
 ) -> serde_json::Value {
     let words: HashMap<(String, String), &serde_json::Value> = plain
         .pointer("/queue/items")
@@ -602,7 +604,7 @@ fn with_operator_words(
             // two generations' keys.
             if let Some(own) = item_identity(item)
                 .and_then(|id| words.get(&id))
-                .filter(|own| same_generation(own, item))
+                .filter(|own| same_generation(own, item, started))
             {
                 *item = (*own).clone();
             }
@@ -612,12 +614,31 @@ fn with_operator_words(
     held
 }
 
+/// When each agent of `host`'s Fleet snapshot started, by session: what
+/// its relay puts in a device's `since` of a wait it words generic.
+fn started_at(host: &crate::fleet::FleetHostSnapshot) -> HashMap<String, time::OffsetDateTime> {
+    host.remote
+        .iter()
+        .flat_map(|remote| &remote.agents)
+        .map(|agent| (agent.session_id.clone(), agent.started_at))
+        .collect()
+}
+
 /// Whether two reads of a queue item are the same generation of it, by
 /// positive evidence only: equal keys (`card_keys`, revision and updates)
 /// on both, or, for a waiting agent (which carries no keys), the same state
-/// since the same moment. Anything else, keys missing on both included, is
-/// not.
-fn same_generation(own: &serde_json::Value, held: &serde_json::Value) -> bool {
+/// since the same moment. A wait the held read words generic
+/// ([`crate::decision_queue::GENERIC_WAITING_MESSAGE`]) carries its agent's
+/// start as `since` (`started`, from the Fleet snapshot), never the wait's:
+/// it is the same generation by the fields both reads keep as they are,
+/// the same state, that start in the held read and a wait since then in
+/// the operator's, and every approval the held read has also in the
+/// operator's. Anything else, keys missing on both included, is not.
+fn same_generation(
+    own: &serde_json::Value,
+    held: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
+) -> bool {
     let keyed = |at: &str| {
         own.pointer(at)
             .and_then(serde_json::Value::as_str)
@@ -629,10 +650,34 @@ fn same_generation(own: &serde_json::Value, held: &serde_json::Value) -> bool {
         return keyed("/card_keys/revision")
             && own.pointer("/card_keys/updates") == held.pointer("/card_keys/updates");
     }
-    own["kind"] == "agent_waiting"
-        && held["kind"] == "agent_waiting"
-        && keyed("/since")
-        && keyed("/state")
+    if own["kind"] != "agent_waiting" || held["kind"] != "agent_waiting" || !keyed("/state") {
+        return false;
+    }
+    if held["message"] != crate::decision_queue::GENERIC_WAITING_MESSAGE {
+        return keyed("/since");
+    }
+    let at = |item: &serde_json::Value| {
+        item["since"].as_str().and_then(|text| {
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    let ids = |item: &serde_json::Value| -> Option<HashSet<String>> {
+        item["provider_approvals"]
+            .as_array()
+            .map_or(Some(HashSet::new()), |cards| {
+                cards
+                    .iter()
+                    .map(|card| card["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+    };
+    let start = held["session_id"]
+        .as_str()
+        .filter(|session| own["session_id"].as_str() == Some(*session))
+        .and_then(|session| started.get(session));
+    start.is_some_and(|start| {
+        at(held) == Some(*start) && at(own).is_some_and(|since| since >= *start)
+    }) && matches!((ids(held), ids(own)), (Some(held), Some(own)) if held.is_subset(&own))
 }
 
 /// `from`'s external cards appended to `section`'s items (the operator's
@@ -3287,5 +3332,66 @@ mod device_page_tests {
         .await;
         assert_eq!(ids(&page[0]), vec!["v1", "h1"]);
         assert_eq!(page[0]["queue"]["truncated"], false);
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// A wait the held read words generic carries its agent's start as
+    /// `since`: the operator's read of it, waiting since then in the same
+    /// state with every approval the held read has, is the same
+    /// generation; a held read whose `since` is not that start, another
+    /// state, or an approval the operator's lacks is not.
+    #[test]
+    fn a_generic_wait_joins_by_the_fields_both_reads_keep() {
+        let started = time::macros::datetime!(2026-12-14 00:00:00 UTC);
+        let starts = HashMap::from([("lead".to_owned(), started)]);
+        let approval = |id: &str| json!({"id": id, "session_id": "lead", "tool": "Bash"});
+        let held = |since: &str, state: &str, approvals: Vec<serde_json::Value>| {
+            json!({"kind": "agent_waiting", "session_id": "lead", "state": state, "since": since,
+                "message": crate::decision_queue::GENERIC_WAITING_MESSAGE,
+                "provider_approvals": approvals})
+        };
+        let own = json!({"kind": "agent_waiting", "session_id": "lead", "state": "waiting_input",
+            "since": "2026-12-14T00:01:00Z", "message": "tend msg wait xreq_0123456789abcdef_9_x",
+            "provider_approvals": [approval("a"), approval("b")]});
+        let same = |held: &serde_json::Value| super::same_generation(&own, held, &starts);
+        assert!(same(&held(
+            "2026-12-14T00:00:00Z",
+            "waiting_input",
+            vec![approval("a")]
+        )));
+        assert!(same(&held("2026-12-14T00:00:00Z", "waiting_input", vec![])));
+        assert!(!same(&held(
+            "2026-12-14T00:00:30Z",
+            "waiting_input",
+            vec![]
+        )));
+        assert!(!same(&held("2026-12-14T00:00:00Z", "idle", vec![])));
+        assert!(!same(&held(
+            "2026-12-14T00:00:00Z",
+            "waiting_input",
+            vec![approval("c")]
+        )));
+        assert!(!super::same_generation(
+            &own,
+            &held("2026-12-14T00:00:00Z", "waiting_input", vec![]),
+            &HashMap::new()
+        ));
+        // An operator's wait since before that start is another agent's.
+        let mut earlier = own.clone();
+        earlier["since"] = json!("2026-12-13T23:59:00Z");
+        assert!(!super::same_generation(
+            &earlier,
+            &held("2026-12-14T00:00:00Z", "waiting_input", vec![]),
+            &starts
+        ));
+        // A wait the held read words as it is still joins on its own since.
+        let mut plain = held("2026-12-14T00:01:00Z", "waiting_input", vec![]);
+        plain["message"] = json!("Should I merge?");
+        assert!(same(&plain));
     }
 }

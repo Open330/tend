@@ -609,12 +609,25 @@ pub(super) async fn reviewed_handler(
             None,
         ),
         Some(unit) => {
-            let key = unit
+            let shown = unit
                 .get("review_key")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if key == body.review_key {
+            // A device's copy shows its own key (of what that copy
+            // renders, `device_review_key` in `home_board::later`); the record is
+            // the unit's key either way, which both boards read as marked.
+            let key = if device.is_some() {
+                unit.get("revision")
+                    .and_then(Value::as_str)
+                    .and_then(|revision| {
+                        Some(home_board::review_key(unit["id"].as_str()?, revision))
+                    })
+                    .unwrap_or_default()
+            } else {
+                shown.clone()
+            };
+            if !shown.is_empty() && !key.is_empty() && shown == body.review_key {
                 match state
                     .reviews
                     .record_classified(
@@ -655,6 +668,11 @@ pub(super) async fn reviewed_handler(
             if device.is_some() {
                 item.hide_external_summary();
             }
+            let key = if device.is_some() {
+                body.review_key.clone()
+            } else {
+                key
+            };
             Json(json!({"review": item, "review_key": key})).into_response()
         }
         None => refusal(status, &outcome),

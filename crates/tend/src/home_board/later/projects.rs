@@ -177,11 +177,13 @@ impl Snooze {
 }
 
 impl Activity {
+    #[allow(clippy::too_many_lines)] // cards, then queues, then coverage
     pub(super) fn read(board: &Value) -> Self {
         let mut projects: HashMap<String, Sample> = HashMap::new();
         let mut quiet: HashMap<String, Sample> = HashMap::new();
         let mut card_projects = HashMap::new();
         let mut legacy = HashMap::new();
+        let mut unread = HashSet::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
         for lane in ["needs_you", "fyi"] {
             for card in cards(board, lane) {
@@ -195,6 +197,13 @@ impl Activity {
                     .or_else(|| str_of(&card["focus"], "host"))
                     .or_else(|| card["host_aliases"].get(0)?.as_str())
                     .unwrap_or("");
+                // A unit whose revision a failed queue read changed (an
+                // agent's host's waiting agents not listed) is no evidence
+                // either way: left out, its host read only in part.
+                if super::card_keys(card).is_some_and(|keys| keys[super::UNREAD_FIELD] == true) {
+                    unread.insert(host.to_owned());
+                    continue;
+                }
                 let (event, shown) = card_event(card);
                 let mut targets = vec![&mut projects];
                 if !external_card(card) {
@@ -257,7 +266,11 @@ impl Activity {
                 }
             }
         }
-        let (partial, read) = decision_coverage(board);
+        let (mut partial, mut read) = decision_coverage(board);
+        for host in unread {
+            read.remove(&host);
+            partial.insert(host);
+        }
         // The operator board's own sample ([`owner_sample`]), when it carries
         // one; a device board has none and keeps what it read itself.
         let (quiet, partial, read) = match board
@@ -565,6 +578,102 @@ mod tests {
             let mut mark = saved.snooze("tend").unwrap();
             mark.observed = saved.observed;
             assert_eq!(Activity::read(to).wake_reason(&mark), None);
+        }
+    }
+
+    /// A Work unit with a waiting agent on this host and one on a Fleet host
+    /// with an ordinary provider approval. The project is snoozed; the Fleet
+    /// host's queue read then fails (its agents still listed), and later
+    /// works again with nothing changed. The unit's approval is unknown
+    /// while unread, never gone: the snooze wakes on neither read, on the
+    /// operator's board or a device's.
+    #[test]
+    fn a_failed_fleet_queue_read_wakes_no_project_snooze() {
+        use crate::home_board::{BoardHost, BoardInput, ProjectObservation};
+        let stamped = |id: &str| {
+            json!({"pane_id": id, "socket": "s", "window_id": "@1", "current_path": "/w/tend",
+                "workspace_id": "tend", "work_id": "w"})
+        };
+        let host = |alias: &str, local: bool, agent: Value, pane: Value| BoardHost {
+            alias: alias.into(),
+            node_id: None,
+            local,
+            state: "online".into(),
+            error: None,
+            mode: None,
+            tend_version: None,
+            agents: vec![agent],
+            panes: vec![pane],
+            projects: ProjectObservation::default(),
+        };
+        let waiting = |session: &str, pane: &str| {
+            json!({"agent_session_id": session, "kind": "codex", "pane": pane, "tmux_socket": "s",
+                "state": "waiting_input", "state_entered_at": "2026-12-14T00:00:00Z"})
+        };
+        let boards = |read: bool| {
+            let mini = if read {
+                json!({"alias": "mini", "local": false,
+                    "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": [{"kind": "agent_waiting", "session_id": "b",
+                        "state": "waiting_input", "since": "2026-12-14T00:00:00Z",
+                        "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                            "session_id": "b", "tool": "Bash", "detail": "ls"}]}]}})
+            } else {
+                json!({"alias": "mini", "local": false, "covers": [],
+                    "unavailable": ["decision queue: timed out"], "queue": {"items": []}})
+            };
+            let input = BoardInput {
+                hosts: vec![
+                    host("mba", true, waiting("a", "%1"), stamped("%1")),
+                    host("mini", false, waiting("b", "%2"), stamped("%2")),
+                ],
+                decisions: vec![
+                    json!({"alias": "mba", "local": true,
+                        "covers": ["questions", "waiting agents", "review items"],
+                        "queue": {"items": [{"kind": "agent_waiting", "session_id": "a",
+                            "state": "waiting_input", "since": "2026-12-14T00:00:00Z"}]}}),
+                    mini,
+                ],
+                now: Some(
+                    time::OffsetDateTime::parse(
+                        "2026-12-14T00:10:00Z",
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            };
+            let draft = crate::home_board::draft(&input);
+            let parts = draft.external_parts();
+            let (mut owner, mut device) = draft.finish_for_device(None, &input);
+            let keys = super::super::unit_keys(&owner, Some(&device), &parts, &[9; 32]);
+            super::super::attach_unit_keys(&mut owner, &keys, false);
+            super::super::attach_unit_keys(&mut device, &keys, true);
+            owner[QUIET_SAMPLE] = owner_sample(&owner);
+            (owner, device)
+        };
+        let (owner, device) = boards(true);
+        let (failed_owner, failed_device) = boards(false);
+        let revision = |board: &Value| {
+            cards(board, "needs_you")
+                .find(|card| card["id"] == "work:tend/w")
+                .unwrap_or_else(|| panic!("{board}"))["card_keys"]["revision"]
+                .clone()
+        };
+        // The failed read does change the unit's revision.
+        assert_ne!(revision(&owner), revision(&failed_owner));
+        for (from, reads) in [
+            (&owner, [&failed_owner, &failed_device, &owner, &device]),
+            (&device, [&failed_device, &failed_owner, &device, &owner]),
+        ] {
+            let saved = Activity::read(from);
+            let mut mark = saved.snooze("tend").unwrap();
+            mark.observed = saved.observed;
+            for read in reads {
+                let activity = Activity::read(read);
+                activity.observe_queues(&mut mark);
+                assert_eq!(activity.wake_reason(&mark), None, "{read}");
+            }
         }
     }
 

@@ -1559,3 +1559,52 @@ fn a_unit_from_a_wake_is_marked_and_a_device_loses_a_question_cut_from_one() {
     assert!(agent.get("last_response").is_none(), "{agent}");
     assert!(agent.get("awaiting_reply").is_none(), "{agent}");
 }
+
+/// A finished Work unit with an ordinary agent and one an external
+/// participant woke: only the woken agent's moment changes. A device's
+/// Looks Good key stays the same (it is of what the device's copy renders,
+/// keyed like its revision), while the unit's own key, which the record
+/// carries, changes.
+#[cfg(feature = "dashboard")]
+#[test]
+fn an_external_agents_moment_leaves_a_devices_review_key_alone() {
+    let keyed = |minutes_ago: i64| {
+        let mut ordinary = agent("i", "%1", "idle", "fix toast", 30);
+        ordinary["last_response"] = json!("done");
+        let mut woken = agent("x", "%2", "idle", "review", minutes_ago);
+        woken["last_prompt"] = json!(wake_text("dispatch-secret-1", "Merged?"));
+        let input = BoardInput {
+            hosts: vec![host(
+                "mba",
+                true,
+                vec![ordinary, woken],
+                vec![stamped("%1", "impl"), stamped("%2", "review")],
+            )],
+            now: Some(now()),
+            ..Default::default()
+        };
+        let mut shown = input.clone();
+        for host in &mut shown.hosts {
+            for agent in &mut host.agents {
+                device_row(agent);
+            }
+        }
+        let draft = draft(&input);
+        let parts = draft.external_parts();
+        let (mut owner, mut device) = draft.finish_for_device(None, &shown);
+        let keys = unit_keys(&owner, Some(&device), &parts, &[7; 32]);
+        attach_unit_keys(&mut owner, &keys, false);
+        attach_unit_keys(&mut device, &keys, true);
+        let key = |board: &Value| {
+            let finished = items(board, "finished");
+            assert_eq!(finished.len(), 1, "{board}");
+            finished[0]["review_key"].clone()
+        };
+        (key(&owner), key(&device))
+    };
+    let (owner, device) = keyed(10);
+    let (owner_after, device_after) = keyed(5);
+    assert_ne!(owner, owner_after);
+    assert_eq!(device, device_after);
+    assert_ne!(owner, device);
+}

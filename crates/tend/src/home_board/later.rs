@@ -641,6 +641,9 @@ pub(crate) fn unit_keys(
                 keys[DEVICE_REVISION_FIELD] = json!(digest("unit", copy));
                 keys[EXTERNAL_PART_FIELD] = json!(true);
             }
+            if card[crate::home_board::APPROVALS_UNREAD] == true {
+                keys[UNREAD_FIELD] = json!(true);
+            }
             Some((id.to_owned(), keys))
         })
         .collect()
@@ -674,6 +677,11 @@ const DEVICE_REVISION_FIELD: &str = "device_revision";
 /// participants asked): its two revisions come from different sources, and
 /// a device's mark never hides it from the operator. Server-side only.
 const EXTERNAL_PART_FIELD: &str = "external_part";
+/// Set on a unit an agent of which is on a host whose waiting agents this
+/// read could not list ([`crate::home_board::APPROVALS_UNREAD`]): its
+/// revision says nothing of their approvals, so a snooze neither compares
+/// nor records it until that host is read again. Server-side only.
+pub(super) const UNREAD_FIELD: &str = "approvals_unread";
 /// On a device's copy of such a unit, the operator's revision: a mark the
 /// operator set there hides it on the device too. Server-side only (taken
 /// out with `legacy_revision` before any reader gets the card).
@@ -697,10 +705,26 @@ pub(crate) fn attach_unit_keys(board: &mut Value, keys: &HashMap<String, Value>,
                     let owner = std::mem::replace(&mut keys["revision"], shown);
                     keys[OWNER_REVISION_FIELD] = owner;
                 }
+                // Its Looks Good key, from the revision it was keyed with:
+                // what the device's copy renders, never a moment it hides.
+                if let (Some(id), Some(revision)) = (card["id"].as_str(), keys["revision"].as_str())
+                {
+                    card["review_key"] = json!(device_review_key(id, revision));
+                }
             }
             card["card_keys"] = keys;
         }
     }
+}
+
+/// A paired device's Looks Good key for a unit: [`crate::home_board::review_key`]
+/// of its keyed device revision (a digest under the install key of what the
+/// device's copy renders), bound apart from the operator's. The record a
+/// device's mark writes is still the unit's own key
+/// ([`crate::home_board::review_key`] of its revision), so both boards read
+/// it as marked.
+fn device_review_key(id: &str, revision: &str) -> String {
+    crate::home_board::review_key(id, &format!("device\n{revision}"))
 }
 
 /// The revision a mark set by the operator holds for this card: on a
@@ -1207,6 +1231,7 @@ fn apply_projection(
             keys.remove(DEVICE_REVISION_FIELD);
             keys.remove(OWNER_REVISION_FIELD);
             keys.remove(EXTERNAL_PART_FIELD);
+            keys.remove(UNREAD_FIELD);
         }
     }
 }

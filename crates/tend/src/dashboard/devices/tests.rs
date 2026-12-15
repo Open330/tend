@@ -796,6 +796,47 @@ fn the_device_fleet_classifies_a_wake_before_capping_it() {
     assert!(agents[1].get("awaiting_reply").is_none(), "{text}");
 }
 
+/// An agent an external participant woke (its last prompt is a wake) on
+/// this host and another: a new wake moves its state and activity moments,
+/// and the device's Fleet answer stays the same, as Home shows no moment of
+/// such an agent. An ordinary agent's moments still show.
+#[test]
+fn the_device_fleet_shows_no_moment_of_an_external_wake() {
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let snapshot = |moment: &str| {
+        let agents = json!([
+            {"agent_session_id": "woken", "state": "idle", "last_prompt": wake.clone(),
+             "started_at": "2026-11-16T00:00:00Z", "state_entered_at": moment,
+             "last_activity_at": moment},
+            {"agent_session_id": "ordinary", "state": "idle", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z", "state_entered_at": "2026-11-16T00:05:00Z",
+             "last_activity_at": "2026-11-16T00:06:00Z"},
+        ]);
+        json!({
+            "generated_at": "2026-11-16T01:00:00Z",
+            "hosts": [
+                {"alias": "this", "local": true, "state": "online", "remote": {"agents": agents.clone()}},
+                {"alias": "mini", "state": "online", "remote": {"agents": agents}},
+            ],
+        })
+    };
+    let before = super::operate::device_fleet(snapshot("2026-11-16T00:10:00Z"));
+    let after = super::operate::device_fleet(snapshot("2026-11-16T00:50:00Z"));
+    assert_eq!(before, after);
+    let ordinary = &before["hosts"][0]["remote"]["agents"][1];
+    assert_eq!(
+        ordinary["state_entered_at"], "2026-11-16T00:05:00Z",
+        "{before}"
+    );
+    assert_eq!(
+        ordinary["last_activity_at"], "2026-11-16T00:06:00Z",
+        "{before}"
+    );
+}
+
 #[tokio::test]
 async fn removal_and_sign_out_end_a_device_at_once() {
     let app = router(state(Some(TOKEN)));

@@ -879,45 +879,57 @@ async fn read_pending_views(
         return (queue, None);
     }
     let raw = queue.clone();
-    {
-        for item in &mut queue.items {
-            if let PendingItem::Review(review) = item {
-                review.hide_external_summary();
-            }
-        }
-        // Messages classified on their whole lines, before shortening.
-        for item in &mut queue.items {
-            if let PendingItem::AgentWaiting(entry) = item {
-                if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
-                    entry.message = device_message(agent);
-                }
-            }
-        }
-        hide_external_agent_text(&mut queue);
-        // A wait whose message a device reads generic (an external
-        // participant's) shows no moment of it: since the agent started.
-        for item in &mut queue.items {
-            if let PendingItem::AgentWaiting(entry) = item {
-                if entry.message.as_deref() == Some(GENERIC_WAITING_MESSAGE) {
-                    if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
-                        entry.since = agent.started_at;
-                    }
-                }
-            }
-        }
-        for item in &mut queue.items {
-            if let PendingItem::HumanRequest(entry) = item {
-                let source = human.requests.iter().find(|r| r.id == entry.request_id);
-                entry.hide_external_wake_updates(source);
-            }
-        }
-        // Every free-text field that is an external wake prompt, whole.
-        crate::collaboration::hide_external_wake_typed(&mut queue);
-        // Then every text left (a question's body, `decision.needed`, its
-        // updates) loses any external row's id, cut short or whole.
-        crate::collaboration::redact::redact_typed(&mut queue);
-    }
+    device_view(&mut queue, agents, &human.requests);
     (raw, Some(queue))
+}
+
+/// `queue` as a paired device reads it: each source's text a device may not
+/// read hidden or made generic, a wait a device reads generic since its
+/// agent started (`agents`, the rows the queue was read from), a question's
+/// updates by its stored request (`requests`), then every external wake
+/// prompt and external row id left anywhere. The one rewrite a device's
+/// queue gets, here and on a Fleet host's relay.
+pub(crate) fn device_view(
+    queue: &mut PendingQueue,
+    agents: &[Agent],
+    requests: &[crate::collaboration::CollaborationRequest],
+) {
+    for item in &mut queue.items {
+        if let PendingItem::Review(review) = item {
+            review.hide_external_summary();
+        }
+    }
+    // Messages classified on their whole lines, before shortening.
+    for item in &mut queue.items {
+        if let PendingItem::AgentWaiting(entry) = item {
+            if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
+                entry.message = device_message(agent);
+            }
+        }
+    }
+    hide_external_agent_text(queue);
+    // A wait whose message a device reads generic (an external
+    // participant's) shows no moment of it: since the agent started.
+    for item in &mut queue.items {
+        if let PendingItem::AgentWaiting(entry) = item {
+            if entry.message.as_deref() == Some(GENERIC_WAITING_MESSAGE) {
+                if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
+                    entry.since = agent.started_at;
+                }
+            }
+        }
+    }
+    for item in &mut queue.items {
+        if let PendingItem::HumanRequest(entry) = item {
+            let source = requests.iter().find(|r| r.id == entry.request_id);
+            entry.hide_external_wake_updates(source);
+        }
+    }
+    // Every free-text field that is an external wake prompt, whole.
+    crate::collaboration::hide_external_wake_typed(queue);
+    // Then every text left (a question's body, `decision.needed`, its
+    // updates) loses any external row's id, cut short or whole.
+    crate::collaboration::redact::redact_typed(queue);
 }
 
 /// A waiting agent's message, as a paired device reads it, when it is one

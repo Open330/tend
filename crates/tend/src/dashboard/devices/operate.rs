@@ -224,20 +224,57 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
     match serde_json::to_value(&snapshot) {
-        Ok(mut value) => {
-            // Another Fleet host's agents as that host classifies them, or
-            // without free text ([`crate::fleet::public_remote_agents`]).
-            crate::fleet::public_remote_agents(&mut value);
-            // Nor any field naming an external row of this host.
-            let mut cut = cut(&value);
-            crate::collaboration::omit_external_mentions(&mut cut);
-            Json(cut).into_response()
-        }
+        Ok(value) => Json(device_fleet(value)).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// `GET /api/device/fleet`'s answer from a serialized Fleet snapshot.
+pub(super) fn device_fleet(mut value: Value) -> Value {
+    // An agent whose row a device's projection changes shows no moment of
+    // it, as on Home ([`crate::home_board::device_row`]): classified on the
+    // row as it is, before any field goes.
+    hide_hidden_moments(&mut value);
+    // Another Fleet host's agents as that host classifies them, or without
+    // free text ([`crate::fleet::public_remote_agents`]).
+    crate::fleet::public_remote_agents(&mut value);
+    // Nor any field naming an external row of this host.
+    let mut cut = cut(&value);
+    crate::collaboration::omit_external_mentions(&mut cut);
+    cut
+}
+
+/// The moments a device's Fleet answer never shows of an agent whose row
+/// its projection changes (an external wake prompt, or a field naming an
+/// external row): those an external participant's activity moves.
+const HIDDEN_AGENT_MOMENTS: &[&str] = &["state_entered_at", "last_activity_at"];
+
+/// Every agent of a serialized Fleet snapshot whose row a paired device's
+/// projection changes ([`crate::home_board::device_row`], Home's rule for
+/// [`HIDDEN_AGENT_MOMENTS`]) loses those moments.
+fn hide_hidden_moments(snapshot: &mut Value) {
+    let agents = snapshot
+        .get_mut("hosts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|host| host.pointer_mut("/remote/agents"))
+        .filter_map(Value::as_array_mut)
+        .flatten();
+    for agent in agents {
+        let mut shown = agent.clone();
+        crate::home_board::device_row(&mut shown);
+        if shown != *agent {
+            if let Some(row) = agent.as_object_mut() {
+                for field in HIDDEN_AGENT_MOMENTS {
+                    row.remove(*field);
+                }
+            }
+        }
     }
 }
 
