@@ -648,11 +648,17 @@ pub(super) async fn device_capture(
         Ok(None) => return Response::err("exact pane target is stale or no longer exists"),
         Err(_) => return Response::err("capture task panicked"),
     };
-    let Some(text) = text.map(crate::fleet::sanitize_capture_text) else {
-        return Response::with_capture(None);
-    };
-    let redacted = crate::collaboration::redact::redact_text(&text).unwrap_or(text);
-    Response::with_capture(Some(redacted))
+    Response::with_capture(text.map(device_capture_text))
+}
+
+/// A device's capture text: sanitized, every external id redacted on the
+/// whole text, and only then bounded to its newest bytes. Bounded first,
+/// the cut could leave part of a generated id glued to the letters before
+/// it, which no rule reads as one.
+fn device_capture_text(raw: String) -> String {
+    let clean = crate::fleet::sanitize_terminal_text(&raw);
+    let redacted = crate::collaboration::redact::redact_text(&clean).unwrap_or(clean);
+    crate::fleet::sanitize_capture_text(redacted)
 }
 
 pub(super) async fn resolve_permission(
@@ -992,4 +998,24 @@ async fn caller_is_agent(ctx: &ServerCtx, conn: &mut Conn) -> bool {
         Box::pin(super::work_ops::declarer(ctx, conn)).await,
         crate::work_verify::Declarer::Agent { .. }
     )
+}
+
+#[cfg(test)]
+mod capture_tests {
+    /// A device's capture is redacted on the whole text before it is
+    /// bounded: the front cut would otherwise keep only an id's last hex
+    /// digits, which no rule reads as one.
+    #[test]
+    fn a_devices_capture_is_redacted_before_it_is_bounded() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let raw = format!(
+            "my{id} {}",
+            "w".repeat(crate::fleet::FLEET_MAX_CAPTURE_BYTES - 21)
+        );
+        let text = super::device_capture_text(raw);
+        assert!(text.len() <= crate::fleet::FLEET_MAX_CAPTURE_BYTES);
+        assert!(!text.contains(&id[id.len() - 12..]), "{}", &text[..40]);
+        assert!(text.ends_with("www"));
+    }
 }

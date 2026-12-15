@@ -412,6 +412,10 @@ pub fn clean_tail(raw: &str) -> String {
     while !trimmed.is_char_boundary(start) {
         start += 1;
     }
+    // Never inside an external id: a reader other than the operator reads
+    // the stored tail redacted, and an id's last hex digits left at the cut
+    // are no shape the redactor knows.
+    let start = crate::collaboration::redact::shape_safe_start(trimmed, start);
     let tail = &trimmed[start..];
     // Prefer starting on a whole line.
     match tail.find('\n') {
@@ -447,6 +451,20 @@ pub(crate) fn check(name: &str, value: &str, max: usize, text: Text) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    /// The stored tail's front cut never starts inside an external id: the
+    /// plain cut would keep only its last hex digits, which a reader other
+    /// than the operator could not have redacted.
+    #[test]
+    fn a_stored_tail_never_starts_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let raw = format!("my{id} {}", "w".repeat(super::MAX_TAIL_BYTES - 21));
+        let tail = super::clean_tail(&raw);
+        assert!(tail.len() <= super::MAX_TAIL_BYTES);
+        assert!(!tail.contains(&id[id.len() - 12..]), "{}", &tail[..40]);
+        assert!(tail.ends_with("www"));
+    }
+
     use super::*;
 
     /// A receipt's 280-character excerpt never ends inside an external

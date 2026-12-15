@@ -462,14 +462,7 @@ async fn render(
         return Err(Reason::SnapshotFailed);
     }
     let mut diff = String::from_utf8_lossy(&patch_bytes).into_owned();
-    if diff.len() > PATCH_BYTES {
-        let mut boundary = PATCH_BYTES;
-        while !diff.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        diff.truncate(boundary);
-        truncated = true;
-    }
+    truncated |= bound_patch(&mut diff);
     Ok(DiffStatus::Available {
         patch_digest: None,
         base_revision,
@@ -754,8 +747,39 @@ fn count(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
+/// `diff` cut to [`PATCH_BYTES`] at a character boundary, never inside a
+/// word naming an external id (a paired device reads the diff redacted,
+/// and a few hex digits left at the cut are no shape the redactor knows);
+/// whether it was cut.
+fn bound_patch(diff: &mut String) -> bool {
+    if diff.len() <= PATCH_BYTES {
+        return false;
+    }
+    let mut boundary = PATCH_BYTES;
+    while !diff.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let boundary = crate::collaboration::redact::shape_safe_end(diff, boundary);
+    diff.truncate(boundary);
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    /// A review diff's cut never ends inside an external id glued to the
+    /// letters before it, which a device would read unredacted.
+    #[test]
+    fn a_patch_is_never_cut_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let mut diff = format!("{}\n+my{id} done\n", "x".repeat(super::PATCH_BYTES - 25));
+        assert!(super::bound_patch(&mut diff));
+        assert!(diff.len() <= super::PATCH_BYTES);
+        assert!(!diff.contains("external_"), "{}", &diff[diff.len() - 30..]);
+        let mut short = "+ok\n".to_owned();
+        assert!(!super::bound_patch(&mut short));
+    }
+
     use super::*;
     use crate::dashboard::work_store::WorkStore;
     use crate::review::{ActorKind, NewReview, ReviewActor};

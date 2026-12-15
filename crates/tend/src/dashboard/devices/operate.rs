@@ -114,7 +114,18 @@ pub(super) fn cut(snapshot: &Value) -> Value {
                 .iter()
                 .filter_map(Value::as_object)
                 .map(|host| {
-                    let mut out = pick(host, HOST_FIELDS);
+                    // A field naming an external row or identity goes whole,
+                    // before any field is capped: a cap may leave only part
+                    // of a generated id glued to letters, which no rule
+                    // reads as one.
+                    let mut own = host.clone();
+                    own.remove("remote");
+                    let mut own = Value::Object(own);
+                    crate::collaboration::omit_external_mentions(&mut own);
+                    let mut out = own
+                        .as_object()
+                        .map(|own| pick(own, HOST_FIELDS))
+                        .unwrap_or_default();
                     let agents: Vec<Value> = host
                         .get("remote")
                         .and_then(|remote| remote.get("agents"))
@@ -129,6 +140,9 @@ pub(super) fn cut(snapshot: &Value) -> Value {
                                     // any field is selected or capped.
                                     let mut whole = Value::Object(agent.clone());
                                     crate::collaboration::omit_external_wake(&mut whole);
+                                    // Nor any field naming an external row
+                                    // or identity, read whole before the cap.
+                                    crate::collaboration::omit_external_mentions(&mut whole);
                                     let picked = whole
                                         .as_object()
                                         .map(|row| pick(row, AGENT_FIELDS))

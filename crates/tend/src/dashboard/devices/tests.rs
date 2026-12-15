@@ -752,6 +752,49 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
     assert!(cut.to_string().len() < 64 * 1024);
 }
 
+/// A generated external id glued to the letters before it, crossing the
+/// 16 KiB cap, in a local agent's field and a host's: the cap would keep
+/// only its head, which neither the whole-id rule nor the cut-off rule
+/// reads (it starts mid-word); the device fleet reads every field whole
+/// first, so no part of the id reaches `/api/device/fleet` or its digest.
+#[test]
+fn the_device_fleet_reads_an_id_whole_before_the_cap() {
+    let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+    let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+    // Twenty bytes of the id before the cut: `external_` and 11 hex digits.
+    let glued = format!("{}{id} done", "a".repeat(16 * 1024 - 20));
+    let head = &glued[..16 * 1024];
+    assert!(head.ends_with(&id[..20]));
+    assert_eq!(crate::collaboration::redact::redact_text(head), None);
+    let full = json!({
+        "generated_at": "2026-11-16T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "local": true, "state": "online", "error": glued.clone(),
+            "remote": {"agents": [{
+                "agent_session_id": "s1", "state": "idle", "last_response": glued.clone(),
+                "recap": glued.clone(), "awaiting_reply": {"question": glued.clone(), "since": "t"},
+            }]},
+        }],
+    });
+    for answer in [
+        super::operate::cut(&full),
+        super::operate::device_fleet(full.clone()),
+    ] {
+        let text = answer.to_string();
+        assert!(
+            !text.contains(&id[9..17]),
+            "{}",
+            &text[..200.min(text.len())]
+        );
+        let agent = &answer["hosts"][0]["remote"]["agents"][0];
+        assert_eq!(agent["agent_session_id"], "s1");
+        for gone in ["last_response", "recap", "awaiting_reply"] {
+            assert!(agent.get(gone).is_none(), "{gone}");
+        }
+        assert!(answer["hosts"][0].get("error").is_none());
+    }
+}
+
 /// A wake prompt longer than the 16 KiB cap, whose marker sits past it: the
 /// device fleet classifies every field whole before capping it, so neither
 /// the prompt nor its capped head (which alone would no longer read as a
