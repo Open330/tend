@@ -362,6 +362,13 @@ async fn device_board_with(
     let key = unit_key(state).await;
     let keys = home_board::unit_keys(&owner, Some(&board), &parts, &key);
     home_board::attach_unit_keys(&mut board, &keys, true);
+    // Which old snooze events were external participants' cards, from the
+    // operator's board of the same reads (hashes only; the projection takes
+    // it out): a device's read settles an older snooze from these, never
+    // from what the device sees.
+    let mut owner = owner;
+    home_board::attach_unit_keys(&mut owner, &keys, false);
+    board[home_board::SNOOZE_EXTERNAL] = home_board::external_snooze_events(&owner);
     board
 }
 

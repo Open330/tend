@@ -2103,7 +2103,6 @@ fn turn_unit(
     waiting: &HashMap<(&str, &str), &Value>,
     shown: &HashMap<(&str, &str), &Value>,
     approvals_seen: &HashMap<(&str, &str), &Value>,
-    unread: &HashSet<&str>,
 ) -> Option<Value> {
     let live = |agent: &Hosted| {
         agent.host.local || matches!(agent.host.state.as_str(), "online" | "degraded")
@@ -2144,14 +2143,6 @@ fn turn_unit(
     });
     if let Some(sources) = item[REVISION_SOURCES].as_array_mut() {
         sources.push(json!(["approval", visible]));
-    }
-    if unit
-        .agents
-        .iter()
-        .chain(&unit.helpers)
-        .any(|&i| unread.contains(agents[i].host.alias.as_str()))
-    {
-        item[APPROVALS_UNREAD] = json!(true);
     }
     if !view.device {
         let count: usize = unit
@@ -2313,6 +2304,23 @@ fn device_headed<'u>(
     Some(std::borrow::Cow::Owned(shown))
 }
 
+/// An agent reference's fields a client renders (and a paired device
+/// receives, `devices::operate`): a unit's revisions cover these of its
+/// focus, agents and helpers, never a pane or socket.
+#[cfg(feature = "dashboard")]
+pub(crate) const AGENT_REF_FIELDS: &[&str] = &[
+    "host",
+    "local",
+    "session_id",
+    "kind",
+    "name",
+    "owner",
+    "state",
+    "status",
+    "needs_attention",
+    "state_entered_at",
+];
+
 /// A rendered unit's field (server-side only, taken out with its keys:
 /// [`attach_unit_keys`]): each agent's and folded helper's ask as the
 /// view words it, which the unit's revision covers with the card.
@@ -2323,31 +2331,6 @@ pub(crate) const REVISION_SOURCES: &str = "revision_sources";
 /// beyond the card, the number of provider approvals on every host whose
 /// queue both boards read, external ones included.
 pub(crate) const OWNER_SOURCES: &str = "owner_sources";
-
-/// A rendered unit's field (server-side, taken out with
-/// [`REVISION_SOURCES`]): an agent of it is on a host whose waiting agents
-/// this read could not list (its queue read failed), so what its revision
-/// says of their approvals is unknown, not none. A snooze leaves the unit
-/// out until that host is read again.
-pub(crate) const APPROVALS_UNREAD: &str = "approvals_unread";
-
-/// The hosts whose waiting agents `input`'s queue read could not list: a
-/// section that does not cover them, unless it is one a paired device never
-/// reads (`device_unreadable`, `needs_update`), which both boards leave out
-/// the same way on every read.
-fn unread_waiting_hosts(input: &BoardInput) -> HashSet<&str> {
-    input
-        .decisions
-        .iter()
-        .filter(|section| section["device_unreadable"] != true && section["needs_update"] != true)
-        .filter(|section| {
-            !section["covers"]
-                .as_array()
-                .is_some_and(|covers| covers.iter().any(|c| c == "waiting agents"))
-        })
-        .filter_map(|section| str_of(section, "alias"))
-        .collect()
-}
 
 /// Who reads a rendering of the board: its queue sections and agent rows,
 /// for text only. Every unit, its lane, its focus and which cards it holds
@@ -2916,7 +2899,6 @@ pub(crate) fn strip_revision_sources(board: &mut Value) {
                 if let Some(fields) = item.as_object_mut() {
                     fields.remove(REVISION_SOURCES);
                     fields.remove(OWNER_SOURCES);
-                    fields.remove(APPROVALS_UNREAD);
                 }
             }
         }
@@ -3144,7 +3126,6 @@ impl BoardDraft<'_> {
             .collect();
         let scoped_waiting = waiting_entries(input);
         let readable_waiting = device_read_waiting(input);
-        let unread = unread_waiting_hosts(input);
         let shown_waiting = waiting_entries(view.input);
         let decisions = decisions(input, agents);
         let shown_decisions = if view.device {
@@ -3210,7 +3191,6 @@ impl BoardDraft<'_> {
                 &scoped_waiting,
                 &scoped_waiting,
                 &readable_waiting,
-                &unread,
             ) else {
                 continue;
             };
@@ -3225,7 +3205,6 @@ impl BoardDraft<'_> {
                     &scoped_waiting,
                     &shown_waiting,
                     &readable_waiting,
-                    &unread,
                 ) else {
                     continue;
                 };
@@ -3414,7 +3393,8 @@ mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
 pub(crate) use later::{
-    attach_unit_keys, cards, needs_device_copy, owner_sample, queue_counts, scope_queue, unit_keys,
+    attach_unit_keys, cards, external_snooze_events, needs_device_copy, owner_sample, queue_counts,
+    scope_queue, unit_keys, SNOOZE_EXTERNAL,
 };
 
 /// True when a queue item is one a paired device never receives: the items

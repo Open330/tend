@@ -16,7 +16,9 @@ mod projects;
 mod seen;
 use super::triage::{Receipt, Target};
 use super::{format_time, grouped, parse_time, str_of};
-pub(crate) use projects::owner_sample;
+pub(crate) use projects::{
+    external_events as external_snooze_events, owner_sample, SNOOZE_EXTERNAL,
+};
 use projects::{Activity, Snooze, Wake};
 pub(super) use seen::{current as seen_current, preview as seen_preview, rows as seen_rows};
 
@@ -107,6 +109,7 @@ impl Store {
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
             fields.remove(projects::QUIET_SAMPLE);
+            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
@@ -155,6 +158,7 @@ impl Store {
         if let Some(fields) = board.as_object_mut() {
             fields.remove("project_activity");
             fields.remove(projects::QUIET_SAMPLE);
+            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
         let mut operators = self.operators.clone().lock_owned().await;
@@ -189,6 +193,7 @@ impl Store {
         let activity = Activity::read(&board);
         if let Some(fields) = board.as_object_mut() {
             fields.remove(projects::QUIET_SAMPLE);
+            fields.remove(projects::SNOOZE_EXTERNAL);
         }
         let now = OffsetDateTime::now_utc();
         let mut marks = self
@@ -432,11 +437,8 @@ fn record_wakes(
         };
         changed |= activity.migrate(key, snooze);
         changed |= activity.rekey(snooze);
-        if operator {
-            changed |= activity.settle_quiet(snooze);
-        }
+        changed |= activity.settle_quiet(snooze, operator);
         changed |= activity.observe_queues(snooze);
-        changed |= activity.adopt(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
@@ -642,9 +644,11 @@ pub(crate) fn unit_keys(
                 keys[DEVICE_REVISION_FIELD] = json!(digest("unit", copy));
                 keys[EXTERNAL_PART_FIELD] = json!(true);
             }
-            if card[crate::home_board::APPROVALS_UNREAD] == true {
-                keys[UNREAD_FIELD] = json!(true);
-            }
+            let snoozed = match (external, shown.get(id)) {
+                (true, Some(copy)) => as_device_receives(unit_material(copy)).0,
+                _ => unit_material(card),
+            };
+            keys[SNOOZE_REVISION_FIELD] = json!(digest("unit-snooze", snoozed));
             Some((id.to_owned(), keys))
         })
         .collect()
@@ -678,11 +682,15 @@ const DEVICE_REVISION_FIELD: &str = "device_revision";
 /// participants asked): its two revisions come from different sources, and
 /// a device's mark never hides it from the operator. Server-side only.
 const EXTERNAL_PART_FIELD: &str = "external_part";
-/// Set on a unit an agent of which is on a host whose waiting agents this
-/// read could not list ([`crate::home_board::APPROVALS_UNREAD`]): its
-/// revision says nothing of their approvals, so a snooze neither compares
-/// nor records it until that host is read again. Server-side only.
-pub(super) const UNREAD_FIELD: &str = "approvals_unread";
+/// What a project snooze compares of a unit: main's revision inputs
+/// ([`unit_material`]: focus state and moment, last turn, headline, this
+/// host's provider approvals, stages) of the copy both boards agree on (a
+/// device's as it receives it when the unit has an external part, so an
+/// external participant's moment never moves it; the operator's
+/// otherwise), keyed. Nothing read from a Fleet host's queue (a unit's
+/// approval presence there) goes into it, so a failed queue read never
+/// changes it. Server-side only.
+pub(super) const SNOOZE_REVISION_FIELD: &str = "snooze_revision";
 /// On a device's copy of such a unit, the operator's revision: a mark the
 /// operator set there hides it on the device too. Server-side only (taken
 /// out with `legacy_revision` before any reader gets the card).
@@ -791,9 +799,9 @@ fn card_material(card: &Value) -> Value {
         card["requested_by_person"],
         card["title"],
         card["headline"],
-        card["focus"],
-        card["agents"],
-        card["helpers"],
+        rendered_ref(&card["focus"]),
+        rendered_refs(&card["agents"]),
+        rendered_refs(&card["helpers"]),
         card["provider_approvals"],
         card["stages"],
         card["last_turn"],
@@ -801,6 +809,34 @@ fn card_material(card: &Value) -> Value {
         card["external_text"],
         card[crate::home_board::REVISION_SOURCES],
     ])
+}
+
+/// An agent reference as a client renders it
+/// ([`crate::home_board::AGENT_REF_FIELDS`], what a device receives): never
+/// its pane, socket or index, which no reader shows.
+fn rendered_ref(agent: &Value) -> Value {
+    agent.as_object().map_or(Value::Null, |agent| {
+        Value::Object(
+            crate::home_board::AGENT_REF_FIELDS
+                .iter()
+                .filter_map(|field| Some(((*field).to_owned(), agent.get(*field)?.clone())))
+                .collect(),
+        )
+    })
+}
+
+fn rendered_refs(agents: &Value) -> Value {
+    agents.as_array().map_or(Value::Null, |agents| {
+        agents.iter().map(rendered_ref).collect()
+    })
+}
+
+/// The snooze revision of a unit ([`SNOOZE_REVISION_FIELD`]), else the
+/// revision main took from its fields as shown.
+pub(super) fn snooze_revision(card: &Value) -> String {
+    card_keys(card)
+        .and_then(|keys| keys[SNOOZE_REVISION_FIELD].as_str())
+        .map_or_else(|| legacy_revision(card), str::to_owned)
 }
 
 /// The revision taken from the card's fields as this board shows them:
@@ -1249,7 +1285,7 @@ fn apply_projection(
             keys.remove(DEVICE_REVISION_FIELD);
             keys.remove(OWNER_REVISION_FIELD);
             keys.remove(EXTERNAL_PART_FIELD);
-            keys.remove(UNREAD_FIELD);
+            keys.remove(SNOOZE_REVISION_FIELD);
         }
     }
 }
@@ -1736,15 +1772,15 @@ mod tests {
     }
 
     /// Project `tend` has a Work unit focused on this host with an agent on
-    /// a Fleet host whose queue read fails (the unit is left out); project
-    /// `site` has a local question and is snoozed. A second ordinary
-    /// question in `site` arrives on the same read the Fleet host recovers
-    /// on, or while it still fails: `site` wakes either way (only the
-    /// failing host was unknown to it, never this host). Snoozing `tend`
-    /// instead holds through recovery (the unit's event alone is taken in)
-    /// and wakes on a later change.
+    /// a Fleet host whose queue read fails; project `site` has a local
+    /// question and is snoozed. A second ordinary question in `site`
+    /// arrives on the same read the Fleet host recovers on, or while it
+    /// still fails: `site` wakes either way, and a `site` question answered
+    /// wakes it too. Snoozing `tend` instead holds through the failure and
+    /// the recovery (a unit's snooze event never reads the queue) and wakes
+    /// on a later change.
     #[tokio::test]
-    async fn a_left_out_unit_never_hides_another_projects_change() {
+    async fn a_failing_hosts_agent_never_hides_another_projects_change() {
         let input = |read: bool, site: Vec<Value>| {
             let agent = |session: &str, pane: &str| {
                 json!({"agent_session_id": session, "kind": "codex", "pane": pane,
@@ -1810,7 +1846,6 @@ mod tests {
             let unit = cards(&failed, "needs_you")
                 .find(|card| card["id"] == "work:tend/w")
                 .unwrap_or_else(|| panic!("{failed}"));
-            assert_eq!(unit["card_keys"]["approvals_unread"], true, "{unit}");
             assert_eq!(unit["host"], "mba", "{unit}");
             snooze_through_handler(&store, &failed, "human:mba:first").await;
             assert!(!woken(&store, &failed, "human:mba:first").await);
@@ -1820,8 +1855,7 @@ mod tests {
                 "{recovered}"
             );
         }
-        // A removal in `site` wakes it too: `tend`'s left-out unit groups
-        // by this host, which leaves `site`'s part here read whole.
+        // A removal in `site` wakes it too: this host was read whole.
         for recovered in [true, false] {
             let store = Store::open(None).unwrap();
             let failed = keyed_owner(&input(false, two()));
@@ -1886,81 +1920,13 @@ mod tests {
         assert!(woken(&store, &added, "human:mba:first").await);
     }
 
-    /// A local question is snoozed during a Fleet host's full outage; the
-    /// host then reads all but its questions (a current relay with a failed
-    /// human-request read that still shows an older question, or an older
-    /// relay that covers waiting agents only); it then reads whole, nothing
-    /// changed. Every card it shows is from before the snooze, so each is
-    /// taken in when first shown: nothing wakes. A new question there after
-    /// that wakes it, and so does one taken in that is then answered.
-    #[tokio::test]
-    async fn a_source_read_in_part_is_taken_in_only_once_it_is_read() {
-        let input = |mini: Value| BoardInput {
-            hosts: Vec::new(),
-            decisions: vec![
-                json!({"alias": "mba", "local": true, "control": true,
-                    "covers": ["questions", "waiting agents", "review items"],
-                    "queue": {"items": [question("local")]}}),
-                mini,
-            ],
-            now: Some(OffsetDateTime::now_utc()),
-            ..Default::default()
-        };
-        let partial = [
-            (
-                json!({"alias": "mini", "local": false, "control": true,
-                    "covers": ["questions", "waiting agents", "review items"],
-                    "unavailable": ["human requests: timed out"],
-                    "queue": {"items": [question("old")]}}),
-                vec![question("old")],
-            ),
-            (
-                json!({"alias": "mini", "local": false, "control": true,
-                    "covers": ["waiting agents"], "queue": {"items": []}}),
-                Vec::new(),
-            ),
-        ];
-        for (part, shown) in partial {
-            let store = Store::open(None).unwrap();
-            let down = keyed_owner(&input(fleet_section("mini", None)));
-            snooze_through_handler(&store, &down, "human:mba:local").await;
-            assert!(
-                !woken(
-                    &store,
-                    &keyed_owner(&input(part.clone())),
-                    "human:mba:local"
-                )
-                .await
-            );
-            let mut items = shown.clone();
-            items.push(question("remote"));
-            let whole = keyed_owner(&input(fleet_section("mini", Some(items.clone()))));
-            assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
-            assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
-            let mut newer = items;
-            newer.push(question("newer"));
-            let changed = keyed_owner(&input(fleet_section("mini", Some(newer))));
-            assert!(woken(&store, &changed, "human:mba:local").await, "{part}");
-        }
-        // A question taken in on recovery, answered on a whole read: wakes.
-        let store = Store::open(None).unwrap();
-        let down = keyed_owner(&input(fleet_section("mini", None)));
-        snooze_through_handler(&store, &down, "human:mba:local").await;
-        let whole = keyed_owner(&input(fleet_section(
-            "mini",
-            Some(vec![question("remote")]),
-        )));
-        assert!(!woken(&store, &whole, "human:mba:local").await);
-        let answered = keyed_owner(&input(fleet_section("mini", Some(Vec::new()))));
-        assert!(woken(&store, &answered, "human:mba:local").await);
-    }
-
     /// A local question is snoozed while a Fleet host's question read
-    /// fails; a question is asked there after the snooze; the host then
-    /// reads whole. The new question is not taken in: it wakes the snooze,
-    /// on the recovering read and with the older one beside it.
+    /// fails; the host then reads whole with a question: it wakes the
+    /// snooze, as on main, whatever moment the question shows (asked an
+    /// hour before by a skewed clock, in the same second, or after), and so
+    /// does one that was there all along. Nothing guesses from clocks.
     #[tokio::test]
-    async fn a_question_asked_during_a_failure_wakes_on_recovery() {
+    async fn a_question_shown_on_recovery_wakes_whatever_its_moment() {
         let input = |mini: Value| BoardInput {
             hosts: Vec::new(),
             decisions: vec![
@@ -1975,7 +1941,12 @@ mod tests {
         let failing = json!({"alias": "mini", "local": false, "control": true,
             "covers": ["questions", "waiting agents", "review items"],
             "unavailable": ["human requests: timed out"], "queue": {"items": []}});
-        for older in [false, true] {
+        for (name, asked) in [
+            ("skewed", question_after("asked", -60)),
+            ("same second", question_after("asked", 0)),
+            ("after", question_after("asked", 1)),
+            ("there all along", question("asked")),
+        ] {
             let store = Store::open(None).unwrap();
             snooze_through_handler(
                 &store,
@@ -1983,15 +1954,16 @@ mod tests {
                 "human:mba:local",
             )
             .await;
-            let mut items = vec![question_after("asked", 1)];
-            if older {
-                items.push(question("before"));
-            }
-            let recovered = keyed_owner(&input(fleet_section("mini", Some(items))));
             assert!(
-                woken(&store, &recovered, "human:mba:local").await,
-                "{older}"
+                !woken(
+                    &store,
+                    &keyed_owner(&input(failing.clone())),
+                    "human:mba:local"
+                )
+                .await
             );
+            let recovered = keyed_owner(&input(fleet_section("mini", Some(vec![asked]))));
+            assert!(woken(&store, &recovered, "human:mba:local").await, "{name}");
         }
     }
 
@@ -2028,12 +2000,13 @@ mod tests {
     }
 
     /// A snooze main saved holds an ordinary question and an external
-    /// card's. A paired device's read (no external card on its board) never
-    /// settles it, so it neither drops nor counts the external hash: no
-    /// wake. The operator's read then drops it as external: still no wake.
-    /// The ordinary question answered after that wakes it.
+    /// card's. A paired device's board alone (no external card on it) never
+    /// settles it: no wake. With the canonical list the server puts on a
+    /// device's board ([`projects::SNOOZE_EXTERNAL`]) a device's read drops
+    /// the external hash and settles it: still no wake. The ordinary
+    /// question answered after that wakes it on a device's read.
     #[tokio::test]
-    async fn a_devices_read_never_settles_an_upgraded_snooze() {
+    async fn a_devices_read_settles_an_upgraded_snooze_only_from_canonical_data() {
         let card = |id: &str, from: &str| {
             json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
                 "host": "h", "actionable": true,
@@ -2089,17 +2062,21 @@ mod tests {
                     .is_some()
             }
         };
+        let device = |items: Vec<Value>| {
+            let mut shown = board(items);
+            shown[projects::SNOOZE_EXTERNAL] =
+                projects::external_events(&board(vec![ordinary(), external()]));
+            shown
+        };
         store
             .view(board(vec![ordinary()]), "owner", false, None)
             .await;
         assert!(!woke(&store).await);
         store
-            .apply(board(vec![ordinary(), external()]), "owner", false, None)
+            .view(device(vec![ordinary()]), "owner", false, None)
             .await;
         assert!(!woke(&store).await);
-        store
-            .apply(board(vec![external()]), "owner", false, None)
-            .await;
+        store.view(device(Vec::new()), "owner", false, None).await;
         assert!(woke(&store).await);
     }
 
@@ -2160,13 +2137,15 @@ mod tests {
     #[allow(clippy::too_many_lines)] // one table of scenarios
     async fn without_external_participants_snoozes_wake_as_on_main() {
         // (local items, local agents, mini items or None for no mini host,
-        // local truncated, mini an older relay)
+        // local truncated, mini an older relay, mini's read: 0 whole, 1
+        // failed, 2 its questions failing)
         type Step = (
             Vec<Value>,
             Vec<(&'static str, &'static str)>,
             Option<Vec<Value>>,
             bool,
             bool,
+            u8,
         );
         let waiting = |session: &str, since: &str| {
             json!({"kind": "agent_waiting", "session_id": session,
@@ -2182,14 +2161,21 @@ mod tests {
         };
         let early = "2026-12-14T00:00:00Z";
         let input = |step: &Step| {
-            let (local, agents, mini, cut, older) = step;
+            let (local, agents, mini, cut, older, read) = step;
             let mut items = local.clone();
             items.extend(agents.iter().map(|(s, at)| waiting(s, at)));
             let mut decisions = vec![json!({"alias": "mba", "local": true, "control": true,
                 "covers": ["questions", "waiting agents", "review items"],
                 "queue": {"items": items, "truncated": cut}})];
             if let Some(remote) = mini {
-                decisions.push(if *older {
+                decisions.push(if *read == 1 {
+                    fleet_section("mini", None)
+                } else if *read == 2 {
+                    json!({"alias": "mini", "local": false, "control": true,
+                        "covers": ["questions", "waiting agents", "review items"],
+                        "unavailable": ["human requests: timed out"],
+                        "queue": {"items": remote}})
+                } else if *older {
                     json!({"alias": "mini", "local": false, "control": true,
                         "covers": ["questions", "waiting agents"],
                         "unavailable": ["review items: not read over Fleet"],
@@ -2217,7 +2203,7 @@ mod tests {
             }
         };
         let q = question;
-        let base: Step = (vec![q("a"), q("b")], Vec::new(), None, false, false);
+        let base: Step = (vec![q("a"), q("b")], Vec::new(), None, false, false, 0);
         let with = |f: &dyn Fn(&mut Step)| {
             let mut step = base.clone();
             f(&mut step);
@@ -2339,6 +2325,81 @@ mod tests {
                 with(&|s| s.1 = vec![("x", early)]),
                 vec![with(&|s| s.1 = vec![("x", early)])],
             ),
+            (
+                "snoozed during a failure, recovered unchanged",
+                true,
+                with(&|s| {
+                    s.2 = Some(vec![q("r")]);
+                    s.5 = 1;
+                }),
+                vec![with(&|s| s.2 = Some(vec![q("r")]))],
+            ),
+            (
+                "snoozed during a failure, a partial recovery shows a card",
+                true,
+                with(&|s| {
+                    s.2 = Some(Vec::new());
+                    s.5 = 1;
+                }),
+                vec![with(&|s| {
+                    s.2 = Some(vec![q("r")]);
+                    s.5 = 2;
+                })],
+            ),
+            (
+                "snoozed during a failure, a skewed clock's question on recovery",
+                true,
+                with(&|s| {
+                    s.2 = Some(Vec::new());
+                    s.5 = 1;
+                }),
+                vec![with(&|s| s.2 = Some(vec![question_after("r", -60)]))],
+            ),
+            (
+                "snoozed during a failure, a same-second question on recovery",
+                true,
+                with(&|s| {
+                    s.2 = Some(Vec::new());
+                    s.5 = 1;
+                }),
+                vec![with(&|s| s.2 = Some(vec![question_after("r", 0)]))],
+            ),
+            (
+                "snoozed during a failure, still failing",
+                false,
+                with(&|s| {
+                    s.2 = Some(Vec::new());
+                    s.5 = 1;
+                }),
+                vec![with(&|s| {
+                    s.2 = Some(Vec::new());
+                    s.5 = 1;
+                })],
+            ),
+            (
+                "a failure after the snooze, recovered unchanged",
+                false,
+                with(&|s| s.2 = Some(vec![q("r")])),
+                vec![
+                    with(&|s| {
+                        s.2 = Some(vec![q("r")]);
+                        s.5 = 1;
+                    }),
+                    with(&|s| s.2 = Some(vec![q("r")])),
+                ],
+            ),
+            (
+                "answered during a failure",
+                true,
+                with(&|s| s.2 = Some(vec![q("r"), q("s")])),
+                vec![
+                    with(&|s| {
+                        s.2 = Some(vec![q("r"), q("s")]);
+                        s.5 = 1;
+                    }),
+                    with(&|s| s.2 = Some(vec![q("r")])),
+                ],
+            ),
         ];
         for (name, expected, first, steps) in cases {
             let store = Store::open(None).unwrap();
@@ -2355,79 +2416,12 @@ mod tests {
         }
     }
 
-    /// The operator snoozes while a Fleet host's queue read fails; a
-    /// paired device's board then lists that host as needing an update
-    /// (its queue not read); the operator's next read reads it, unchanged.
-    /// The device's read takes nothing in, so nothing wakes.
-    #[tokio::test]
-    async fn a_device_read_that_cannot_read_a_host_takes_nothing_in() {
-        let input = |mini: Value| BoardInput {
-            hosts: Vec::new(),
-            decisions: vec![
-                json!({"alias": "mba", "local": true, "control": true,
-                    "covers": ["questions", "waiting agents", "review items"],
-                    "queue": {"items": [question("local")]}}),
-                mini,
-            ],
-            now: Some(OffsetDateTime::now_utc()),
-            ..Default::default()
-        };
-        let store = Store::open(None).unwrap();
-        let failed = build(&input(fleet_section("mini", None)));
-        snooze_through_handler(&store, &failed, "human:mba:local").await;
-        let device = build(&input(
-            json!({"alias": "mini", "local": false, "control": true,
-            "needs_update": true, "covers": [],
-            "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
-            "queue": {"items": []}}),
-        ));
-        let shown = store.view(device, "alice", false, None).await;
-        assert!(!shown.to_string().contains("snooze_wake\":{"), "{shown}");
-        let recovered = build(&input(fleet_section(
-            "mini",
-            Some(vec![question("remote")]),
-        )));
-        assert!(!woken(&store, &recovered, "human:mba:local").await);
-        let changed = build(&input(fleet_section(
-            "mini",
-            Some(vec![question("remote"), question("newer")]),
-        )));
-        assert!(woken(&store, &changed, "human:mba:local").await);
-    }
-
-    /// A local question is snoozed while a Fleet host's queue read fails;
-    /// that host already holds an ordinary question for the same project.
-    /// It reads again unchanged: the snooze holds (its part was unknown, so
-    /// it is taken in as it is). A new question there after that wakes it.
-    #[tokio::test]
-    async fn a_fleet_hosts_decisions_taken_in_on_recovery_wake_no_snooze() {
-        let input = |remote: Option<Vec<Value>>| BoardInput {
-            hosts: Vec::new(),
-            decisions: vec![
-                json!({"alias": "mba", "local": true, "control": true,
-                    "covers": ["questions", "waiting agents", "review items"],
-                    "queue": {"items": [question("local")]}}),
-                fleet_section("mini", remote),
-            ],
-            now: Some(OffsetDateTime::now_utc()),
-            ..Default::default()
-        };
-        let store = Store::open(None).unwrap();
-        snooze_through_handler(&store, &keyed_owner(&input(None)), "human:mba:local").await;
-        assert!(!woken(&store, &keyed_owner(&input(None)), "human:mba:local").await);
-        let recovered = keyed_owner(&input(Some(vec![question("remote")])));
-        assert!(!woken(&store, &recovered, "human:mba:local").await);
-        assert!(!woken(&store, &recovered, "human:mba:local").await);
-        let changed = keyed_owner(&input(Some(vec![question("remote"), question("newer")])));
-        assert!(woken(&store, &changed, "human:mba:local").await);
-    }
-
     /// A project whose only card is a unit with an agent on a Fleet host
     /// whose queue read failed: the snooze handler still snoozes it (the
     /// project has a revision). The host reads again unchanged: the snooze
     /// holds; the agent then waits anew and it wakes.
     #[tokio::test]
-    async fn a_project_of_unread_units_snoozes_through_the_handler() {
+    async fn a_project_whose_unit_has_a_failing_agent_snoozes_and_holds() {
         let input = |read: bool, entered: &str| {
             let mut agent = json!({"agent_session_id": "b", "kind": "codex", "pane": "%2",
                 "tmux_socket": "s", "state": "waiting_input", "state_entered_at": entered});

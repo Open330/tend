@@ -1609,6 +1609,64 @@ fn an_external_agents_moment_leaves_a_devices_review_key_alone() {
     assert_ne!(owner, device);
 }
 
+/// An agent moved to another pane or tmux socket, nothing a reader sees
+/// changed: a device's revision and Looks Good key stay the same, with an
+/// external part (the device's own revision) and without one, and the
+/// operator's revision too (no reader shows a pane or socket).
+#[cfg(feature = "dashboard")]
+#[test]
+fn a_pane_or_socket_change_leaves_a_devices_revision_and_key_alone() {
+    let keyed = |pane: &str, socket: &str, external: bool| {
+        let mut ordinary = agent("i", pane, "idle", "fix toast", 30);
+        ordinary["last_response"] = json!("done");
+        ordinary["tmux_socket"] = json!(socket);
+        let mut agents = vec![ordinary];
+        let mut panes = vec![stamped(pane, "impl")];
+        panes[0]["socket"] = json!(socket);
+        if external {
+            let mut woken = agent("x", "%2", "idle", "review", 10);
+            woken["last_prompt"] = json!(wake_text("dispatch-secret-1", "Merged?"));
+            woken["tmux_socket"] = json!(socket);
+            agents.push(woken);
+            let mut review = stamped("%2", "review");
+            review["socket"] = json!(socket);
+            panes.push(review);
+        }
+        let input = BoardInput {
+            hosts: vec![host("mba", true, agents, panes)],
+            now: Some(now()),
+            ..Default::default()
+        };
+        let mut shown = input.clone();
+        for host in &mut shown.hosts {
+            for agent in &mut host.agents {
+                device_row(agent);
+            }
+        }
+        let draft = draft(&input);
+        let parts = draft.external_parts();
+        let (mut owner, mut device) = draft.finish_for_device(None, &shown);
+        let keys = unit_keys(&owner, Some(&device), &parts, &[7; 32]);
+        attach_unit_keys(&mut owner, &keys, false);
+        attach_unit_keys(&mut device, &keys, true);
+        let unit = |board: &Value| {
+            let finished = items(board, "finished");
+            assert_eq!(finished.len(), 1, "{board}");
+            (
+                finished[0]["review_key"].clone(),
+                finished[0]["card_keys"]["revision"].clone(),
+            )
+        };
+        (unit(&owner), unit(&device))
+    };
+    for external in [false, true] {
+        let (owner, device) = keyed("%1", "s", external);
+        let (owner_moved, device_moved) = keyed("%7", "other", external);
+        assert_eq!(device, device_moved, "{external}");
+        assert_eq!(owner.1, owner_moved.1, "{external}");
+    }
+}
+
 /// A pipeline run finished with nobody left on it, then a newer generation
 /// of it finished the same stages, or the same generation moved to another
 /// checkout: the unit's revision and a device's Looks Good key differ each

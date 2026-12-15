@@ -1087,19 +1087,9 @@ const UNIT_FIELDS: &[&str] = &[
     "mine",
 ];
 
-/// An agent reference's fields a device reads.
-const AGENT_REF_FIELDS: &[&str] = &[
-    "host",
-    "local",
-    "session_id",
-    "kind",
-    "name",
-    "owner",
-    "state",
-    "status",
-    "needs_attention",
-    "state_entered_at",
-];
+/// An agent reference's fields a device reads: the ones a unit's revisions
+/// cover ([`crate::home_board::AGENT_REF_FIELDS`]).
+use crate::home_board::AGENT_REF_FIELDS;
 
 /// A backlog record's fields a device reads (no ticket reference).
 const BACKLOG_FIELDS: &[&str] = &[
