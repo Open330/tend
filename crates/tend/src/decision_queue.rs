@@ -69,12 +69,35 @@ pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Keep items in order until `limit` or the byte budget is reached. The
 /// first item is always kept so a single large one is still readable.
 fn bounded<T: Serialize>(items: impl Iterator<Item = T>, limit: usize) -> (Vec<T>, bool) {
-    bounded_by(items, limit, MAX_QUEUE_BYTES, encoded_len)
+    bounded_by(items, limit, MAX_QUEUE_BYTES, main_len)
 }
 
 /// An item's serialized size.
 fn encoded_len<T: Serialize>(item: &T) -> usize {
     serde_json::to_vec(item).map_or(0, |encoded| encoded.len())
+}
+
+/// Every key this tend adds to a queue or history entry that main's
+/// entries never carried: a question's `external` flag and keyed digests
+/// (`card_keys`, flattened into an answer in history too), and a review's
+/// summary classification (`summary_external`) and keyed digests. The
+/// operator's pages are sized without them ([`main_len`]).
+const ADDED_ENTRY_KEYS: [&str; 3] = ["external", "card_keys", "summary_external"];
+
+/// An entry's size as main measures it for the operator's pages: its
+/// serialized size without [`ADDED_ENTRY_KEYS`], so what this tend adds to
+/// an entry never moves the operator's page or `truncated` from main's.
+/// (Provider approvals are attached after the bound, as on main.)
+fn main_len<T: Serialize>(item: &T) -> usize {
+    let Ok(mut value) = serde_json::to_value(item) else {
+        return 0;
+    };
+    if let Some(fields) = value.as_object_mut() {
+        for key in ADDED_ENTRY_KEYS {
+            fields.remove(key);
+        }
+    }
+    encoded_len(&value)
 }
 
 /// [`bounded`] with the size of each item as `size` measures it (for a
@@ -924,8 +947,7 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    let (mut owner, owner_cut) =
-        bounded_by(candidates(false).into_iter(), limit, budget, encoded_len);
+    let (mut owner, owner_cut) = bounded_by(candidates(false).into_iter(), limit, budget, main_len);
     finish(&mut owner);
     if !device {
         return QueueViews {
@@ -1231,7 +1253,7 @@ fn assemble_history_for(
 ) -> DecisionHistory {
     let size = |item: &DecidedItem| {
         if !device {
-            return encoded_len(item);
+            return main_len(item);
         }
         let mut alone = DecisionHistory {
             items: vec![item.clone()],
@@ -1336,7 +1358,7 @@ fn assemble_queue_for(
         if device {
             device_len(&device_item(item, agents, human))
         } else {
-            encoded_len(item)
+            main_len(item)
         }
     };
     let (items, truncated) = bounded_by(
@@ -2049,22 +2071,287 @@ mod tests {
         items.iter().map(encoded_len).sum()
     }
 
-    /// An item's size as main measures the operator's page: without card
-    /// keys (main had none) and without provider approvals (main attaches
-    /// them after the bound).
-    #[cfg(feature = "dashboard")]
-    fn main_len(item: &PendingItem) -> usize {
+    /// An entry as main serialized it, measured independently of
+    /// [`super::main_len`]: without every key this tend added to entries
+    /// and without provider approvals (attached after main's bound).
+    fn main_shape_len<T: Serialize>(item: &T) -> usize {
         let mut value = serde_json::to_value(item).unwrap();
         if let Some(fields) = value.as_object_mut() {
-            fields.remove("card_keys");
-            fields.remove("provider_approvals");
+            for key in [
+                "external",
+                "card_keys",
+                "summary_external",
+                "provider_approvals",
+            ] {
+                fields.remove(key);
+            }
         }
         serde_json::to_vec(&value).unwrap().len()
     }
 
     #[cfg(feature = "dashboard")]
     fn main_bytes(items: &[PendingItem]) -> usize {
-        items.iter().map(main_len).sum()
+        items.iter().map(main_shape_len).sum()
+    }
+
+    /// Each key this tend adds to an entry is left out of the operator's
+    /// size, one at a time: a question's `external` and `card_keys`, a
+    /// review's `summary_external` and `card_keys`, in the queue and in
+    /// history (an answer carries its question's keys flattened).
+    #[test]
+    fn the_operators_size_leaves_out_every_added_key() {
+        let keys = CardKeys {
+            revision: "r".repeat(64),
+            updates: None,
+            legacy_revision: Some("l".repeat(64)),
+        };
+        let mut reviewed = review("r1", OffsetDateTime::now_utc(), None);
+        reviewed.summary_external = Some(crate::review::SummaryExternal::Ordinary);
+        reviewed.card_keys = Some(keys.clone());
+        let asked = serde_json::json!({"kind": "human_request", "request_id": "req_1",
+            "generation": 0, "from_session_id": "s", "from_pane": "%1", "body": "b",
+            "created_at": "2026-12-14T00:00:00Z", "external": true,
+            "card_keys": serde_json::to_value(&keys).unwrap()});
+        let question: PendingItem = serde_json::from_value(asked).unwrap();
+        let PendingItem::HumanRequest(entry) = &question else {
+            panic!("{question:?}");
+        };
+        assert!(entry.external && entry.card_keys.is_some());
+        let answer = DecidedItem::HumanAnswer(Box::new(HumanAnswerEntry {
+            request: entry.clone(),
+            status: crate::collaboration::RequestStatus::Completed,
+            answer: "a".into(),
+            answered_at: OffsetDateTime::now_utc(),
+            closure: None,
+        }));
+        let review = PendingItem::Review(Box::new(reviewed.clone()));
+        let decided = DecidedItem::Review(Box::new(reviewed));
+        for (size, shape, delivered) in [
+            (
+                main_len(&question),
+                main_shape_len(&question),
+                encoded_len(&question),
+            ),
+            (
+                main_len(&review),
+                main_shape_len(&review),
+                encoded_len(&review),
+            ),
+            (
+                main_len(&answer),
+                main_shape_len(&answer),
+                encoded_len(&answer),
+            ),
+            (
+                main_len(&decided),
+                main_shape_len(&decided),
+                encoded_len(&decided),
+            ),
+        ] {
+            assert_eq!(size, shape);
+            assert!(size < delivered);
+        }
+    }
+
+    /// How many of `sizes` main keeps under `budget` and `limit` (the first
+    /// always), and whether it says the page was cut.
+    fn main_page(sizes: &[usize], budget: usize, limit: usize) -> (usize, bool) {
+        let mut bytes = 0usize;
+        for (kept, &size) in sizes.iter().enumerate() {
+            if kept == limit || (kept > 0 && bytes + size > budget) {
+                return (kept, true);
+            }
+            bytes += size;
+        }
+        (sizes.len(), false)
+    }
+
+    /// `count` ordinary reviews filed as an agent files them.
+    #[cfg(feature = "dashboard")]
+    async fn filed_reviews(reviews: &crate::review::ReviewStore, count: usize) {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+        for n in 0..count {
+            reviews
+                .create(NewReview {
+                    target: ReviewTarget::Session {
+                        provider: None,
+                        session_id: format!("s{n:04}"),
+                    },
+                    summary: "a result to look at".into(),
+                    anchor: None,
+                    idempotency_key: None,
+                    requested_by: ReviewActor {
+                        kind: ActorKind::Agent,
+                        label: None,
+                    },
+                    decision: None,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The operator's whole queue, unbounded.
+    #[cfg(feature = "dashboard")]
+    async fn whole(
+        reviews: &crate::review::ReviewStore,
+        collaboration: &crate::collaboration::CollaborationStore,
+    ) -> Vec<PendingItem> {
+        read_pending_views(
+            reviews,
+            collaboration,
+            &[],
+            500,
+            true,
+            ExternalCards::Hide,
+            usize::MAX,
+        )
+        .await
+        .owner
+        .items
+    }
+
+    /// Questions and reviews (each review stored with its summary's
+    /// classification and card keys), sized so the whole page fits the
+    /// budget as main measures it but not with the keys this tend adds:
+    /// the operator's page holds exactly main's cards and `truncated`.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn a_mixed_operators_page_is_sized_as_on_main() {
+        use crate::review::ReviewStore;
+        let (questions, reviews_n) = (260usize, 200usize);
+        // Measured once with a short body, then the bodies grown to fill
+        // the budget as main measures the page, to within `questions`
+        // bytes.
+        let probe_reviews = ReviewStore::in_memory();
+        filed_reviews(&probe_reviews, reviews_n).await;
+        let probe = asked(questions, "q").await;
+        let measured: usize = whole(&probe_reviews, &probe)
+            .await
+            .iter()
+            .map(main_shape_len)
+            .sum();
+        // A few bytes per question spare: each stored moment's and id's
+        // length varies a little between the two stores. Far less than
+        // the reviews' classification adds (about 30 bytes each).
+        let grow = (MAX_QUEUE_BYTES - measured - questions * 8) / questions;
+        let reviews = ReviewStore::in_memory();
+        filed_reviews(&reviews, reviews_n).await;
+        let collaboration = asked(questions, &"q".repeat(1 + grow)).await;
+        let page_items = whole(&reviews, &collaboration).await;
+        assert_eq!(page_items.len(), questions + reviews_n);
+        let main_sizes: Vec<usize> = page_items.iter().map(main_shape_len).collect();
+        let delivered: Vec<usize> = page_items.iter().map(encoded_len).collect();
+        let (kept, cut) = main_page(&main_sizes, MAX_QUEUE_BYTES, 500);
+        assert_eq!((kept, cut), (page_items.len(), false));
+        // So close that the reviews' classification alone would cut it.
+        let classification: usize = page_items
+            .iter()
+            .map(|item| match item {
+                PendingItem::Review(review) => {
+                    encoded_len(&PendingItem::Review(review.clone()))
+                        - encoded_len(&PendingItem::Review(Box::new(ReviewItem {
+                            summary_external: None,
+                            ..(**review).clone()
+                        })))
+                }
+                _ => 0,
+            })
+            .sum();
+        assert!(
+            main_sizes.iter().sum::<usize>() + classification > MAX_QUEUE_BYTES,
+            "{classification}"
+        );
+        // With the added keys counted it would be cut.
+        assert!(main_page(&delivered, MAX_QUEUE_BYTES, 500).1);
+        let owner = read_pending_both(&reviews, &collaboration, &[], 500)
+            .await
+            .owner;
+        let ids = |items: &[PendingItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| serde_json::to_value(item).unwrap())
+                .map(|v| format!("{}{}", v["request_id"], v["id"]))
+                .collect()
+        };
+        assert_eq!(ids(&owner.items), ids(&page_items));
+        assert!(!owner.truncated);
+        // The public assembly sizes its page the same way.
+        let page = collaboration.open_human_requests_folded(500).await.unwrap();
+        let listed = reviews
+            .list(crate::review::ReviewQuery {
+                open_only: true,
+                oldest_first: true,
+                limit: 500,
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .items;
+        let assembled = assemble_queue_folded(
+            &page.requests,
+            &[],
+            listed,
+            500,
+            &page.folded,
+            page.unanswerable_count,
+        );
+        assert_eq!(assembled.items.len(), page_items.len());
+        assert!(!assembled.truncated);
+        assert!(owner.items.iter().any(|item| matches!(
+            item,
+            PendingItem::Review(review) if review.summary_external.is_some()
+        )));
+    }
+
+    /// Decided reviews, each with its summary's classification, sized so
+    /// the whole history fits the budget as main measures it but not with
+    /// that key counted: the operator's history holds every one, not
+    /// `truncated`, as main's would; one more review is cut, as on main.
+    #[test]
+    fn the_operators_history_is_sized_as_on_main() {
+        let now = OffsetDateTime::now_utc();
+        let count = 400usize;
+        let make = |summary: &str, n: usize| -> Vec<ReviewItem> {
+            (0..n)
+                .map(|i| {
+                    let mut item = review(
+                        &format!("r{i:04}"),
+                        now - time::Duration::minutes(i64::try_from(i).unwrap()),
+                        Some(now - time::Duration::minutes(i64::try_from(i).unwrap())),
+                    );
+                    item.summary = summary.to_owned();
+                    item.summary_external = Some(crate::review::SummaryExternal::Ordinary);
+                    item
+                })
+                .collect()
+        };
+        // Sized as history carries them: each a decided item.
+        let decided = |items: &[ReviewItem]| -> Vec<DecidedItem> {
+            items
+                .iter()
+                .map(|item| DecidedItem::Review(Box::new(item.clone())))
+                .collect()
+        };
+        let measured: usize = decided(&make("s", count)).iter().map(main_shape_len).sum();
+        let grow = (MAX_QUEUE_BYTES - measured) / count;
+        let summary = "s".repeat(1 + grow);
+        let items = make(&summary, count);
+        let main_sizes: Vec<usize> = decided(&items).iter().map(main_shape_len).collect();
+        let delivered: Vec<usize> = decided(&items).iter().map(encoded_len).collect();
+        assert_eq!(main_page(&main_sizes, MAX_QUEUE_BYTES, 500), (count, false));
+        assert!(main_page(&delivered, MAX_QUEUE_BYTES, 500).1);
+        for history in [
+            assemble_history_with_closures(items.clone(), &[], &[], 500),
+            assemble_history_for(items.clone(), &[], &[], 500, false, MAX_QUEUE_BYTES),
+        ] {
+            assert_eq!(history.items.len(), count);
+            assert!(!history.truncated);
+        }
+        let more = make(&summary, count + 1);
+        let history = assemble_history_with_closures(more, &[], &[], 500);
+        assert_eq!(history.items.len(), count);
+        assert!(history.truncated);
     }
 
     /// Questions whose page fits the budget exactly as main sizes it, and
