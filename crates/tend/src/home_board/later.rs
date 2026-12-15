@@ -3573,7 +3573,7 @@ mod tests {
         let busy = crate::agent_locator::tests::agent("busy", None);
         let agents = vec![silent.clone(), busy];
 
-        let rows = seen_rows(&shown, Some(&agents));
+        let rows = seen_rows(&shown, Some(&agents), false);
         let preview = seen_preview(&rows, false);
         let mut targets = preview.eligible();
         assert_eq!(targets.len(), usize::try_from(older).unwrap() + 1);
@@ -3707,7 +3707,7 @@ mod tests {
 
         let shown = store.apply(board.clone(), "owner", false, None).await;
         let older = shown["counts"]["older"].clone();
-        let rows = seen_rows(&shown, Some(&agents));
+        let rows = seen_rows(&shown, Some(&agents), false);
         let cards_only: Vec<_> = seen_preview(&rows, false)
             .eligible()
             .into_iter()
@@ -3726,7 +3726,7 @@ mod tests {
 
         // The cards now sit in the dismissed lane, not in this read's rows.
         let folded = store.apply(board.clone(), "owner", false, None).await;
-        let rows = seen_rows(&folded, Some(&agents));
+        let rows = seen_rows(&folded, Some(&agents), false);
         assert_eq!(rows.len(), 1, "only the agent is left to dismiss");
         let second = store
             .dismiss_seen(

@@ -64,14 +64,30 @@ pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Keep items in order until `limit` or the byte budget is reached. The
 /// first item is always kept so a single large one is still readable.
 fn bounded<T: Serialize>(items: impl Iterator<Item = T>, limit: usize) -> (Vec<T>, bool) {
+    bounded_by(items, limit, MAX_QUEUE_BYTES, encoded_len)
+}
+
+/// An item's serialized size.
+fn encoded_len<T: Serialize>(item: &T) -> usize {
+    serde_json::to_vec(item).map_or(0, |encoded| encoded.len())
+}
+
+/// [`bounded`] with the size of each item as `size` measures it (for a
+/// paired device, the item as the device receives it) against `budget`.
+fn bounded_by<T>(
+    items: impl Iterator<Item = T>,
+    limit: usize,
+    budget: usize,
+    size: impl Fn(&T) -> usize,
+) -> (Vec<T>, bool) {
     let mut kept = Vec::new();
     let mut bytes = 0usize;
     for item in items {
         if kept.len() == limit {
             return (kept, true);
         }
-        let size = serde_json::to_vec(&item).map_or(0, |encoded| encoded.len());
-        if !kept.is_empty() && bytes.saturating_add(size) > MAX_QUEUE_BYTES {
+        let size = size(&item);
+        if !kept.is_empty() && bytes.saturating_add(size) > budget {
             return (kept, true);
         }
         bytes = bytes.saturating_add(size);
@@ -867,6 +883,7 @@ async fn read_pending_views(
         &human.folded,
         human.unanswerable_count,
         device,
+        MAX_QUEUE_BYTES,
     );
     if operator {
         for item in &mut queue.items {
@@ -939,6 +956,21 @@ pub(crate) fn device_view(
     // Then every text left (a question's body, `decision.needed`, its
     // updates) loses any external row's id, cut short or whole.
     crate::collaboration::redact::redact_typed(queue);
+}
+
+/// One queue item as a paired device receives it ([`device_view`] on it
+/// alone: every step of that rewrite reads one item).
+fn device_item(
+    item: &PendingItem,
+    agents: &[Agent],
+    requests: &[CollaborationRequest],
+) -> PendingItem {
+    let mut queue = PendingQueue {
+        items: vec![item.clone()],
+        ..PendingQueue::default()
+    };
+    device_view(&mut queue, agents, requests);
+    queue.items.pop().unwrap_or_else(|| item.clone())
 }
 
 /// A waiting agent's message, as a paired device reads it, when it is one
@@ -1054,30 +1086,81 @@ pub async fn read_history_for(
             Vec::new()
         }
     };
-    let mut history = assemble_history_with_closures(decided, &answered, &closed, limit);
+    let mut history = assemble_history_for(
+        decided,
+        &answered,
+        &closed,
+        limit,
+        hide_external,
+        MAX_QUEUE_BYTES,
+    );
     history.truncated |= truncated;
     history.unavailable = unavailable;
     if hide_external {
-        for item in &mut history.items {
-            let entry = match item {
-                DecidedItem::HumanAnswer(answer) => &mut answer.request,
-                DecidedItem::ClosedByTend(by_tend) => &mut by_tend.request,
-                DecidedItem::Review(_) => continue,
-            };
-            let source = answered
-                .iter()
-                .chain(&closed)
-                .find(|r| r.id == entry.request_id);
-            entry.hide_external_wake_updates(source);
-        }
-        // The answer, the question and every other free-text field, whole.
-        crate::collaboration::hide_external_wake_typed(&mut history);
-    }
-    // Every other text (an answer, a question naming an external row) too.
-    if hide_external {
-        crate::collaboration::redact::redact_typed(&mut history);
+        device_history_view(&mut history, &answered, &closed);
     }
     history
+}
+
+/// `history` as a paired device reads it: each question's updates by its
+/// stored request (`answered`, `closed`), then every external wake prompt
+/// (the answer, the question and every other free-text field, whole) and
+/// every other text naming an external row.
+fn device_history_view(
+    history: &mut DecisionHistory,
+    answered: &[CollaborationRequest],
+    closed: &[CollaborationRequest],
+) {
+    for item in &mut history.items {
+        let entry = match item {
+            DecidedItem::HumanAnswer(answer) => &mut answer.request,
+            DecidedItem::ClosedByTend(by_tend) => &mut by_tend.request,
+            DecidedItem::Review(_) => continue,
+        };
+        let source = answered
+            .iter()
+            .chain(closed)
+            .find(|r| r.id == entry.request_id);
+        entry.hide_external_wake_updates(source);
+    }
+    crate::collaboration::hide_external_wake_typed(history);
+    crate::collaboration::redact::redact_typed(history);
+}
+
+/// [`assemble_history_with_closures`]; for a paired device (`device`), the
+/// page bounded by `budget` on each item as the device receives it
+/// ([`device_history_view`] on it alone), so hidden text never decides a
+/// device's page or `truncated`.
+fn assemble_history_for(
+    reviews: Vec<ReviewItem>,
+    answered: &[CollaborationRequest],
+    closed: &[CollaborationRequest],
+    limit: usize,
+    device: bool,
+    budget: usize,
+) -> DecisionHistory {
+    let size = |item: &DecidedItem| {
+        if !device {
+            return encoded_len(item);
+        }
+        let mut alone = DecisionHistory {
+            items: vec![item.clone()],
+            ..DecisionHistory::default()
+        };
+        device_history_view(&mut alone, answered, closed);
+        alone.items.first().map_or(0, encoded_len)
+    };
+    let (items, truncated) = bounded_by(
+        history_items(reviews, answered, closed).into_iter(),
+        limit,
+        budget,
+        size,
+    );
+    DecisionHistory {
+        items,
+        truncated,
+        unavailable: Vec::new(),
+    }
 }
 
 /// An FYI the person has seen: no longer waiting on them, even if the
@@ -1127,6 +1210,7 @@ pub fn assemble_queue_folded(
         folded,
         unanswerable_count,
         false,
+        MAX_QUEUE_BYTES,
     )
 }
 
@@ -1142,9 +1226,12 @@ fn device_since(agent: &Agent, entry: &AgentWaitingEntry) -> OffsetDateTime {
 }
 
 /// [`assemble_queue_folded`]; for a paired device (`device`), the waits
-/// ordered and bounded by the moment the device reads ([`device_since`]),
-/// so a hidden moment never decides a device's order or page. Each entry
-/// keeps its stored moment ([`device_view`] rewrites it).
+/// ordered by the moment the device reads ([`device_since`]) and the page
+/// bounded by `budget` on each item as the device receives it
+/// ([`device_item`]), so a hidden moment or hidden text never decides a
+/// device's order, page or `truncated`. Each entry keeps its stored form
+/// ([`device_view`] rewrites it).
+#[allow(clippy::too_many_arguments)]
 fn assemble_queue_for(
     human: &[CollaborationRequest],
     agents: &[Agent],
@@ -1153,7 +1240,9 @@ fn assemble_queue_for(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     unanswerable_count: usize,
     device: bool,
+    budget: usize,
 ) -> PendingQueue {
+    let requests = human;
     // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
@@ -1206,8 +1295,15 @@ fn assemble_queue_for(
     let mut reviews: Vec<ReviewItem> = reviews.into_iter().filter(ReviewItem::is_open).collect();
     reviews.sort_by(|a, b| a.requested_at.cmp(&b.requested_at).then(a.id.cmp(&b.id)));
 
+    let size = |item: &PendingItem| {
+        if device {
+            encoded_len(&device_item(item, agents, requests))
+        } else {
+            encoded_len(item)
+        }
+    };
     let (items, truncated) =
-        bounded(
+        bounded_by(
             human
                 .into_iter()
                 .map(|request| PendingItem::HumanRequest(HumanRequestEntry::from_request(request)))
@@ -1229,6 +1325,8 @@ fn assemble_queue_for(
                 }))
                 .chain(gone.into_iter().map(PendingItem::HumanRequest)),
             limit,
+            budget,
+            size,
         );
     PendingQueue {
         turn_people: std::collections::BTreeMap::new(),
@@ -1258,6 +1356,20 @@ pub fn assemble_history_with_closures(
     closed: &[CollaborationRequest],
     limit: usize,
 ) -> DecisionHistory {
+    let (items, truncated) = bounded(history_items(reviews, answered, closed).into_iter(), limit);
+    DecisionHistory {
+        items,
+        truncated,
+        unavailable: Vec::new(),
+    }
+}
+
+/// Every decided item, newest first, before any bound.
+fn history_items(
+    reviews: Vec<ReviewItem>,
+    answered: &[CollaborationRequest],
+    closed: &[CollaborationRequest],
+) -> Vec<DecidedItem> {
     let mut items: Vec<DecidedItem> = reviews
         .into_iter()
         .filter(|item| !item.is_open())
@@ -1278,12 +1390,7 @@ pub fn assemble_history_with_closures(
         }))
         .collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.decided_at()));
-    let (items, truncated) = bounded(items.into_iter(), limit);
-    DecisionHistory {
-        items,
-        truncated,
-        unavailable: Vec::new(),
-    }
+    items
 }
 
 #[cfg(test)]
@@ -1410,6 +1517,7 @@ mod tests {
                 &std::collections::HashMap::new(),
                 0,
                 device,
+                MAX_QUEUE_BYTES,
             );
             if device {
                 device_view(&mut queue, &agents, &[]);
@@ -1470,6 +1578,86 @@ mod tests {
             assert_eq!(ids(&device), ["woken"], "{hidden_at}");
             assert_eq!(ids(&stored), ["woken"], "{hidden_at}");
         }
+    }
+
+    /// A device's queue and history pages are bounded on what the device
+    /// receives: three questions whose bodies name an external row (a device
+    /// reads that word as `[external]`), the row's id short or very long. With
+    /// a budget that fits two of them as a device reads them, both reads
+    /// give the same two cards and the same `truncated`; the operator's
+    /// page, bounded on the stored text, keeps fewer of the long ones.
+    #[test]
+    fn hidden_text_never_bounds_a_devices_page() {
+        let asked = |id: &str, tail: usize| {
+            let mut request = human(id, "2026-12-14T00:00:00Z", Some("2026-12-14T01:00:00Z"));
+            request.body = format!(
+                "Merge after xreq_0123456789abcdef{} lands?",
+                "a".repeat(tail)
+            );
+            if let Some(reply) = request.reply.as_mut() {
+                reply.body = format!("after xreq_0123456789abcdef{}", "b".repeat(tail));
+            }
+            request
+        };
+        let open = |tail: usize| {
+            let requests: Vec<CollaborationRequest> = ["q1", "q2", "q3"]
+                .iter()
+                .map(|id| {
+                    let mut request = asked(id, tail);
+                    request.reply = None;
+                    request.status = crate::collaboration::RequestStatus::Queued;
+                    request
+                })
+                .collect();
+            requests
+        };
+        let answered = |tail: usize| -> Vec<CollaborationRequest> {
+            ["q1", "q2", "q3"]
+                .iter()
+                .map(|id| asked(id, tail))
+                .collect()
+        };
+        let queue = |tail: usize, device: bool, budget: usize| {
+            let requests = open(tail);
+            let queue = assemble_queue_for(
+                &requests,
+                &[],
+                Vec::new(),
+                10,
+                &std::collections::HashMap::new(),
+                0,
+                device,
+                budget,
+            );
+            (queue.items.len(), queue.truncated)
+        };
+        let history = |tail: usize, device: bool, budget: usize| {
+            let requests = answered(tail);
+            let history = assemble_history_for(Vec::new(), &requests, &[], 10, device, budget);
+            (history.items.len(), history.truncated)
+        };
+        // Two items as a device receives them.
+        let requests = open(0);
+        let shown = encoded_len(&device_item(
+            &PendingItem::HumanRequest(HumanRequestEntry::from_request(&requests[0])),
+            &[],
+            &requests,
+        ));
+        let queue_budget = shown * 2 + shown / 2;
+        assert_eq!(queue(0, true, queue_budget), (2, true));
+        assert_eq!(queue(4000, true, queue_budget), (2, true));
+        assert_eq!(queue(4000, false, queue_budget), (1, true));
+        let decided = answered(0);
+        let mut alone = DecisionHistory {
+            items: history_items(Vec::new(), &decided[..1], &[]),
+            ..DecisionHistory::default()
+        };
+        device_history_view(&mut alone, &decided, &[]);
+        let shown = encoded_len(&alone.items[0]);
+        let history_budget = shown * 2 + shown / 2;
+        assert_eq!(history(0, true, history_budget), (2, true));
+        assert_eq!(history(4000, true, history_budget), (2, true));
+        assert_eq!(history(4000, false, history_budget), (1, true));
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {

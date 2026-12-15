@@ -77,10 +77,13 @@ fn shown_title(
 }
 
 /// What Dismiss seen offers on this projected board: the Older cards in
-/// Your turn and FYIs, and the Unknown agents given.
+/// Your turn and FYIs, and the Unknown agents given, each agent at the
+/// revision its reader binds (a paired device's, `device`:
+/// [`crate::home_board::dismiss::device_agent_revision`]).
 pub(crate) fn rows(
     board: &Value,
     agents: Option<&[crate::state::Agent]>,
+    device: bool,
 ) -> BTreeMap<(Kind, String), Row> {
     let mut rows = BTreeMap::new();
     for card in cards(board, "needs_you").chain(cards(board, "fyi")) {
@@ -144,7 +147,11 @@ pub(crate) fn rows(
         rows.insert(
             (Kind::Agent, agent.session_id.clone()),
             Row {
-                revision: crate::home_board::dismiss::agent_revision(agent),
+                revision: if device {
+                    crate::home_board::dismiss::device_agent_revision(agent)
+                } else {
+                    crate::home_board::dismiss::agent_revision(agent)
+                },
                 title: crate::fleet::sanitize_terminal_text(&title)
                     .chars()
                     .take(240)
@@ -187,6 +194,9 @@ pub(crate) fn preview(rows: &BTreeMap<(Kind, String), Row>, listed_only: bool) -
 /// partial) board keeps its mark.
 pub(crate) struct Current {
     revisions: HashMap<String, String>,
+    /// Each agent's revision as a paired device binds it
+    /// ([`crate::home_board::dismiss::device_agent_revision`]).
+    device_agents: HashMap<String, String>,
     agents_known: bool,
 }
 
@@ -195,9 +205,21 @@ impl Current {
         self.revisions.get(key)
     }
 
-    /// Whether the row under `key` is no longer at `mark`'s revision.
+    /// The row's revision as its reader binds it: a paired device's
+    /// (`device`) for an agent, the operator's otherwise.
+    fn get_for(&self, key: &str, device: bool) -> Option<&String> {
+        if device {
+            if let Some(revision) = self.device_agents.get(key) {
+                return Some(revision);
+            }
+        }
+        self.revisions.get(key)
+    }
+
+    /// Whether the row under `key` is no longer at `mark`'s revision (a
+    /// mark a paired device set holds that device's revision).
     fn moved(&self, key: &str, mark: &Mark) -> bool {
-        match self.revisions.get(key) {
+        match self.get_for(key, mark.device) {
             Some(revision) => *revision != mark.revision,
             None => self.agents_known && key.starts_with(AGENT),
         }
@@ -231,6 +253,16 @@ pub(crate) fn current(board: &Value, agents: Option<&[crate::state::Agent]>) -> 
     }));
     Current {
         revisions: current,
+        device_agents: agents
+            .unwrap_or_default()
+            .iter()
+            .map(|agent| {
+                (
+                    key(Kind::Agent, &agent.session_id),
+                    crate::home_board::dismiss::device_agent_revision(agent),
+                )
+            })
+            .collect(),
         agents_known: agents.is_some(),
     }
 }
@@ -311,6 +343,10 @@ impl Store {
                                     batch: Some(id.clone()),
                                     title: Some(row.title.clone()),
                                     external: Some(row.external),
+                                    // A device's agent mark holds its own
+                                    // revision: an agent it cannot see all of
+                                    // stays shown to the operator.
+                                    device: listed_only && target.kind == Kind::Agent,
                                     ..Mark::default()
                                 },
                             );
@@ -373,7 +409,7 @@ impl Store {
                     let (Some(mark), Some((kind, id))) = (own.remove(&key), split(&key)) else {
                         continue;
                     };
-                    let reason = match current.get(&key) {
+                    let reason = match current.get_for(&key, mark.device) {
                         Some(rev) if *rev == mark.revision => None,
                         Some(_) => Some("changed since; already showing"),
                         None => Some("no longer listed"),
@@ -383,7 +419,7 @@ impl Store {
                     // before cards carried keys is an unkeyed digest of the
                     // card's stored text.
                     let revision = if listed_only {
-                        current.get(&key).cloned().unwrap_or_default()
+                        current.get_for(&key, true).cloned().unwrap_or_default()
                     } else {
                         mark.revision
                     };
@@ -504,6 +540,7 @@ mod tests {
                 (key(Kind::Card, "a"), a.to_owned()),
                 (key(Kind::Card, "b"), b.to_owned()),
             ]),
+            device_agents: HashMap::new(),
             agents_known: false,
         };
         // The operator dismisses card a at its revision.
@@ -611,7 +648,7 @@ mod tests {
             ]}]}}})
         };
         let external = |class: Option<&str>, summary: &str| {
-            rows(&board(class, summary), None)[&(Kind::Card, "a".to_owned())].external
+            rows(&board(class, summary), None, false)[&(Kind::Card, "a".to_owned())].external
         };
         assert!(!external(Some("ordinary"), "Check the parser"));
         assert!(external(Some("external"), "Check the parser"));
@@ -637,7 +674,7 @@ mod tests {
         agent.working_unverified_since = Some(now - time::Duration::hours(1));
         let agents = vec![agent];
         let board = json!({});
-        let rows = rows(&board, Some(&agents));
+        let rows = rows(&board, Some(&agents), false);
         for (device, expected) in [(true, "silent"), (false, header)] {
             let store = Store::open(None).unwrap();
             let dismissed = store
@@ -685,7 +722,7 @@ mod tests {
         ));
         let agents = vec![agent];
         let board = json!({});
-        let rows = rows(&board, Some(&agents));
+        let rows = rows(&board, Some(&agents), false);
         let title = |outcome: &Outcome| outcome.items[0].title.clone();
         assert_eq!(title(&preview(&rows, false)).as_deref(), Some(header));
         assert_eq!(title(&preview(&rows, true)).as_deref(), Some("silent"));

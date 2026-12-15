@@ -164,7 +164,7 @@ impl HomeSources {
         request: super::dismiss::Request,
     ) -> Result<super::dismiss::Outcome, String> {
         use super::dismiss::Request;
-        let rows = super::later::seen_rows(board, agents);
+        let rows = super::later::seen_rows(board, agents, listed_only);
         let current = super::later::seen_current(board, agents);
         match request {
             Request::Preview => Ok(super::later::seen_preview(&rows, listed_only)),

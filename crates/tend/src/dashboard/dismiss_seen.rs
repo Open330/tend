@@ -190,6 +190,125 @@ mod tests {
         assert_eq!(undone.restored, 1);
     }
 
+    /// An Unknown agent an external participant woke: a paired device
+    /// previews it at a revision of what its Fleet answer shows, so its
+    /// activity moving alone (state and activity moments, last event)
+    /// leaves that revision as it is and the device's dismissal at it still
+    /// lands. The operator's revision moves, as on main, and the row the
+    /// device dismissed is still the operator's to dismiss. An ordinary
+    /// agent's device revision is the operator's.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_hidden_agents_activity_never_moves_a_devices_dismiss_revision() {
+        let dash = dashboard();
+        let now = OffsetDateTime::now_utc();
+        let woken = |minutes: i64| {
+            let mut agent = unknown(now);
+            agent.last_prompt =
+                Some("[tend] 2 external assignments have a new question from @muse.".into());
+            agent.state_entered_at = now - Duration::minutes(minutes);
+            agent.last_activity_at = now - Duration::minutes(minutes);
+            agent.last_event_at = Some(now - Duration::minutes(minutes));
+            agent
+        };
+        let preview = |device: bool| {
+            let dash = dash.clone();
+            async move {
+                agent_targets(
+                    &run(&dash, "owner", false, device, Request::Preview)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        dash.store.hydrate(vec![woken(3000)]).await;
+        let (device_before, owner_before) = (preview(true).await, preview(false).await);
+        assert_eq!(device_before.len(), 1);
+        assert_ne!(device_before[0].revision, owner_before[0].revision);
+        dash.store.hydrate(vec![woken(2000)]).await;
+        let (device_after, owner_after) = (preview(true).await, preview(false).await);
+        assert_eq!(device_before, device_after);
+        assert_ne!(owner_before, owner_after);
+        let dismissed = run(
+            &dash,
+            "owner",
+            false,
+            true,
+            Request::Dismiss {
+                targets: device_before,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dismissed.dismissed, 1, "{dismissed:?}");
+        // The operator's dismissal of another row prunes marks against the
+        // operator's board: the device's mark holds the device's revision,
+        // so it is kept, and the device's Undo restores it at that revision.
+        let mut other = unknown(now);
+        other.session_id = "other".into();
+        dash.store.hydrate(vec![woken(2000), other]).await;
+        let others: Vec<_> = agent_targets(
+            &run(&dash, "owner", false, false, Request::Preview)
+                .await
+                .unwrap(),
+        )
+        .into_iter()
+        .filter(|target| target.id == "other")
+        .collect();
+        assert_eq!(others.len(), 1);
+        let pruning = run(
+            &dash,
+            "owner",
+            false,
+            false,
+            Request::Dismiss { targets: others },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruning.dismissed, 1, "{pruning:?}");
+        let undone = run(
+            &dash,
+            "owner",
+            false,
+            true,
+            Request::Undo {
+                batch: dismissed.batch.clone().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(undone.restored, 1, "{undone:?}");
+        assert_eq!(undone.items[0].target.revision, device_after[0].revision);
+        let owner = run(
+            &dash,
+            "owner",
+            false,
+            false,
+            Request::Dismiss {
+                targets: owner_after,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.dismissed, 1, "{owner:?}");
+
+        let plain = dashboard();
+        plain.store.hydrate(vec![unknown(now)]).await;
+        let plain_preview = |device: bool| {
+            let plain = plain.clone();
+            async move {
+                agent_targets(
+                    &run(&plain, "owner", false, device, Request::Preview)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        let ordinary = plain_preview(false).await;
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary, plain_preview(true).await);
+    }
+
     /// The owner's Dismiss-seen preview titles an Unknown agent from its
     /// last prompt as on main, tend's external wake prompt included (owner
     /// parity); a paired device's reads the generic title (the session id).
