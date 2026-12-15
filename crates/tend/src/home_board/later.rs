@@ -436,6 +436,7 @@ fn record_wakes(
             changed |= activity.settle_quiet(snooze);
         }
         changed |= activity.observe_queues(snooze);
+        changed |= activity.adopt(snooze);
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
@@ -767,10 +768,19 @@ fn unit_material(card: &Value) -> Value {
 /// host's only mark `has_provider_approval`, which a device's board cannot
 /// know for an older host whose queue it never reads), its last turn, and
 /// each agent's ask as that copy words it
-/// ([`crate::home_board::REVISION_SOURCES`]). Nothing else: a moment the
-/// copy does not show never moves it.
+/// ([`crate::home_board::REVISION_SOURCES`]), and the generation of each
+/// pipeline run it shows (by host), so a newer run with the same stages is
+/// another revision. Nothing else: a moment the copy does not show never
+/// moves it.
 fn card_material(card: &Value) -> Value {
+    let runs: Vec<Value> = card["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|run| json!([run["host"], run["generation"]]))
+        .collect();
     json!([
+        runs,
         card["title"],
         card["headline"],
         card["focus"],

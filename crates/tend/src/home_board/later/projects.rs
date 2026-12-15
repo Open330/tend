@@ -43,6 +43,23 @@ pub(super) struct Snooze {
     /// no external card and is compared whole.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     moved: BTreeSet<String>,
+    /// The cards of the project whose revision was unknown when the snooze
+    /// was set (an agent's host's queue read had failed), by card id, with
+    /// the host its event groups by: none is in the baseline. The first
+    /// read that has one read takes its event into the baseline without a
+    /// wake ([`Activity::adopt`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unread: BTreeMap<String, String>,
+}
+
+/// An ordinary card's snooze event, where it groups: what
+/// [`Activity::adopt`] takes into a baseline.
+#[derive(Clone, Deserialize, Serialize)]
+struct CardEvent {
+    project: String,
+    host: String,
+    fyi: bool,
+    event: String,
 }
 
 /// The board field carrying the operator's board's own snooze sample
@@ -58,6 +75,10 @@ struct QuietSample {
     /// The hosts whose decisions it read in full.
     #[serde(default)]
     read: HashSet<String>,
+    #[serde(default)]
+    unread: HashMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    cards: HashMap<String, CardEvent>,
 }
 
 /// The operator's board's snooze sample ([`QUIET_SAMPLE`]), taken from that
@@ -77,6 +98,8 @@ pub(crate) fn owner_sample(owner: &Value) -> Value {
         projects: activity.quiet,
         partial: activity.partial,
         read: activity.read,
+        unread: activity.unread,
+        cards: activity.cards,
     })
     .unwrap_or_default()
 }
@@ -103,6 +126,11 @@ pub(super) struct Activity {
     backlog_observed: HashSet<String>,
     scheduled_observed: HashSet<String>,
     card_projects: HashMap<String, String>,
+    /// Per project, the cards left out for a failed queue read
+    /// ([`super::UNREAD_FIELD`]), by card id, with their event's host.
+    unread: HashMap<String, BTreeMap<String, String>>,
+    /// Every ordinary card's event, by card id.
+    cards: HashMap<String, CardEvent>,
     /// For each ordinary card that carries keys, the event a baseline saved
     /// before cards carried keys holds for it (taken from the card as this
     /// board shows it), and its keyed event now ([`Activity::rekey`]).
@@ -171,6 +199,7 @@ impl Snooze {
     pub(super) fn returned(&mut self, wake: Wake) {
         self.wake = Some(wake);
         self.baseline = Sample::default();
+        self.unread.clear();
         self.backlog_observed.clear();
         self.scheduled_observed.clear();
     }
@@ -184,6 +213,8 @@ impl Activity {
         let mut card_projects = HashMap::new();
         let mut legacy = HashMap::new();
         let mut unread = HashSet::new();
+        let mut unread_cards: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+        let mut card_events = HashMap::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
         for lane in ["needs_you", "fyi"] {
             for card in cards(board, lane) {
@@ -202,11 +233,28 @@ impl Activity {
                 // either way: left out, its host read only in part.
                 if super::card_keys(card).is_some_and(|keys| keys[super::UNREAD_FIELD] == true) {
                     unread.insert(host.to_owned());
+                    if let Some(id) = identity(card) {
+                        unread_cards
+                            .entry(project.to_owned())
+                            .or_default()
+                            .insert(public_id(id), host.to_owned());
+                    }
                     continue;
                 }
                 let (event, shown) = card_event(card);
                 let mut targets = vec![&mut projects];
                 if !external_card(card) {
+                    if let Some(id) = identity(card) {
+                        card_events.insert(
+                            public_id(id),
+                            CardEvent {
+                                project: project.to_owned(),
+                                host: host.to_owned(),
+                                fyi: lane == "fyi",
+                                event: event.clone(),
+                            },
+                        );
+                    }
                     targets.push(&mut quiet);
                     if let Some(shown) = shown {
                         legacy.insert(shown, event.clone());
@@ -273,18 +321,26 @@ impl Activity {
         }
         // The operator board's own sample ([`owner_sample`]), when it carries
         // one; a device board has none and keeps what it read itself.
-        let (quiet, partial, read) = match board
+        let (quiet, partial, read, unread, cards) = match board
             .get(QUIET_SAMPLE)
             .and_then(|sample| QuietSample::deserialize(sample).ok())
         {
-            Some(sample) => (sample.projects, sample.partial, sample.read),
-            None => (quiet, partial, read),
+            Some(sample) => (
+                sample.projects,
+                sample.partial,
+                sample.read,
+                sample.unread,
+                sample.cards,
+            ),
+            None => (quiet, partial, read, unread_cards, card_events),
         };
         Self {
             projects,
             quiet,
             partial,
             read,
+            unread,
+            cards,
             backlog_observed,
             scheduled_observed,
             card_projects,
@@ -310,13 +366,21 @@ impl Activity {
         Some(Snooze {
             project: project.to_owned(),
             host_scoped: true,
+            // A project this read shows, or whose every card it could not
+            // read (left out, waiting in `unread`).
             baseline: self
                 .quiet
-                .get(self.projects.get_key_value(project)?.0)
+                .get(
+                    self.projects
+                        .get_key_value(project)
+                        .map(|(key, _)| key)
+                        .or_else(|| self.unread.get_key_value(project).map(|(key, _)| key))?,
+                )
                 .cloned()
                 .unwrap_or_default(),
             quiet: true,
             moved: BTreeSet::new(),
+            unread: self.unread.get(project).cloned().unwrap_or_default(),
             backlog_observed: self.backlog_observed.iter().cloned().collect(),
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
@@ -401,6 +465,35 @@ impl Activity {
             }
         }
         changed
+    }
+
+    /// Each card the snooze was set without (its revision unknown then,
+    /// [`Snooze::unread`]) that this read has read: its event joins the
+    /// baseline as it is now, without a wake, so only a later change wakes
+    /// the snooze. One this read still cannot read stays waiting; one no
+    /// longer shown is dropped once its host is read in full.
+    pub(super) fn adopt(&self, mark: &mut Snooze) -> bool {
+        if mark.unread.is_empty() || self.observed < mark.observed {
+            return false;
+        }
+        let before = mark.unread.len();
+        let baseline = &mut mark.baseline;
+        let project = &mark.project;
+        mark.unread.retain(|id, host| {
+            if let Some(card) = self.cards.get(id).filter(|card| &card.project == project) {
+                let sample = baseline.hosts.entry(card.host.clone()).or_default();
+                if card.fyi {
+                    sample.fyi.insert(card.event.clone());
+                } else {
+                    sample.turn.insert(card.event.clone());
+                }
+                return false;
+            }
+            // Not read here: still unread (its host is then read in part)
+            // or no longer shown.
+            self.partial.contains(host)
+        });
+        mark.unread.len() != before
     }
 
     /// Older snoozes used a display name and an unscoped local queue sample.
@@ -581,14 +674,11 @@ mod tests {
         }
     }
 
-    /// A Work unit with a waiting agent on this host and one on a Fleet host
-    /// with an ordinary provider approval. The project is snoozed; the Fleet
-    /// host's queue read then fails (its agents still listed), and later
-    /// works again with nothing changed. The unit's approval is unknown
-    /// while unread, never gone: the snooze wakes on neither read, on the
-    /// operator's board or a device's.
-    #[test]
-    fn a_failed_fleet_queue_read_wakes_no_project_snooze() {
+    /// A Work unit with a waiting agent on this host (in that state since
+    /// `entered`) and one on a Fleet host with an ordinary provider approval,
+    /// whose queue was read (`read`) or failed: the operator's board (with
+    /// its snooze sample) and a device's, keyed as the dashboard keys them.
+    fn fleet_unit_boards(read: bool, entered: &str) -> (Value, Value) {
         use crate::home_board::{BoardHost, BoardInput, ProjectObservation};
         let stamped = |id: &str| {
             json!({"pane_id": id, "socket": "s", "window_id": "@1", "current_path": "/w/tend",
@@ -610,7 +700,7 @@ mod tests {
             json!({"agent_session_id": session, "kind": "codex", "pane": pane, "tmux_socket": "s",
                 "state": "waiting_input", "state_entered_at": "2026-12-14T00:00:00Z"})
         };
-        let boards = |read: bool| {
+        {
             let mini = if read {
                 json!({"alias": "mini", "local": false,
                     "covers": ["questions", "waiting agents", "review items"],
@@ -624,7 +714,16 @@ mod tests {
             };
             let input = BoardInput {
                 hosts: vec![
-                    host("mba", true, waiting("a", "%1"), stamped("%1")),
+                    host(
+                        "mba",
+                        true,
+                        {
+                            let mut a = waiting("a", "%1");
+                            a["state_entered_at"] = json!(entered);
+                            a
+                        },
+                        stamped("%1"),
+                    ),
                     host("mini", false, waiting("b", "%2"), stamped("%2")),
                 ],
                 decisions: vec![
@@ -651,7 +750,18 @@ mod tests {
             super::super::attach_unit_keys(&mut device, &keys, true);
             owner[QUIET_SAMPLE] = owner_sample(&owner);
             (owner, device)
-        };
+        }
+    }
+
+    /// A Work unit with a waiting agent on this host and one on a Fleet host
+    /// with an ordinary provider approval. The project is snoozed; the Fleet
+    /// host's queue read then fails (its agents still listed), and later
+    /// works again with nothing changed. The unit's approval is unknown
+    /// while unread, never gone: the snooze wakes on neither read, on the
+    /// operator's board or a device's.
+    #[test]
+    fn a_failed_fleet_queue_read_wakes_no_project_snooze() {
+        let boards = |read: bool| fleet_unit_boards(read, "2026-12-14T00:00:00Z");
         let (owner, device) = boards(true);
         let (failed_owner, failed_device) = boards(false);
         let revision = |board: &Value| {
@@ -674,6 +784,53 @@ mod tests {
                 activity.observe_queues(&mut mark);
                 assert_eq!(activity.wake_reason(&mark), None, "{read}");
             }
+        }
+    }
+
+    /// The project is snoozed while the Fleet host's queue read is failing
+    /// (the unit's revision unknown, so not in the baseline); the read then
+    /// works with nothing changed: the snooze holds on both boards, the
+    /// unit's event taken into its baseline. A real change after that (the
+    /// local agent waits anew) still wakes it.
+    #[test]
+    fn a_snooze_set_during_a_failed_read_holds_when_it_recovers() {
+        let (failed_owner, failed_device) = fleet_unit_boards(false, "2026-12-14T00:00:00Z");
+        let (owner, device) = fleet_unit_boards(true, "2026-12-14T00:00:00Z");
+        let (changed_owner, changed_device) = fleet_unit_boards(true, "2026-12-14T00:05:00Z");
+        for (from, reads, changed) in [
+            (
+                &failed_owner,
+                [&failed_device, &owner, &device, &owner],
+                &changed_owner,
+            ),
+            (
+                &failed_device,
+                [&failed_owner, &device, &owner, &device],
+                &changed_device,
+            ),
+        ] {
+            let saved = Activity::read(from);
+            let mut snooze = saved.snooze("tend").unwrap();
+            snooze.observed = saved.observed;
+            // As the board's read records wakes on a saved mark.
+            let mark: super::super::Mark = serde_json::from_value(json!({
+                "snooze": serde_json::to_value(&snooze).unwrap(), "revision": "", "until": null,
+            }))
+            .unwrap();
+            let mut marks = HashMap::from([("snooze:tend".to_owned(), mark)]);
+            let mut step = |read: &Value| {
+                let now = OffsetDateTime::now_utc();
+                super::super::record_wakes(&mut marks, &Activity::read(read), now, true);
+                marks["snooze:tend"]
+                    .snooze
+                    .as_ref()
+                    .and_then(|snooze| snooze.wake.as_ref())
+                    .map(|wake| wake.reason.clone())
+            };
+            for read in reads {
+                assert_eq!(step(read), None, "{read}");
+            }
+            assert_eq!(step(changed).as_deref(), Some("your_turn"), "{changed}");
         }
     }
 

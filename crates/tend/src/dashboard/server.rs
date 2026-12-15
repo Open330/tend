@@ -12157,10 +12157,15 @@ mod tests {
             crate::review::GENERIC_HOME_SUMMARY,
             "{record}"
         );
+        // The record's own key (a digest of the operator's copy) reaches
+        // the device as its action's prefix only, here and in history.
+        assert_eq!(record["review"]["idempotency_key"], "home:", "{record}");
         let history = body_json(
             matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
         )
         .await;
+        assert!(!history.to_string().contains(owner_key), "{history}");
+        assert!(history.to_string().contains("\"home:\""), "{history}");
         assert!(!history.to_string().contains("secret-1"), "{history}");
         assert!(
             history

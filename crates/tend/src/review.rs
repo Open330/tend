@@ -328,6 +328,11 @@ fn derived_from(summary: &str, source: &str) -> bool {
 /// external wake prompt or naming an external row
 /// ([`ReviewItem::hide_external_summary`]).
 pub const GENERIC_HOME_SUMMARY: &str = "Reviewed in Home";
+/// The prefixes of the idempotency keys Home's actions record (Looks Good,
+/// Send back, Answer): a paired device or public reader gets the prefix
+/// alone ([`ReviewItem::hide_external_summary`]).
+pub const HOME_KEY_PREFIXES: &[&str] = &["home:", "home-sendback:", "home-answer:"];
+
 /// [`GENERIC_HOME_SUMMARY`] for a review not filed from Home.
 pub const GENERIC_SUMMARY: &str = "Result for review";
 
@@ -357,6 +362,17 @@ impl ReviewItem {
         // The flag itself is never shown: a device reads a generic summary
         // the same whatever made it generic.
         self.summary_external = None;
+        // A Home action's key is a digest of the unit as the operator's
+        // board had it (moments a device never sees included): only which
+        // action it was, its prefix, is read.
+        if let Some(key) = &mut self.idempotency_key {
+            if let Some(prefix) = HOME_KEY_PREFIXES
+                .iter()
+                .find(|prefix| key.starts_with(**prefix))
+            {
+                (*prefix).clone_into(key);
+            }
+        }
     }
 }
 
@@ -2389,6 +2405,35 @@ mod tests {
         device.hide_external_summary();
         assert_eq!(device.summary, "Built the lexer");
         assert_eq!(device.summary_external, None);
+    }
+
+    /// Two Looks Good records of the same unit whose keys differ only in
+    /// the digest (the operator's copy changed in a moment a device never
+    /// sees), a Send back and an agent's own key: a device reads each Home
+    /// key as its action's prefix alone, the same for both records, and an
+    /// agent's key as it is.
+    #[tokio::test]
+    async fn a_device_reads_a_home_key_as_its_prefix() {
+        let reviews = ReviewStore::in_memory();
+        let mut keys = Vec::new();
+        for key in [
+            "home:aa11",
+            "home:bb22",
+            "home-sendback:cc33",
+            "agent-key-1",
+        ] {
+            let item = reviews
+                .create(claim(session(key), Some(key)))
+                .await
+                .unwrap();
+            let mut device = item.clone();
+            device.hide_external_summary();
+            keys.push(device.idempotency_key);
+        }
+        assert_eq!(keys[0].as_deref(), Some("home:"));
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[2].as_deref(), Some("home-sendback:"));
+        assert_eq!(keys[3].as_deref(), Some("agent-key-1"));
     }
 
     /// A paired device's Older preview never shows a result summary stored

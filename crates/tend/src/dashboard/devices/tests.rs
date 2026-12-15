@@ -797,9 +797,11 @@ fn the_device_fleet_classifies_a_wake_before_capping_it() {
 }
 
 /// An agent an external participant woke (its last prompt is a wake) on
-/// this host and another: a new wake moves its state and activity moments,
-/// and the device's Fleet answer stays the same, as Home shows no moment of
-/// such an agent. An ordinary agent's moments still show.
+/// this host and another, and one waiting on a question that names an
+/// external row: a new wake moves the first's state and activity moments
+/// and the question's time, and the device's Fleet answer stays the same
+/// (no such moment, no empty question), as Home shows no moment of such an
+/// agent. An ordinary agent's moments still show.
 #[test]
 fn the_device_fleet_shows_no_moment_of_an_external_wake() {
     let wake = format!(
@@ -808,12 +810,16 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
     );
     let snapshot = |moment: &str| {
         let agents = json!([
-            {"agent_session_id": "woken", "state": "idle", "last_prompt": wake.clone(),
+            {"agent_session_id": "woken", "state": "waiting_input", "last_prompt": wake.clone(),
              "started_at": "2026-11-16T00:00:00Z", "state_entered_at": moment,
-             "last_activity_at": moment},
+             "last_activity_at": moment,
+             "awaiting_reply": {"question": "Which branch?", "since": moment}},
             {"agent_session_id": "ordinary", "state": "idle", "last_prompt": "fix toast",
              "started_at": "2026-11-16T00:00:00Z", "state_entered_at": "2026-11-16T00:05:00Z",
              "last_activity_at": "2026-11-16T00:06:00Z"},
+            {"agent_session_id": "asks", "state": "waiting_input", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z",
+             "awaiting_reply": {"question": "Merge xreq_0123456789abcdef_9_x now?", "since": moment}},
         ]);
         json!({
             "generated_at": "2026-11-16T01:00:00Z",
@@ -835,6 +841,17 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
         ordinary["last_activity_at"], "2026-11-16T00:06:00Z",
         "{before}"
     );
+    // A waiting question naming an external row goes, and when it was
+    // asked with it.
+    let woken = &before["hosts"][0]["remote"]["agents"][0];
+    assert_eq!(
+        woken["awaiting_reply"],
+        json!({"question": "Which branch?"}),
+        "{before}"
+    );
+    let asks = &before["hosts"][0]["remote"]["agents"][2];
+    assert_eq!(asks["agent_session_id"], "asks", "{before}");
+    assert!(asks.get("awaiting_reply").is_none(), "{before}");
 }
 
 #[tokio::test]

@@ -245,6 +245,25 @@ pub(super) fn device_fleet(mut value: Value) -> Value {
     // Nor any field naming an external row of this host.
     let mut cut = cut(&value);
     crate::collaboration::omit_external_mentions(&mut cut);
+    // A waiting question left with nothing in it is no question.
+    for agent in cut
+        .get_mut("hosts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|host| host.pointer_mut("/remote/agents"))
+        .filter_map(Value::as_array_mut)
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        if agent
+            .get("awaiting_reply")
+            .and_then(Value::as_object)
+            .is_some_and(|awaiting| !awaiting.contains_key("question"))
+        {
+            agent.remove("awaiting_reply");
+        }
+    }
     cut
 }
 
@@ -272,6 +291,12 @@ fn hide_hidden_moments(snapshot: &mut Value) {
             if let Some(row) = agent.as_object_mut() {
                 for field in HIDDEN_AGENT_MOMENTS {
                     row.remove(*field);
+                }
+                // Nor when its waiting question was asked (the question
+                // may be the field the projection drops).
+                if let Some(awaiting) = row.get_mut("awaiting_reply").and_then(Value::as_object_mut)
+                {
+                    awaiting.remove("since");
                 }
             }
         }
