@@ -19,6 +19,10 @@ pub mod filed;
 
 pub const CAPABILITY: &str = "review_evidence_diff_v1";
 const PATCH_BYTES: usize = 96 * 1024;
+/// What is read past [`PATCH_BYTES`] before the patch is bounded: more than
+/// any external id is long, so a word naming one across the bound is read
+/// whole when the bound is placed ([`bound_patch`]).
+const PATCH_LOOKAHEAD: usize = 1024;
 const METADATA_BYTES: usize = 512 * 1024;
 const FILE_LIMIT: usize = 200;
 // Leave room for quoting and the fixed arguments on Windows.
@@ -454,7 +458,7 @@ async fn render(
         &revision,
         &["--patch", "--unified=3", "--binary", "--full-index"],
         excludes,
-        PATCH_BYTES,
+        PATCH_BYTES + PATCH_LOOKAHEAD,
         env,
     )
     .await?;
@@ -764,8 +768,181 @@ fn bound_patch(diff: &mut String) -> bool {
     true
 }
 
+/// A diff line's side (`+`, `-` or ` `) and text, or `None` for a header
+/// or any other line.
+fn diff_content(line: &str) -> Option<(char, &str)> {
+    if line.starts_with("+++ ") || line.starts_with("--- ") {
+        return None;
+    }
+    let side = line
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '+' | '-' | ' '))?;
+    Some((side, &line[1..]))
+}
+
+/// A review diff as a paired device reads it: every run of a diff's lines
+/// (the same side, its `+`, `-` or ` ` taken off) that starts with one of
+/// tend's external wake prompts ([`crate::collaboration::external_wake_prompt`],
+/// classified on the rest of the run, since a wake's notice mark sits below
+/// its first line) reads [`crate::collaboration::redact::PLACEHOLDER`], line
+/// by line. `None` when nothing changed. The operator reads the diff as
+/// it is.
+#[must_use]
+pub fn hide_external_wakes(diff: &str) -> Option<String> {
+    let lines: Vec<&str> = diff.split('\n').collect();
+    let parts: Vec<Option<(char, &str)>> = lines.iter().map(|line| diff_content(line)).collect();
+    // Where a wake can start: every wording `external_wake_prompt` knows
+    // begins its first line so, or carries this on it.
+    let may_start = |text: &str| {
+        let text = text.trim_start();
+        text.starts_with("[tend")
+            || text.starts_with("chose: ")
+            || text.contains(" external assignments have a new question")
+    };
+    let mut hidden = vec![false; lines.len()];
+    let mut at = 0;
+    while at < lines.len() {
+        let Some((side, text)) = parts[at] else {
+            at += 1;
+            continue;
+        };
+        if !may_start(text) {
+            at += 1;
+            continue;
+        }
+        let mut end = at + 1;
+        while end < lines.len() && parts[end].is_some_and(|(next, _)| next == side) {
+            end += 1;
+        }
+        let run: Vec<&str> = parts[at..end]
+            .iter()
+            .flatten()
+            .map(|(_, text)| *text)
+            .collect();
+        if crate::collaboration::external_wake_prompt(&run.join("\n")) {
+            hidden[at..end].iter_mut().for_each(|line| *line = true);
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    if !hidden.contains(&true) {
+        return None;
+    }
+    let shown: Vec<String> = lines
+        .iter()
+        .zip(&hidden)
+        .zip(&parts)
+        .map(|((line, hidden), part)| match (hidden, part) {
+            (true, Some((side, _))) => {
+                format!("{side}{}", crate::collaboration::redact::PLACEHOLDER)
+            }
+            _ => (*line).to_owned(),
+        })
+        .collect();
+    Some(shown.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
+    /// A recorded external wake inside a patch, after its headers and
+    /// behind each line's `+`: a device reads it as the placeholder, line by
+    /// line (its participant's words and body too); an ordinary line, a
+    /// wake quoted mid-line and the headers stay; nothing to hide is `None`.
+    #[test]
+    fn a_devices_diff_never_shows_a_recorded_wake() {
+        let wake = format!(
+            "[tend] Update on your delegated work\nmuse says: the vendor list is private\n@muse{}1 new update(s) on your assignment.",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        assert!(crate::collaboration::external_wake_prompt(&wake));
+        let added: Vec<String> = wake.lines().map(|line| format!("+{line}")).collect();
+        let diff = format!(
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1,2 +1,5 @@\n ordinary context\n{}\n-say \"[tend] Update\" here\n",
+            added.join("\n")
+        );
+        let shown = super::hide_external_wakes(&diff).unwrap();
+        assert!(
+            !shown.contains("vendor") && !shown.contains("muse"),
+            "{shown}"
+        );
+        assert_eq!(shown.matches("+[external]").count(), 3, "{shown}");
+        for kept in [
+            "diff --git a/log b/log",
+            "+++ b/log",
+            " ordinary context",
+            "-say \"[tend] Update\" here",
+        ] {
+            assert!(shown.contains(kept), "{kept}: {shown}");
+        }
+        assert_eq!(shown.lines().count(), diff.lines().count());
+        assert_eq!(super::hide_external_wakes("+[tend] build passed\n"), None);
+    }
+
+    /// The real reader: a patch whose 96 KiB bound falls inside a generated
+    /// external id glued to the letters before it. The bound is placed on
+    /// what was read past it, so no part of the id is left at the cut.
+    #[tokio::test]
+    async fn the_read_patch_is_never_cut_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git_fixture(path, &["init", "--template="]);
+        std::fs::write(path.join("start"), "start\n").unwrap();
+        git_fixture(path, &["add", "--all"]);
+        git_fixture(path, &["commit", "-m", "start"]);
+        let base = git_fixture(path, &["rev-parse", "HEAD"]);
+        let write = |pad: usize| {
+            std::fs::write(
+                path.join("long"),
+                format!("{}my{id} done\n", "x".repeat(pad)),
+            )
+            .unwrap();
+            git_fixture(path, &["add", "--all"]);
+            git_fixture(path, &["commit", "--amend", "--allow-empty", "-m", "long"]);
+            git_fixture(path, &["rev-parse", "HEAD"])
+        };
+        git_fixture(path, &["commit", "--allow-empty", "-m", "long"]);
+        let first = write(1000);
+        let read = git_fixture(
+            path,
+            &[
+                "diff",
+                "--patch",
+                "--unified=3",
+                "--binary",
+                "--full-index",
+                &base,
+                &first,
+            ],
+        );
+        let at = read.find(&format!("my{id}")).unwrap();
+        // Twenty bytes of the id before the bound.
+        let revision = write(1000 + PATCH_BYTES - at - 22);
+        let checkout = WorkCheckout {
+            path: path.to_str().unwrap().into(),
+            ..WorkCheckout::default()
+        };
+        let rendered = render(&checkout, path, base, revision, &[], &[])
+            .await
+            .unwrap();
+        let DiffStatus::Available {
+            diff, truncated, ..
+        } = rendered
+        else {
+            panic!("{rendered:?}");
+        };
+        assert!(truncated);
+        assert!(diff.len() <= PATCH_BYTES);
+        assert!(
+            !diff.contains("external_"),
+            "{}",
+            &diff[diff.len().saturating_sub(40)..]
+        );
+    }
+
     /// A review diff's cut never ends inside an external id glued to the
     /// letters before it, which a device would read unredacted.
     #[test]

@@ -8156,6 +8156,69 @@ mod tests {
         }
     }
 
+    /// A Fleet host's review diff holding a recorded external wake behind
+    /// its lines' `+`: the operator reads the diff as the host sent it; a
+    /// paired device reads the wake as the placeholder, line by line.
+    #[tokio::test]
+    async fn a_devices_review_diff_never_shows_a_recorded_wake() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
+        use crate::review_evidence::{DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY};
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut control = fleet_host("rtzr", "dev");
+        control.mode = HostAccessMode::Control;
+        control.capabilities.push(CAPABILITY.to_owned());
+        store.upsert_host(control).await;
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let diff = format!(
+            "--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let sent = diff.clone();
+        let source = tokio::spawn(async move {
+            for _ in 0..2 {
+                let command = commands.recv().await.unwrap();
+                let FleetOperation::ReviewEvidenceDiff { review_id } = command.operation else {
+                    panic!("unexpected operation");
+                };
+                let evidence = ReviewEvidenceDiff {
+                    review_id,
+                    host: "local".into(),
+                    evidence: DiffStatus::Available {
+                        patch_digest: None,
+                        base_revision: "a".repeat(40),
+                        revision: "b".repeat(40),
+                        checkout_name: None,
+                        summary: DiffSummary::default(),
+                        files: Vec::new(),
+                        files_omitted: 0,
+                        private_paths_omitted: 0,
+                        diff: sent.clone(),
+                        truncated: false,
+                    },
+                };
+                command
+                    .reply
+                    .send(Ok(FleetCommandResult::review_evidence_diff(evidence)))
+                    .unwrap();
+            }
+        });
+        let uri = "/api/decisions/reviews/rv_fixture/evidence?host=rtzr";
+        let owner =
+            body_json(matrix_call(&app, "GET", uri, &as_bearer(MATRIX_TOKEN), None).await).await;
+        assert_eq!(owner["diff"], diff.as_str(), "{owner}");
+        let shown = body_json(matrix_call(&app, "GET", uri, &as_bearer(&device), None).await).await;
+        let text = shown["diff"].as_str().unwrap_or_else(|| panic!("{shown}"));
+        assert!(!text.contains("vendor") && !text.contains("muse"), "{text}");
+        assert_eq!(text.matches("+[external]").count(), 3, "{text}");
+        assert!(
+            text.starts_with("--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n"),
+            "{text}"
+        );
+        source.await.unwrap();
+    }
+
     async fn older_fixture_relay(
         mut commands: crate::fleet::FleetCommandReceiver,
         expected: BTreeMap<&str, crate::NodeId>,
