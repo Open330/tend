@@ -201,12 +201,13 @@ fn non_empty<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// (`FleetBoard.firstLine`).
 pub fn first_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let count = line.chars().count();
-    if count > 160 {
-        let cut: String = line.chars().take(159).collect();
-        Some(format!("{cut}…"))
-    } else {
-        Some(line.to_owned())
+    // Never cut inside an external id.
+    match line.chars().nth(160) {
+        Some(_) => Some(format!(
+            "{}…",
+            crate::collaboration::redact::cut_chars(line, 159).unwrap_or(line)
+        )),
+        None => Some(line.to_owned()),
     }
 }
 
@@ -2609,7 +2610,8 @@ pub fn digest(text: &str, limit: usize) -> Option<String> {
     if joined.chars().count() <= limit {
         return Some(joined);
     }
-    let head: String = joined.chars().take(limit).collect();
+    // Never cut inside an external id.
+    let head = crate::collaboration::redact::cut_chars(&joined, limit).unwrap_or(&joined);
     let chars: Vec<char> = head.chars().collect();
     if let Some(stop) = chars.iter().rposition(|c| ".!?\u{3002}".contains(*c)) {
         if stop > limit / 2 {
@@ -2627,9 +2629,9 @@ pub fn digest(text: &str, limit: usize) -> Option<String> {
 
 /// `text` cut to `max` characters, with an ellipsis when it was cut.
 fn cap_chars(text: &str, max: usize) -> (String, bool) {
-    match text.char_indices().nth(max) {
+    match crate::collaboration::redact::cut_chars(text, max) {
         None => (text.to_owned(), false),
-        Some((end, _)) => (format!("{}\u{2026}", text[..end].trim_end()), true),
+        Some(kept) => (format!("{}\u{2026}", kept.trim_end()), true),
     }
 }
 

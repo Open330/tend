@@ -345,13 +345,15 @@ impl Activity {
             .collect()
     }
 
-    pub(super) fn snooze(&self, project: &str) -> Option<Snooze> {
-        let baseline = self
-            .quiet
-            .get(self.projects.get_key_value(project)?.0)
-            .cloned()
-            .unwrap_or_default();
-        Some(Snooze {
+    /// A snooze of `project` with this read's sample of it as its baseline.
+    /// A project this read did not observe (a device snoozes a card from its
+    /// own page that the operator's read missed: a failed or differently
+    /// cut host) takes an empty baseline, never a refusal: by main's rule
+    /// any card of it a later read observes is an addition and wakes the
+    /// snooze, so nothing new is held back.
+    pub(super) fn snooze(&self, project: &str) -> Snooze {
+        let baseline = self.quiet.get(project).cloned().unwrap_or_default();
+        Snooze {
             project: project.to_owned(),
             host_scoped: true,
             baseline,
@@ -362,7 +364,7 @@ impl Activity {
             scheduled_observed: self.scheduled_observed.iter().cloned().collect(),
             observed: self.observed,
             wake: None,
-        })
+        }
     }
 
     /// A snooze saved before baselines left external cards out (main's
@@ -466,7 +468,8 @@ impl Activity {
         let Some(replacement) = self
             .card_projects
             .get(key)
-            .and_then(|project| self.snooze(project))
+            .filter(|project| self.projects.contains_key(*project))
+            .map(|project| self.snooze(project))
         else {
             return false;
         };
@@ -588,7 +591,7 @@ mod tests {
             })
         };
         let main = Activity::read(&board(vec![stored("a"), stored("b")]));
-        let saved = main.snooze("p").unwrap().released();
+        let saved = main.snooze("p").released();
         let upgraded = Activity::read(&board(vec![keyed("a")]));
         let step = |read: &Activity, mark: &mut Snooze, operator: bool| {
             read.rekey(mark);
@@ -646,14 +649,14 @@ mod tests {
             })
         };
         let main = Activity::read(&board(true, vec![stored("x", "a"), stored("y", "b")]));
-        let mut saved = main.snooze("p").unwrap().released();
+        let mut saved = main.snooze("p").released();
         let upgraded = Activity::read(&board(false, Vec::new()));
         upgraded.rekey(&mut saved);
         assert!(upgraded.settle_quiet(&mut saved, true));
         assert!(saved.settled.contains("a") && !saved.quiet);
         assert_eq!(upgraded.wake_reason(&saved), Some("your_turn"));
         // Nothing gone on A: B failing still wakes nothing.
-        let mut held = main.snooze("p").unwrap().released();
+        let mut held = main.snooze("p").released();
         let unchanged = Activity::read(&board(false, vec![keyed("x", "a")]));
         unchanged.rekey(&mut held);
         unchanged.settle_quiet(&mut held, true);
@@ -732,7 +735,7 @@ mod tests {
         assert_eq!(unit(&device)["focus"]["host"], "mba", "{}", unit(&device));
         for (from, to) in [(&owner, &device), (&device, &owner)] {
             let saved = Activity::read(from);
-            let mut mark = saved.snooze("tend").unwrap();
+            let mut mark = saved.snooze("tend");
             mark.observed = saved.observed;
             assert_eq!(Activity::read(to).wake_reason(&mark), None);
         }
@@ -807,7 +810,7 @@ mod tests {
         let (changed_owner, _) = boards("2026-12-14T00:05:00Z", "2026-12-14T00:06:00Z");
         for from in [&owner, &device] {
             let saved = Activity::read(from);
-            let mut mark = saved.snooze("tend").unwrap();
+            let mut mark = saved.snooze("tend");
             mark.observed = saved.observed;
             for to in [&moved_owner, &moved_device] {
                 assert_eq!(Activity::read(to).wake_reason(&mark), None, "{to}");
@@ -922,7 +925,7 @@ mod tests {
             (&device, [&failed_device, &failed_owner, &device, &owner]),
         ] {
             let saved = Activity::read(from);
-            let mut mark = saved.snooze("tend").unwrap();
+            let mut mark = saved.snooze("tend");
             mark.observed = saved.observed;
             for read in reads {
                 let activity = Activity::read(read);
@@ -955,7 +958,7 @@ mod tests {
             ),
         ] {
             let saved = Activity::read(from);
-            let mut snooze = saved.snooze("tend").unwrap();
+            let mut snooze = saved.snooze("tend");
             snooze.observed = saved.observed;
             // As the board's read records wakes on a saved mark.
             let mark: super::super::Mark = serde_json::from_value(json!({
@@ -1003,7 +1006,7 @@ mod tests {
             })
         };
         let before = Activity::read(&board(card(None)));
-        let mut mark = before.snooze("p").unwrap();
+        let mut mark = before.snooze("p");
         mark.observed = before.observed;
         let keyed = Activity::read(&board(card(Some(("k1", "u1")))));
         // Compared as saved, the new hash reads as a change.
@@ -1045,7 +1048,7 @@ mod tests {
             })
         };
         let before = Activity::read(&board(vec![card("a", false), card("b", false)]));
-        let mut mark = before.snooze("p").unwrap();
+        let mut mark = before.snooze("p");
         mark.observed = before.observed;
         mark.quiet = false;
         let device = Activity::read(&board(vec![card("a", true), card("b", true)]));
@@ -1055,7 +1058,7 @@ mod tests {
         let gone = Activity::read(&board(vec![card("a", true)]));
         assert_eq!(gone.wake_reason(&mark), Some("your_turn"));
         // Not every event moved: it stays as it was.
-        let mut partly = before.snooze("p").unwrap();
+        let mut partly = before.snooze("p");
         partly.observed = before.observed;
         partly.quiet = false;
         let one = Activity::read(&board(vec![card("a", true)]));
@@ -1095,7 +1098,7 @@ mod tests {
             both.clone(),
             vec![card("a", "h1", false), card("b", "h2", false)],
         ));
-        let mut mark = before.snooze("p").unwrap();
+        let mut mark = before.snooze("p");
         mark.observed = before.observed;
         mark.quiet = false;
         let offline = json!([{"alias": "h1", "covers": ["questions", "waiting agents", "review items"]},
@@ -1148,7 +1151,7 @@ mod tests {
             card("c", "h1", false),
             card("b", "h2", false),
         ]));
-        let mut mark = before.snooze("p").unwrap();
+        let mut mark = before.snooze("p");
         mark.observed = before.observed;
         mark.quiet = false;
         let moved = Activity::read(&board(vec![
@@ -1194,7 +1197,7 @@ mod tests {
             Activity::read(&board)
         };
         let first = read(owner(vec![card("a", "sess")]));
-        let mut mark = first.snooze("p").unwrap();
+        let mut mark = first.snooze("p");
         mark.observed = first.observed;
         assert_eq!(first.wake_reason(&mark), None);
         let external = read(owner(vec![card("a", "sess"), card("x", "external:p1:e1")]));
@@ -1236,7 +1239,7 @@ mod tests {
         let mut before = board(complete.clone(), raw);
         before[QUIET_SAMPLE] = owner_sample(&before);
         let before = Activity::read(&before);
-        let mut mark = before.snooze("p").unwrap();
+        let mut mark = before.snooze("p");
         mark.observed = before.observed;
         // Upgraded: the device board reads the card itself, redacted.
         let device = board(complete.clone(), shown);
@@ -1264,7 +1267,7 @@ mod tests {
         });
         let activity = Activity::read(&board);
         // As saved before: the baseline is the full sample.
-        let mut older = activity.snooze("p").unwrap();
+        let mut older = activity.snooze("p");
         older.baseline = activity.projects["p"].clone();
         older.quiet = false;
         older.observed = activity.observed;
@@ -1301,7 +1304,7 @@ mod tests {
             })
         };
         let activity = Activity::read(&board(vec![card("a", "h")]));
-        let mut older = activity.snooze("p").unwrap();
+        let mut older = activity.snooze("p");
         older.baseline = activity.projects["p"].clone();
         // An external card's hash (it has since left the board), unknown to
         // this read's samples.
@@ -1329,7 +1332,7 @@ mod tests {
 
         // A host this read does not have stays unsettled; the host it reads
         // in full settles alone.
-        let mut elsewhere = activity.snooze("p").unwrap();
+        let mut elsewhere = activity.snooze("p");
         elsewhere.baseline = activity.projects["p"].clone();
         let mut other = HostSample::default();
         other.turn.insert("on-another-host".into());
@@ -1354,7 +1357,7 @@ mod tests {
             ],
             "lanes": {"needs_you": {"groups": [{"items": [card("a", "h")]}]}},
         }));
-        let mut emptied = read.snooze("p").unwrap();
+        let mut emptied = read.snooze("p");
         emptied.baseline = read.projects["p"].clone();
         let mut gone = HostSample::default();
         gone.turn.insert("left-this-host".into());

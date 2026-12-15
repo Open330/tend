@@ -31,6 +31,11 @@ pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closure
 /// `decision_history` takes `hide_external` ([`ExternalCards`]). A relay
 /// advertises the Fleet side of it only over a daemon that says this.
 pub const DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "decision_external_filter_v1";
+/// `hello` capability: `decision_queue` takes `external: "ordinary"`
+/// ([`ExternalCards::Ordinary`]), the operator's page without external
+/// participants' cards, left out at the source. A relay advertises the
+/// Fleet side of it only over a daemon that says this.
+pub const DECISION_ORDINARY_CAPABILITY: &str = "decision_ordinary_v1";
 /// `hello` capability: a Seen, Keep or Close all relayed for a paired device
 /// (`via_fleet.surface: "ios"`) reads an external participant's card as an
 /// unknown id. A relay advertises
@@ -393,10 +398,11 @@ pub const GENERIC_QUESTION_TEXT: &str = crate::collaboration::redact::PLACEHOLDE
 
 impl HumanRequestEntry {
     /// For a paired device: each update whose whole stored text in `source`
-    /// is one of tend's external wake prompts (the listed text is shortened,
-    /// so a marker past the cut is only in the source) reads
-    /// [`GENERIC_QUESTION_TEXT`]. Every other free-text field is classified
-    /// whole where it is listed, by
+    /// is one of tend's external wake prompts or names an external shape
+    /// ([`crate::collaboration::stale_external_text`]: the listed text is
+    /// shortened, so a marker or an id past the cut, or cut by it, is only
+    /// whole in the source) reads [`GENERIC_QUESTION_TEXT`]. Every other
+    /// free-text field is classified whole where it is listed, by
     /// [`crate::collaboration::hide_external_wake_value`] over the response.
     pub fn hide_external_wake_updates(
         &mut self,
@@ -405,7 +411,7 @@ impl HumanRequestEntry {
         for update in &mut self.updates {
             let stored = source
                 .and_then(|r| r.updates.iter().find(|u| u.sequence == update.sequence))
-                .is_some_and(|u| crate::collaboration::external_wake_prompt(&u.body));
+                .is_some_and(|u| crate::collaboration::stale_external_text(&u.body));
             if stored {
                 update.body.clear();
                 update.body.push_str(GENERIC_QUESTION_TEXT);
@@ -416,9 +422,12 @@ impl HumanRequestEntry {
 
 impl QuestionUpdate {
     fn listed(update: &crate::collaboration::CollaborationUpdate) -> Self {
-        let body = match update.body.char_indices().nth(MAX_UPDATE_CHARS) {
+        // Never cut inside an external id ([`shape_safe_end`]).
+        //
+        // [`shape_safe_end`]: crate::collaboration::redact::shape_safe_end
+        let body = match crate::collaboration::redact::cut_chars(&update.body, MAX_UPDATE_CHARS) {
             None => update.body.clone(),
-            Some((end, _)) => format!("{}\u{2026}", update.body[..end].trim_end()),
+            Some(kept) => format!("{}\u{2026}", kept.trim_end()),
         };
         Self {
             sequence: update.sequence,
@@ -852,9 +861,10 @@ async fn read_pending_views(
     let device = external == ExternalCards::Hide;
     // Without external cards: an agent waiting only for external
     // participants is one too (it takes no page slot and makes no alert),
-    // as Home leaves out a unit only they need.
+    // as Home leaves out a unit only they need. The operator's `Ordinary`
+    // read leaves out the same, and has no device view.
     let ordinary: Vec<Agent>;
-    let agents = if device {
+    let agents = if device || external == ExternalCards::Ordinary {
         ordinary = agents
             .iter()
             .filter(|agent| !waits_only_for_external(agent))
@@ -1842,6 +1852,181 @@ mod tests {
         let page = |queue: &PendingQueue| (queue.items.len(), queue.truncated);
         assert_eq!(page(&read(0, budget).await), (2, true));
         assert_eq!(page(&read(500, budget).await), (2, true));
+    }
+
+    /// The operator's ordinary read (`Ordinary`, what a Fleet relay with
+    /// `fleet_decision_ordinary_v1` answers) is the operator's page of
+    /// [`read_pending_both`]: external participants' cards left out at the
+    /// source (a page of one holds the ordinary question, not the older
+    /// external one), in the stored words a device would not read, and no
+    /// device view.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn the_ordinary_read_is_the_operators_page_without_external_cards() {
+        let collaboration = crate::collaboration::CollaborationStore::in_memory(
+            crate::collaboration::CollaborationOptions::default(),
+        );
+        let ask = |session: &'static str, body: &'static str| {
+            let collaboration = std::sync::Arc::clone(&collaboration);
+            async move {
+                collaboration
+                    .create(
+                        crate::collaboration::test_support::participant("%1", session),
+                        crate::collaboration::Participant::operator_console(),
+                        crate::collaboration::NewRequest {
+                            body: body.to_owned(),
+                            human_action: Some(crate::collaboration::HumanAction::Choice),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        ask("external:p1:e1", "Outside?").await;
+        let ordinary = ask("sess-a", "Merge xreq_0123456789abcdef?").await;
+        // An agent waiting only for an external participant: the plain read
+        // holds it, the ordinary read leaves it out as Home does.
+        let mut waiting = agent("w", "idle", "2026-01-01T00:00:00Z");
+        waiting.last_notification = None;
+        waiting.last_prompt = None;
+        waiting.last_response = Some(
+            "[tend:dispatch-secret-1] @muse (external participant) posted an update.\nShould I go on?"
+                .into(),
+        );
+        waiting.awaiting_reply = Some(crate::state::AwaitingReply {
+            question: "Should I go on?".into(),
+            since: waiting.state_entered_at,
+        });
+        let agents = [waiting];
+        let reviews = crate::review::ReviewStore::in_memory();
+        let plain = read_pending_for(
+            &reviews,
+            &collaboration,
+            &agents,
+            10,
+            true,
+            ExternalCards::Include,
+        )
+        .await;
+        assert!(
+            serde_json::to_string(&plain)
+                .unwrap()
+                .contains("\"session_id\":\"w\""),
+            "{plain:?}"
+        );
+        let read = read_pending_for(
+            &reviews,
+            &collaboration,
+            &agents,
+            1,
+            true,
+            ExternalCards::Ordinary,
+        )
+        .await;
+        let both = read_pending_both(&reviews, &collaboration, &agents, 1).await;
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&both.owner).unwrap()
+        );
+        let text = serde_json::to_string(&read).unwrap();
+        assert!(text.contains(&ordinary), "{text}");
+        assert!(text.contains("xreq_0123456789abcdef"), "{text}");
+        assert!(!text.contains("Outside?"), "{text}");
+        assert!(!text.contains("\"session_id\":\"w\""), "{text}");
+        assert!(!read.truncated, "{text}");
+    }
+
+    /// An update whose 600-character cut falls inside an external
+    /// endpoint's generated id (three hex digits in, too few for the
+    /// redactor to know): the listing never cuts inside the id, so the
+    /// operator's reads up to the word before it, and a device, classifying
+    /// the whole stored update, reads it generic. Neither keeps a fragment.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn an_update_cut_inside_an_identity_leaves_no_fragment() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let filler = "w".repeat(MAX_UPDATE_CHARS - 13);
+        let update = format!("{filler} {participant} done");
+        assert_eq!(
+            update.chars().take(MAX_UPDATE_CHARS).collect::<String>(),
+            format!("{filler} external_3f2")
+        );
+        let collaboration = asked(1, "Merge?").await;
+        let open = collaboration
+            .open_human_requests_folded_for(10, ExternalCards::Hide)
+            .await
+            .unwrap();
+        collaboration
+            .update_request(
+                &crate::collaboration::test_support::participant("%0", "sess-0"),
+                &open.requests[0].id,
+                update,
+            )
+            .await
+            .unwrap();
+        let reviews = crate::review::ReviewStore::in_memory();
+        let views = read_pending_both(&reviews, &collaboration, &[], 10).await;
+        let updates = |queue: &PendingQueue| match &queue.items[0] {
+            PendingItem::HumanRequest(entry) => entry.updates.clone(),
+            other => panic!("{other:?}"),
+        };
+        let owner = updates(&views.owner);
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].body, format!("{filler}\u{2026}"));
+        let device = views.device.unwrap();
+        let shown = updates(&device);
+        assert_eq!(shown[0].body, GENERIC_QUESTION_TEXT);
+        let text = serde_json::to_string(&device).unwrap();
+        assert!(
+            !text.contains("external_") && !text.contains("wwww"),
+            "{text}"
+        );
+    }
+
+    /// A provider approval whose tool input names a file called after a
+    /// whole generated id with a suffix (`external_<32 hex>-report.txt`) is
+    /// left out of a device's wait; `external:true` beside it stays.
+    #[test]
+    fn an_approval_naming_an_id_with_a_suffix_is_hidden_on_a_device() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let engagement = &identity[identity.rfind(':').unwrap() + 1..];
+        let waiting = agent("w1", "waiting_input", "2026-12-14T00:00:00Z");
+        let approval = |detail: String| crate::provider_approval::Card {
+            id: uuid::Uuid::new_v4(),
+            session_id: "w1".into(),
+            tool: "Bash".into(),
+            detail,
+        };
+        let mut entry = agent_entry(&waiting);
+        entry.provider_approvals = vec![
+            approval(
+                serde_json::json!({"command": format!("cat out/{participant}-report.txt")})
+                    .to_string(),
+            ),
+            approval(
+                serde_json::json!({"file_path": format!("/tmp/{engagement}_v2.log")}).to_string(),
+            ),
+            approval(serde_json::json!({"command": "deploy --flag external:true"}).to_string()),
+        ];
+        let mut device = PendingQueue {
+            items: vec![PendingItem::AgentWaiting(entry)],
+            ..PendingQueue::default()
+        };
+        device_view(&mut device, std::slice::from_ref(&waiting), &[]);
+        let PendingItem::AgentWaiting(wait) = &device.items[0] else {
+            panic!("{device:?}");
+        };
+        assert_eq!(wait.provider_approvals.len(), 1, "{wait:?}");
+        let shown = serde_json::to_string(wait).unwrap();
+        assert!(shown.contains("external:true"), "{shown}");
+        assert!(
+            !shown.contains("3f2a9c1e") && !shown.contains("9b8a7c6d"),
+            "{shown}"
+        );
     }
 
     #[cfg(feature = "dashboard")]

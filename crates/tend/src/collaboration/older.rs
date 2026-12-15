@@ -192,7 +192,9 @@ pub(crate) fn is_old(at: OffsetDateTime, now: OffsetDateTime) -> bool {
 
 pub(super) fn preview_title(value: &str) -> String {
     let text = crate::fleet::sanitize_terminal_text(value);
-    text.chars().take(240).collect::<String>()
+    super::redact::cut_chars(&text, 240)
+        .unwrap_or(&text)
+        .to_owned()
 }
 
 /// Non-blocking results from standalone sessions. Work and delegated
@@ -349,5 +351,19 @@ fn review_error(item: Fence, error: crate::review::ReviewError, confirm: bool) -
             Receipt::unavailable(item, error.to_string(), confirm)
         }
         _ => Receipt::kept(item, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    /// An Older title's 240-character cut never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn an_older_title_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let title = super::preview_title(&format!("{} {participant} done", "w".repeat(240 - 13)));
+        assert!(!title.contains("external_"), "{title}");
+        assert!(title.starts_with("www"), "{title}");
     }
 }

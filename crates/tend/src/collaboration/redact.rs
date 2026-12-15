@@ -82,23 +82,26 @@ pub(crate) const SAMPLE_IDENTITY: &str =
 /// cut-off generated id (`external_cafe` is an ordinary word).
 const MIN_IDENTITY_HEX: usize = 8;
 
-/// Whether `word` is one of [`IDENTITY_PARTS`] followed by hex digits only,
-/// at most [`IDENTITY_HEX`] of them and at least `min` (ASCII case ignored).
+/// Whether `word` starts with one of [`IDENTITY_PARTS`] and a generated id:
+/// the prefix and all [`IDENTITY_HEX`] hex digits, whatever follows
+/// (`external_<32 hex>-report` names the id whole), or the prefix and fewer
+/// hex digits, at least `min`, up to the word's end (an id cut off there;
+/// ASCII case ignored).
 fn identity_part(word: &str, min: usize) -> bool {
     IDENTITY_PARTS.iter().any(|prefix| {
         word.get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-            && word.get(prefix.len()..).is_some_and(|hex| {
-                (min..=IDENTITY_HEX).contains(&hex.len())
-                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && word.get(prefix.len()..).is_some_and(|rest| {
+                let hex = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+                hex >= IDENTITY_HEX || (hex == rest.len() && hex >= min)
             })
     })
 }
 
 /// Where in `word` a generated participant or engagement id
-/// ([`IDENTITY_PARTS`], at least [`MIN_IDENTITY_HEX`] hex digits, so also
-/// one cut off at its end) starts: the whole word, or its end after a
-/// `_`/`-` part.
+/// ([`IDENTITY_PARTS`]: whole, with or without anything after it, or cut
+/// off at the word's end after at least [`MIN_IDENTITY_HEX`] hex digits)
+/// starts: at the word's start, or right after a `_`/`-` in it.
 fn identity_part_at(word: &str) -> Option<usize> {
     let starts = std::iter::once(0).chain(
         word.bytes()
@@ -114,8 +117,9 @@ fn identity_part_at(word: &str) -> Option<usize> {
 /// Where an external endpoint's identity starts and ends in `text`, when
 /// the word at `from..to` begins one: the word is `external` (ASCII case
 /// ignored), whole or as its last `_`/`-` part (`to-external`), right before
-/// `:` and a generated participant id ([`IDENTITY_PARTS`], cut off or
-/// whole), then optionally `:` and a generated engagement id. Only that
+/// `:` and a generated participant id ([`IDENTITY_PARTS`], cut off, whole,
+/// or whole with more word characters after it, all taken), then
+/// optionally `:` and a generated engagement id the same way. Only that
 /// generated format: `external:true`, `external: text` and a bare
 /// `external` are ordinary words.
 fn external_session(text: &str, from: usize, to: usize) -> Option<(usize, usize)> {
@@ -199,6 +203,60 @@ pub fn names_external_session(text: &str) -> bool {
     words(text).iter().any(|&(from, to)| {
         external_session(text, from, to).is_some() || identity_part_at(&text[from..to]).is_some()
     })
+}
+
+/// The word (a run of id characters) a cut at byte `at` of `text` would
+/// split: one with id characters on both sides of `at`.
+fn word_across(text: &str, at: usize) -> Option<(usize, usize)> {
+    let before = text.get(..at)?.chars().next_back()?;
+    let after = text.get(at..)?.chars().next()?;
+    if !id_char(before) || !id_char(after) {
+        return None;
+    }
+    let from = text[..at]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !id_char(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let to = text[at..]
+        .find(|c: char| !id_char(c))
+        .map_or(text.len(), |i| at + i);
+    Some((from, to))
+}
+
+/// Where a shortened text that keeps `text[..end]` ends: `end`, or the
+/// start of the word `end` would split when that word, whole, names an
+/// external shape ([`redact_text`]: an external row's id, an endpoint's
+/// generated id). Every cut of free text a reader other than the operator
+/// may get goes through here or [`shape_safe_start`], so a cut never
+/// leaves part of an id the redactor no longer recognises (a few hex
+/// digits, a bare tail): the id is kept whole, for the redactor, or left
+/// out whole.
+#[must_use]
+pub fn shape_safe_end(text: &str, end: usize) -> usize {
+    match word_across(text, end) {
+        Some((from, to)) if redact_text(&text[from..to]).is_some() => from,
+        _ => end,
+    }
+}
+
+/// [`shape_safe_end`] for a cut that keeps `text[start..]` (a tail): `start`,
+/// or the end of the word it would split when that word names an external
+/// shape.
+#[must_use]
+pub fn shape_safe_start(text: &str, start: usize) -> usize {
+    match word_across(text, start) {
+        Some((from, to)) if redact_text(&text[from..to]).is_some() => to,
+        _ => start,
+    }
+}
+
+/// The first `max` characters of `text` at a [`shape_safe_end`], or `None`
+/// when it is no longer than that.
+#[must_use]
+pub fn cut_chars(text: &str, max: usize) -> Option<&str> {
+    let (end, _) = text.char_indices().nth(max)?;
+    Some(&text[..shape_safe_end(text, end)])
 }
 
 fn words(text: &str) -> Vec<(usize, usize)> {
@@ -349,7 +407,6 @@ mod tests {
             "external:p1:e1",
             "external:external_api",
             "external_cafe and engagement_beef",
-            "engagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b9b8a7c6d",
             "myexternal:p1:e1",
             "tend:external-outbound",
         ] {
@@ -368,6 +425,114 @@ mod tests {
         );
         redact_value(&mut row);
         assert_eq!(row["last_notification"], "Reply to [external]");
+    }
+
+    /// A whole generated id with more after it (`-report`, `_v2`, `.log`,
+    /// letters or digits run on) still names the id: the id and the rest
+    /// of its word read as the placeholder, alone, after a `_`/`-` part,
+    /// and inside an endpoint's identity. A cut-off id is taken only where
+    /// the cut ends its word, and an id must start a word or a `_`/`-` part.
+    #[test]
+    fn a_whole_generated_id_with_a_suffix_becomes_the_placeholder() {
+        let id = SAMPLE_IDENTITY;
+        let participant = &id["external:".len()..id.rfind(':').unwrap()];
+        let engagement = &id[id.rfind(':').unwrap() + 1..];
+        for part in [participant, engagement] {
+            for (text, redacted) in [
+                (format!("{part}-report"), "[external]".to_owned()),
+                (
+                    format!("see {part}_v2 now"),
+                    "see [external] now".to_owned(),
+                ),
+                (format!("{part}.log"), "[external].log".to_owned()),
+                (format!("{part}report"), "[external]".to_owned()),
+                (format!("{part}0"), "[external]".to_owned()),
+                (format!("{part}abc"), "[external]".to_owned()),
+                (format!("{part}Z9"), "[external]".to_owned()),
+                (
+                    format!("out/run-{part}-report.txt"),
+                    "out/run-[external].txt".to_owned(),
+                ),
+                (format!("x_{part}_y"), "x_[external]".to_owned()),
+            ] {
+                assert_eq!(
+                    redact_text(&text).as_deref(),
+                    Some(redacted.as_str()),
+                    "{text}"
+                );
+                assert!(names_external_session(&text), "{text}");
+                assert!(crate::collaboration::stale_external_text(&text), "{text}");
+            }
+        }
+        for (text, redacted) in [
+            (format!("{id}-report"), "[external]".to_owned()),
+            (format!("{id}.log"), "[external].log".to_owned()),
+            (format!("{id}x2 done"), "[external] done".to_owned()),
+            (
+                format!("external:{participant}-old:{engagement}"),
+                "[external]".to_owned(),
+            ),
+            (
+                format!("external:{participant}_v2:{engagement}_v3 ok"),
+                "[external] ok".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                redact_text(&text).as_deref(),
+                Some(redacted.as_str()),
+                "{text}"
+            );
+            assert!(names_external_session(&text), "{text}");
+            assert!(crate::collaboration::stale_external_text(&text), "{text}");
+        }
+        for text in [
+            "external:true",
+            "external:true-report",
+            "external_cafe-report",
+            "external_3f2a9c1e5b7d-report",
+            "engagement_9b8a7c6d5e4f3021_v2",
+            "myexternal_3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
+            "xengagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b-report",
+        ] {
+            assert_eq!(redact_text(text), None, "{text}");
+            assert!(!names_external_session(text), "{text}");
+            assert!(!crate::collaboration::stale_external_text(text), "{text}");
+        }
+    }
+
+    /// A cut that would split a word naming an external shape (an
+    /// endpoint's generated id, an external row's id) moves to that word's
+    /// edge, so the kept text holds the id whole or not at all; any other
+    /// word is cut where it falls.
+    #[test]
+    fn a_cut_never_splits_an_external_id() {
+        let id = SAMPLE_IDENTITY;
+        let participant = &id["external:".len()..id.rfind(':').unwrap()];
+        let text = format!("ab {participant} cd");
+        let inside = 3 + "external_3f2".len();
+        assert_eq!(shape_safe_end(&text, inside), 3);
+        assert_eq!(shape_safe_start(&text, inside), 3 + participant.len());
+        assert_eq!(cut_chars(&text, inside), Some("ab "));
+        // At a word's edge, or inside an ordinary word: where it falls.
+        assert_eq!(shape_safe_end(&text, 3), 3);
+        assert_eq!(shape_safe_start(&text, 3), 3);
+        assert_eq!(
+            cut_chars(&text, 4 + participant.len()),
+            Some(&text[..4 + participant.len()])
+        );
+        assert_eq!(cut_chars("ab cdefgh", 5), Some("ab cd"));
+        assert_eq!(shape_safe_start("ab cdefgh", 5), 5);
+        assert_eq!(cut_chars("ab", 5), None);
+        // An external row's id and a whole endpoint identity's segment.
+        let row = "see xreq_18e7f3fc81ee47e8_36_x now";
+        assert_eq!(cut_chars(row, 10), Some("see "));
+        assert_eq!(
+            shape_safe_start(row, 10),
+            "see xreq_18e7f3fc81ee47e8_36_x".len()
+        );
+        let whole = format!("to {id}");
+        let cut = cut_chars(&whole, whole.len() - 20).unwrap();
+        assert_eq!(redact_text(cut).as_deref(), Some("to [external]:"));
     }
 
     #[test]

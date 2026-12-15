@@ -95,9 +95,9 @@ pub(crate) fn receipt_excerpt_for(text: &str, device: bool) -> String {
 }
 
 pub(crate) fn receipt_excerpt(text: &str) -> String {
-    match text.char_indices().nth(280) {
+    match crate::collaboration::redact::cut_chars(text, 280) {
         None => text.to_owned(),
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        Some(kept) => format!("{}…", kept.trim_end()),
     }
 }
 
@@ -448,6 +448,17 @@ pub(crate) fn check(name: &str, value: &str, max: usize, text: Text) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A receipt's 280-character excerpt never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn a_receipt_excerpt_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let excerpt = receipt_excerpt(&format!("{} {participant} done", "w".repeat(280 - 13)));
+        assert!(!excerpt.contains("external_"), "{excerpt}");
+        assert!(excerpt.ends_with("w…"), "{excerpt}");
+    }
 
     #[test]
     fn shorthand_parses_each_kind() {

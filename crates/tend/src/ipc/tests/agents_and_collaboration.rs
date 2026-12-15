@@ -2954,7 +2954,8 @@ async fn device_peek_and_reply_hide_external_wake_text() {
 /// Any other IPC caller (an agent's pane) reads them as a paired device
 /// does, whatever it asks for: a review summary naming an external row
 /// reads generic, external cards stay out, and no card carries its
-/// operator-only legacy revision.
+/// operator-only legacy revision. The console's ordinary read keeps the
+/// operator's words.
 #[tokio::test]
 async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
     let dir = tempdir().unwrap();
@@ -2991,7 +2992,19 @@ async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
         owner.contains(hidden) && owner.contains("legacy_revision"),
         "{owner}"
     );
-    for external in ["include", "only", "hide"] {
+    // The operator's ordinary read (`decision_ordinary_v1`) is in the
+    // operator's words; asked by anyone else, it is the device's.
+    assert!(crate::ipc::protocol::CAPABILITIES
+        .contains(&crate::decision_queue::DECISION_ORDINARY_CAPABILITY));
+    let ordinary = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+        "origin": console, "external": "ordinary"}))
+    .await
+    .to_string();
+    assert!(
+        ordinary.contains(hidden) && ordinary.contains("legacy_revision"),
+        "{ordinary}"
+    );
+    for external in ["include", "only", "hide", "ordinary"] {
         let read = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
             "origin": pane, "external": external}))
         .await;

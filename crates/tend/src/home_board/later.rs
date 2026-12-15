@@ -273,7 +273,7 @@ impl Store {
                 }
                 let until = (now + Duration::days(30))
                     .min(deadline(card).unwrap_or(now + Duration::days(30)));
-                let snooze = activity.snooze(project_id(card)?)?;
+                let snooze = activity.snooze(project_id(card)?);
                 (until > now).then(|| Mark {
                     snooze: Some(snooze),
                     revision: stamp.to_owned(),
@@ -2626,7 +2626,7 @@ mod tests {
             card
         };
         let before = Activity::read(&one_lane_board(vec![stored]));
-        let snooze = before.snooze("p").unwrap();
+        let snooze = before.snooze("p");
         let key = format!("snooze:{}", public_id("r"));
         let store = Store::open(None).unwrap();
         store.operators.lock().await.insert(
@@ -2719,7 +2719,7 @@ mod tests {
             both.clone(),
             vec![stored("a", "h1"), stored("b", "h2")],
         ));
-        let snooze = before.snooze("p").unwrap().released();
+        let snooze = before.snooze("p").released();
         let key = format!("snooze:{}", public_id("a"));
         let store = Store::open(None).unwrap();
         store.operators.lock().await.insert(
@@ -2931,7 +2931,7 @@ mod tests {
             let mut taken = first.clone();
             taken[projects::QUIET_SAMPLE] = owner_sample(&taken);
             let before = Activity::read(&taken);
-            let mark = before.snooze("p").unwrap();
+            let mark = before.snooze("p");
             assert_eq!(Activity::read(second).wake_reason(&mark), None);
         }
         let store = Store::open(None).unwrap();
@@ -2984,7 +2984,7 @@ mod tests {
             agent("Build finished: 3 warnings"),
         ];
         let before = Activity::read(&one_lane_board(released));
-        let snooze = before.snooze("p").unwrap().released();
+        let snooze = before.snooze("p").released();
         let key = format!("snooze:{}", public_id("q"));
         let store = Store::open(None).unwrap();
         store.operators.lock().await.insert(

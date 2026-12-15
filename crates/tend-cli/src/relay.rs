@@ -1487,7 +1487,9 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
 /// and the controller), Keep `subject_check_v1`, Close all
 /// `close_unanswerable_v1` (on only while `[review] close_unanswerable`
 /// is). Keyed decisions (`fleet_decision_submission_v1`) need the
-/// daemon's `decision_submission_v1`. Every other capability passes.
+/// daemon's `decision_submission_v1`, the ordinary queue read
+/// (`fleet_decision_ordinary_v1`) its `decision_ordinary_v1`. Every other
+/// capability passes.
 fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     use tend::collaboration::subject_check::{
         CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
@@ -1505,6 +1507,13 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
             | tend::collaboration::start_failed::START_RECOVERY_CAPABILITY
     ) {
         return daemon.iter().any(|d| d == capability);
+    }
+    // The operator's ordinary read is passed to the daemon as is: an older
+    // daemon does not know it and would refuse the whole read.
+    if capability == tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::decision_queue::DECISION_ORDINARY_CAPABILITY);
     }
     let needs = match capability {
         tend::collaboration::outside::CAPABILITY => {
@@ -1710,6 +1719,19 @@ mod tests {
         let token = encode_attach_token(&target).unwrap();
         assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(decode_attach_token(&token).unwrap(), target);
+    }
+
+    #[test]
+    fn the_ordinary_queue_read_is_relayed_only_over_a_daemon_that_reads_it() {
+        let capability = tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &[tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY.into()]
+        ));
+        assert!(super::relays_over_daemon(
+            capability,
+            &[tend::decision_queue::DECISION_ORDINARY_CAPABILITY.into()]
+        ));
     }
 
     #[test]

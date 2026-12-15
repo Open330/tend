@@ -132,6 +132,14 @@ pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
 /// them only to a relay that advertises this; for any other it strips those
 /// cards after the read (they can then still take page slots there).
 pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_external_filter_v1";
+/// Relay capability: [`RelayRequest::DecisionQueue`] takes `external:
+/// "ordinary"` and passes it to its host's daemon
+/// ([`crate::decision_queue::DECISION_ORDINARY_CAPABILITY`]), so the
+/// operator's board reads that host's ordinary cards without external ones
+/// taking page slots. Advertised only over such a daemon; the controller
+/// sends `ordinary` only to a relay that advertises this, and reads any
+/// other host as before.
+pub const FLEET_DECISION_ORDINARY_CAPABILITY: &str = "fleet_decision_ordinary_v1";
 /// Relay capability: its daemon redacts the device reads it answers and
 /// classifies their text at the source
 /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
@@ -212,6 +220,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+    FLEET_DECISION_ORDINARY_CAPABILITY,
     FLEET_DEVICE_REDACTION_CAPABILITY,
     FLEET_DEVICE_DECISIONS_CAPABILITY,
     FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
@@ -844,7 +853,8 @@ pub enum RelayRequest {
         /// without it. An older relay ignores this and sends the queue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_unchanged: Option<String>,
-        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]; never sent as
+        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`] (`ordinary`:
+        /// [`FLEET_DECISION_ORDINARY_CAPABILITY`]); never sent as
         /// `include`, so an older relay sees the request it knows.
         #[serde(
             default,
@@ -3450,5 +3460,16 @@ mod decision_queue_validator_tests {
             }
         ));
         assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY));
+        // The operator's ordinary read is its own word on the wire, and its
+        // own capability.
+        let ordinary = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r6".into(),
+            limit: 100,
+            if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Ordinary,
+        })
+        .unwrap();
+        assert_eq!(ordinary["external"], "ordinary");
+        assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_ORDINARY_CAPABILITY));
     }
 }

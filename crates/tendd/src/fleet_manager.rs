@@ -875,6 +875,15 @@ fn decision_queue_refusal(
             tend::collaboration::start_failed::START_RECOVERY_CAPABILITY,
             "start recovery",
         ),
+        // The operator's ordinary read needs a relay (and daemon) that
+        // knows it; an older one would refuse or misread it.
+        FleetOperation::DecisionQueue {
+            external: tend::collaboration::ExternalCards::Ordinary,
+            ..
+        } => (
+            tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY,
+            "queue of ordinary cards",
+        ),
         // A filtered read needs a relay that applies the filter; an older
         // one would answer the whole queue, which is not what was asked for.
         FleetOperation::DecisionQueue { external, .. } if !external.is_include() => (
@@ -3687,6 +3696,19 @@ mod tests {
         let refusal = decision_queue_refusal("remote", &older, &only).unwrap();
         assert!(refusal.contains("without external cards"), "{refusal}");
         assert!(decision_queue_refusal("remote", &current, &only).is_none());
+        // The operator's ordinary read goes only to a relay that passes it
+        // on, not to one that only filters for a device.
+        let ordinary = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Ordinary,
+        };
+        let filtering = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+        ]);
+        let refusal = decision_queue_refusal("remote", &filtering, &ordinary).unwrap();
+        assert!(refusal.contains("queue of ordinary cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &ordinary).is_none());
         // A non-acknowledging read (a device's) goes only to a relay that
         // does one; the plain read still reaches an older one.
         let console = tend::PaneKey {

@@ -965,5 +965,21 @@ fn truncate(text: &str, max: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    text[..crate::collaboration::redact::shape_safe_end(text, end)].to_owned()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    /// A review summary or record cut to its byte bound never ends inside
+    /// an external endpoint's generated id.
+    #[test]
+    fn a_recorded_summary_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let text = format!("{} {participant} done", "w".repeat(100 - 13));
+        let cut = super::truncate(&text, 100);
+        assert_eq!(cut, format!("{} ", "w".repeat(100 - 13)));
+        let recorded = super::record_text(&text, 103);
+        assert!(!recorded.contains("external_"), "{recorded}");
+    }
 }

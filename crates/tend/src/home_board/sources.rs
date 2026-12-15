@@ -352,7 +352,7 @@ impl HomeSources {
             } else {
                 title
             };
-            let title: String = title.chars().take(160).collect();
+            let title = crate::collaboration::redact::cut_chars(title, 160).unwrap_or(title);
             let (state, project) = match &item.target {
                 QueueTarget::NewWork { request } => ("starting", request.workspace.as_deref()),
                 QueueTarget::Work { identity, .. } => ("sending", Some(identity.workspace_id.as_str())),
@@ -397,4 +397,55 @@ pub async fn accepted(
     keys: Vec<String>,
 ) -> Option<HashSet<String>> {
     reviews.accepted_keys(keys).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A queued item's 160-character title never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn a_scheduled_title_never_splits_an_external_id() {
+        use crate::work_queue::{
+            QueueActor, QueueItem, QueueItemView, QueueSnapshot, QueueState, QueueTarget,
+        };
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let now = time::OffsetDateTime::now_utc();
+        let item = QueueItem {
+            id: "q-1".into(),
+            revision: 1,
+            title: Some(format!("{} {participant} done", "w".repeat(160 - 13))),
+            prompt: "go".into(),
+            target: QueueTarget::Agent {
+                session_id: "s1".into(),
+                label: None,
+            },
+            created_by: QueueActor::Operator,
+            created_at: now,
+            updated_at: now,
+            state: QueueState::Waiting,
+            missing_since: None,
+            retry: crate::work_queue::RetryState::default(),
+        };
+        let snapshot = QueueSnapshot {
+            items: vec![QueueItemView {
+                item,
+                position: Some(0),
+                wait: None,
+            }],
+            revision: 1,
+            evaluated_at: None,
+            broken: None,
+            unsaved: false,
+            fences: Vec::new(),
+        };
+        for device in [false, true] {
+            let rows = HomeSources::scheduled(Some(snapshot.clone()), device);
+            let title = rows[0]["title"].as_str().unwrap();
+            assert!(!title.contains("external_"), "{title}");
+            assert!(title.starts_with("www"), "{title}");
+        }
+    }
 }

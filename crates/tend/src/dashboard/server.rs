@@ -2953,6 +2953,8 @@ fn pane_output_tail(clean: &str, lines: usize) -> String {
         while !text.is_char_boundary(cut) {
             cut += 1;
         }
+        // Never cut inside an external id.
+        let cut = crate::collaboration::redact::shape_safe_start(&text, cut);
         text.drain(..cut);
     }
     text
@@ -5702,6 +5704,146 @@ mod tests {
         drop(building);
     }
 
+    /// A filtering Fleet host holding 500 external participants' questions,
+    /// all older than one ordinary question, read through a fake relay that
+    /// logs each queue read's filter. With `ordinary`, the relay reads the
+    /// operator's page without external cards at the source
+    /// ([`crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY`]). Returns the
+    /// state, its router, the log and the ordinary question's id.
+    async fn external_backlog_fixture(
+        ordinary: bool,
+    ) -> (
+        AppState,
+        Router,
+        Arc<std::sync::Mutex<Vec<crate::collaboration::ExternalCards>>>,
+        String,
+    ) {
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        if ordinary {
+            host.capabilities
+                .push(crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY.into());
+        }
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        for n in 0..crate::decision_queue::MAX_QUEUE_LIMIT {
+            ask_on(&remote, "external:p1:e1", &format!("Outside {n}?")).await;
+        }
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reads = Arc::clone(&log);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        reads.lock().unwrap().push(external);
+                        Ok(FleetCommandResult::decision_queue(
+                            crate::decision_queue::read_pending_for(
+                                &reviews,
+                                &store,
+                                &[],
+                                limit,
+                                true,
+                                external,
+                            )
+                            .await,
+                        ))
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        (state, app, log, asked)
+    }
+
+    /// Whether `board`'s snooze sample holds an event of host `new`'s
+    /// project `ws`.
+    fn sample_holds_ws(board: &Value) -> bool {
+        board["snooze_sample"]["projects"]
+            .as_object()
+            .is_some_and(|projects| {
+                projects
+                    .iter()
+                    .any(|(key, sample)| key.contains("ws") && sample.to_string().len() > 2)
+            })
+    }
+
+    /// 500 older external questions on a Fleet host that reads the
+    /// operator's ordinary cards at the source never keep its one ordinary
+    /// question off the operator's Home or out of the snooze sample: the
+    /// ordinary cards come from one read without external cards, never from
+    /// a page they fill, and a snooze of its project holds.
+    #[tokio::test]
+    async fn external_backlog_never_displaces_an_ordinary_card_on_a_host_that_reads_ordinary() {
+        use crate::collaboration::ExternalCards;
+        let (state, app, log, asked) = external_backlog_fixture(true).await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert!(
+            crate::home_board::cards(&owner, "needs_you")
+                .any(|card| card["entry"]["request_id"] == asked.as_str()),
+            "{owner}"
+        );
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(sample_holds_ws(&board), "{}", board["snooze_sample"]);
+        // One ordinary read per board, never the plain read nor a larger one.
+        let reads = log.lock().unwrap().clone();
+        assert!(reads.contains(&ExternalCards::Ordinary), "{reads:?}");
+        assert!(!reads.contains(&ExternalCards::Include), "{reads:?}");
+        // The snooze holds on the next read.
+        owner_snooze(&app, &owner, &asked).await;
+        let after = owner_get(&app, "/api/home").await;
+        still_snoozed(&after, &asked);
+    }
+
+    /// The same host without the ordinary read keeps the plain read, read
+    /// again larger up to its bound, and never gets the unknown filter: its
+    /// external backlog can still keep the ordinary card off (the documented
+    /// limit of an older host).
+    #[tokio::test]
+    async fn a_host_without_the_ordinary_read_keeps_the_plain_read() {
+        use crate::collaboration::ExternalCards;
+        let (state, app, log, asked) = external_backlog_fixture(false).await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert!(
+            !crate::home_board::cards(&owner, "needs_you")
+                .any(|card| card["entry"]["request_id"] == asked.as_str()),
+            "{owner}"
+        );
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(!sample_holds_ws(&board), "{}", board["snooze_sample"]);
+        let reads = log.lock().unwrap().clone();
+        assert!(reads.contains(&ExternalCards::Include), "{reads:?}");
+        assert!(!reads.contains(&ExternalCards::Ordinary), "{reads:?}");
+    }
+
     /// One filtering Fleet host, `new`, read through a fake relay: its
     /// device-filtered reads time out while the returned flag is set; the
     /// operator's whole reads always work. Returns the state, its router,
@@ -5956,6 +6098,64 @@ mod tests {
         state.home_sources.forget_boards().await;
         let owner = owner_get(&app, "/api/home").await;
         assert_eq!(wake_of(&owner, &local), None);
+    }
+
+    /// A Fleet host's project holds one question. The operator's reads of
+    /// that host fail while the device's works: the device snoozes the
+    /// project from its own page and the snooze is saved with an empty
+    /// baseline (never refused). Once the operator's read sees the question
+    /// again it is an addition to that baseline and, by main's rule, wakes
+    /// the snooze on every board.
+    #[tokio::test]
+    async fn a_device_snoozes_a_project_the_operators_read_missed() {
+        let (state, app, remote, timing_out) = fleet_fixture_failing(true).await;
+        let asked = ask_on(&remote, "sess-r", "Remote?").await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let shown = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&shown, "needs_you")
+            .find(|card| card["entry"]["request_id"] == asked.as_str())
+            .unwrap_or_else(|| panic!("{shown}"))
+            .clone();
+        let baseline =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(
+            !baseline.to_string().contains(asked.as_str()),
+            "the operator's read sees the question: {baseline}"
+        );
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+        timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(wake_of(&owner, &asked).as_deref(), Some("your_turn"));
+        state.home_sources.forget_boards().await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(wake_of(&device, &asked).as_deref(), Some("your_turn"));
     }
 
     /// 260 questions of 16 KiB in project `ws` whose bodies a device reads
@@ -14671,6 +14871,19 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
         }
         assert!(history.lock().unwrap().is_empty());
+    }
+
+    /// The capture's byte bound cuts at the front: never inside an
+    /// external endpoint's generated id, whose tail the redactor would not
+    /// know.
+    #[test]
+    fn a_pane_tail_never_starts_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        // The plain byte cut would keep all but the id's first three hex digits.
+        let filler = "w".repeat(PANE_OUTPUT_MAX_BYTES - id.len() + 11);
+        let text = pane_output_tail(&format!("{id} {filler}"), PANE_OUTPUT_MAX_LINES);
+        assert_eq!(text, format!(" {filler}"));
     }
 
     #[test]

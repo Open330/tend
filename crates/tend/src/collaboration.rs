@@ -965,9 +965,12 @@ pub struct ExternalQuestion {
 
 /// Which external participants' cards a decision read keeps
 /// ([`hidden_from_devices`]). Paired devices read with `Hide`; their count of
-/// waiting external cards reads `Only`. The default, `Include`, is the
-/// operator's read and is never written on the wire, so an older peer sees
-/// the request it knows.
+/// waiting external cards reads `Only`. `Ordinary` is the operator's read
+/// of the same cards as `Hide` (left out at the source, so they take no page
+/// slot), in the operator's words: what Home's board holds for a Fleet host
+/// besides its external cards (`decision_ordinary_v1`). The default,
+/// `Include`, is the operator's read and is never written on the wire, so an
+/// older peer sees the request it knows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalCards {
@@ -975,6 +978,7 @@ pub enum ExternalCards {
     Include,
     Hide,
     Only,
+    Ordinary,
 }
 
 impl ExternalCards {
@@ -988,7 +992,7 @@ impl ExternalCards {
     pub fn keeps(self, request: &CollaborationRequest) -> bool {
         match self {
             Self::Include => true,
-            Self::Hide => !hidden_from_devices(request),
+            Self::Hide | Self::Ordinary => !hidden_from_devices(request),
             Self::Only => hidden_from_devices(request),
         }
     }
@@ -2416,11 +2420,9 @@ impl CollaborationReadView {
             Self::Full => {}
             Self::Metadata => request.omit_list_bodies(),
             Self::Preview => {
-                let body = request.body.chars().take(256).collect();
-                let reply = request
-                    .reply
-                    .as_ref()
-                    .map(|reply| reply.body.chars().take(256).collect::<String>());
+                let preview = |text: &str| redact::cut_chars(text, 256).unwrap_or(text).to_owned();
+                let body = preview(&request.body);
+                let reply = request.reply.as_ref().map(|reply| preview(&reply.body));
                 request.omit_list_bodies();
                 request.body = body;
                 if let (Some(reply), Some(body)) = (&mut request.reply, reply) {
@@ -8955,6 +8957,30 @@ impl CollaborationStore {
 
 #[cfg(test)]
 mod tests {
+    /// A list preview's 256-character body never ends inside an external
+    /// endpoint's generated id.
+    #[tokio::test]
+    async fn a_list_preview_never_splits_an_external_id() {
+        let identity = super::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut request = mailbox
+            .create(
+                participant("%1", "sender"),
+                Participant::operator_console(),
+                NewRequest {
+                    body: format!("{} {id} done", "w".repeat(256 - 13)),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        super::CollaborationReadView::Preview.apply(&mut request);
+        assert!(!request.body.contains("external_"), "{}", request.body);
+        assert!(request.body.starts_with("www"), "{}", request.body);
+    }
+
     #[tokio::test]
     async fn overview_is_body_free_room_scoped_and_does_not_consume_messages() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());

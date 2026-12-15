@@ -1848,3 +1848,22 @@ fn a_newer_run_generation_is_another_devices_review_key() {
     assert_ne!(first_key, moved_key);
     assert_ne!(first_revision, moved_revision);
 }
+
+/// The board's own cuts (a first line, a digest, a result to review) never
+/// split an external endpoint's generated id: a device's redactor would
+/// not know the few hex digits left.
+#[test]
+fn a_board_cut_never_splits_an_external_id() {
+    let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+    let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+    let around = |kept: usize| format!("{} {participant} done", "w".repeat(kept - 13));
+    let line = first_line(&around(159)).unwrap();
+    assert!(!line.contains("external_"), "{line}");
+    assert!(line.starts_with("www") && line.ends_with('…'), "{line}");
+    // No space or sentence end to back off to: the digest's own last cut.
+    let digested = digest(&format!("{}/{participant}", "w".repeat(80 - 13)), 80).unwrap();
+    assert!(!digested.contains("external_"), "{digested}");
+    let (capped, cut) = cap_chars(&around(4000), 4000);
+    assert!(cut);
+    assert!(!capped.contains("external_"), "{capped}");
+}

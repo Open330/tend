@@ -176,6 +176,17 @@ pub(in crate::dashboard) fn filters_external(host: &crate::fleet::FleetHostSnaps
         && has(crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY)
 }
 
+/// Whether `host`'s relay reads the operator's page without external cards
+/// at the source, in the operator's words
+/// ([`crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY`]): Home's board then
+/// holds that host's ordinary cards from that read, never from a page
+/// external cards can fill.
+fn reads_ordinary(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY)
+}
+
 /// Whether a paired device's decisions may go to `host`
 /// ([`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`]).
 pub(in crate::dashboard) fn device_decisions(host: &crate::fleet::FleetHostSnapshot) -> bool {
@@ -442,11 +453,13 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 /// - this host: [`crate::decision_queue::read_pending_both`], and an
 ///   external-only read;
 /// - a Fleet host whose relay filters: its read without external cards (in
-///   a device's words, as its relay redacts them), the operator's plain
-///   read ([`refilled`]) for the operator's words of the same items (an
+///   a device's words, as its relay redacts them), the operator's read of
+///   its ordinary cards for the operator's words of the same items (an
 ///   item it lacks, or has in another generation, keeps the device's
-///   words; its keys are the held read's), and an
-///   external-only read for the external cards;
+///   words; its keys are the held read's), and an external-only read for
+///   the external cards. The operator's read is the one without external
+///   cards at the source ([`ExternalCards::Ordinary`]) where the relay
+///   reads it ([`reads_ordinary`]), else the plain read ([`refilled`]);
 /// - any other Fleet host: the operator's plain read alone, on a page of
 ///   `limit` cards besides external ones ([`refilled`]), marked
 ///   `device_unreadable` (a device's copy shows only that it needs an
@@ -490,13 +503,30 @@ pub(in crate::dashboard) async fn board_sections(
                             limit,
                             ExternalCards::Hide
                         ),
-                        refilled(limit, |n| remote_queue_section(
-                            state,
-                            fleet,
-                            host.clone(),
-                            n,
-                            ExternalCards::Include,
-                        )),
+                        async {
+                            // External cards take no slot of it: one read,
+                            // never read again larger.
+                            if reads_ordinary(&host) {
+                                return remote_queue_section(
+                                    state,
+                                    fleet,
+                                    host.clone(),
+                                    limit,
+                                    ExternalCards::Ordinary,
+                                )
+                                .await;
+                            }
+                            refilled(limit, |n| {
+                                remote_queue_section(
+                                    state,
+                                    fleet,
+                                    host.clone(),
+                                    n,
+                                    ExternalCards::Include,
+                                )
+                            })
+                            .await
+                        },
                         remote_queue_section(
                             state,
                             fleet,
@@ -603,7 +633,8 @@ fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
 }
 
 /// A filtering Fleet host's [`board_sections`] entry: the operator's own
-/// read (`plain`, [`refilled`]) decides its ordinary cards and coverage,
+/// read (`plain`: [`ExternalCards::Ordinary`], or [`refilled`] from a relay
+/// without it) decides its ordinary cards and coverage,
 /// as on main; its external cards are left for [`add_external_cards`] (the
 /// external-only read). `held` (the read without external cards, in a
 /// device's words) never changes them: it gives each card the device's
