@@ -570,9 +570,30 @@ struct Target {
     projects: Vec<String>,
 }
 
+/// The moment a device's Fleet answer shows of an agent's activity: an
+/// agent whose row its projection changes shows none
+/// ([`HIDDEN_AGENT_MOMENTS`]), so its start.
+fn shown_activity(agent: &crate::state::Agent) -> time::OffsetDateTime {
+    let Ok(row) = serde_json::to_value(agent) else {
+        return agent.started_at;
+    };
+    let mut shown = row.clone();
+    crate::home_board::device_row(&mut shown);
+    if shown == row {
+        agent.last_activity_at
+    } else {
+        agent.started_at
+    }
+}
+
+/// The host `alias` names, with its agents' folders newest first: for a
+/// paired device (`device`) by the activity its Fleet answer shows
+/// ([`shown_activity`]), so a moment it hides never orders or cuts the
+/// list.
 fn target(
     snapshot: &crate::fleet::FleetSnapshot,
     alias: &str,
+    device: bool,
 ) -> Result<Target, (StatusCode, String)> {
     let host = snapshot
         .hosts
@@ -594,7 +615,11 @@ fn target(
         .as_ref()
         .map(|remote| remote.agents.iter().filter(|a| a.pane.is_some()).collect())
         .unwrap_or_default();
-    agents.sort_by_key(|agent| std::cmp::Reverse(agent.last_activity_at));
+    if device {
+        agents.sort_by_key(|agent| std::cmp::Reverse(shown_activity(agent)));
+    } else {
+        agents.sort_by_key(|agent| std::cmp::Reverse(agent.last_activity_at));
+    }
     let mut projects = Vec::new();
     for cwd in agents.iter().filter_map(|agent| agent.cwd.as_deref()) {
         let absolute = cwd.starts_with('/') || cwd.get(1..3) == Some(":\\");
@@ -618,7 +643,7 @@ pub(in crate::dashboard) async fn local_projects(
 ) -> Option<(String, Vec<String>)> {
     let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
     let host = snapshot.hosts.iter().find(|host| host.local)?;
-    let mut resolved = target(&snapshot, &host.alias).ok()?;
+    let mut resolved = target(&snapshot, &host.alias, false).ok()?;
     include_approved_projects(state, &mut resolved, Vec::new());
     Some((resolved.alias, resolved.projects))
 }
@@ -690,7 +715,7 @@ pub(super) async fn work_options(
         );
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let mut target = match target(&snapshot, &query.host) {
+    let mut target = match target(&snapshot, &query.host, true) {
         Ok(target) => target,
         Err((status, message)) => return refuse(status, &message),
     };
@@ -872,7 +897,7 @@ async fn prepare(
         ));
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let mut target = target(&snapshot, &body.host)?;
+    let mut target = target(&snapshot, &body.host, true)?;
     let mut options = host_options(fleet, &target.alias).await?;
     include_approved_projects(
         state,
@@ -1394,4 +1419,67 @@ pub(super) async fn home(
         crate::dashboard::decisions::device_history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()
+}
+
+#[cfg(test)]
+mod target_tests {
+    use serde_json::json;
+
+    /// A host with an ordinary agent active an hour ago in `/w/plain` and one
+    /// an external participant woke in `/w/woken`, active a minute or a day
+    /// ago. A device's folder list keeps one order (the woken agent by its
+    /// start), the operator's follows the wake.
+    #[test]
+    fn a_hidden_moment_never_orders_a_devices_folders() {
+        let wake = format!(
+            "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let snapshot = |woken_at: &str| -> crate::fleet::FleetSnapshot {
+            serde_json::from_value(json!({
+                "generated_at": "2026-11-16T12:00:00Z",
+                "hosts": [{
+                    "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {},
+                    "annotations": {}, "mode": "control", "state": "online",
+                    "remote": {
+                        "revision": 1, "observed_at": "2026-11-16T12:00:00Z", "sessions": [],
+                        "backends": [], "panes": [],
+                        "agents": [
+                            {"kind": "claude_code", "agent_session_id": "plain", "pane": "%1",
+                             "cwd": "/w/plain", "state": "idle",
+                             "started_at": "2026-11-15T00:00:00Z",
+                             "last_activity_at": "2026-11-16T11:00:00Z",
+                             "state_entered_at": "2026-11-16T11:00:00Z"},
+                            {"kind": "claude_code", "agent_session_id": "woken", "pane": "%2",
+                             "cwd": "/w/woken", "state": "idle", "last_prompt": wake.clone(),
+                             "started_at": "2026-11-14T00:00:00Z",
+                             "last_activity_at": woken_at, "state_entered_at": woken_at},
+                        ],
+                    },
+                }],
+            }))
+            .unwrap()
+        };
+        let folders = |woken_at: &str, device: bool| {
+            super::target(&snapshot(woken_at), "mini", device)
+                .unwrap_or_else(|(_, message)| panic!("{message}"))
+                .projects
+        };
+        assert_eq!(
+            folders("2026-11-16T11:59:00Z", true),
+            folders("2026-11-15T11:00:00Z", true)
+        );
+        assert_eq!(
+            folders("2026-11-16T11:59:00Z", true),
+            ["/w/plain", "/w/woken"]
+        );
+        assert_eq!(
+            folders("2026-11-16T11:59:00Z", false),
+            ["/w/woken", "/w/plain"]
+        );
+        assert_eq!(
+            folders("2026-11-15T11:00:00Z", false),
+            ["/w/plain", "/w/woken"]
+        );
+    }
 }

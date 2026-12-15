@@ -1215,6 +1215,53 @@ fn latest_turn(agents: &[&Hosted]) -> Option<OffsetDateTime> {
     agents.iter().filter_map(|h| h.turn_time()).max()
 }
 
+/// The moments a view of `unit` shows: since (its focus's), last change
+/// and last turn. A paired device's copy (`device`) shows no moment of an
+/// agent its projection removed something from ([`Hosted::hidden`]): the
+/// unit's times are its other agents'. Everything a device reads that a
+/// moment decides (order, age group, recent, Finished counts) uses these.
+fn view_moments(
+    unit: &Unit,
+    agents: &[Hosted],
+    device: bool,
+) -> (
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+) {
+    let hidden = device
+        && unit
+            .agents
+            .iter()
+            .chain(&unit.helpers)
+            .any(|&i| agents[i].hidden);
+    if !hidden {
+        return (unit.since, unit.last_change, unit.last_turn);
+    }
+    let ordinary: Vec<&Hosted> = unit
+        .agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|&i| &agents[i])
+        .filter(|agent| !agent.hidden)
+        .collect();
+    (
+        unit.shown_focus
+            .of(unit.focus)
+            .map(|i| &agents[i])
+            .filter(|agent| !agent.hidden)
+            .and_then(Hosted::time),
+        latest_change(&ordinary),
+        latest_turn(&ordinary),
+    )
+}
+
+/// [`Unit::finished_time`] as a view shows it ([`view_moments`]).
+fn view_finished_time(unit: &Unit, agents: &[Hosted], device: bool) -> Option<OffsetDateTime> {
+    let (since, last_change, last_turn) = view_moments(unit, agents, device);
+    last_turn.or(last_change).or(since)
+}
+
 fn ad_hoc_stage(hosted: &Hosted) -> Stage {
     let name = hosted
         .pane
@@ -2443,15 +2490,6 @@ fn unit_json(
             format!("agent:{node}:{}", agent.session())
         }
     });
-    // A paired device's copy shows no moment of an agent its projection
-    // removed something from ([`Hosted::hidden`]): the unit's times are its
-    // other agents'.
-    let shown_moments = view.device
-        && unit
-            .agents
-            .iter()
-            .chain(&unit.helpers)
-            .any(|&i| agents[i].hidden);
     let reference = |i: usize| {
         let mut row = words[i].reference();
         if view.device && agents[i].hidden {
@@ -2459,29 +2497,12 @@ fn unit_json(
         }
         row
     };
-    let (since, last_change, last_turn) = if shown_moments {
-        let ordinary: Vec<&Hosted> = unit
-            .agents
-            .iter()
-            .chain(&unit.helpers)
-            .map(|&i| &agents[i])
-            .filter(|agent| !agent.hidden)
-            .collect();
-        (
-            shown_focus
-                .map(|i| &agents[i])
-                .filter(|agent| !agent.hidden)
-                .and_then(Hosted::time),
-            latest_change(&ordinary),
-            latest_turn(&ordinary),
-        )
-    } else {
-        (unit.since, unit.last_change, unit.last_turn)
-    };
+    let (since, last_change, last_turn) = view_moments(unit, agents, view.device);
+    let finished = last_turn.or(last_change).or(since);
     let shown = match unit.lane {
         Lane::NeedsYou => since,
         Lane::Running => last_change.or(since),
-        Lane::Finished => last_turn.or(last_change).or(since),
+        Lane::Finished => finished,
     };
     let sources = revision_sources(unit, view);
     let mut out = json!({
@@ -2520,8 +2541,8 @@ fn unit_json(
         "empty_session": unit.empty_session,
         // By the last turn, not the last state change.
         "last_turn": format_time(last_turn),
-        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(unit.finished_time(), now).as_str()),
-        "recent": unit.lane != Lane::Finished || AgeGroup::of(unit.finished_time(), now) == AgeGroup::Recent,
+        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(finished, now).as_str()),
+        "recent": unit.lane != Lane::Finished || AgeGroup::of(finished, now) == AgeGroup::Recent,
         "revision": unit.revision,
         "review_key": key,
         "reviewed": is_reviewed,
@@ -2657,7 +2678,7 @@ fn decision_json(decision: &Decision) -> Value {
 /// All are totals before a client's own host or project filter.
 fn counts_json(
     turn: &[TurnEntry],
-    units: &[Unit],
+    (units, agents, device): (&[Unit], &[Hosted], bool),
     reviewed: Option<&HashSet<String>>,
     input: &BoardInput,
     now: OffsetDateTime,
@@ -2705,7 +2726,7 @@ fn counts_json(
         {
             continue;
         }
-        match AgeGroup::of(unit.finished_time(), now) {
+        match AgeGroup::of(view_finished_time(unit, agents, device), now) {
             AgeGroup::Recent => shown += 1,
             AgeGroup::Older => older += 1,
             AgeGroup::Stale => stale += 1,
@@ -3231,8 +3252,9 @@ impl BoardDraft<'_> {
         if view.device {
             // A device's order reads only what its copy shows: a unit's
             // rendered moment (an external participant's hidden one never
-            // counts), then a decision before a unit, decisions in queue
-            // order and units by id; the project groups follow.
+            // counts; a question's or a review's moment is never hidden),
+            // then a decision before a unit, decisions in queue order and
+            // units by id; the project groups follow.
             for entry in &mut turn {
                 if entry.4["type"] == "unit" {
                     entry.1 = parse_time(str_of(&entry.4, "since"));
@@ -3261,7 +3283,13 @@ impl BoardDraft<'_> {
             .iter()
             .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
             .count();
-        let mut counts = counts_json(&turn, units, reviewed, view.input, now);
+        let mut counts = counts_json(
+            &turn,
+            (units, agents, view.device),
+            reviewed,
+            view.input,
+            now,
+        );
         counts["fyi"] = json!(fyi_items.len());
         let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
         let needs_you = grouped(

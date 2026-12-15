@@ -2939,7 +2939,10 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     let burst_at = std::time::Instant::now();
     for i in 0..50 {
         store
-            .mutate_host("mini", |host| host.latency_ms = Some(i))
+            .mutate_host("mini", |host| {
+                let agent = &mut host.remote.as_mut().unwrap().agents[0];
+                agent.last_activity_at += time::Duration::seconds(i + 1);
+            })
             .await;
     }
     let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
@@ -2955,6 +2958,29 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     // A mailbox notice alone, after a quiet window, still sends nothing.
     store.notify_mailbox("mini", 8).await;
     assert!(frames.next(Duration::from_millis(400)).await.is_err());
+
+    // Nor does a change the device's Fleet answer does not show: the
+    // agent's row turns into an external participant's wake (a signal),
+    // then only its moments move, which that answer hides.
+    store
+        .mutate_host("mini", |host| {
+            let agent = &mut host.remote.as_mut().unwrap().agents[0];
+            agent.last_prompt = Some(format!(
+                "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+                crate::collaboration::EXTERNAL_NOTICE_MARK
+            ));
+        })
+        .await;
+    let third = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(third, "event: changed\ndata: 3");
+    store
+        .mutate_host("mini", |host| {
+            let agent = &mut host.remote.as_mut().unwrap().agents[0];
+            agent.last_activity_at += time::Duration::minutes(5);
+            agent.state_entered_at += time::Duration::minutes(5);
+        })
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
 }
 
 #[tokio::test]

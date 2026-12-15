@@ -1692,6 +1692,59 @@ fn an_external_agents_moment_never_orders_a_devices_cards() {
     }
 }
 
+/// A finished Work unit: an ordinary agent finished two days ago, and one
+/// an external participant woke, three days ago or today. The operator's
+/// card turns recent on today's wake; a device's card keeps its age group,
+/// stays not recent, and the device's Finished counts stay the same.
+#[cfg(feature = "dashboard")]
+#[test]
+fn an_external_wake_never_makes_a_devices_finished_card_recent() {
+    let boards = |woken_hours_ago: i64| {
+        let mut ordinary = agent("i", "%1", "idle", "fix toast", 72 * 60);
+        ordinary["last_response"] = json!("done");
+        ordinary["started_at"] = json!(at(72 * 60));
+        ordinary["last_response_at"] = json!(at(48 * 60));
+        let mut woken = agent("x", "%2", "idle", "review", 72 * 60);
+        woken["started_at"] = json!(at(72 * 60));
+        woken["last_prompt"] = json!(wake_text("dispatch-secret-1", "Merged?"));
+        woken["last_prompt_at"] = json!(at(woken_hours_ago * 60));
+        woken["state_entered_at"] = json!(at(woken_hours_ago * 60));
+        woken["last_activity_at"] = json!(at(woken_hours_ago * 60));
+        let input = BoardInput {
+            hosts: vec![host(
+                "mba",
+                true,
+                vec![ordinary, woken],
+                vec![stamped("%1", "impl"), stamped("%2", "review")],
+            )],
+            now: Some(now()),
+            ..Default::default()
+        };
+        let mut shown = input.clone();
+        for host in &mut shown.hosts {
+            for agent in &mut host.agents {
+                device_row(agent);
+            }
+        }
+        draft(&input).finish_for_device(None, &shown)
+    };
+    let card = |board: &Value| {
+        let finished = items(board, "finished");
+        assert_eq!(finished.len(), 1, "{board}");
+        (
+            finished[0]["age_group"].clone(),
+            finished[0]["recent"].clone(),
+        )
+    };
+    let (owner_before, device_before) = boards(72);
+    let (owner_after, device_after) = boards(1);
+    assert_eq!(card(&device_before), (json!("older"), json!(false)));
+    assert_eq!(card(&device_before), card(&device_after));
+    assert_eq!(device_before["counts"], device_after["counts"]);
+    assert_eq!(card(&owner_after), (json!("recent"), json!(true)));
+    assert_ne!(owner_before["counts"], owner_after["counts"]);
+}
+
 /// An agent moved to another pane or tmux socket, nothing a reader sees
 /// changed: a device's revision and Looks Good key stay the same, with an
 /// external part (the device's own revision) and without one, and the

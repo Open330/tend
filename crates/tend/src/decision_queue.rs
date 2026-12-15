@@ -859,13 +859,14 @@ async fn read_pending_views(
             Vec::new()
         }
     };
-    let mut queue = assemble_queue_folded(
+    let mut queue = assemble_queue_for(
         &human.requests,
         agents,
         reviews,
         limit,
         &human.folded,
         human.unanswerable_count,
+        device,
     );
     if operator {
         for item in &mut queue.items {
@@ -1118,6 +1119,41 @@ pub fn assemble_queue_folded(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     unanswerable_count: usize,
 ) -> PendingQueue {
+    assemble_queue_for(
+        human,
+        agents,
+        reviews,
+        limit,
+        folded,
+        unanswerable_count,
+        false,
+    )
+}
+
+/// The moment a paired device reads for a waiting agent: its agent's start
+/// when [`device_view`] makes its message generic (an external
+/// participant's wait), its own otherwise.
+fn device_since(agent: &Agent, entry: &AgentWaitingEntry) -> OffsetDateTime {
+    if device_message_parts(agent).is_some_and(|(_, generic)| generic) {
+        agent.started_at
+    } else {
+        entry.since
+    }
+}
+
+/// [`assemble_queue_folded`]; for a paired device (`device`), the waits
+/// ordered and bounded by the moment the device reads ([`device_since`]),
+/// so a hidden moment never decides a device's order or page. Each entry
+/// keeps its stored moment ([`device_view`] rewrites it).
+fn assemble_queue_for(
+    human: &[CollaborationRequest],
+    agents: &[Agent],
+    reviews: Vec<ReviewItem>,
+    limit: usize,
+    folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
+    unanswerable_count: usize,
+    device: bool,
+) -> PendingQueue {
     // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
@@ -1148,15 +1184,23 @@ pub fn assemble_queue_folded(
     let (system, human): (Vec<_>, Vec<_>) = human
         .into_iter()
         .partition(|request| crate::collaboration::system_asks::system_ask_kind(request).is_some());
-    let mut waiting: Vec<(u8, AgentWaitingEntry)> = agents
+    let mut waiting: Vec<(u8, OffsetDateTime, AgentWaitingEntry)> = agents
         .iter()
         .filter(|a| agent_needs_person(a))
-        .map(|agent| (blocking_rank(agent.state).unwrap_or(3), agent_entry(agent)))
+        .map(|agent| {
+            let entry = agent_entry(agent);
+            let since = if device {
+                device_since(agent, &entry)
+            } else {
+                entry.since
+            };
+            (blocking_rank(agent.state).unwrap_or(3), since, entry)
+        })
         .collect();
-    waiting.sort_by(|(rank_a, a), (rank_b, b)| {
+    waiting.sort_by(|(rank_a, since_a, a), (rank_b, since_b, b)| {
         rank_a
             .cmp(rank_b)
-            .then(a.since.cmp(&b.since))
+            .then(since_a.cmp(since_b))
             .then(a.session_id.cmp(&b.session_id))
     });
     let mut reviews: Vec<ReviewItem> = reviews.into_iter().filter(ReviewItem::is_open).collect();
@@ -1170,7 +1214,7 @@ pub fn assemble_queue_folded(
                 .chain(
                     waiting
                         .into_iter()
-                        .map(|(_, entry)| PendingItem::AgentWaiting(entry)),
+                        .map(|(_, _, entry)| PendingItem::AgentWaiting(entry)),
                 )
                 .chain(
                     reviews
@@ -1331,6 +1375,101 @@ mod tests {
         assert_eq!(external.1, started);
         let ordinary = shown(&waiting("Proceed?"));
         assert_eq!(ordinary.1, waited);
+    }
+
+    /// Two waits of the same rank: one an external participant's wake (a
+    /// device reads it since its agent started), one ordinary. Only the
+    /// hidden wait's own moment moves, before and after the other's: the
+    /// operator's order follows it, a device's order and its one-item page
+    /// stay the same.
+    #[test]
+    fn a_hidden_moment_never_orders_or_pages_a_devices_queue() {
+        let parse = |at: &str| {
+            OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+        };
+        let waiting = |session: &str, waited: &str, notification: &str| {
+            let mut row = agent(session, "waiting_input", "2026-12-14T00:00:00Z");
+            row.state_entered_at = parse(waited);
+            row.last_notification = Some(notification.to_owned());
+            row
+        };
+        let read = |hidden_at: &str, device: bool, limit: usize| {
+            let agents = vec![
+                waiting(
+                    "woken",
+                    hidden_at,
+                    "Can I proceed with xreq_0123456789abcdef?",
+                ),
+                waiting("plain", "2026-12-14T01:00:00Z", "Proceed?"),
+            ];
+            let mut queue = assemble_queue_for(
+                &[],
+                &agents,
+                Vec::new(),
+                limit,
+                &std::collections::HashMap::new(),
+                0,
+                device,
+            );
+            if device {
+                device_view(&mut queue, &agents, &[]);
+            }
+            queue
+                .items
+                .iter()
+                .map(|item| match item {
+                    PendingItem::AgentWaiting(entry) => entry.session_id.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for limit in [1, 10] {
+            assert_eq!(
+                read("2026-12-14T00:30:00Z", true, limit),
+                read("2026-12-14T02:00:00Z", true, limit),
+                "{limit}"
+            );
+        }
+        assert_eq!(read("2026-12-14T02:00:00Z", true, 1), ["woken"]);
+        assert_eq!(read("2026-12-14T00:30:00Z", false, 10), ["woken", "plain"]);
+        assert_eq!(read("2026-12-14T02:00:00Z", false, 10), ["plain", "woken"]);
+    }
+
+    /// [`a_hidden_moment_never_orders_or_pages_a_devices_queue`] through the
+    /// read a device's queue takes ([`read_pending_both`]): its one-item
+    /// page is the hidden wait (by its agent's start) whatever that wait's
+    /// own moment, and the stored copy of that page is the same item.
+    #[tokio::test]
+    async fn a_devices_read_pages_by_the_moment_it_shows() {
+        let parse = |at: &str| {
+            OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+        };
+        let reviews = crate::review::ReviewStore::in_memory();
+        let collaboration = crate::collaboration::CollaborationStore::in_memory(
+            crate::collaboration::CollaborationOptions::default(),
+        );
+        let ids = |queue: &PendingQueue| {
+            queue
+                .items
+                .iter()
+                .map(|item| match item {
+                    PendingItem::AgentWaiting(entry) => entry.session_id.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for hidden_at in ["2026-12-14T00:30:00Z", "2026-12-14T02:00:00Z"] {
+            let mut woken = agent("woken", "waiting_input", "2026-12-14T00:00:00Z");
+            woken.state_entered_at = parse(hidden_at);
+            woken.last_notification = Some("Can I proceed with xreq_0123456789abcdef?".into());
+            let mut plain = agent("plain", "waiting_input", "2026-12-14T00:00:00Z");
+            plain.state_entered_at = parse("2026-12-14T01:00:00Z");
+            plain.last_notification = Some("Proceed?".into());
+            let (stored, device) =
+                read_pending_both(&reviews, &collaboration, &[woken, plain], 1).await;
+            assert_eq!(ids(&device), ["woken"], "{hidden_at}");
+            assert_eq!(ids(&stored), ["woken"], "{hidden_at}");
+        }
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {
