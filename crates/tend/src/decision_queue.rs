@@ -651,7 +651,15 @@ fn shorten_message(line: &str) -> String {
 /// full-format progress wake carries its marker below the first line):
 /// generic when the text is an external wake prompt or names an id of the
 /// external shape, otherwise the first line shortened.
+#[cfg(test)]
 fn device_message(agent: &Agent) -> Option<String> {
+    device_message_parts(agent).map(|(message, _)| message)
+}
+
+/// [`device_message`], and whether it made the message generic (the
+/// redaction itself, never read back from the text: an ordinary provider
+/// approval's notification is the same words).
+fn device_message_parts(agent: &Agent) -> Option<(String, bool)> {
     let line = message_line(agent)?;
     let whole = message_source(agent).unwrap_or(line);
     // A waiting question is cut from the end of the agent's last response:
@@ -663,9 +671,9 @@ fn device_message(agent: &Agent) -> Option<String> {
             .is_some_and(crate::collaboration::external_wake_prompt);
     Some(
         if asked_from_wake || crate::collaboration::stale_external_text(whole) {
-            GENERIC_WAITING_MESSAGE.to_owned()
+            (GENERIC_WAITING_MESSAGE.to_owned(), true)
         } else {
-            shorten_message(line)
+            (shorten_message(line), false)
         },
     )
 }
@@ -899,23 +907,23 @@ pub(crate) fn device_view(
             review.hide_external_summary();
         }
     }
-    // Messages classified on their whole lines, before shortening.
+    // Messages classified on their whole lines, before shortening. A wait
+    // whose message this rewrite made generic (an external participant's)
+    // shows no moment of it: since the agent started. Only a redaction done
+    // here moves it; an ordinary provider approval's notification reads the
+    // same words and keeps its own moment.
     for item in &mut queue.items {
         if let PendingItem::AgentWaiting(entry) = item {
-            if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
-                entry.message = device_message(agent);
+            let agent = agents.iter().find(|a| a.session_id == entry.session_id);
+            let mut redacted = false;
+            if let Some(agent) = agent {
+                let parts = device_message_parts(agent);
+                redacted = parts.as_ref().is_some_and(|(_, generic)| *generic);
+                entry.message = parts.map(|(message, _)| message);
             }
-        }
-    }
-    hide_external_agent_text(queue);
-    // A wait whose message a device reads generic (an external
-    // participant's) shows no moment of it: since the agent started.
-    for item in &mut queue.items {
-        if let PendingItem::AgentWaiting(entry) = item {
-            if entry.message.as_deref() == Some(GENERIC_WAITING_MESSAGE) {
-                if let Some(agent) = agents.iter().find(|a| a.session_id == entry.session_id) {
-                    entry.since = agent.started_at;
-                }
+            hide_external_entry_text(entry);
+            if let Some(agent) = agent.filter(|_| redacted) {
+                entry.since = agent.started_at;
             }
         }
     }
@@ -1281,6 +1289,48 @@ mod tests {
             "state": state, "state_entered_at": at, "started_at": at, "updated_at": at, "last_activity_at": at, "last_notification": "Proceed?\nmore",
         }))
         .unwrap()
+    }
+
+    /// An ordinary provider approval's notification is the generic words a
+    /// device reads for an external wait: on a device it keeps its own
+    /// moment (the wait began now, the agent hours ago). A wait whose text
+    /// the device rewrite made generic shows its agent's start instead, and
+    /// a relay-held entry already reading generic is not rewritten again.
+    #[test]
+    fn only_a_redacted_wait_shows_its_agents_start_on_a_device() {
+        let started = "2026-12-14T00:00:00Z";
+        let waited = "2026-12-14T03:00:00Z";
+        let waiting = |notification: &str| {
+            let mut row = agent("a", "waiting_input", started);
+            row.state_entered_at =
+                OffsetDateTime::parse(waited, &time::format_description::well_known::Rfc3339)
+                    .unwrap();
+            row.last_notification = Some(notification.to_owned());
+            row
+        };
+        let shown = |row: &Agent| {
+            let mut queue = PendingQueue {
+                items: vec![PendingItem::AgentWaiting(agent_entry(row))],
+                ..PendingQueue::default()
+            };
+            device_view(&mut queue, std::slice::from_ref(row), &[]);
+            let PendingItem::AgentWaiting(entry) = &queue.items[0] else {
+                panic!("{queue:?}");
+            };
+            (entry.message.clone(), entry.since)
+        };
+        let parse = |at: &str| {
+            OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap()
+        };
+        let (waited, started) = (parse(waited), parse(started));
+        let approval = shown(&waiting(crate::provider_approval::OPEN_AGENT));
+        assert_eq!(approval.0.as_deref(), Some(GENERIC_WAITING_MESSAGE));
+        assert_eq!(approval.1, waited);
+        let external = shown(&waiting("Can I proceed with xreq_0123456789abcdef?"));
+        assert_eq!(external.0.as_deref(), Some(GENERIC_WAITING_MESSAGE));
+        assert_eq!(external.1, started);
+        let ordinary = shown(&waiting("Proceed?"));
+        assert_eq!(ordinary.1, waited);
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {

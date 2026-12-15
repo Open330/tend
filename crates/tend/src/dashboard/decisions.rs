@@ -627,12 +627,14 @@ fn started_at(host: &crate::fleet::FleetHostSnapshot) -> HashMap<String, time::O
 /// Whether two reads of a queue item are the same generation of it, by
 /// positive evidence only: equal keys (`card_keys`, revision and updates)
 /// on both, or, for a waiting agent (which carries no keys), the same state
-/// since the same moment. A wait the held read words generic
-/// ([`crate::decision_queue::GENERIC_WAITING_MESSAGE`]) carries its agent's
-/// start as `since` (`started`, from the Fleet snapshot), never the wait's:
-/// it is the same generation by the fields both reads keep as they are,
-/// the same state, that start in the held read and a wait since then in
-/// the operator's, and every approval the held read has also in the
+/// since the same moment. A wait whose text the host's device rewrite made
+/// generic carries its agent's start as `since` (`started`, from the Fleet
+/// snapshot), never the wait's; the text alone never says so (an ordinary
+/// provider approval reads the same words and keeps its moment): a wait
+/// held since a moment other than the operator's read's is the same
+/// generation only by the fields both reads keep as they are, the same
+/// state, its agent's start in the held read and a wait since then in the
+/// operator's, and every approval the held read has also in the
 /// operator's. Anything else, keys missing on both included, is not.
 fn same_generation(
     own: &serde_json::Value,
@@ -653,8 +655,8 @@ fn same_generation(
     if own["kind"] != "agent_waiting" || held["kind"] != "agent_waiting" || !keyed("/state") {
         return false;
     }
-    if held["message"] != crate::decision_queue::GENERIC_WAITING_MESSAGE {
-        return keyed("/since");
+    if keyed("/since") {
+        return true;
     }
     let at = |item: &serde_json::Value| {
         item["since"].as_str().and_then(|text| {
@@ -3340,11 +3342,13 @@ mod generation_tests {
     use serde_json::json;
     use std::collections::HashMap;
 
-    /// A wait the held read words generic carries its agent's start as
-    /// `since`: the operator's read of it, waiting since then in the same
-    /// state with every approval the held read has, is the same
-    /// generation; a held read whose `since` is not that start, another
-    /// state, or an approval the operator's lacks is not.
+    /// A wait the host's device rewrite made generic carries its agent's
+    /// start as `since`: the operator's read of it, waiting since then in
+    /// the same state with every approval the held read has, is the same
+    /// generation; a held read whose `since` is neither the operator's nor
+    /// that start, another state, or an approval the operator's lacks is
+    /// not. The words never decide: an ordinary approval reading the
+    /// generic words joins on its own moment.
     #[test]
     fn a_generic_wait_joins_by_the_fields_both_reads_keep() {
         let started = time::macros::datetime!(2026-12-14 00:00:00 UTC);
@@ -3393,5 +3397,12 @@ mod generation_tests {
         let mut plain = held("2026-12-14T00:01:00Z", "waiting_input", vec![]);
         plain["message"] = json!("Should I merge?");
         assert!(same(&plain));
+        // An ordinary provider approval reads the generic words and keeps
+        // its own moment: it joins on that moment, the words never decide.
+        let approval_wait = held("2026-12-14T00:01:00Z", "waiting_input", vec![approval("a")]);
+        assert!(same(&approval_wait));
+        let mut moved = plain.clone();
+        moved["since"] = json!("2026-12-14T00:00:45Z");
+        assert!(!same(&moved));
     }
 }

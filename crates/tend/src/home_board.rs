@@ -3228,7 +3228,32 @@ impl BoardDraft<'_> {
                 item,
             ));
         }
-        turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        if view.device {
+            // A device's order reads only what its copy shows: a unit's
+            // rendered moment (an external participant's hidden one never
+            // counts), then a decision before a unit, decisions in queue
+            // order and units by id; the project groups follow.
+            for entry in &mut turn {
+                if entry.4["type"] == "unit" {
+                    entry.1 = parse_time(str_of(&entry.4, "since"));
+                }
+            }
+            turn.sort_by(|a, b| {
+                let unit = |entry: &TurnEntry| entry.4["type"] == "unit";
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(unit(a).cmp(&unit(b)))
+                    .then_with(|| {
+                        if unit(a) {
+                            str_of(&a.4, "id").cmp(&str_of(&b.4, "id"))
+                        } else {
+                            a.2.cmp(&b.2)
+                        }
+                    })
+            });
+        } else {
+            turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        }
         // Questions nobody can answer (`subject_check_v1`) stay in the lane for
         // older clients, which list them as before, but are not the person's
         // turn: a client that knows them folds them into their own group.
@@ -3245,7 +3270,7 @@ impl BoardDraft<'_> {
                 .collect(),
         );
         let lane_of = |lane: Lane| {
-            let items: Vec<(Option<String>, bool, Value)> = units
+            let mut items: Vec<(Option<String>, bool, Value)> = units
                 .iter()
                 .filter(|u| u.lane == lane)
                 .map(|u| {
@@ -3256,6 +3281,16 @@ impl BoardDraft<'_> {
                     )
                 })
                 .collect();
+            if view.device {
+                // By the moment the device's copy shows, latest first, then
+                // id: a hidden moment never orders a device's cards.
+                items.sort_by(|a, b| {
+                    let at = |item: &Value| parse_time(str_of(item, "shown_time"));
+                    at(&b.2)
+                        .cmp(&at(&a.2))
+                        .then_with(|| str_of(&a.2, "id").cmp(&str_of(&b.2, "id")))
+                });
+            }
             let count = items.len();
             json!({"count": count, "groups": grouped(items)})
         };

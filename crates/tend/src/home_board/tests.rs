@@ -1609,6 +1609,89 @@ fn an_external_agents_moment_leaves_a_devices_review_key_alone() {
     assert_ne!(owner, device);
 }
 
+/// Two Work units in two projects, in each lane: unit `a` (project `site`)
+/// has an ordinary agent and one an external participant woke, unit `b`
+/// (project `tend`) an ordinary agent. Only the woken agent's moment
+/// changes, before and after `b`'s: the operator's order follows it (as on
+/// main), a device's cards and project groups keep one order, by the
+/// moments its copy shows.
+#[cfg(feature = "dashboard")]
+#[test]
+fn an_external_agents_moment_never_orders_a_devices_cards() {
+    let lanes = |state: &str, ordinary_ago: i64, minutes_ago: i64| {
+        // A waiting unit's focus is its waiting agent: the woken one, `a`'s
+        // ordinary agent idle beside it.
+        let quiet = if state == "waiting_input" {
+            "idle"
+        } else {
+            state
+        };
+        let mut ordinary = agent("i", "%1", quiet, "fix toast", ordinary_ago);
+        ordinary["last_response"] = json!("done");
+        let mut woken = agent("x", "%2", state, "review", minutes_ago);
+        woken["last_prompt"] = json!(wake_text("dispatch-secret-1", "Merged?"));
+        let mut other = agent("j", "%3", state, "ship", 20);
+        other["last_response"] = json!("done");
+        let site = |pane: &str, alias: &str| {
+            let mut p = stamped(pane, alias);
+            p["workspace_id"] = json!("site");
+            p["work_id"] = json!("a");
+            p["current_path"] = json!("/w/site");
+            p
+        };
+        let mut tend = stamped("%3", "impl");
+        tend["work_id"] = json!("b");
+        let input = BoardInput {
+            hosts: vec![host(
+                "mba",
+                true,
+                vec![ordinary, woken, other],
+                vec![site("%1", "impl"), site("%2", "review"), tend],
+            )],
+            now: Some(now()),
+            ..Default::default()
+        };
+        let mut shown = input.clone();
+        for host in &mut shown.hosts {
+            for agent in &mut host.agents {
+                device_row(agent);
+            }
+        }
+        let (owner, device) = draft(&input).finish_for_device(None, &shown);
+        let order = |board: &Value| {
+            let mut out = Vec::new();
+            for lane in ["needs_you", "running", "finished"] {
+                for group in board["lanes"][lane]["groups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let ids: Vec<String> = group["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|item| item["id"].as_str().unwrap_or("").to_owned())
+                        .collect();
+                    if !ids.is_empty() {
+                        out.push(format!("{lane}:{}:{}", group["project_id"], ids.join(",")));
+                    }
+                }
+            }
+            out
+        };
+        (order(&owner), order(&device))
+    };
+    // `b`'s agent moved 20 minutes ago; `a`'s ordinary one after it while
+    // the oldest wait comes first, before it while the latest comes first.
+    for (state, ordinary_ago) in [("waiting_input", 10), ("idle", 25), ("working", 25)] {
+        let (owner_early, device_early) = lanes(state, ordinary_ago, 40);
+        let (owner_late, device_late) = lanes(state, ordinary_ago, 5);
+        assert_eq!(device_early, device_late, "{state}");
+        assert_eq!(device_early.len(), 2, "{state}: {device_early:?}");
+        assert_ne!(owner_early, owner_late, "{state}: {owner_early:?}");
+    }
+}
+
 /// An agent moved to another pane or tmux socket, nothing a reader sees
 /// changed: a device's revision and Looks Good key stay the same, with an
 /// external part (the device's own revision) and without one, and the
