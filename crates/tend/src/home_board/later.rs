@@ -1820,6 +1820,126 @@ mod tests {
                 "{recovered}"
             );
         }
+        // A removal in `site` wakes it too: `tend`'s left-out unit groups
+        // by this host, which leaves `site`'s part here read whole.
+        for recovered in [true, false] {
+            let store = Store::open(None).unwrap();
+            let failed = keyed_owner(&input(false, two()));
+            snooze_through_handler(&store, &failed, "human:mba:first").await;
+            assert!(!woken(&store, &failed, "human:mba:first").await);
+            let answered = keyed_owner(&input(recovered, one()));
+            assert!(
+                woken(&store, &answered, "human:mba:first").await,
+                "{recovered}"
+            );
+        }
+    }
+
+    /// This host reads its questions but not its review items: answering
+    /// one of two questions of a snoozed project wakes it (a failed source
+    /// masks only its own removals). When its questions fail instead, a
+    /// question gone is no evidence and wakes nothing; a new one still does.
+    #[tokio::test]
+    async fn a_failing_source_masks_only_its_own_removals() {
+        let input = |failing: Option<&str>, items: Vec<Value>| BoardInput {
+            hosts: Vec::new(),
+            decisions: vec![json!({"alias": "mba", "local": true, "control": true,
+                "covers": ["questions", "waiting agents", "review items"],
+                "unavailable": failing.map(|source| vec![format!("{source}: timed out")])
+                    .unwrap_or_default(),
+                "queue": {"items": items}})],
+            now: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        let two = || vec![question("first"), question("second")];
+        let store = Store::open(None).unwrap();
+        let reviews = Some("review items");
+        snooze_through_handler(
+            &store,
+            &keyed_owner(&input(reviews, two())),
+            "human:mba:first",
+        )
+        .await;
+        let answered = keyed_owner(&input(reviews, vec![question("first")]));
+        assert!(woken(&store, &answered, "human:mba:first").await);
+        // Snoozed on a whole read; its questions then fail to read (none
+        // shown): nothing wakes. Read whole again with a new one: it wakes.
+        let store = Store::open(None).unwrap();
+        snooze_through_handler(&store, &keyed_owner(&input(None, two())), "human:mba:first").await;
+        let failing = keyed_owner(&input(Some("human requests"), Vec::new()));
+        assert!(!woken(&store, &failing, "human:mba:first").await);
+        let added = keyed_owner(&input(None, vec![question("first"), question("third")]));
+        assert!(woken(&store, &added, "human:mba:first").await);
+    }
+
+    /// A local question is snoozed during a Fleet host's full outage; the
+    /// host then reads all but its questions (a current relay with a failed
+    /// human-request read, or an older one that covers waiting agents
+    /// only); it then reads whole, its question unchanged. Its questions
+    /// were never read before, so they are taken in then: nothing wakes. A
+    /// new question there after that wakes it.
+    #[tokio::test]
+    async fn a_source_read_in_part_is_taken_in_only_once_it_is_read() {
+        let input = |mini: Value| BoardInput {
+            hosts: Vec::new(),
+            decisions: vec![
+                json!({"alias": "mba", "local": true, "control": true,
+                    "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": [question("local")]}}),
+                mini,
+            ],
+            now: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        // The current relay's partial read still shows a question its
+        // failed read did not cut: it is not taken in either, so its going
+        // before the whole read wakes nothing.
+        let partial = [
+            json!({"alias": "mini", "local": false, "control": true,
+                "covers": ["questions", "waiting agents", "review items"],
+                "unavailable": ["human requests: timed out"],
+                "queue": {"items": [question("old")]}}),
+            json!({"alias": "mini", "local": false, "control": true,
+                "covers": ["waiting agents"], "queue": {"items": []}}),
+        ];
+        for part in partial {
+            let store = Store::open(None).unwrap();
+            let down = keyed_owner(&input(fleet_section("mini", None)));
+            snooze_through_handler(&store, &down, "human:mba:local").await;
+            assert!(
+                !woken(
+                    &store,
+                    &keyed_owner(&input(part.clone())),
+                    "human:mba:local"
+                )
+                .await
+            );
+            let whole = keyed_owner(&input(fleet_section(
+                "mini",
+                Some(vec![question("remote")]),
+            )));
+            assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
+            assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
+            let changed = keyed_owner(&input(fleet_section(
+                "mini",
+                Some(vec![question("remote"), question("newer")]),
+            )));
+            assert!(woken(&store, &changed, "human:mba:local").await, "{part}");
+        }
+        // The question taken in on recovery is then answered while that
+        // host's review items fail: its questions were read, so it wakes.
+        let store = Store::open(None).unwrap();
+        let down = keyed_owner(&input(fleet_section("mini", None)));
+        snooze_through_handler(&store, &down, "human:mba:local").await;
+        let whole = keyed_owner(&input(fleet_section(
+            "mini",
+            Some(vec![question("remote")]),
+        )));
+        assert!(!woken(&store, &whole, "human:mba:local").await);
+        let answered = keyed_owner(&input(json!({"alias": "mini", "local": false,
+            "control": true, "covers": ["questions", "waiting agents", "review items"],
+            "unavailable": ["review items: timed out"], "queue": {"items": []}})));
+        assert!(woken(&store, &answered, "human:mba:local").await);
     }
 
     /// The operator snoozes while a Fleet host's queue read fails; a
@@ -1981,7 +2101,7 @@ mod tests {
     fn one_lane_board(items: Vec<Value>) -> Value {
         json!({
             "generated_at": "2026-12-14T00:00:00Z",
-            "decision_hosts": [{"alias": "h", "covers": ["a", "b", "c"]}],
+            "decision_hosts": [{"alias": "h", "covers": ["questions", "waiting agents", "review items"]}],
             "lanes": {"needs_you": {"groups": [{"items": items}]}},
         })
     }
@@ -2138,9 +2258,9 @@ mod tests {
                 "lanes": {"needs_you": {"groups": [{"items": items}]}},
             })
         };
-        let both = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
-                          {"alias": "h2", "covers": ["a", "b", "c"]}]);
-        let offline = json!([{"alias": "h1", "covers": ["a", "b", "c"]},
+        let both = json!([{"alias": "h1", "covers": ["questions", "waiting agents", "review items"]},
+                          {"alias": "h2", "covers": ["questions", "waiting agents", "review items"]}]);
+        let offline = json!([{"alias": "h1", "covers": ["questions", "waiting agents", "review items"]},
                              {"alias": "h2", "covers": [], "error": "offline"}]);
         let before = Activity::read(&board(
             both.clone(),
