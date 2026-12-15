@@ -1835,12 +1835,23 @@ mod tests {
         }
     }
 
-    /// This host reads its questions but not its review items: answering
-    /// one of two questions of a snoozed project wakes it (a failed source
-    /// masks only its own removals). When its questions fail instead, a
-    /// question gone is no evidence and wakes nothing; a new one still does.
+    /// A question asked `minutes` after now (a snooze set now predates it).
+    fn question_after(id: &str, minutes: i64) -> Value {
+        let mut asked = question(id);
+        let at = OffsetDateTime::now_utc() + Duration::minutes(minutes);
+        asked["created_at"] = json!(at
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap());
+        asked
+    }
+
+    /// This host reads its questions but not its review items (read in
+    /// part, as main counts it): answering one of two questions of a
+    /// snoozed project wakes nothing, a new question wakes it. A snooze set
+    /// on a whole read does not wake while that host's questions fail (none
+    /// shown), and wakes on a new question once they are read.
     #[tokio::test]
-    async fn a_failing_source_masks_only_its_own_removals() {
+    async fn a_failing_source_masks_removals_but_never_an_addition() {
         let input = |failing: Option<&str>, items: Vec<Value>| BoardInput {
             hosts: Vec::new(),
             decisions: vec![json!({"alias": "mba", "local": true, "control": true,
@@ -1861,9 +1872,12 @@ mod tests {
         )
         .await;
         let answered = keyed_owner(&input(reviews, vec![question("first")]));
-        assert!(woken(&store, &answered, "human:mba:first").await);
-        // Snoozed on a whole read; its questions then fail to read (none
-        // shown): nothing wakes. Read whole again with a new one: it wakes.
+        assert!(!woken(&store, &answered, "human:mba:first").await);
+        let added = keyed_owner(&input(
+            reviews,
+            vec![question("first"), question_after("third", 1)],
+        ));
+        assert!(woken(&store, &added, "human:mba:first").await);
         let store = Store::open(None).unwrap();
         snooze_through_handler(&store, &keyed_owner(&input(None, two())), "human:mba:first").await;
         let failing = keyed_owner(&input(Some("human requests"), Vec::new()));
@@ -1874,10 +1888,11 @@ mod tests {
 
     /// A local question is snoozed during a Fleet host's full outage; the
     /// host then reads all but its questions (a current relay with a failed
-    /// human-request read, or an older one that covers waiting agents
-    /// only); it then reads whole, its question unchanged. Its questions
-    /// were never read before, so they are taken in then: nothing wakes. A
-    /// new question there after that wakes it.
+    /// human-request read that still shows an older question, or an older
+    /// relay that covers waiting agents only); it then reads whole, nothing
+    /// changed. Every card it shows is from before the snooze, so each is
+    /// taken in when first shown: nothing wakes. A new question there after
+    /// that wakes it, and so does one taken in that is then answered.
     #[tokio::test]
     async fn a_source_read_in_part_is_taken_in_only_once_it_is_read() {
         let input = |mini: Value| BoardInput {
@@ -1891,18 +1906,21 @@ mod tests {
             now: Some(OffsetDateTime::now_utc()),
             ..Default::default()
         };
-        // The current relay's partial read still shows a question its
-        // failed read did not cut: it is not taken in either, so its going
-        // before the whole read wakes nothing.
         let partial = [
-            json!({"alias": "mini", "local": false, "control": true,
-                "covers": ["questions", "waiting agents", "review items"],
-                "unavailable": ["human requests: timed out"],
-                "queue": {"items": [question("old")]}}),
-            json!({"alias": "mini", "local": false, "control": true,
-                "covers": ["waiting agents"], "queue": {"items": []}}),
+            (
+                json!({"alias": "mini", "local": false, "control": true,
+                    "covers": ["questions", "waiting agents", "review items"],
+                    "unavailable": ["human requests: timed out"],
+                    "queue": {"items": [question("old")]}}),
+                vec![question("old")],
+            ),
+            (
+                json!({"alias": "mini", "local": false, "control": true,
+                    "covers": ["waiting agents"], "queue": {"items": []}}),
+                Vec::new(),
+            ),
         ];
-        for part in partial {
+        for (part, shown) in partial {
             let store = Store::open(None).unwrap();
             let down = keyed_owner(&input(fleet_section("mini", None)));
             snooze_through_handler(&store, &down, "human:mba:local").await;
@@ -1914,20 +1932,17 @@ mod tests {
                 )
                 .await
             );
-            let whole = keyed_owner(&input(fleet_section(
-                "mini",
-                Some(vec![question("remote")]),
-            )));
+            let mut items = shown.clone();
+            items.push(question("remote"));
+            let whole = keyed_owner(&input(fleet_section("mini", Some(items.clone()))));
             assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
             assert!(!woken(&store, &whole, "human:mba:local").await, "{part}");
-            let changed = keyed_owner(&input(fleet_section(
-                "mini",
-                Some(vec![question("remote"), question("newer")]),
-            )));
+            let mut newer = items;
+            newer.push(question("newer"));
+            let changed = keyed_owner(&input(fleet_section("mini", Some(newer))));
             assert!(woken(&store, &changed, "human:mba:local").await, "{part}");
         }
-        // The question taken in on recovery is then answered while that
-        // host's review items fail: its questions were read, so it wakes.
+        // A question taken in on recovery, answered on a whole read: wakes.
         let store = Store::open(None).unwrap();
         let down = keyed_owner(&input(fleet_section("mini", None)));
         snooze_through_handler(&store, &down, "human:mba:local").await;
@@ -1936,10 +1951,408 @@ mod tests {
             Some(vec![question("remote")]),
         )));
         assert!(!woken(&store, &whole, "human:mba:local").await);
-        let answered = keyed_owner(&input(json!({"alias": "mini", "local": false,
-            "control": true, "covers": ["questions", "waiting agents", "review items"],
-            "unavailable": ["review items: timed out"], "queue": {"items": []}})));
+        let answered = keyed_owner(&input(fleet_section("mini", Some(Vec::new()))));
         assert!(woken(&store, &answered, "human:mba:local").await);
+    }
+
+    /// A local question is snoozed while a Fleet host's question read
+    /// fails; a question is asked there after the snooze; the host then
+    /// reads whole. The new question is not taken in: it wakes the snooze,
+    /// on the recovering read and with the older one beside it.
+    #[tokio::test]
+    async fn a_question_asked_during_a_failure_wakes_on_recovery() {
+        let input = |mini: Value| BoardInput {
+            hosts: Vec::new(),
+            decisions: vec![
+                json!({"alias": "mba", "local": true, "control": true,
+                    "covers": ["questions", "waiting agents", "review items"],
+                    "queue": {"items": [question("local")]}}),
+                mini,
+            ],
+            now: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        let failing = json!({"alias": "mini", "local": false, "control": true,
+            "covers": ["questions", "waiting agents", "review items"],
+            "unavailable": ["human requests: timed out"], "queue": {"items": []}});
+        for older in [false, true] {
+            let store = Store::open(None).unwrap();
+            snooze_through_handler(
+                &store,
+                &keyed_owner(&input(failing.clone())),
+                "human:mba:local",
+            )
+            .await;
+            let mut items = vec![question_after("asked", 1)];
+            if older {
+                items.push(question("before"));
+            }
+            let recovered = keyed_owner(&input(fleet_section("mini", Some(items))));
+            assert!(
+                woken(&store, &recovered, "human:mba:local").await,
+                "{older}"
+            );
+        }
+    }
+
+    /// A host's queue is cut (reviews past the page): a snooze set then
+    /// still wakes on a new ordinary question shown on that page, as on
+    /// main; an unchanged cut page wakes nothing.
+    #[tokio::test]
+    async fn a_cut_page_never_hides_a_new_question() {
+        let input = |items: Vec<Value>| BoardInput {
+            hosts: Vec::new(),
+            decisions: vec![json!({"alias": "mba", "local": true, "control": true,
+                "covers": ["questions", "waiting agents", "review items"],
+                "queue": {"items": items, "truncated": true}})],
+            now: Some(OffsetDateTime::now_utc()),
+            ..Default::default()
+        };
+        let store = Store::open(None).unwrap();
+        snooze_through_handler(
+            &store,
+            &keyed_owner(&input(vec![question("first")])),
+            "human:mba:first",
+        )
+        .await;
+        assert!(
+            !woken(
+                &store,
+                &keyed_owner(&input(vec![question("first")])),
+                "human:mba:first"
+            )
+            .await
+        );
+        let added = keyed_owner(&input(vec![question("first"), question_after("second", 1)]));
+        assert!(woken(&store, &added, "human:mba:first").await);
+    }
+
+    /// A snooze main saved holds an ordinary question and an external
+    /// card's. A paired device's read (no external card on its board) never
+    /// settles it, so it neither drops nor counts the external hash: no
+    /// wake. The operator's read then drops it as external: still no wake.
+    /// The ordinary question answered after that wakes it.
+    #[tokio::test]
+    async fn a_devices_read_never_settles_an_upgraded_snooze() {
+        let card = |id: &str, from: &str| {
+            json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
+                "host": "h", "actionable": true,
+                "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
+        };
+        let board = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h",
+                    "covers": ["questions", "waiting agents", "review items"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        // Upgraded boards carry keys; main's baseline holds each card's
+        // event as main hashed it.
+        let keyed = |mut card: Value| {
+            let legacy = shown_revision(&card);
+            let id = card["id"].as_str().unwrap().to_owned();
+            card["entry"]["card_keys"] =
+                json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            card
+        };
+        let ordinary = || keyed(card("a", "sess"));
+        let external = || keyed(card("x", "external:p1:e1"));
+        let main = Activity::read(&board(vec![card("a", "sess"), card("x", "external:p1:e1")]));
+        let mut saved = main.snooze("p").unwrap().released();
+        saved = {
+            let mut value = serde_json::to_value(&saved).unwrap();
+            value["baseline"] = serde_json::to_value(main.projects_of("p")).unwrap();
+            serde_json::from_value(value).unwrap()
+        };
+        let key = format!("snooze:{}", public_id("a"));
+        let store = Store::open(None).unwrap();
+        store.operators.lock().await.insert(
+            "owner".into(),
+            HashMap::from([(
+                key.clone(),
+                Mark {
+                    snooze: Some(saved),
+                    ..Mark::default()
+                },
+            )]),
+        );
+        let woke = |store: &Store| {
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store.operators.lock().await["owner"][&key]
+                    .snooze
+                    .as_ref()
+                    .unwrap()
+                    .wake
+                    .is_some()
+            }
+        };
+        store
+            .view(board(vec![ordinary()]), "owner", false, None)
+            .await;
+        assert!(!woke(&store).await);
+        store
+            .apply(board(vec![ordinary(), external()]), "owner", false, None)
+            .await;
+        assert!(!woke(&store).await);
+        store
+            .apply(board(vec![external()]), "owner", false, None)
+            .await;
+        assert!(woke(&store).await);
+    }
+
+    /// Main's project-snooze rule, as origin/main has it: each card's event
+    /// is its identity, its revision as shown and its updates; a snooze
+    /// wakes when a host shows an event its baseline lacks, or when a host
+    /// read whole shows a different set.
+    fn main_rule_wakes(baseline: &Value, current: &Value, project: &str) -> bool {
+        use std::collections::{BTreeSet, HashSet};
+        type Events = BTreeMap<String, BTreeSet<String>>;
+        let events = |board: &Value| {
+            let mut out: Events = BTreeMap::new();
+            for lane in ["needs_you", "fyi"] {
+                for card in cards(board, lane) {
+                    if project_id(card) != Some(project) {
+                        continue;
+                    }
+                    let host = str_of(card, "host")
+                        .or_else(|| str_of(&card["focus"], "host"))
+                        .or_else(|| card["host_aliases"].get(0)?.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let event = public_id(
+                        &json!([
+                            identity(card),
+                            legacy_revision(card),
+                            card["entry"]["updates"]
+                        ])
+                        .to_string(),
+                    );
+                    out.entry(format!("{lane}:{host}"))
+                        .or_default()
+                        .insert(event);
+                }
+            }
+            out
+        };
+        let partial: HashSet<String> = current["decision_hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|host| incomplete_decision_host(host))
+            .filter_map(|host| str_of(host, "alias").map(str::to_owned))
+            .collect();
+        let (before, after) = (events(baseline), events(current));
+        let blank = BTreeSet::new();
+        before.keys().chain(after.keys()).any(|key| {
+            let host = key.split_once(':').map_or("", |(_, host)| host);
+            let old = before.get(key).unwrap_or(&blank);
+            let new = after.get(key).unwrap_or(&blank);
+            !new.is_subset(old) || (!partial.contains(host) && new != old)
+        })
+    }
+
+    /// Without external participants and with every Fleet read normal, a
+    /// project snooze wakes exactly when main's rule does, step by step.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one table of scenarios
+    async fn without_external_participants_snoozes_wake_as_on_main() {
+        // (local items, local agents, mini items or None for no mini host,
+        // local truncated, mini an older relay)
+        type Step = (
+            Vec<Value>,
+            Vec<(&'static str, &'static str)>,
+            Option<Vec<Value>>,
+            bool,
+            bool,
+        );
+        let waiting = |session: &str, since: &str| {
+            json!({"kind": "agent_waiting", "session_id": session,
+                "state": "waiting_input", "since": since})
+        };
+        let agent = |session: &str, since: &str| {
+            json!({"agent_session_id": session, "kind": "codex", "pane": format!("%{session}"),
+                "tmux_socket": "s", "state": "waiting_input", "state_entered_at": since})
+        };
+        let pane = |session: &str| {
+            json!({"pane_id": format!("%{session}"), "socket": "s", "window_id": "@1",
+                "current_path": "/w/tend", "workspace_id": "tend", "work_id": format!("w{session}")})
+        };
+        let early = "2026-12-14T00:00:00Z";
+        let input = |step: &Step| {
+            let (local, agents, mini, cut, older) = step;
+            let mut items = local.clone();
+            items.extend(agents.iter().map(|(s, at)| waiting(s, at)));
+            let mut decisions = vec![json!({"alias": "mba", "local": true, "control": true,
+                "covers": ["questions", "waiting agents", "review items"],
+                "queue": {"items": items, "truncated": cut}})];
+            if let Some(remote) = mini {
+                decisions.push(if *older {
+                    json!({"alias": "mini", "local": false, "control": true,
+                        "covers": ["questions", "waiting agents"],
+                        "unavailable": ["review items: not read over Fleet"],
+                        "queue": {"items": remote}})
+                } else {
+                    fleet_section("mini", Some(remote.clone()))
+                });
+            }
+            BoardInput {
+                hosts: vec![crate::home_board::BoardHost {
+                    alias: "mba".into(),
+                    node_id: None,
+                    local: true,
+                    state: "online".into(),
+                    error: None,
+                    mode: None,
+                    tend_version: None,
+                    agents: agents.iter().map(|(s, at)| agent(s, at)).collect(),
+                    panes: agents.iter().map(|(s, _)| pane(s)).collect(),
+                    projects: crate::home_board::ProjectObservation::default(),
+                }],
+                decisions,
+                now: Some(OffsetDateTime::now_utc()),
+                ..Default::default()
+            }
+        };
+        let q = question;
+        let base: Step = (vec![q("a"), q("b")], Vec::new(), None, false, false);
+        let with = |f: &dyn Fn(&mut Step)| {
+            let mut step = base.clone();
+            f(&mut step);
+            step
+        };
+        let updated = {
+            let mut asked = q("b");
+            asked["updates"] = json!([{"sequence": 1, "body": "more", "at": early}]);
+            asked
+        };
+        let cases: Vec<(&str, bool, Step, Vec<Step>)> = vec![
+            (
+                "unchanged",
+                false,
+                base.clone(),
+                vec![base.clone(), base.clone()],
+            ),
+            (
+                "question added",
+                true,
+                base.clone(),
+                vec![with(&|s| s.0.push(q("c")))],
+            ),
+            (
+                "question answered",
+                true,
+                base.clone(),
+                vec![with(&|s| {
+                    s.0.pop();
+                })],
+            ),
+            (
+                "question updated",
+                true,
+                base.clone(),
+                vec![with(&|s| s.0[1] = updated.clone())],
+            ),
+            (
+                "other project's question",
+                false,
+                base.clone(),
+                vec![with(&|s| s.0.push(question_in("c", "site")))],
+            ),
+            (
+                "answered on a cut page",
+                false,
+                with(&|s| s.3 = true),
+                vec![with(&|s| {
+                    s.3 = true;
+                    s.0.pop();
+                })],
+            ),
+            (
+                "added on a cut page",
+                true,
+                with(&|s| s.3 = true),
+                vec![with(&|s| {
+                    s.3 = true;
+                    s.0.push(question_after("c", 1));
+                })],
+            ),
+            (
+                "Fleet question added",
+                true,
+                with(&|s| s.2 = Some(vec![q("r")])),
+                vec![with(&|s| s.2 = Some(vec![q("r"), q("s")]))],
+            ),
+            (
+                "Fleet question answered",
+                true,
+                with(&|s| s.2 = Some(vec![q("r"), q("s")])),
+                vec![with(&|s| s.2 = Some(vec![q("r")]))],
+            ),
+            (
+                "older relay question answered",
+                false,
+                with(&|s| {
+                    s.2 = Some(vec![q("r"), q("s")]);
+                    s.4 = true;
+                }),
+                vec![with(&|s| {
+                    s.2 = Some(vec![q("r")]);
+                    s.4 = true;
+                })],
+            ),
+            (
+                "older relay question added",
+                true,
+                with(&|s| {
+                    s.2 = Some(vec![q("r")]);
+                    s.4 = true;
+                }),
+                vec![with(&|s| {
+                    s.2 = Some(vec![q("r"), q("s")]);
+                    s.4 = true;
+                })],
+            ),
+            (
+                "agent starts waiting",
+                true,
+                base.clone(),
+                vec![with(&|s| s.1 = vec![("x", early)])],
+            ),
+            (
+                "agent stops waiting",
+                true,
+                with(&|s| s.1 = vec![("x", early)]),
+                vec![base.clone()],
+            ),
+            (
+                "agent waits anew",
+                true,
+                with(&|s| s.1 = vec![("x", early)]),
+                vec![with(&|s| s.1 = vec![("x", "2026-12-14T00:05:00Z")])],
+            ),
+            (
+                "agent unchanged",
+                false,
+                with(&|s| s.1 = vec![("x", early)]),
+                vec![with(&|s| s.1 = vec![("x", early)])],
+            ),
+        ];
+        for (name, expected, first, steps) in cases {
+            let store = Store::open(None).unwrap();
+            let snoozed = keyed_owner(&input(&first));
+            snooze_through_handler(&store, &snoozed, "human:mba:a").await;
+            let mut main_woken = false;
+            for (i, step) in steps.iter().enumerate() {
+                let board = keyed_owner(&input(step));
+                main_woken |= main_rule_wakes(&snoozed, &board, "tend");
+                let ours = woken(&store, &board, "human:mba:a").await;
+                assert_eq!(ours, main_woken, "{name}, step {i}");
+            }
+            assert_eq!(main_woken, expected, "{name}: main's rule");
+        }
     }
 
     /// The operator snoozes while a Fleet host's queue read fails; a
@@ -2056,6 +2469,14 @@ mod tests {
         assert!(!woken(&store, &recovered, "work:tend/w").await);
         let changed = keyed_owner(&input(true, "2026-12-14T00:05:00Z"));
         assert!(woken(&store, &changed, "work:tend/w").await);
+        // The agent waited anew during the failure (after the snooze): the
+        // unit is not taken in, so the recovering read wakes it.
+        let store = Store::open(None).unwrap();
+        snooze_through_handler(&store, &keyed_owner(&input(false, first)), "work:tend/w").await;
+        let later = (OffsetDateTime::now_utc() + Duration::minutes(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        assert!(woken(&store, &keyed_owner(&input(true, &later)), "work:tend/w").await);
     }
 
     async fn snooze_card(store: &Store, input: &BoardInput, id: &str) {
@@ -2646,6 +3067,9 @@ mod tests {
                         }
                         if let Some(observed) = value.pointer_mut("/snooze/observed") {
                             *observed = json!("observed");
+                        }
+                        if let Some(set) = value.pointer_mut("/snooze/set_at") {
+                            *set = json!("set_at");
                         }
                         if let Some(until) = value.get_mut("until") {
                             if !until.is_null() {

@@ -5,12 +5,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use time::OffsetDateTime;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 pub(super) struct Sample {
     hosts: BTreeMap<String, HostSample>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 struct HostSample {
     turn: BTreeSet<String>,
     fyi: BTreeSet<String>,
@@ -46,10 +46,11 @@ pub(super) struct Snooze {
     /// Per host, the decision sources (questions, waiting agents, review
     /// items) the board it was set on had not read ([`Activity::sources`]:
     /// not covered, or a reported error naming the source, or the whole
-    /// read failing): the baseline has nothing of them. The first read that
-    /// reads one of them takes that host's cards of that source for the
-    /// project into the baseline as they are then, without a wake
-    /// ([`Activity::adopt`]); the others stay unknown.
+    /// read failing): the baseline may lack cards of them. While a source
+    /// is unknown, and on the read that first reads it, that host's cards
+    /// of it for the project from no later than the snooze join the
+    /// baseline without a wake ([`Activity::adopt`]); any other card shown
+    /// there wakes it, as on any host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unknown_sources: BTreeMap<String, BTreeSet<String>>,
     /// The project's units that were left out when the snooze was set (an
@@ -59,13 +60,11 @@ pub(super) struct Snooze {
     /// baseline, without a wake.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unread: BTreeMap<String, String>,
-    /// The decision source of each baseline event the snooze knew it of
-    /// ([`card_source`]): its removal is evidence only where this read read
-    /// that source on its host for the project ([`Activity::removal_read`]).
-    /// An event without one (an older snooze's, or one rekeyed since) is
-    /// judged by its host's read as a whole.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    sources: BTreeMap<String, String>,
+    /// When the snooze was set (the board's time then; `observed` moves on
+    /// with later reads). A card [`Activity::adopt`] takes in must be
+    /// known to be from no later than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_at: Option<i64>,
 }
 
 /// An ordinary card's snooze event, where it groups: what
@@ -96,6 +95,8 @@ struct QuietSample {
     #[serde(default)]
     event_sources: HashMap<String, String>,
     #[serde(default)]
+    event_times: HashMap<String, i64>,
+    #[serde(default)]
     unread_hosts: HashMap<String, HashSet<String>>,
     #[serde(default)]
     unread: HashMap<String, BTreeMap<String, String>>,
@@ -122,6 +123,7 @@ pub(crate) fn owner_sample(owner: &Value) -> Value {
         read: activity.read,
         sources: activity.sources,
         event_sources: activity.event_sources,
+        event_times: activity.event_times,
         unread_hosts: activity.unread_hosts,
         unread: activity.unread,
         cards: activity.cards,
@@ -157,6 +159,13 @@ pub(super) struct Activity {
     sources: HashMap<String, BTreeSet<String>>,
     /// The source of each ordinary card's event ([`card_source`]).
     event_sources: HashMap<String, String>,
+    /// The latest moment each ordinary card's event shows ([`card_time`]),
+    /// in Unix seconds: a card without one is never taken in.
+    event_times: HashMap<String, i64>,
+    /// The events, current and as a baseline saved before cards carried
+    /// keys holds them, of the external participants' cards this board
+    /// shows: all [`Activity::settle_quiet`] may drop from such a baseline.
+    external_events: HashSet<String>,
     /// Per project, the hosts a unit of it left out for a failed read
     /// ([`super::UNREAD_FIELD`]) groups by: that project's part there is
     /// read in part (no removal there is evidence), no other project's.
@@ -245,6 +254,25 @@ fn sources_read(board: &Value) -> HashMap<String, BTreeSet<String>> {
     out
 }
 
+/// The latest moment a card shows, in Unix seconds: when it began waiting
+/// or was asked, its last change and each update it lists; `None` when it
+/// shows none.
+fn card_time(card: &Value) -> Option<i64> {
+    let entry = &card["entry"];
+    let updates = entry["updates"].as_array().into_iter().flatten();
+    [
+        &card["since"],
+        &card["last_change"],
+        &entry["created_at"],
+        &entry["since"],
+    ]
+    .into_iter()
+    .chain(updates.map(|update| &update["at"]))
+    .filter_map(|at| super::parse_time(at.as_str()))
+    .map(OffsetDateTime::unix_timestamp)
+    .max()
+}
+
 /// The decision source a card comes from: a unit's and a waiting agent's
 /// from waiting agents, a review's from review items, any other from
 /// questions.
@@ -271,6 +299,19 @@ fn external_card(card: &Value) -> bool {
 /// as stored too), and then also the event a baseline saved before keys
 /// holds for it (its host's revision of the card as stored, with the
 /// updates as this board shows them), when that differs.
+/// The event a baseline saved before cards carried keys holds for a card:
+/// its revision as stored, with its updates as this board shows them.
+fn legacy_event(card: &Value) -> String {
+    public_id(
+        &json!([
+            identity(card),
+            legacy_revision(card),
+            card["entry"]["updates"]
+        ])
+        .to_string(),
+    )
+}
+
 fn card_event(card: &Value) -> (String, Option<String>) {
     let keys = super::card_keys(card);
     let updates = keys
@@ -279,14 +320,7 @@ fn card_event(card: &Value) -> (String, Option<String>) {
     let event =
         public_id(&json!([identity(card), super::shared_revision(card), updates]).to_string());
     let shown = keys.and_then(|_| {
-        let shown = public_id(
-            &json!([
-                identity(card),
-                legacy_revision(card),
-                card["entry"]["updates"]
-            ])
-            .to_string(),
-        );
+        let shown = legacy_event(card);
         (shown != event).then_some(shown)
     });
     (event, shown)
@@ -319,6 +353,8 @@ impl Activity {
         let mut legacy = HashMap::new();
         let mut unread_hosts: HashMap<String, HashSet<String>> = HashMap::new();
         let mut event_sources = HashMap::new();
+        let mut event_times = HashMap::new();
+        let mut external_events = HashSet::new();
         let mut unread_cards: HashMap<String, BTreeMap<String, String>> = HashMap::new();
         let mut card_events = HashMap::new();
         // Filed reviews appear in needs_you. An ordinary completed turn has no decision.
@@ -362,8 +398,14 @@ impl Activity {
                 }
                 let (event, shown) = card_event(card);
                 let mut targets = vec![&mut projects];
-                if !external_card(card) {
+                if external_card(card) {
+                    external_events.insert(event.clone());
+                    external_events.insert(legacy_event(card));
+                } else {
                     event_sources.insert(event.clone(), card_source(card).to_owned());
+                    if let Some(at) = card_time(card) {
+                        event_times.insert(event.clone(), at);
+                    }
                     if let Some(id) = identity(card) {
                         card_events.insert(
                             public_id(id),
@@ -446,6 +488,7 @@ impl Activity {
                 read,
                 sources: sources_read(board),
                 event_sources,
+                event_times,
                 unread_hosts,
                 unread: unread_cards,
                 cards: card_events,
@@ -457,6 +500,8 @@ impl Activity {
             read: sample.read,
             sources: sample.sources,
             event_sources: sample.event_sources,
+            event_times: sample.event_times,
+            external_events,
             unread_hosts: sample.unread_hosts,
             unread: sample.unread,
             cards: sample.cards,
@@ -467,6 +512,13 @@ impl Activity {
             observed: super::parse_time(str_of(board, "generated_at"))
                 .unwrap_or_else(OffsetDateTime::now_utc),
         }
+    }
+
+    /// The full sample of `project` (external cards included), as main's
+    /// baselines held it.
+    #[cfg(test)]
+    pub(super) fn projects_of(&self, project: &str) -> Sample {
+        self.projects.get(project).cloned().unwrap_or_default()
     }
 
     pub(super) fn stamps(&self) -> HashMap<&str, String> {
@@ -487,12 +539,11 @@ impl Activity {
             .get(self.projects.get_key_value(project)?.0)
             .cloned()
             .unwrap_or_default();
-        let sources = self.sources_of(&baseline);
         Some(Snooze {
             project: project.to_owned(),
             host_scoped: true,
             baseline,
-            sources,
+            set_at: Some(self.observed.unix_timestamp()),
             quiet: true,
             moved: BTreeSet::new(),
             unknown_sources: self
@@ -515,14 +566,16 @@ impl Activity {
         })
     }
 
-    /// A snooze saved before baselines left external cards out: keep in its
-    /// baseline only the events this read classifies as ordinary (in the
-    /// external-free sample). A hash this read cannot classify (an external
-    /// card, or a card no longer shown) is dropped, never kept, so it can
-    /// never count as a removal. Only once every host its baseline names is
-    /// read in full here; until then it stays as it is (waking only on
-    /// additions). Only the operator's read does this; it is saved like any
-    /// other change.
+    /// A snooze saved before baselines left external cards out (main's
+    /// baselines held every card): drop from its baseline only the events
+    /// this read shows to be external participants' cards
+    /// ([`Self::external_events`]). Any other event this read cannot map to
+    /// an ordinary card's ([`Self::rekey`]) stays, so it counts as a
+    /// removal and wakes the snooze as main would. Only once every host its
+    /// baseline names is read in full here; until then it stays as it is
+    /// (waking only on additions). Only the operator's read does this (a
+    /// device's board shows no external card, so it can tell none apart);
+    /// it is saved like any other change.
     pub(super) fn settle_quiet(&self, mark: &mut Snooze) -> bool {
         if mark.quiet || !mark.host_scoped {
             return false;
@@ -539,11 +592,13 @@ impl Activity {
         if unreadable {
             return false;
         }
-        let blank = HostSample::default();
-        for (host, baseline) in &mut mark.baseline.hosts {
-            let kept = quiet.hosts.get(host).unwrap_or(&blank);
-            baseline.turn.retain(|event| kept.turn.contains(event));
-            baseline.fyi.retain(|event| kept.fyi.contains(event));
+        for baseline in mark.baseline.hosts.values_mut() {
+            baseline
+                .turn
+                .retain(|event| !self.external_events.contains(event));
+            baseline
+                .fyi
+                .retain(|event| !self.external_events.contains(event));
         }
         mark.quiet = true;
         true
@@ -606,46 +661,23 @@ impl Activity {
                 .is_some_and(|hosts| hosts.contains(host))
     }
 
-    /// Whether a removal of `event` (of `project`, on `host`) is evidence:
-    /// its source, when the snooze knows it, was read on that host and,
-    /// for waiting agents, no unit of the project there was left out; an
-    /// event of unknown source needs the host's part read whole. A failure
-    /// of one source, or another project's left-out unit, never masks a
-    /// removal of another.
-    fn removal_read(&self, mark: &Snooze, host: &str, event: &str) -> bool {
-        match (mark.sources.get(event), self.sources.get(host)) {
-            (Some(source), Some(read)) => {
-                read.contains(source)
-                    && !(source == "waiting agents"
-                        && self
-                            .unread_hosts
-                            .get(&mark.project)
-                            .is_some_and(|hosts| hosts.contains(host)))
-            }
-            _ => !self.partial_for(&mark.project, host),
-        }
+    /// Whether this read shows `event` to be from no later than the
+    /// snooze: a card with no moment, or an older snooze with none, never is.
+    fn predates(&self, mark: &Snooze, event: &str) -> bool {
+        mark.set_at
+            .zip(self.event_times.get(event))
+            .is_some_and(|(set, at)| *at <= set)
     }
 
-    /// The decision source of each event in `sample` this read knows it of.
-    fn sources_of(&self, sample: &Sample) -> BTreeMap<String, String> {
-        sample
-            .hosts
-            .values()
-            .flat_map(|host| host.turn.iter().chain(&host.fyi))
-            .filter_map(|event| {
-                self.event_sources
-                    .get(event)
-                    .map(|source| (event.clone(), source.clone()))
-            })
-            .collect()
-    }
-
-    /// Each source a snooze's board had not read on a host
-    /// ([`Snooze::unknown_sources`]) that this read read: that host's cards
-    /// of that source for the project join the baseline as they are now.
-    /// Each unit left out then ([`Snooze::unread`]) that this read has: its
-    /// event alone joins it. Neither wakes the snooze; only a later change
-    /// does. A source this read did not read stays unknown.
+    /// A snooze's board may have lacked a host's cards of a source it had
+    /// not read ([`Snooze::unknown_sources`]): each card of the project
+    /// this read shows there, of a source still unknown, that is from no
+    /// later than the snooze joins the baseline; a source this read read is
+    /// then known. Each unit left out then ([`Snooze::unread`]) that this
+    /// read has, from no later than the snooze, has its event alone join
+    /// it. Neither wakes the snooze. A card from after the snooze, or of
+    /// unknown moment, is never taken in: it wakes the snooze, as main's
+    /// rule does for any card added.
     pub(super) fn adopt(&self, mark: &mut Snooze) -> bool {
         if (mark.unknown_sources.is_empty() && mark.unread.is_empty())
             || self.observed < mark.observed
@@ -654,49 +686,60 @@ impl Activity {
         }
         let empty = Sample::default();
         let current = self.quiet.get(&mark.project).unwrap_or(&empty);
-        let before = (mark.unknown_sources.clone(), mark.unread.len());
-        let baseline = &mut mark.baseline;
+        let before = (
+            mark.unknown_sources.clone(),
+            mark.unread.clone(),
+            mark.baseline.clone(),
+        );
+        let mut adopted: Vec<(String, bool, String)> = Vec::new();
+        for (host, unknown) in &mark.unknown_sources {
+            let Some(now) = current.hosts.get(host) else {
+                continue;
+            };
+            for (fyi, events) in [(false, &now.turn), (true, &now.fyi)] {
+                for event in events {
+                    let unknown_source = self
+                        .event_sources
+                        .get(event)
+                        .is_some_and(|source| unknown.contains(source));
+                    if unknown_source && self.predates(mark, event) {
+                        adopted.push((host.clone(), fyi, event.clone()));
+                    }
+                }
+            }
+        }
         let project = mark.project.clone();
+        let unread = std::mem::take(&mut mark.unread);
+        for (id, host) in unread {
+            if let Some(card) = self.cards.get(&id).filter(|card| card.project == project) {
+                if self.predates(mark, &card.event) {
+                    adopted.push((card.host.clone(), card.fyi, card.event.clone()));
+                }
+            } else if self.partial_for(&project, &host) {
+                // Not read here: still left out (that part is then read in
+                // part), or no longer shown.
+                mark.unread.insert(id, host);
+            }
+        }
+        for (host, fyi, event) in adopted {
+            let sample = mark.baseline.hosts.entry(host).or_default();
+            if fyi {
+                sample.fyi.insert(event);
+            } else {
+                sample.turn.insert(event);
+            }
+        }
         mark.unknown_sources.retain(|host, unknown| {
-            let read = self.sources.get(host);
-            let now = current.hosts.get(host);
-            unknown.retain(|source| {
-                if !read.is_some_and(|read| read.contains(source)) {
-                    return true;
-                }
-                if let Some(now) = now {
-                    let sample = baseline.hosts.entry(host.clone()).or_default();
-                    let of_source = |event: &&String| {
-                        self.event_sources.get(*event).map(String::as_str) == Some(source.as_str())
-                    };
-                    sample
-                        .turn
-                        .extend(now.turn.iter().filter(of_source).cloned());
-                    sample.fyi.extend(now.fyi.iter().filter(of_source).cloned());
-                }
-                false
-            });
+            if let Some(read) = self.sources.get(host) {
+                unknown.retain(|source| !read.contains(source));
+            }
             !unknown.is_empty()
         });
-        mark.unread.retain(|id, host| {
-            if let Some(card) = self.cards.get(id).filter(|card| card.project == project) {
-                let sample = baseline.hosts.entry(card.host.clone()).or_default();
-                if card.fyi {
-                    sample.fyi.insert(card.event.clone());
-                } else {
-                    sample.turn.insert(card.event.clone());
-                }
-                return false;
-            }
-            // Not read here: still left out (that part is then read in
-            // part), or no longer shown.
-            self.partial_for(&project, host)
-        });
-        let known = self.sources_of(&mark.baseline);
-        for (event, source) in known {
-            mark.sources.entry(event).or_insert(source);
-        }
-        (mark.unknown_sources.clone(), mark.unread.len()) != before
+        (
+            mark.unknown_sources.clone(),
+            mark.unread.clone(),
+            mark.baseline.clone(),
+        ) != before
     }
 
     /// Older snoozes used a display name and an unscoped local queue sample.
@@ -774,24 +817,12 @@ impl Activity {
                     .iter()
                     .chain(&before.fyi)
                     .all(|event| mark.moved.contains(event));
-            let compared = mark.quiet || migrated;
-            // A card of a source the snooze still knows nothing of on this
-            // host (shown by a read that did not read that source whole) is
-            // no evidence either: it is taken in once that source is read.
-            let unknown = mark.unknown_sources.get(host);
-            let known = |event: &&String| {
-                !unknown.is_some_and(|unknown| {
-                    self.event_sources
-                        .get(*event)
-                        .is_some_and(|source| unknown.contains(source))
-                })
-            };
+            // Main's rule: any card added wakes it; a card gone wakes it
+            // only where the host's decisions were read whole (and, here,
+            // no unit of this project there was left out for a failed read).
+            let whole = (mark.quiet || migrated) && !self.partial_for(&mark.project, host);
             let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
-                new.difference(old).any(|event| known(&event))
-                    || (compared
-                        && old
-                            .difference(new)
-                            .any(|event| self.removal_read(mark, host, event)))
+                !new.is_subset(old) || (whole && new != old)
             };
             if changed(&before.turn, &after.turn) {
                 return Some("your_turn");
@@ -813,6 +844,82 @@ impl Activity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A snooze saved by main holds questions A and B on one host; B is
+    /// answered before the first upgraded read. The operator's read maps A
+    /// to its keyed event, keeps B (no external card it shows) and wakes,
+    /// as main does. A paired device's read first maps A but neither
+    /// settles nor drops B (it cannot tell an external card apart) and
+    /// does not wake; the operator's read after it wakes.
+    #[test]
+    fn an_upgraded_snooze_wakes_on_a_removal_its_first_read_cannot_map() {
+        let stored = |id: &str| {
+            json!({"type": "decision", "id": id, "authority": id, "project_id": "p",
+                "host": "h", "actionable": true,
+                "entry": {"kind": "human_request", "request_id": id, "generation": 0,
+                          "from_session_id": "sess", "body": id}})
+        };
+        let keyed = |id: &str| {
+            let mut card = stored(id);
+            let legacy = super::super::shown_revision(&card);
+            card["entry"]["card_keys"] =
+                json!({"revision": format!("k-{id}"), "legacy_revision": legacy});
+            card
+        };
+        let board = |items: Vec<Value>| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h",
+                    "covers": ["questions", "waiting agents", "review items"]}],
+                "lanes": {"needs_you": {"groups": [{"items": items}]}},
+            })
+        };
+        let main = Activity::read(&board(vec![stored("a"), stored("b")]));
+        let saved = main.snooze("p").unwrap().released();
+        let upgraded = Activity::read(&board(vec![keyed("a")]));
+        let step = |mark: &mut Snooze, operator: bool| {
+            upgraded.rekey(mark);
+            if operator {
+                upgraded.settle_quiet(mark);
+            }
+            upgraded.adopt(mark);
+            upgraded.wake_reason(mark)
+        };
+        let mut operator_first = saved.clone();
+        assert_eq!(step(&mut operator_first, true), Some("your_turn"));
+        let mut device_first = saved.clone();
+        assert_eq!(step(&mut device_first, false), None);
+        assert!(!device_first.quiet);
+        assert_eq!(device_first.baseline.hosts["h"].turn.len(), 2);
+        assert_eq!(step(&mut device_first, true), Some("your_turn"));
+        // Nothing gone: neither read wakes it.
+        let whole = Activity::read(&board(vec![keyed("a"), keyed("b")]));
+        let mut kept = saved;
+        whole.rekey(&mut kept);
+        whole.settle_quiet(&mut kept);
+        assert_eq!(whole.wake_reason(&kept), None);
+    }
+
+    /// A card's moment is the latest it shows; none, no moment.
+    #[test]
+    fn a_cards_moment_is_the_latest_it_shows() {
+        let card = json!({"since": "2026-12-14T00:00:00Z",
+            "entry": {"created_at": "2026-12-14T00:01:00Z",
+                      "updates": [{"at": "2026-12-14T00:03:00Z"}]}});
+        let at = |text: &str| {
+            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .unwrap()
+                .unix_timestamp()
+        };
+        assert_eq!(card_time(&card), Some(at("2026-12-14T00:03:00Z")));
+        let unit = json!({"type": "unit", "since": "2026-12-14T00:00:00Z",
+            "last_change": "2026-12-14T00:02:00Z"});
+        assert_eq!(card_time(&unit), Some(at("2026-12-14T00:02:00Z")));
+        assert_eq!(
+            card_time(&json!({"entry": {"kind": "human_request"}})),
+            None
+        );
+    }
 
     /// A source counts as read only on positive evidence: covered, with no
     /// reported error naming it or the whole read, on a page not cut.
@@ -1382,12 +1489,13 @@ mod tests {
         assert!(!activity.settle_quiet(&mut older), "settled once");
     }
 
-    /// An upgraded baseline may hold hashes this read cannot classify (an
-    /// external card's that left the board, a card already gone): they are
-    /// dropped, not kept, so the settled snooze does not wake on their
-    /// "removal". A baseline naming a host this read lacks waits.
+    /// An upgraded baseline may hold hashes this read cannot map to a card
+    /// it shows (a card gone since, an external card's that left the
+    /// board): they are kept, so the settled snooze wakes on their removal,
+    /// as main's baseline (which held every card) does. A baseline naming a
+    /// host this read lacks waits.
     #[test]
-    fn unclassifiable_old_hashes_are_dropped_and_never_wake_as_removals() {
+    fn unmapped_old_hashes_are_kept_and_wake_as_removals_as_on_main() {
         let card = |id: &str, host: &str| {
             json!({"type": "decision", "id": id, "project_id": "p", "host": host,
                    "entry": {"kind": "human_request", "request_id": id, "from_session_id": "sess"}})
@@ -1421,10 +1529,10 @@ mod tests {
             "kept, the hash reads as a removal"
         );
         assert!(activity.settle_quiet(&mut older));
-        assert!(!older.baseline.hosts["h"]
+        assert!(older.baseline.hosts["h"]
             .turn
             .contains("gone-external-hash"));
-        assert_eq!(activity.wake_reason(&older), None);
+        assert_eq!(activity.wake_reason(&older), Some("your_turn"));
 
         // A baseline naming a host this read does not have stays unsettled.
         let mut elsewhere = activity.snooze("p").unwrap();
@@ -1441,7 +1549,7 @@ mod tests {
             .contains("on-another-host"));
 
         // A host read in full that has no card for the project any more
-        // settles: its old hashes are dropped, and it never wakes for them.
+        // settles: its old hashes stay, and their removal wakes it.
         let read = Activity::read(&json!({
             "generated_at": "2026-12-14T00:00:00Z",
             "decision_hosts": [
@@ -1458,7 +1566,9 @@ mod tests {
         emptied.quiet = false;
         emptied.observed = read.observed;
         assert!(read.settle_quiet(&mut emptied));
-        assert!(emptied.baseline.hosts["empty"].turn.is_empty());
-        assert_eq!(read.wake_reason(&emptied), None);
+        assert!(emptied.baseline.hosts["empty"]
+            .turn
+            .contains("left-this-host"));
+        assert_eq!(read.wake_reason(&emptied), Some("your_turn"));
     }
 }
