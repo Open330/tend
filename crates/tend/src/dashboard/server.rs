@@ -1512,6 +1512,7 @@ pub(in crate::dashboard) struct ProjectedAtSource;
 /// external id redacted ([`redact_through`] runs exactly this).
 pub(in crate::dashboard) fn project_for_reader(value: &mut serde_json::Value) {
     strip_legacy_revisions(value);
+    strip_agent_copied(value);
     crate::collaboration::hide_external_wake_value(value);
     crate::collaboration::redact::redact_value(value);
 }
@@ -1658,6 +1659,25 @@ fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Remove what every question's entry (a queue's, an answer's or a
+/// closure's in history, a card's on Home: each carries the asker's
+/// `from_session_id`) copies from the agent that asked
+/// ([`crate::decision_queue::AGENT_COPIED_FIELDS`]).
+fn strip_agent_copied(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if fields.contains_key("from_session_id") {
+                for field in crate::decision_queue::AGENT_COPIED_FIELDS {
+                    fields.remove(field);
+                }
+            }
+            fields.values_mut().for_each(strip_agent_copied);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_agent_copied),
+        _ => {}
+    }
 }
 
 /// Remove every queue card's [`crate::decision_queue::CardKeys::legacy_revision`].
@@ -7896,9 +7916,20 @@ mod tests {
                         let items = if external == ExternalCards::Only {
                             json!([])
                         } else {
+                            // `{"plain": .., "held": ..}`: the device's read
+                            // (`Hide`) was made before an approval came or went.
+                            let cards = cell.lock().unwrap().clone();
+                            let cards = match cards.get(if external == ExternalCards::Hide {
+                                "held"
+                            } else {
+                                "plain"
+                            }) {
+                                Some(read) => read.clone(),
+                                None => cards,
+                            };
                             json!([{"kind": "agent_waiting", "session_id": "lead",
                                 "agent_kind": "codex", "pane": "%1", "state": "waiting_input",
-                                "since": since, "provider_approvals": cell.lock().unwrap().clone()}])
+                                "since": since, "provider_approvals": cards}])
                         };
                         let mut queue: crate::decision_queue::PendingQueue =
                             serde_json::from_value(json!({"items": items})).unwrap();
@@ -8010,6 +8041,119 @@ mod tests {
             now_shown.get("has_provider_approval").is_none(),
             "{now_shown}"
         );
+    }
+
+    /// An approval comes between the operator's read of a filtering Fleet
+    /// host and the device's (the device's read was made before it): the
+    /// wait is the same, the approvals are not, so the two reads are not
+    /// joined into one card with one read's approvals and the other's
+    /// wait, and the operator's Later on the unit wakes.
+    #[tokio::test]
+    async fn an_approval_between_the_two_reads_is_never_joined() {
+        let (state, app, approvals) = filtering_fleet_lead(None).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        let card = json!({"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": "cargo test"});
+        *approvals.lock().unwrap() = json!({"plain": [card.clone()], "held": []});
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        // The device's own board is its read: never the approval its read
+        // was made before, in any lane.
+        let board = fresh_home(&state, &app, &device).await;
+        for lane in ["needs_you", "deferred"] {
+            if let Some(shown) = lead_card(&board, lane) {
+                assert!(shown.get("has_provider_approval").is_none(), "{shown}");
+            }
+        }
+        // Its next read has the approval: it shows it, at the operator's
+        // revision.
+        *approvals.lock().unwrap() = json!([card]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(shown["has_provider_approval"], true, "{shown}");
+        assert_eq!(shown["later_revision"], after["later_revision"]);
+    }
+
+    /// A question that matched its asker's wait carries the moment of that
+    /// wait and the asker's socket ([`crate::decision_queue::AGENT_COPIED_FIELDS`]),
+    /// here for an external participant's wake answered back: a device's
+    /// queue and history never get either (its projection may have hidden
+    /// that wait), while the operator's queue keeps them as on main.
+    #[tokio::test]
+    async fn a_devices_queue_and_history_hold_nothing_copied_from_the_asker() {
+        use crate::collaboration::{NewRequest, RequestStatus};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asker = collaboration_participant("%1", "asker", "@1");
+        let console = Participant::console(asker.room.clone());
+        let waited = time::macros::datetime!(2026-12-14 00:00:00 UTC);
+        let wake = "[tend] a question from an external participant: which repo?";
+        let ask = || {
+            collaboration.create_from_pane(
+                asker.clone(),
+                console.clone(),
+                NewRequest {
+                    body: wake.into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(waited),
+            )
+        };
+        let open = ask().await.unwrap();
+        let answered = ask().await.unwrap();
+        collaboration
+            .reply(
+                &console,
+                &answered.id,
+                RequestStatus::Completed,
+                "tend".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_collaboration(Arc::clone(&collaboration));
+        let app = router(state);
+        let device = matrix_device(&app, Some("operate")).await;
+        let copied = |body: &Value| {
+            ["source_wait_since", "from_socket"]
+                .iter()
+                .any(|field| body.to_string().contains(&format!("\"{field}\"")))
+        };
+        for (uri, id) in [
+            ("/api/decisions", &open.id),
+            ("/api/decisions/history", &answered.id),
+        ] {
+            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await;
+            assert!(body.to_string().contains(id.as_str()), "{uri}: {body}");
+            assert!(!copied(&body), "{uri}: {body}");
+            let response = matrix_call(&app, "GET", uri, &as_bearer(MATRIX_TOKEN), None).await;
+            let body = body_json(response).await;
+            assert!(
+                body.to_string().contains("\"source_wait_since\""),
+                "{uri}: {body}"
+            );
+        }
     }
 
     async fn older_fixture_relay(

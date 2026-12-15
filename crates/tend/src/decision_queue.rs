@@ -1067,7 +1067,27 @@ fn device_len(item: &PendingItem) -> usize {
         ..PendingQueue::default()
     };
     queue.strip_operator_fields();
+    if let Some(PendingItem::HumanRequest(question)) = queue.items.first_mut() {
+        question.without_agent_copied();
+    }
     queue.items.first().map_or(0, encoded_len)
+}
+
+/// What a question's entry copies from the agent that asked, beyond what
+/// it asked: the moment of the wait it matched (`source_wait_since`, which
+/// a device's projection may have hidden on the wait itself) and its tmux
+/// socket (`from_socket`). The server keeps both to fold a wait into its
+/// question; a paired device never gets either, in its queue, its history
+/// or its Home (the dashboard takes them out of every answer to a reader
+/// other than the operator).
+pub const AGENT_COPIED_FIELDS: [&str; 2] = ["source_wait_since", "from_socket"];
+
+impl HumanRequestEntry {
+    /// This entry without [`AGENT_COPIED_FIELDS`].
+    pub fn without_agent_copied(&mut self) {
+        self.source_wait_since = None;
+        self.from_socket = None;
+    }
 }
 
 /// One queue item as a paired device receives it ([`device_view`] on it
@@ -1239,6 +1259,27 @@ fn device_history_view(
     crate::collaboration::redact::redact_typed(history);
 }
 
+/// The size of a history `item` as a paired device receives it: its
+/// device's projection ([`device_history_view`] on it alone), without
+/// what it copied from the asker ([`AGENT_COPIED_FIELDS`]).
+fn device_history_len(
+    item: &DecidedItem,
+    answered: &[CollaborationRequest],
+    closed: &[CollaborationRequest],
+) -> usize {
+    let mut alone = DecisionHistory {
+        items: vec![item.clone()],
+        ..DecisionHistory::default()
+    };
+    device_history_view(&mut alone, answered, closed);
+    match alone.items.first_mut() {
+        Some(DecidedItem::HumanAnswer(answer)) => answer.request.without_agent_copied(),
+        Some(DecidedItem::ClosedByTend(closed)) => closed.request.without_agent_copied(),
+        _ => {}
+    }
+    alone.items.first().map_or(0, encoded_len)
+}
+
 /// [`assemble_history_with_closures`]; for a paired device (`device`), the
 /// page bounded by `budget` on each item as the device receives it
 /// ([`device_history_view`] on it alone), so hidden text never decides a
@@ -1255,12 +1296,7 @@ fn assemble_history_for(
         if !device {
             return main_len(item);
         }
-        let mut alone = DecisionHistory {
-            items: vec![item.clone()],
-            ..DecisionHistory::default()
-        };
-        device_history_view(&mut alone, answered, closed);
-        alone.items.first().map_or(0, encoded_len)
+        device_history_len(item, answered, closed)
     };
     let (items, truncated) = bounded_by(
         history_items(reviews, answered, closed).into_iter(),
@@ -2153,6 +2189,64 @@ mod tests {
         }
     }
 
+    /// A question that matched its asker's wait, in a device's queue and in
+    /// its history (answered, closed by tend): a device's page is sized
+    /// without what it copied from the asker, which it never receives.
+    #[test]
+    fn a_devices_size_leaves_out_what_was_copied_from_the_asker() {
+        let asked = serde_json::json!({"kind": "human_request", "request_id": "req_1",
+            "generation": 0, "from_session_id": "s", "from_pane": "%1", "body": "b",
+            "created_at": "2026-12-14T00:00:00Z", "from_socket": "/tmp/tmux-501/default",
+            "source_wait_since": "2026-12-13T23:59:00Z"});
+        let question: PendingItem = serde_json::from_value(asked).unwrap();
+        let PendingItem::HumanRequest(entry) = &question else {
+            panic!("{question:?}");
+        };
+        assert!(entry.from_socket.is_some() && entry.source_wait_since.is_some());
+        // Built apart from the code under test: the same entry, neither
+        // field set.
+        let bare = HumanRequestEntry {
+            from_socket: None,
+            source_wait_since: None,
+            ..entry.clone()
+        };
+        let mut stripped = entry.clone();
+        stripped.without_agent_copied();
+        assert_eq!(stripped, bare);
+        assert_eq!(
+            device_len(&question),
+            encoded_len(&PendingItem::HumanRequest(bare.clone()))
+        );
+        assert!(device_len(&question) < encoded_len(&question));
+        let answer = |request: HumanRequestEntry| {
+            DecidedItem::HumanAnswer(Box::new(HumanAnswerEntry {
+                request,
+                status: crate::collaboration::RequestStatus::Completed,
+                answer: "a".into(),
+                answered_at: time::macros::datetime!(2026-12-14 00:01:00 UTC),
+                closure: None,
+            }))
+        };
+        let closed = |request: HumanRequestEntry| {
+            DecidedItem::ClosedByTend(Box::new(ClosedByTendEntry {
+                request,
+                reason: crate::collaboration::system_asks::SystemAskCloseReason::Stale,
+                reason_text: "r".into(),
+                closed_by: crate::collaboration::system_asks::SystemAskCloser::Daemon,
+                into: None,
+                subject_gone: None,
+                closed_at: time::macros::datetime!(2026-12-14 00:01:00 UTC),
+            }))
+        };
+        for (item, without) in [
+            (answer(entry.clone()), answer(bare.clone())),
+            (closed(entry.clone()), closed(bare.clone())),
+        ] {
+            assert_eq!(device_history_len(&item, &[], &[]), encoded_len(&without));
+            assert!(device_history_len(&item, &[], &[]) < encoded_len(&item));
+        }
+    }
+
     /// How many of `sizes` main keeps under `budget` and `limit` (the first
     /// always), and whether it says the page was cut.
     fn main_page(sizes: &[usize], budget: usize, limit: usize) -> (usize, bool) {
@@ -2435,13 +2529,14 @@ mod tests {
         let reviews = crate::review::ReviewStore::in_memory();
         let body = "q".repeat(16 * 1024);
         let one = asked(1, &body).await;
-        let question = page_bytes(&read_pending_both(&reviews, &one, &[], 10).await.owner.items);
+        // Measured as the operator's page is sized (without card keys).
+        let question = main_bytes(&read_pending_both(&reviews, &one, &[], 10).await.owner.items);
         let count = (MAX_QUEUE_BYTES - 2000) / (question + 16);
         let collaboration = asked(count, &body).await;
         let filled = read_pending_both(&reviews, &collaboration, &[], 500).await;
         assert_eq!(filled.owner.items.len(), count);
         assert!(!filled.owner.truncated);
-        let room = MAX_QUEUE_BYTES - page_bytes(&filled.owner.items);
+        let room = MAX_QUEUE_BYTES - main_bytes(&filled.owner.items);
         let at = "2026-12-14T00:00:00Z";
         let sessions = ["wait-a", "wait-b", "wait-c"];
         let agents: Vec<Agent> = sessions
@@ -2473,7 +2568,8 @@ mod tests {
             .map(|row| encoded_len(&PendingItem::AgentWaiting(agent_entry(row))))
             .sum();
         assert!(bare < room, "{bare} {room}");
-        assert!(room < 12 * 1024, "{room}");
+        // Their three approvals together do not.
+        assert!(room < 3 * 12 * 1024, "{room}");
         let views = read_pending_both(&reviews, &collaboration, &agents, 500).await;
         // A device's page is bounded on what it receives: cut.
         let device = views.device.unwrap();

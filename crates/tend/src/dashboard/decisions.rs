@@ -744,6 +744,11 @@ fn started_at(host: &crate::fleet::FleetHostSnapshot) -> HashMap<String, time::O
 /// state, its agent's start in the held read and a wait since then in the
 /// operator's, and every approval the held read has also in the
 /// operator's. Anything else, keys missing on both included, is not.
+/// Either way a waiting agent's approvals decide too: the held read's
+/// approvals are exactly the operator's that a device is shown (those
+/// [`crate::provider_approval::names_external`] leaves), the same ids and
+/// as many, so an approval that came or went between the two reads never
+/// joins one read's approvals with the other's wait.
 fn same_generation(
     own: &serde_json::Value,
     held: &serde_json::Value,
@@ -760,7 +765,11 @@ fn same_generation(
         return keyed("/card_keys/revision")
             && own.pointer("/card_keys/updates") == held.pointer("/card_keys/updates");
     }
-    if own["kind"] != "agent_waiting" || held["kind"] != "agent_waiting" || !keyed("/state") {
+    if own["kind"] != "agent_waiting"
+        || held["kind"] != "agent_waiting"
+        || !keyed("/state")
+        || !same_device_approvals(own, held)
+    {
         return false;
     }
     if keyed("/since") {
@@ -771,23 +780,37 @@ fn same_generation(
             time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
         })
     };
-    let ids = |item: &serde_json::Value| -> Option<HashSet<String>> {
-        item["provider_approvals"]
-            .as_array()
-            .map_or(Some(HashSet::new()), |cards| {
-                cards
-                    .iter()
-                    .map(|card| card["id"].as_str().map(str::to_owned))
-                    .collect()
-            })
-    };
     let start = held["session_id"]
         .as_str()
         .filter(|session| own["session_id"].as_str() == Some(*session))
         .and_then(|session| started.get(session));
     start.is_some_and(|start| {
         at(held) == Some(*start) && at(own).is_some_and(|since| since >= *start)
-    }) && matches!((ids(held), ids(own)), (Some(held), Some(own)) if held.is_subset(&own))
+    })
+}
+
+/// Whether `held`'s approvals (a device's read: already without what a
+/// device is not shown) are exactly the approvals of `own` (the operator's
+/// read) that a device is shown: the same ids, as many. A card either read
+/// cannot read as one is never a match.
+fn same_device_approvals(own: &serde_json::Value, held: &serde_json::Value) -> bool {
+    let cards = |item: &serde_json::Value| -> Option<Vec<crate::provider_approval::Card>> {
+        match item.get("provider_approvals") {
+            None | Some(serde_json::Value::Null) => Some(Vec::new()),
+            Some(cards) => serde_json::from_value(cards.clone()).ok(),
+        }
+    };
+    let (Some(own), Some(held)) = (cards(own), cards(held)) else {
+        return false;
+    };
+    let shown: Vec<uuid::Uuid> = own
+        .iter()
+        .filter(|card| !crate::provider_approval::names_external(card))
+        .map(|card| card.id)
+        .collect();
+    let held: Vec<uuid::Uuid> = held.iter().map(|card| card.id).collect();
+    shown.len() == held.len()
+        && shown.iter().collect::<HashSet<_>>() == held.iter().collect::<HashSet<_>>()
 }
 
 /// `from`'s external cards appended to `section`'s items (the operator's
@@ -3591,16 +3614,22 @@ mod generation_tests {
 
     /// A wait the host's device rewrite made generic carries its agent's
     /// start as `since`: the operator's read of it, waiting since then in
-    /// the same state with every approval the held read has, is the same
-    /// generation; a held read whose `since` is neither the operator's nor
-    /// that start, another state, or an approval the operator's lacks is
-    /// not. The words never decide: an ordinary approval reading the
-    /// generic words joins on its own moment.
+    /// the same state with exactly the approvals a device is shown, is the
+    /// same generation; a held read whose `since` is neither the operator's
+    /// nor that start, another state, or other approvals (one more, one
+    /// fewer, another, the same twice) is not. The words never decide: an
+    /// ordinary approval reading the generic words joins on its own moment.
     #[test]
     fn a_generic_wait_joins_by_the_fields_both_reads_keep() {
         let started = time::macros::datetime!(2026-12-14 00:00:00 UTC);
         let starts = HashMap::from([("lead".to_owned(), started)]);
-        let approval = |id: &str| json!({"id": id, "session_id": "lead", "tool": "Bash"});
+        let approval = |n: u8, detail: &str| {
+            json!({"id": format!("00000000-0000-4000-8000-0000000000{n:02}"),
+                "session_id": "lead", "tool": "Bash", "detail": detail})
+        };
+        let (a, b, c) = (approval(1, "ls"), approval(2, "pwd"), approval(3, "date"));
+        // A device is never shown this one: its input names an external row.
+        let hidden = approval(9, "Can I proceed with xreq_0123456789abcdef?");
         let held = |since: &str, state: &str, approvals: Vec<serde_json::Value>| {
             json!({"kind": "agent_waiting", "session_id": "lead", "state": state, "since": since,
                 "message": crate::decision_queue::GENERIC_WAITING_MESSAGE,
@@ -3608,45 +3637,75 @@ mod generation_tests {
         };
         let own = json!({"kind": "agent_waiting", "session_id": "lead", "state": "waiting_input",
             "since": "2026-12-14T00:01:00Z", "message": "tend msg wait xreq_0123456789abcdef_9_x",
-            "provider_approvals": [approval("a"), approval("b")]});
+            "provider_approvals": [a.clone(), hidden.clone()]});
         let same = |held: &serde_json::Value| super::same_generation(&own, held, &starts);
-        assert!(same(&held(
-            "2026-12-14T00:00:00Z",
+        let at_start = "2026-12-14T00:00:00Z";
+        assert!(same(&held(at_start, "waiting_input", vec![a.clone()])));
+        assert!(!same(&held(at_start, "waiting_input", vec![])));
+        assert!(!same(&held(
+            at_start,
             "waiting_input",
-            vec![approval("a")]
+            vec![a.clone(), a.clone()]
         )));
-        assert!(same(&held("2026-12-14T00:00:00Z", "waiting_input", vec![])));
+        assert!(!same(&held(at_start, "waiting_input", vec![c.clone()])));
+        assert!(!same(&held(
+            at_start,
+            "waiting_input",
+            vec![a.clone(), c.clone()]
+        )));
         assert!(!same(&held(
             "2026-12-14T00:00:30Z",
             "waiting_input",
-            vec![]
+            vec![a.clone()]
         )));
-        assert!(!same(&held("2026-12-14T00:00:00Z", "idle", vec![])));
-        assert!(!same(&held(
-            "2026-12-14T00:00:00Z",
-            "waiting_input",
-            vec![approval("c")]
-        )));
+        assert!(!same(&held(at_start, "idle", vec![a.clone()])));
         assert!(!super::same_generation(
             &own,
-            &held("2026-12-14T00:00:00Z", "waiting_input", vec![]),
+            &held(at_start, "waiting_input", vec![a.clone()]),
             &HashMap::new()
+        ));
+        // An approval that came between the two reads: the operator's read
+        // has it, the held one does not. Not the same generation.
+        let mut newer = own.clone();
+        newer["provider_approvals"] = json!([a.clone(), b.clone(), hidden.clone()]);
+        assert!(!super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![a.clone()]),
+            &starts
+        ));
+        // As many approvals as a device is shown, one of them twice and the
+        // other missing: not the same.
+        assert!(!super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![a.clone(), a.clone()]),
+            &starts
+        ));
+        assert!(super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![b.clone(), a.clone()]),
+            &starts
         ));
         // An operator's wait since before that start is another agent's.
         let mut earlier = own.clone();
         earlier["since"] = json!("2026-12-13T23:59:00Z");
         assert!(!super::same_generation(
             &earlier,
-            &held("2026-12-14T00:00:00Z", "waiting_input", vec![]),
+            &held(at_start, "waiting_input", vec![a.clone()]),
             &starts
         ));
-        // A wait the held read words as it is still joins on its own since.
-        let mut plain = held("2026-12-14T00:01:00Z", "waiting_input", vec![]);
+        // A wait the held read words as it is still joins on its own since,
+        // and only with the same approvals: one that came or went between
+        // the reads keeps them apart.
+        let mut plain = held("2026-12-14T00:01:00Z", "waiting_input", vec![a.clone()]);
         plain["message"] = json!("Should I merge?");
         assert!(same(&plain));
+        let mut fewer = plain.clone();
+        fewer["provider_approvals"] = json!([]);
+        assert!(!same(&fewer));
+        assert!(!super::same_generation(&newer, &plain, &starts));
         // An ordinary provider approval reads the generic words and keeps
         // its own moment: it joins on that moment, the words never decide.
-        let approval_wait = held("2026-12-14T00:01:00Z", "waiting_input", vec![approval("a")]);
+        let approval_wait = held("2026-12-14T00:01:00Z", "waiting_input", vec![a.clone()]);
         assert!(same(&approval_wait));
         let mut moved = plain.clone();
         moved["since"] = json!("2026-12-14T00:00:45Z");

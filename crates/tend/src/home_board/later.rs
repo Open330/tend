@@ -1131,6 +1131,20 @@ fn snooze_applies(mark: &Mark, card: &Value) -> bool {
     !mark.device || device_copy || !external_part
 }
 
+/// `card` as the board shows it ([`project_for_scope`]), once every mark
+/// was compared: the legacy revision a Later, Dismiss seen or snooze mark
+/// saved before cards carried keys moves by
+/// ([`crate::decision_queue::CardKeys`]) is read up to here, a device's
+/// board included, and no reader gets it.
+fn shown_card(mut card: Value, decide_only: bool) -> Value {
+    for keys in ["/entry/card_keys", "/card_keys"] {
+        if let Some(keys) = card.pointer_mut(keys).and_then(Value::as_object_mut) {
+            keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+        }
+    }
+    project_for_scope(card, decide_only)
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_projection(
     board: &mut Value,
@@ -1161,12 +1175,6 @@ fn apply_projection(
         }
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
-        // Read above; no reader needs it ([`crate::decision_queue::CardKeys`]).
-        for keys in ["/entry/card_keys", "/card_keys"] {
-            if let Some(keys) = card.pointer_mut(keys).and_then(Value::as_object_mut) {
-                keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
-            }
-        }
         if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
             if let Some(entry) = card["entry"].as_object_mut() {
                 entry.remove("can_wait_outside");
@@ -1187,24 +1195,24 @@ fn apply_projection(
             if older(&card, now) {
                 card["older"] = json!(true);
             }
-            dismissed.push(project_for_scope(card, decide_only));
+            dismissed.push(shown_card(card, decide_only));
             continue;
         }
         let mark = card_deferral(&mut card, marks, now);
         if waits_outside(&card, now) {
-            waiting.push(project_for_scope(card, decide_only));
+            waiting.push(shown_card(card, decide_only));
         } else if let Some(mark) = mark {
             card["deferred_until"] = json!(format_time(
                 mark.until.into_iter().chain(deadline(&card)).min()
             ));
-            deferred.push(project_for_scope(card, decide_only));
+            deferred.push(shown_card(card, decide_only));
         } else if card["needs_account"] == true {
-            account.push(project_for_scope(card, decide_only));
+            account.push(shown_card(card, decide_only));
         } else if card["attention"] == "fyi" {
             if older(&card, now) {
                 card["older"] = json!(true);
             }
-            fyi.push(project_for_scope(card, decide_only));
+            fyi.push(shown_card(card, decide_only));
         } else {
             if card.pointer("/entry/unanswerable").is_none() {
                 your_turn += 1;
@@ -1216,7 +1224,7 @@ fn apply_projection(
             } else {
                 cant_answer += 1;
             }
-            turn.push(project_for_scope(card, decide_only));
+            turn.push(shown_card(card, decide_only));
         }
     }
     board["turn_targeting"] = json!(person.is_some());
@@ -2612,6 +2620,55 @@ mod tests {
         );
         let shown = store.view(device(), "owner", false, None).await;
         assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
+    }
+
+    /// Later and Dismiss seen marks saved before cards carried keys, and the
+    /// operator's read of the cards' host failed: nothing moved them to the
+    /// keyed revision. A device's read that has the cards still honors them
+    /// by the legacy revision the cards carry (the one Home gave each card
+    /// as stored, not the device's generic words), and never shows it.
+    #[tokio::test]
+    async fn marks_saved_before_keys_hold_on_a_device_when_the_operators_read_failed() {
+        let stored = |id: &str| {
+            let mut card = keyed_review(id, false, "unused");
+            card["entry"].as_object_mut().unwrap().remove("card_keys");
+            card
+        };
+        let store = Store::open(None).unwrap();
+        let later = Mark {
+            revision: revision(&stored("later")),
+            ..Mark::default()
+        };
+        let seen = Mark {
+            revision: revision(&stored("seen")),
+            batch: Some("b".into()),
+            ..Mark::default()
+        };
+        store.operators.lock().await.insert(
+            "owner".into(),
+            HashMap::from([
+                ("later".to_owned(), later),
+                (seen::card_key(&public_id("seen")), seen),
+            ]),
+        );
+        let device = one_lane_board(vec![
+            keyed_review("later", true, "keyed-later"),
+            keyed_review("seen", true, "keyed-seen"),
+        ]);
+        let mut failed = one_lane_board(Vec::new());
+        failed["decision_hosts"][0]["unavailable"] = json!(["h: unreachable"]);
+        let lane = |shown: &Value, name: &str| -> Vec<String> {
+            cards(shown, name)
+                .filter_map(|card| card["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let shown = device_read(&store, failed, device, "owner").await;
+        assert_eq!(lane(&shown, "deferred"), ["later"], "{shown}");
+        assert!(lane(&shown, "needs_you").is_empty(), "{shown}");
+        assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
+        // Nothing moved them: the operator's board never had the cards.
+        let marks = store.operators.lock().await["owner"].clone();
+        assert_eq!(marks["later"].revision, revision(&stored("later")));
     }
 
     /// A snooze saved before cards carried keys: a device's read (evaluated
