@@ -1680,6 +1680,15 @@ impl CollaborationStore {
 impl CollaborationStore {
     /// Make `id` an unanswerable question with `cause`, as a day of passes
     /// would (route tests outside this module). Returns its episode.
+    /// Make `id` as old as a question asked `by` ago (route tests outside
+    /// this module).
+    #[cfg(feature = "dashboard")]
+    pub(crate) async fn backdate_for_test(&self, id: &str, by: time::Duration) {
+        let mut row = self.requests.read().await.get(id).cloned().unwrap();
+        row.created_at -= by;
+        self.commit_request_rows(&[row]).await.unwrap();
+    }
+
     pub(crate) async fn fold_for_test(&self, id: &str, cause: GoneCause) -> String {
         let now = OffsetDateTime::now_utc();
         let mut row = self.requests.read().await.get(id).cloned().unwrap();

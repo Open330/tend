@@ -204,6 +204,7 @@ pub(crate) async fn run(
 /// signed preview then covers only what it showed), else the operator's.
 async fn turn_board(state: &AppState, operator: &Operator<'_>) -> Value {
     if operator.device() {
+        home::evaluate_snoozes(state, 100, operator.profile).await;
         let (raw, _) = home::device_raw_board(state, 100, false).await;
         state
             .home_sources

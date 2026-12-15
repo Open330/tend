@@ -374,7 +374,10 @@ impl Push {
             let badge = if let Some(badge) = by_scope.get(&key) {
                 *badge
             } else {
-                // A device's view: it records nothing in the operator's state.
+                // Every snooze evaluated (and a wake saved) on the
+                // operator's board first, as device Home does; then the
+                // device's view, which records nothing.
+                super::home::evaluate_snoozes(state, super::home::DEFAULT_LIMIT, &actor).await;
                 let scoped = state
                     .home_sources
                     .device_view(board.clone(), &actor, !operate, None)

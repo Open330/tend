@@ -537,7 +537,7 @@ pub(in crate::dashboard) async fn board_sections(
                     );
                     let started = started_at(&host);
                     let mut section = owner_section(plain, &held, &started);
-                    add_external_cards(&mut section, &external);
+                    add_external_cards(&mut section, &external, reads_ordinary(&host));
                     section
                 },
             ))
@@ -612,7 +612,7 @@ async fn local_board_section(state: &AppState, alias: String, limit: usize) -> s
         })
         .collect();
     section[DEVICE_PAGE] = page;
-    add_external_cards(&mut section, &json!({"queue": external}));
+    add_external_cards(&mut section, &json!({"queue": external}), true);
     section
 }
 
@@ -790,8 +790,23 @@ fn same_generation(
 /// what kept it out when it failed. They tell the operator's board its
 /// external cards are incomplete, apart from `truncated` and `unavailable`,
 /// which say what the ordinary cards' read covered (and what a snooze
-/// compares).
-fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value) {
+/// compares). The external read's assignments (`turn_people`) and, with
+/// `apart` (the section's own read left external cards out: this host's,
+/// a Fleet host's `ordinary` read), its exact `unanswerable_count` are kept
+/// beside the section for [`owner_sections`] to merge, so an assigned
+/// external question stays in its person's Mine and every unanswerable one
+/// is counted. A plain read that held external cards already counted them.
+/// Only the operator's sections get any of this: [`device_sections`]
+/// drops them and a device's page is its own ([`DEVICE_PAGE`]).
+/// The external read's assignments, beside an operator's section
+/// ([`add_external_cards`]); merged by [`owner_sections`].
+const EXTERNAL_PEOPLE: &str = "external_turn_people";
+/// The external read's exact unanswerable count, beside an operator's
+/// section whose own read left external cards out ([`add_external_cards`]);
+/// added by [`owner_sections`].
+const EXTERNAL_UNANSWERABLE: &str = "external_unanswerable_count";
+
+fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value, apart: bool) {
     let external: Vec<serde_json::Value> = from
         .pointer("/queue/items")
         .and_then(serde_json::Value::as_array)
@@ -818,11 +833,66 @@ fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value)
             json!(unavailable)
         };
     }
+    // Kept beside the section, never in its queue: [`owner_sections`]
+    // merges them for the operator, [`device_sections`] and a device's page
+    // never carry them.
+    if let Some(people) = from
+        .pointer("/queue/turn_people")
+        .filter(|people| people.as_object().is_some_and(|p| !p.is_empty()))
+    {
+        section[EXTERNAL_PEOPLE] = people.clone();
+    }
+    if apart {
+        if let Some(count) = from
+            .pointer("/queue/unanswerable_count")
+            .filter(|count| count.as_u64().is_some_and(|n| n > 0))
+        {
+            section[EXTERNAL_UNANSWERABLE] = count.clone();
+        }
+    }
     if let Some(items) = section
         .pointer_mut("/queue/items")
         .and_then(serde_json::Value::as_array_mut)
     {
         items.extend(external);
+    }
+}
+
+/// The external read's assignments joined to the section's (an assigned
+/// external question stays in its person's Mine) and its exact
+/// unanswerable count added to the section's ([`add_external_cards`]).
+fn merge_external_queue(
+    section: &mut serde_json::Value,
+    people: Option<serde_json::Value>,
+    unanswerable: Option<serde_json::Value>,
+) {
+    let Some(queue) = section
+        .get_mut("queue")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(people) = people.as_ref().and_then(serde_json::Value::as_object) {
+        let merged = queue.entry("turn_people").or_insert_with(|| json!({}));
+        if !merged.is_object() {
+            *merged = json!({});
+        }
+        for (key, who) in people {
+            let mut list = merged[key.as_str()].as_array().cloned().unwrap_or_default();
+            for person in who.as_array().into_iter().flatten() {
+                if !list.contains(person) {
+                    list.push(person.clone());
+                }
+            }
+            merged[key.as_str()] = json!(list);
+        }
+    }
+    if let Some(more) = unanswerable.as_ref().and_then(serde_json::Value::as_u64) {
+        let own = queue
+            .get("unanswerable_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        queue.insert("unanswerable_count".into(), json!(own + more));
     }
 }
 
@@ -837,9 +907,17 @@ pub(in crate::dashboard) fn owner_sections(
             // `device_unreadable` stays: the board leaves such a host's
             // approvals out of what a unit's revision says is visible.
             let mut section = section.clone();
-            if let Some(fields) = section.as_object_mut() {
-                fields.remove(DEVICE_PAGE);
-            }
+            let (people, unanswerable) = section
+                .as_object_mut()
+                .map(|fields| {
+                    fields.remove(DEVICE_PAGE);
+                    (
+                        fields.remove(EXTERNAL_PEOPLE),
+                        fields.remove(EXTERNAL_UNANSWERABLE),
+                    )
+                })
+                .unwrap_or_default();
+            merge_external_queue(&mut section, people, unanswerable);
             if let Some(items) = section
                 .pointer_mut("/queue/items")
                 .and_then(serde_json::Value::as_array_mut)
@@ -877,6 +955,8 @@ pub(in crate::dashboard) fn device_sections(
             if let Some(fields) = section.as_object_mut() {
                 fields.remove("external_truncated");
                 fields.remove("external_unavailable");
+                fields.remove(EXTERNAL_PEOPLE);
+                fields.remove(EXTERNAL_UNANSWERABLE);
                 fields.remove(DEVICE_PAGE);
             }
             if let Some(items) = section

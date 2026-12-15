@@ -11634,6 +11634,278 @@ mod tests {
         );
     }
 
+    fn console_person_state() -> AppState {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        cfg.login = Some(matrix_login());
+        cfg.login.as_mut().unwrap().owner_subject = Some("console-person".into());
+        state_from(cfg)
+    }
+
+    /// tendd's own item for a gone sender's reply to an assignment sent to
+    /// an external participant, assigned (a question to the console is its
+    /// person's): it stays in that person's Mine on the operator's Home,
+    /// its assignment coming from the external read; a device's page and
+    /// board are unchanged by it.
+    #[tokio::test]
+    async fn an_assigned_external_question_stays_in_the_operators_mine() {
+        let state = console_person_state();
+        let ordinary = ask_on(&state.collaboration, "sess-o", "Ordinary?").await;
+        let before = super::super::decisions::board_sections(&state, 100, false).await;
+        let mut from = super::super::external_work::relay_console();
+        from.console = false;
+        from.agent_session_id = "sess-gone".into();
+        from.pane = "%8".into();
+        let gone = state
+            .collaboration
+            .external_gone_sender_item_for_test(&from)
+            .await;
+        let sections = super::super::decisions::board_sections(&state, 100, false).await;
+        let owner = super::super::decisions::owner_sections(&sections);
+        // The console's person, as the ordinary question names them.
+        let people = &owner[0]["queue"]["turn_people"];
+        let person = people[format!("human_request:{ordinary}")][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{people}"))
+            .to_owned();
+        assert_eq!(
+            people[format!("human_request:{gone}")],
+            json!([person]),
+            "{people}"
+        );
+        state.home_sources.forget_boards().await;
+        let home = crate::dashboard::home::scoped_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            Some(&person),
+        )
+        .await;
+        let card = ["needs_you", "deferred", "waiting_on_you"]
+            .into_iter()
+            .flat_map(|lane| crate::home_board::cards(&home, lane))
+            .find(|card| card["entry"]["request_id"] == gone.as_str())
+            .unwrap_or_else(|| panic!("{home}"))
+            .clone();
+        assert_eq!(card["mine"], true, "{card}");
+        // A device's page and board never carry it.
+        let page = |sections: &[Value]| {
+            let (own, visible) = super::super::decisions::device_page_sections(sections);
+            let strip = |mut list: Vec<Value>| {
+                for section in &mut list {
+                    if let Some(items) = section["queue"]["items"].as_array_mut() {
+                        items.retain(|item| !super::super::external_work::is_external_item(item));
+                    }
+                }
+                list
+            };
+            (strip(own), visible)
+        };
+        assert_eq!(page(&before), page(&sections));
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            Some(&person),
+        )
+        .await
+        .to_string();
+        assert!(!device.contains(gone.as_str()), "{device}");
+        assert!(!device.contains("external_turn_people"), "{device}");
+        let copy = super::super::decisions::device_sections(&sections);
+        assert!(copy[0].get("external_turn_people").is_none(), "{}", copy[0]);
+    }
+
+    /// Five external questions nobody can answer any more, on a page of
+    /// two: the operator's Home counts all five as `cant_answer` (the
+    /// external read's exact count added to the ordinary read's); a
+    /// device's board counts none of them.
+    #[tokio::test]
+    async fn every_unanswerable_external_question_is_counted_for_the_operator() {
+        let state = console_person_state();
+        let ordinary = ask_on(&state.collaboration, "sess-o", "Ordinary?").await;
+        state
+            .collaboration
+            .fold_for_test(
+                &ordinary,
+                crate::collaboration::subject_check::GoneCause::Ended,
+            )
+            .await;
+        for n in 0..5 {
+            let id = ask_on(
+                &state.collaboration,
+                &format!("external:p{n}:e{n}"),
+                "Outside?",
+            )
+            .await;
+            state
+                .collaboration
+                .fold_for_test(&id, crate::collaboration::subject_check::GoneCause::Ended)
+                .await;
+        }
+        let sections = super::super::decisions::board_sections(&state, 2, false).await;
+        let owner = super::super::decisions::owner_sections(&sections);
+        assert_eq!(owner[0]["queue"]["unanswerable_count"], 6, "{}", owner[0]);
+        let home = crate::dashboard::home::board(&state, 2).await;
+        assert_eq!(home["counts"]["cant_answer"], 6, "{}", home["counts"]);
+        let (own, visible) = super::super::decisions::device_page_sections(&sections);
+        assert_eq!(own[0]["queue"]["unanswerable_count"], 1, "{}", own[0]);
+        assert_eq!(visible[0]["queue"]["unanswerable_count"], 1);
+        let copy = super::super::decisions::device_sections(&sections);
+        assert_eq!(copy[0]["queue"]["unanswerable_count"], 1);
+        assert!(
+            copy[0].get("external_unanswerable_count").is_none(),
+            "{}",
+            copy[0]
+        );
+    }
+
+    /// Project `ws` snoozed on its only question; a second question arrives
+    /// there and no board is read. Returns the state and the snoozed
+    /// question's card as a device's board names it without deciding
+    /// anything (deferred there).
+    async fn snoozed_then_asked_again() -> (AppState, Value) {
+        let (state, _, _, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&state.collaboration, "sess-1", "First?").await;
+        // Old enough for Older and Stale.
+        state
+            .collaboration
+            .backdate_for_test(&first, time::Duration::days(8))
+            .await;
+        let raw =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        let owner = state
+            .home_sources
+            .operator_board(raw.clone(), "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap()
+            .clone();
+        let receipts = state
+            .home_sources
+            .snooze(
+                &owner,
+                "owner",
+                vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+                &raw,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+        ask_on(&state.collaboration, "sess-2", "Second?").await;
+        state.home_sources.forget_boards().await;
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let view = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&view, "deferred")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap_or_else(|| panic!("{view}"))
+            .clone();
+        (state, card)
+    }
+
+    /// [`snoozed_then_asked_again`]: a paired device acting on the snoozed
+    /// question, which the push for the new one shows woken, resolves it on
+    /// its board after the snooze is evaluated on the operator's board, as
+    /// Home would show it: woken, not deferred. Snoozing the project again:
+    #[tokio::test]
+    async fn a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// previewing Dismiss seen: the woken question is an Older card there.
+    #[tokio::test]
+    async fn a_devices_dismiss_seen_reads_a_board_whose_snoozes_were_evaluated() {
+        let (state, _) = snoozed_then_asked_again().await;
+        let outcome = crate::dashboard::dismiss_seen::run(
+            &state,
+            "owner",
+            false,
+            true,
+            crate::home_board::dismiss::Request::Preview,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome
+                .eligible()
+                .iter()
+                .any(|target| target.kind == crate::home_board::dismiss::Kind::Card),
+            "{outcome:?}"
+        );
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// previewing Older from the Stale prompt.
+    #[tokio::test]
+    async fn a_devices_older_preview_reads_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let operator = crate::dashboard::older::Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "owner",
+            credential: "device:test",
+            surface: crate::collaboration_audit::DEVICE_SURFACE,
+        };
+        let preview = crate::dashboard::older::run(
+            &state,
+            &operator,
+            crate::collaboration::older::Request::PreviewStale {
+                cards: vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+            },
+        )
+        .await;
+        assert!(preview.is_ok(), "{preview:?}");
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// bringing the question back on demand (wait outside).
+    #[tokio::test]
+    async fn a_devices_wait_outside_resolves_on_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let found = crate::dashboard::outside::set(
+            &state,
+            "owner",
+            false,
+            true,
+            crate::collaboration::outside::Change {
+                authority: card["authority"].as_str().unwrap().to_owned(),
+                generation: 0,
+                waiting: None,
+            },
+        )
+        .await;
+        assert!(
+            !found
+                .as_ref()
+                .is_err_and(|error| error.contains("question changed")),
+            "{found:?}"
+        );
+    }
+
     /// A filtering Fleet host whose read for a device is cut shorter than
     /// the operator's plain read (one card of three, `truncated`): the
     /// operator's board holds every card of its own read with that read's

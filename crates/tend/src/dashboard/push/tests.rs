@@ -1724,6 +1724,100 @@ async fn external_cards_make_no_push() {
     assert_eq!(sent[0].body["aps"]["badge"], 1, "{body}");
 }
 
+/// The badge evaluates project snoozes as device Home does, with no
+/// external participant involved: project `ws` is snoozed on its only
+/// question, then a second ordinary question arrives there. The push
+/// sender's pass, before any Home read, wakes the snooze and saves the
+/// wake (a device's view, which records nothing, shows it), and its badge
+/// equals the Your Turn count device Home then shows.
+#[tokio::test]
+async fn the_badge_wakes_a_snooze_as_device_home_does() {
+    use crate::collaboration::{HumanAction, NewRequest};
+    use crate::dashboard::home;
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let (phone, _) = pair(&h.app, "phone").await;
+    register(&h.app, &phone, PHONE_A, "production", false).await;
+    tick(&h, 0).await;
+    let _ = fake.take();
+    let console = crate::dashboard::external_work::relay_console;
+    let ask = |session: &str| {
+        let mut from = console();
+        from.console = false;
+        from.agent_session_id = session.into();
+        from.pane = "%7".into();
+        (
+            from,
+            NewRequest {
+                human_action: Some(HumanAction::Choice),
+                expects_reply: true,
+                body: format!("{session}?"),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-first");
+    let first = h
+        .state
+        .collaboration
+        .create(from, console(), request)
+        .await
+        .unwrap()
+        .id;
+    let device = h.state.devices.list().into_iter().next().unwrap();
+    let actor = home::linked_operator(&h.state, &device.approved_by);
+    let raw = home::board(&h.state, home::DEFAULT_LIMIT).await;
+    let owner = h
+        .state
+        .home_sources
+        .operator_board(raw.clone(), &actor, false, None)
+        .await;
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["entry"]["request_id"] == first.as_str())
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let receipts = h
+        .state
+        .home_sources
+        .snooze(
+            &owner,
+            &actor,
+            vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+            &raw,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(receipts[0].error.is_none(), "{receipts:?}");
+    let (from, request) = ask("sess-second");
+    h.state
+        .collaboration
+        .create(from, console(), request)
+        .await
+        .unwrap();
+    h.state.home_sources.forget_boards().await;
+    tick(&h, 15).await;
+    let sent = fake.take();
+    let badge = sent.last().unwrap_or_else(|| panic!("{sent:?}")).body["aps"]["badge"].clone();
+    // Saved by the push pass: a device's view only shows saved wakes.
+    let (board, _) = home::device_raw_board(&h.state, home::DEFAULT_LIMIT, false).await;
+    let view = h
+        .state
+        .home_sources
+        .device_view(board, &actor, false, None)
+        .await;
+    let woken = crate::home_board::cards(&view, "needs_you")
+        .find(|card| card["entry"]["request_id"] == first.as_str())
+        .unwrap_or_else(|| panic!("{view}"));
+    assert!(woken.get("snooze_wake").is_some(), "{woken}");
+    let (status, shown) = call(&h.app, "GET", "/api/decisions/turn", Some(&phone), None).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(badge, shown["counts"]["your_turn"], "{shown}");
+    assert_eq!(badge, 2);
+}
+
 /// A push for a waiting agent never previews tend's external wake prompt:
 /// the device queue entry it is built from reads a generic message.
 #[test]

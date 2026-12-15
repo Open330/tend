@@ -457,6 +457,23 @@ async fn owner_board_for_device(state: &AppState, limit: usize) -> Value {
     board(state, limit).await
 }
 
+/// Every snooze evaluated, and its wake saved, on the operator's board of
+/// `limit` cards (main's evaluation, as the operator's own read makes it),
+/// before a device-facing reader applies marks to the device's board: Home,
+/// the push sender's badges, and a device's writes that resolve a card on
+/// its board with marks applied (wait outside, snooze, Dismiss seen,
+/// Older; Later resolves on the board without marks). The
+/// device's page, cut and baseline never decide a wake. This is one
+/// operator board per call, of that page size, unless the operator's own
+/// read built one within the reuse window ([`owner_board_for_device`]).
+pub(in crate::dashboard) async fn evaluate_snoozes(state: &AppState, limit: usize, actor: &str) {
+    let owner = owner_board_for_device(state, limit).await;
+    let _ = state
+        .home_sources
+        .operator_board(owner, actor, false, None)
+        .await;
+}
+
 /// The board for a paired device's `/api/device/home` and
 /// `/api/decisions/turn`: first every snooze evaluated on the operator's
 /// board (the one write, as the operator's own read makes it), then
@@ -471,16 +488,7 @@ pub(in crate::dashboard) async fn device_board_source(
     decide_only: bool,
     person: Option<&str>,
 ) -> Value {
-    // Every snooze is evaluated on the operator's board, whoever reads
-    // (main's evaluation, as the operator's own read makes it): the
-    // device's page, cut and baseline never decide a wake. This is one
-    // operator board per device read, of the same page size
-    // ([`owner_board_for_device`]).
-    let owner = owner_board_for_device(state, limit).await;
-    let _ = state
-        .home_sources
-        .operator_board(owner, actor, false, None)
-        .await;
+    evaluate_snoozes(state, limit, actor).await;
     let (board, counted) = shared_device_board(state, limit).await;
     let counts = super::decisions::external_counts(&counted, person);
     let mut scoped = state

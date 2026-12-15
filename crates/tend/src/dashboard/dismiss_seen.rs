@@ -42,6 +42,7 @@ pub(crate) async fn run(
     let _serial = state.home_sources.dismiss_lock.lock().await;
     state.home_sources.forget_boards().await;
     let board = if device {
+        home::evaluate_snoozes(state, home::DEFAULT_LIMIT, actor).await;
         let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
         state
             .home_sources
