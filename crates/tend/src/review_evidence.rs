@@ -781,103 +781,177 @@ fn diff_content(line: &str) -> Option<(char, &str)> {
     Some((side, &line[1..]))
 }
 
-/// A review diff as a paired device reads it: every run of a diff's lines
-/// (the same side, its `+`, `-` or ` ` taken off) that starts with one of
-/// tend's external wake prompts ([`crate::collaboration::external_wake_prompt`],
-/// classified on the rest of the run, since a wake's notice mark sits below
-/// its first line) reads [`crate::collaboration::redact::PLACEHOLDER`], line
-/// by line. `None` when nothing changed. The operator reads the diff as
-/// it is.
+/// Whether `text`, one side of a file's diff, holds one of tend's external
+/// wake prompts ([`crate::collaboration::external_wake_prompt`]) from any
+/// line on, or the external notice mark anywhere.
+fn holds_external_wake(text: &str) -> bool {
+    if text.contains(crate::collaboration::EXTERNAL_NOTICE_MARK) {
+        return true;
+    }
+    let mut rest = text;
+    loop {
+        if crate::collaboration::external_wake_prompt(rest) {
+            return true;
+        }
+        match rest.find('\n') {
+            Some(newline) => rest = &rest[newline + 1..],
+            None => return false,
+        }
+    }
+}
+
+/// A review diff as a paired device reads it. Each file's section whose old
+/// side (context and removed lines) or new side (context and added lines),
+/// each line's `+`, `-` or ` ` taken off, holds an external wake prompt
+/// ([`holds_external_wake`]) reads as its `diff --git` line and
+/// [`crate::collaboration::redact::PLACEHOLDER`], nothing of its content.
+/// No `index` line (blob digests of the content) is kept. A `truncated`
+/// diff's last line, which the bound cut, is withheld whole: an older
+/// host cuts without reading past the bound, and a cut id is no shape the
+/// redactor knows. The operator reads the diff as it is.
 #[must_use]
-pub fn hide_external_wakes(diff: &str) -> Option<String> {
-    let lines: Vec<&str> = diff.split('\n').collect();
-    let parts: Vec<Option<(char, &str)>> = lines.iter().map(|line| diff_content(line)).collect();
-    // Where a wake can start: every wording `external_wake_prompt` knows
-    // begins its first line so, or carries this on it.
-    let may_start = |text: &str| {
-        let text = text.trim_start();
-        text.starts_with("[tend")
-            || text.starts_with("chose: ")
-            || text.contains(" external assignments have a new question")
+pub fn device_diff(diff: &str, truncated: bool) -> String {
+    let diff = if truncated && !diff.ends_with('\n') {
+        diff.rfind('\n').map_or("", |newline| &diff[..=newline])
+    } else {
+        diff
     };
-    let mut hidden = vec![false; lines.len()];
-    let mut at = 0;
-    while at < lines.len() {
-        let Some((side, text)) = parts[at] else {
-            at += 1;
-            continue;
+    let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            sections.push(Vec::new());
+        }
+        if let Some(section) = sections.last_mut() {
+            section.push(line);
+        }
+    }
+    let mut out = String::with_capacity(diff.len());
+    for section in sections {
+        let side = |keep: char| -> String {
+            section
+                .iter()
+                .filter_map(|line| diff_content(line.trim_end_matches('\n')))
+                .filter(|(side, _)| *side == ' ' || *side == keep)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        if !may_start(text) {
-            at += 1;
+        if holds_external_wake(&side('-')) || holds_external_wake(&side('+')) {
+            if let Some(header) = section
+                .first()
+                .filter(|line| line.starts_with("diff --git "))
+            {
+                out.push_str(header);
+            }
+            out.push_str(crate::collaboration::redact::PLACEHOLDER);
+            out.push('\n');
             continue;
         }
-        let mut end = at + 1;
-        while end < lines.len() && parts[end].is_some_and(|(next, _)| next == side) {
-            end += 1;
-        }
-        let run: Vec<&str> = parts[at..end]
-            .iter()
-            .flatten()
-            .map(|(_, text)| *text)
-            .collect();
-        if crate::collaboration::external_wake_prompt(&run.join("\n")) {
-            hidden[at..end].iter_mut().for_each(|line| *line = true);
-            at = end;
-        } else {
-            at += 1;
-        }
-    }
-    if !hidden.contains(&true) {
-        return None;
-    }
-    let shown: Vec<String> = lines
-        .iter()
-        .zip(&hidden)
-        .zip(&parts)
-        .map(|((line, hidden), part)| match (hidden, part) {
-            (true, Some((side, _))) => {
-                format!("{side}{}", crate::collaboration::redact::PLACEHOLDER)
+        for line in section {
+            if !line.starts_with("index ") {
+                out.push_str(line);
             }
-            _ => (*line).to_owned(),
-        })
-        .collect();
-    Some(shown.join("\n"))
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    /// A recorded external wake inside a patch, after its headers and
-    /// behind each line's `+`: a device reads it as the placeholder, line by
-    /// line (its participant's words and body too); an ordinary line, a
-    /// wake quoted mid-line and the headers stay; nothing to hide is `None`.
+    /// A recorded external wake inside a patch: added after its headers, or
+    /// edited (its lines split across context, removed and added lines,
+    /// none of which alone reads as one). A device reads each such file's
+    /// section as its `diff --git` line and the placeholder; another file's
+    /// section stays, without its `index` line (blob digests).
     #[test]
     fn a_devices_diff_never_shows_a_recorded_wake() {
+        let mark = crate::collaboration::EXTERNAL_NOTICE_MARK;
         let wake = format!(
-            "[tend] Update on your delegated work\nmuse says: the vendor list is private\n@muse{}1 new update(s) on your assignment.",
-            crate::collaboration::EXTERNAL_NOTICE_MARK
+            "[tend] Update on your delegated work\nmuse says: the vendor list is private\n@muse{mark}1 new update(s) on your assignment."
         );
         assert!(crate::collaboration::external_wake_prompt(&wake));
         let added: Vec<String> = wake.lines().map(|line| format!("+{line}")).collect();
+        let other = "diff --git a/ok b/ok\nindex 1111111..2222222 100644\n--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-old\n+new\n";
         let diff = format!(
-            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1,2 +1,5 @@\n ordinary context\n{}\n-say \"[tend] Update\" here\n",
+            "diff --git a/log b/log\nindex 822cc2f..0000000 100644\n--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n{}\n{other}",
             added.join("\n")
         );
-        let shown = super::hide_external_wakes(&diff).unwrap();
+        let shown = super::device_diff(&diff, false);
         assert!(
             !shown.contains("vendor") && !shown.contains("muse"),
             "{shown}"
         );
-        assert_eq!(shown.matches("+[external]").count(), 3, "{shown}");
-        for kept in [
-            "diff --git a/log b/log",
-            "+++ b/log",
-            " ordinary context",
-            "-say \"[tend] Update\" here",
+        assert!(
+            !shown.contains("822cc2f") && !shown.contains("index "),
+            "{shown}"
+        );
+        assert!(
+            shown.starts_with("diff --git a/log b/log\n[external]\ndiff --git a/ok b/ok\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with("--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-old\n+new\n"),
+            "{shown}"
+        );
+        // An edit of a recorded wake: its first line kept as context, the
+        // participant's words changed, the mark's line without a newline.
+        let edited = format!(
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1,3 +1,3 @@\n [tend] Update on your delegated work\n-muse says: the vendor list is private\n+muse says: the vendor list is secret\n @muse{mark}1 new update(s) on your assignment.\n\\ No newline at end of file\n"
+        );
+        let shown = super::device_diff(&edited, false);
+        assert_eq!(shown, "diff --git a/log b/log\n[external]\n");
+        // A removed wake (only the old side holds it), a hunk holding only
+        // the mark's line, and a wake without the mark after an ordinary
+        // first line: each section goes.
+        let removed = format!(
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1,3 +1 @@\n{}\n+ok\n",
+            wake.lines()
+                .map(|line| format!("-{line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let tail = format!("diff --git a/log b/log\n@@ -3 +3 @@\n @muse{mark}1 new update(s) on your assignment.\n");
+        let asked = "diff --git a/q b/q\n@@ -0,0 +1,2 @@\n+first line\n+[tend] a question from an external participant: which repo?\n";
+        for (diff, header) in [
+            (removed.as_str(), "a/log"),
+            (tail.as_str(), "a/log"),
+            (asked, "a/q"),
         ] {
-            assert!(shown.contains(kept), "{kept}: {shown}");
+            let shown = super::device_diff(diff, false);
+            assert!(
+                shown.ends_with("[external]\n") && shown.contains(header),
+                "{shown}"
+            );
+            assert!(
+                !shown.contains("muse") && !shown.contains("which repo"),
+                "{shown}"
+            );
         }
-        assert_eq!(shown.lines().count(), diff.lines().count());
-        assert_eq!(super::hide_external_wakes("+[tend] build passed\n"), None);
+        // An ordinary diff keeps every line but its digests.
+        assert_eq!(
+            super::device_diff(other, false),
+            other.replace("index 1111111..2222222 100644\n", "")
+        );
+    }
+
+    /// A truncated diff, as an older host cuts it (no lookahead, so a
+    /// generated id glued to letters may be cut mid-way): a device never
+    /// gets its last, cut line.
+    #[test]
+    fn a_devices_truncated_diff_withholds_its_cut_line() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let diff = format!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+kept\n+my{}",
+            &id[..20]
+        );
+        assert_eq!(crate::collaboration::redact::redact_text(&diff), None);
+        let shown = super::device_diff(&diff, true);
+        assert!(shown.ends_with("+kept\n"), "{shown}");
+        assert!(!shown.contains("external_"), "{shown}");
+        // Not truncated, or cut at a line's end: every line stays.
+        assert_eq!(super::device_diff("+a\n+b", false), "+a\n+b");
+        assert_eq!(super::device_diff("+a\n", true), "+a\n");
     }
 
     /// The real reader: a patch whose 96 KiB bound falls inside a generated

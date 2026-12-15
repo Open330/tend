@@ -8158,7 +8158,8 @@ mod tests {
 
     /// A Fleet host's review diff holding a recorded external wake behind
     /// its lines' `+`: the operator reads the diff as the host sent it; a
-    /// paired device reads the wake as the placeholder, line by line.
+    /// paired device reads that file's section as its `diff --git` line and
+    /// the placeholder (no content, no blob digest).
     #[tokio::test]
     async fn a_devices_review_diff_never_shows_a_recorded_wake() {
         use crate::fleet::{FleetCommandResult, HostAccessMode};
@@ -8172,7 +8173,7 @@ mod tests {
         let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime)));
         let device = matrix_device(&app, Some("operate")).await;
         let diff = format!(
-            "--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n",
+            "diff --git a/log b/log\nindex 0000000..822cc2f\n--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n",
             crate::collaboration::EXTERNAL_NOTICE_MARK
         );
         let sent = diff.clone();
@@ -8210,12 +8211,7 @@ mod tests {
         assert_eq!(owner["diff"], diff.as_str(), "{owner}");
         let shown = body_json(matrix_call(&app, "GET", uri, &as_bearer(&device), None).await).await;
         let text = shown["diff"].as_str().unwrap_or_else(|| panic!("{shown}"));
-        assert!(!text.contains("vendor") && !text.contains("muse"), "{text}");
-        assert_eq!(text.matches("+[external]").count(), 3, "{text}");
-        assert!(
-            text.starts_with("--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n"),
-            "{text}"
-        );
+        assert_eq!(text, "diff --git a/log b/log\n[external]\n", "{text}");
         source.await.unwrap();
     }
 

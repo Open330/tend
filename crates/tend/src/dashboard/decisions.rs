@@ -1828,12 +1828,14 @@ pub(super) async fn review_evidence_handler(
     match result {
         Ok(mut evidence) => {
             // A paired device never reads a recorded external wake inside
-            // the diff, this host's or a Fleet host's.
+            // the diff, its blob digests or a cut last line, this host's or
+            // a Fleet host's.
             if device.is_some() {
-                if let DiffStatus::Available { diff, .. } = &mut evidence.evidence {
-                    if let Some(shown) = crate::review_evidence::hide_external_wakes(diff) {
-                        *diff = shown;
-                    }
+                if let DiffStatus::Available {
+                    diff, truncated, ..
+                } = &mut evidence.evidence
+                {
+                    *diff = crate::review_evidence::device_diff(diff, *truncated);
                 }
             }
             Json(evidence).into_response()
