@@ -142,7 +142,32 @@ pub(super) struct Activity {
     external: HashSet<String>,
     /// Whether `external` came from the canonical list on a device's board.
     canonical: bool,
+    /// The hosts whose queue this board did not read in full, a cut page
+    /// aside ([`unread_queues`]): the board may not fold an agent into its
+    /// question there, so a device's read decides nothing for them
+    /// ([`Activity::device_wake_reason`]).
+    unread_queues: HashSet<String>,
     observed: OffsetDateTime,
+}
+
+/// The board's decision hosts it did not read in full, a cut page aside:
+/// one that needs an update, failed, or left a source out (`covers`
+/// short, or an `unavailable` note such as a failed human-request read).
+fn unread_queues(board: &Value) -> HashSet<String> {
+    board["decision_hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|host| {
+            host["covers"]
+                .as_array()
+                .is_none_or(|covers| covers.len() < 3)
+                || host["unavailable"]
+                    .as_array()
+                    .is_some_and(|reasons| !reasons.is_empty())
+        })
+        .filter_map(|host| str_of(host, "alias").map(str::to_owned))
+        .collect()
 }
 
 /// The board's decision hosts read only in part, and those read in full.
@@ -335,6 +360,7 @@ impl Activity {
             card_projects,
             legacy,
             canonical: canonical.is_some(),
+            unread_queues: unread_queues(board),
             external: canonical.map_or(external, |events| events.into_iter().collect()),
             observed: super::parse_time(str_of(board, "generated_at"))
                 .unwrap_or_else(OffsetDateTime::now_utc),
@@ -532,6 +558,25 @@ impl Activity {
     /// whole only once that part is settled or every event in it was moved
     /// to an ordinary card's keyed one.
     pub(super) fn wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
+        self.wake_reason_skipping(mark, &HashSet::new())
+    }
+
+    /// [`Activity::wake_reason`] for a paired device's read, which leaves out
+    /// the queue of a Fleet host that needs an update (or reads it in part):
+    /// the operator's board folds an idle agent into the question it waits
+    /// on, a board without that question shows the agent on its own, so a
+    /// device's read compares no decision card on a host whose queue it did
+    /// not read in full. The operator's read decides those hosts, as main
+    /// does.
+    pub(super) fn device_wake_reason(&self, mark: &Snooze) -> Option<&'static str> {
+        self.wake_reason_skipping(mark, &self.unread_queues)
+    }
+
+    fn wake_reason_skipping(
+        &self,
+        mark: &Snooze,
+        unread: &HashSet<String>,
+    ) -> Option<&'static str> {
         if !mark.host_scoped || self.observed < mark.observed {
             return None;
         }
@@ -553,11 +598,13 @@ impl Activity {
             let changed = |old: &BTreeSet<String>, new: &BTreeSet<String>| {
                 !new.is_subset(old) || (whole && new != old)
             };
-            if changed(&before.turn, &after.turn) {
-                return Some("your_turn");
-            }
-            if changed(&before.fyi, &after.fyi) {
-                return Some("fyi");
+            if !unread.contains(host) {
+                if changed(&before.turn, &after.turn) {
+                    return Some("your_turn");
+                }
+                if changed(&before.fyi, &after.fyi) {
+                    return Some("fyi");
+                }
             }
             if self.backlog_observed.contains(host) && before.backlog != after.backlog {
                 return Some("backlog");
@@ -986,7 +1033,7 @@ mod tests {
             let mut marks = HashMap::from([("snooze:tend".to_owned(), mark)]);
             let mut step = |read: &Value| {
                 let now = OffsetDateTime::now_utc();
-                super::super::record_wakes(&mut marks, &Activity::read(read), now, true);
+                super::super::record_wakes(&mut marks, &Activity::read(read), now, true, false);
                 marks["snooze:tend"]
                     .snooze
                     .as_ref()

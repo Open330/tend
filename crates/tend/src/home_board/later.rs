@@ -115,7 +115,7 @@ impl Store {
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators.get_mut(actor).is_some_and(|marks| {
             let rekeyed = rekey_marks(marks, &board);
-            record_wakes(marks, &activity, now, true) | rekeyed
+            record_wakes(marks, &activity, now, true, false) | rekeyed
         });
         apply_projection(
             &mut board,
@@ -145,8 +145,11 @@ impl Store {
     /// on, so an ordinary wake a device sees is recorded and saved exactly
     /// as the operator's read saves it: a snoozed card an ordinary decision
     /// woke stays returned even if that decision is answered before the
-    /// operator reads Home. Only settling an older snooze's baseline needs
-    /// the operator's own read ([`record_wakes`]).
+    /// operator reads Home. A host whose queue the device's read did not
+    /// read in full (one that needs an update) is left to the operator's
+    /// read ([`Activity::device_wake_reason`]), and settling an older
+    /// snooze's baseline needs the operator's read or the canonical list
+    /// ([`record_wakes`]).
     pub(super) async fn view(
         &self,
         mut board: Value,
@@ -164,7 +167,7 @@ impl Store {
         let mut operators = self.operators.clone().lock_owned().await;
         let changed = operators.get_mut(actor).is_some_and(|marks| {
             let rekeyed = rekey_marks(marks, &board);
-            record_wakes(marks, &activity, now, false) | rekeyed
+            record_wakes(marks, &activity, now, false, true) | rekeyed
         });
         apply_projection(
             &mut board,
@@ -203,7 +206,7 @@ impl Store {
             .get(actor)
             .cloned()
             .unwrap_or_default();
-        record_wakes(&mut marks, &activity, now, false);
+        record_wakes(&mut marks, &activity, now, false, false);
         apply_projection(
             &mut board,
             Some(&marks),
@@ -429,6 +432,7 @@ fn record_wakes(
     activity: &Activity,
     now: OffsetDateTime,
     operator: bool,
+    device: bool,
 ) -> bool {
     let mut changed = false;
     for (key, mark) in marks {
@@ -442,7 +446,12 @@ fn record_wakes(
         let wake = if let Some(at) = mark.until.filter(|at| *at <= now) {
             Some(("cap", at))
         } else {
-            activity.wake_reason(snooze).map(|reason| (reason, now))
+            if device {
+                activity.device_wake_reason(snooze)
+            } else {
+                activity.wake_reason(snooze)
+            }
+            .map(|reason| (reason, now))
         };
         if let Some((reason, at)) = wake {
             snooze.returned(Wake {
@@ -1769,6 +1778,130 @@ mod tests {
         let mut asked = question(id);
         asked["workspace_id"] = json!(workspace);
         asked
+    }
+
+    /// An idle agent on a Fleet host asked an ordinary question from its
+    /// exact waiting episode: the operator's board folds the agent into the
+    /// question. The operator snoozes the project; a paired device's read
+    /// then leaves out that host's queue (it needs an update), so its boards
+    /// show the agent on its own and no question. That read wakes nothing;
+    /// the operator's next read, nothing changed, wakes nothing; a new
+    /// question there then wakes the snooze.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_devices_read_without_a_hosts_queue_never_wakes_a_folded_question() {
+        let since = "2026-12-14T00:00:00Z";
+        let input = |queue: Option<Vec<Value>>| {
+            let mut agent = json!({"agent_session_id": "b", "kind": "codex", "pane": "%2",
+                "tmux_socket": "s", "state": "idle", "state_entered_at": since,
+                "awaiting_reply": {"question": "Merge?", "since": since}});
+            agent["cwd"] = json!("/w/tend");
+            let pane = json!({"pane_id": "%2", "socket": "s", "window_id": "@1",
+                "current_path": "/w/tend"});
+            let mini = match queue {
+                Some(items) => fleet_section("mini", Some(items)),
+                None => json!({"alias": "mini", "local": false, "control": true,
+                    "needs_update": true, "covers": [],
+                    "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
+                    "queue": {"items": []}}),
+            };
+            BoardInput {
+                hosts: vec![crate::home_board::BoardHost {
+                    alias: "mini".into(),
+                    node_id: None,
+                    local: false,
+                    state: "online".into(),
+                    error: None,
+                    mode: None,
+                    tend_version: None,
+                    agents: vec![agent],
+                    panes: vec![pane],
+                    projects: crate::home_board::ProjectObservation::default(),
+                }],
+                decisions: vec![
+                    json!({"alias": "mba", "local": true, "control": true,
+                        "covers": ["questions", "waiting agents", "review items"],
+                        "queue": {"items": []}}),
+                    mini,
+                ],
+                now: Some(OffsetDateTime::now_utc()),
+                ..Default::default()
+            }
+        };
+        let wait = json!({"kind": "agent_waiting", "session_id": "b", "pane": "%2",
+            "tmux_socket": "s", "state": "idle", "since": since});
+        let ask = |id: &str| {
+            let mut asked = question(id);
+            asked["from_session_id"] = json!("b");
+            asked["from_pane"] = json!("%2");
+            asked["from_socket"] = json!("s");
+            asked["source_wait_since"] = json!(since);
+            if let Some(fields) = asked.as_object_mut() {
+                fields.remove("workspace_id");
+                fields.remove("work_id");
+            }
+            asked
+        };
+        // The device route's boards: both built from the reads a device
+        // gets, the device's copy carrying the canonical external list.
+        let device_board = |input: &BoardInput| {
+            let draft = crate::home_board::draft(input);
+            let parts = draft.external_parts();
+            let (mut owner, mut device) = draft.finish_for_device(None, input);
+            let keys = unit_keys(&owner, Some(&device), &parts, &[9; 32]);
+            attach_unit_keys(&mut owner, &keys, false);
+            attach_unit_keys(&mut device, &keys, true);
+            device[projects::SNOOZE_EXTERNAL] = projects::external_events(&owner);
+            device
+        };
+        let woke = |store: &Store| {
+            let store = store.clone();
+            async move {
+                store.operators.lock().await["alice"].values().any(|mark| {
+                    mark.snooze
+                        .as_ref()
+                        .is_some_and(|snooze| snooze.wake.is_some())
+                })
+            }
+        };
+        let owner = keyed_owner(&input(Some(vec![ask("Q"), wait.clone()])));
+        let folded = cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == "Q")
+            .unwrap_or_else(|| panic!("{owner}"))
+            .clone();
+        assert!(folded["folded_wait"].is_object(), "{owner}");
+        assert_eq!(cards(&owner, "needs_you").count(), 1, "{owner}");
+        let id = folded["id"].as_str().unwrap().to_owned();
+        let store = Store::open(None).unwrap();
+        snooze_through_handler(&store, &owner, &id).await;
+        let device = device_board(&input(None));
+        assert!(
+            cards(&device, "needs_you").any(|card| card["focus"]["session_id"] == "b"),
+            "{device}"
+        );
+        store.view(device, "alice", false, None).await;
+        assert!(!woke(&store).await);
+        // A current relay whose human-request read failed: the agent shows
+        // on its own there too, and the device's read wakes nothing.
+        let mut failing = input(Some(vec![wait.clone()]));
+        failing.decisions[1]["unavailable"] = json!(["human requests: timed out"]);
+        store
+            .view(device_board(&failing), "alice", false, None)
+            .await;
+        assert!(!woke(&store).await);
+        // A section that names only the sources it read, with no note: one
+        // without questions is not read in full either.
+        let mut short = input(Some(vec![wait.clone()]));
+        short.decisions[1]["covers"] = json!(["waiting agents"]);
+        store.view(device_board(&short), "alice", false, None).await;
+        assert!(!woke(&store).await);
+        assert!(!woken(&store, &owner, &id).await);
+        let asked = keyed_owner(&input(Some(vec![ask("Q"), ask("R"), wait])));
+        assert!(woken(&store, &asked, &id).await);
+        // The operator's reads decide as main does.
+        let project = folded["project_id"].as_str().unwrap();
+        assert!(!main_rule_wakes(&owner, &owner, project));
+        assert!(main_rule_wakes(&owner, &asked, project));
     }
 
     /// Project `tend` has a Work unit focused on this host with an agent on
