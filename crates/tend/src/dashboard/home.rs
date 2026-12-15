@@ -302,8 +302,11 @@ pub(crate) async fn scoped_board(
 /// The board a paired device sees, unprojected: the operator's board,
 /// worded for the device ([`device_board_with`]), from the one queue read
 /// per host that decides the operator's board too
-/// ([`super::decisions::board_sections`]), so its cards, coverage and
-/// `truncated` are that read's. With `count`, also the external cards'
+/// ([`super::decisions::board_sections`]). Its cards, coverage and
+/// `truncated` are the device's own page of that read
+/// ([`super::decisions::device_page_sections`]: this host's ordered and
+/// bounded on what the device receives; a Fleet host's its device read,
+/// which the operator's board holds too). With `count`, also the external cards'
 /// audiences to count from
 /// ([`super::decisions::device_external_audiences`]); writes and the push
 /// sender pass `false`.
@@ -323,8 +326,9 @@ pub(in crate::dashboard) async fn device_raw_board(
             }
         }
     );
-    let own = super::decisions::owner_sections(&sections);
-    let visible = super::decisions::device_sections(&sections);
+    // The device's own page per host: a device's cards, coverage and
+    // `truncated` are the page it receives, never the operator's.
+    let (own, visible) = super::decisions::device_page_sections(&sections);
     (device_board_with(state, hosts, own, visible).await, counted)
 }
 

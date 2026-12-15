@@ -1191,10 +1191,11 @@ fn apply_projection(
         }
         let mut card = card.clone();
         card["later_revision"] = json!(revision(&card));
-        // Read above; no reader needs it ([`crate::decision_queue::CardKeys`]).
+        // Read above; no reader needs them ([`crate::decision_queue::CardKeys`]).
         for keys in ["/entry/card_keys", "/card_keys"] {
             if let Some(keys) = card.pointer_mut(keys).and_then(Value::as_object_mut) {
                 keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+                keys.remove(crate::decision_queue::LEGACY_UPDATES_FIELD);
             }
         }
         if decide_only && card["entry"]["action"] == "approval" && card["local"] != true {
@@ -1784,9 +1785,11 @@ mod tests {
     /// exact waiting episode: the operator's board folds the agent into the
     /// question. The operator snoozes the project; a paired device's read
     /// then leaves out that host's queue (it needs an update), so its boards
-    /// show the agent on its own and no question. That read wakes nothing;
-    /// the operator's next read, nothing changed, wakes nothing; a new
-    /// question there then wakes the snooze.
+    /// show the agent on its own and no question. That read wakes nothing,
+    /// nor does a device's read of a page cut on what it receives (another
+    /// card than the operator's page held); the operator's next read,
+    /// nothing changed, wakes nothing; a new question there then wakes the
+    /// snooze.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn a_devices_read_without_a_hosts_queue_never_wakes_a_folded_question() {
@@ -1894,6 +1897,13 @@ mod tests {
         let mut short = input(Some(vec![wait.clone()]));
         short.decisions[1]["covers"] = json!(["waiting agents"]);
         store.view(device_board(&short), "alice", false, None).await;
+        assert!(!woke(&store).await);
+        // A device's page cut on what the device receives: it holds a card
+        // the operator's page did not (R), and the device's read decides
+        // nothing there; the operator's read does.
+        let mut cut = input(Some(vec![ask("Q"), ask("R"), wait.clone()]));
+        cut.decisions[1]["queue"]["truncated"] = json!(true);
+        store.view(device_board(&cut), "alice", false, None).await;
         assert!(!woke(&store).await);
         assert!(!woken(&store, &owner, &id).await);
         let asked = keyed_owner(&input(Some(vec![ask("Q"), ask("R"), wait])));
@@ -2775,6 +2785,126 @@ mod tests {
             .await;
         assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
         assert!(owner.to_string().contains("snooze_wake"), "{owner}");
+    }
+
+    /// A released snooze (saved before cards carried keys) over an ordinary
+    /// question one of whose listed updates is an external wake prompt: the
+    /// baseline holds the event over the updates as stored. A paired
+    /// device's copy reads that update generic, and carries the stored
+    /// updates beside its keys, so the device's first read moves the event
+    /// as the operator's does: neither order wakes the snooze. A new update
+    /// still wakes it. Without anything external the device's copy carries
+    /// nothing extra (as on main).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_released_snooze_over_an_external_update_wakes_on_neither_read() {
+        let wake_prompt = "[tend] 2 external assignments have a new question from @muse.";
+        let request = |updates: &[&str]| -> crate::collaboration::CollaborationRequest {
+            let author = json!({"agent_kind":"codex","agent_session_id":"a","pane":"%1",
+                "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"});
+            let updates: Vec<Value> = updates
+                .iter()
+                .enumerate()
+                .map(|(n, body)| {
+                    json!({"sequence": n + 1, "author": author, "body": body,
+                           "at": "2026-12-14T00:10:00Z"})
+                })
+                .collect();
+            serde_json::from_value(json!({
+                "id": "q", "kind": "question", "body": "Merge?", "expects_reply": true,
+                "work_mode": "read_only", "status": "queued",
+                "created_at": "2026-12-14T00:00:00Z", "human_action": "choice",
+                "from": author,
+                "to": {"agent_kind":"codex","agent_session_id":"console","pane":"console","console":true,
+                       "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"},
+                "updates": updates,
+            }))
+            .unwrap()
+        };
+        let card = |entry: &crate::decision_queue::PendingItem| {
+            json!({"type": "decision", "id": "q", "authority": "q", "project_id": "p",
+                   "host": "h", "actionable": true,
+                   "entry": serde_json::to_value(entry).unwrap()})
+        };
+        let board = |card: Value| {
+            json!({
+                "generated_at": "2026-12-14T00:00:00Z",
+                "decision_hosts": [{"alias": "h", "covers": ["questions", "waiting agents", "review items"]}],
+                "lanes": {"needs_you": {"groups": [{"items": [card]}]}},
+            })
+        };
+        let boards = |updates: &[&str]| {
+            let (owner, device) = crate::decision_queue::keyed_views_for_test(&[request(updates)]);
+            (board(card(&owner.items[0])), board(card(&device.items[0])))
+        };
+        let (owner, device) = boards(&[wake_prompt]);
+        let shown = &device["lanes"]["needs_you"]["groups"][0]["items"][0]["entry"];
+        assert_eq!(
+            shown["updates"][0]["body"],
+            crate::decision_queue::GENERIC_QUESTION_TEXT
+        );
+        assert!(shown["card_keys"]["legacy_updates"].is_array(), "{shown}");
+        // The released build's board: the card as stored, without keys.
+        let mut released = owner.clone();
+        released["lanes"]["needs_you"]["groups"][0]["items"][0]["entry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("card_keys");
+        let before = Activity::read(&released);
+        let snooze = before.snooze("p").unwrap().released();
+        let key = format!("snooze:{}", public_id("q"));
+        let seeded = || {
+            let store = Store::open(None).unwrap();
+            let snooze = snooze.clone();
+            let key = key.clone();
+            async move {
+                store.operators.lock().await.insert(
+                    "owner".into(),
+                    HashMap::from([(
+                        key,
+                        Mark {
+                            snooze: Some(snooze),
+                            ..Mark::default()
+                        },
+                    )]),
+                );
+                store
+            }
+        };
+        let wake = |store: &Store| {
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store.operators.lock().await["owner"][&key]
+                    .snooze
+                    .as_ref()
+                    .unwrap()
+                    .wake
+                    .as_ref()
+                    .map(|wake| wake.reason.clone())
+            }
+        };
+        // A device's read first, then the operator's.
+        let store = seeded().await;
+        store.view(device.clone(), "owner", false, None).await;
+        assert_eq!(wake(&store).await, None, "device first");
+        store.apply(owner.clone(), "owner", false, None).await;
+        assert_eq!(wake(&store).await, None, "then the operator");
+        store.view(device.clone(), "owner", false, None).await;
+        assert_eq!(wake(&store).await, None, "then a device again");
+        // The operator's read first, then a device's.
+        let store = seeded().await;
+        store.apply(owner.clone(), "owner", false, None).await;
+        assert_eq!(wake(&store).await, None, "operator first");
+        store.view(device.clone(), "owner", false, None).await;
+        assert_eq!(wake(&store).await, None, "then a device");
+        // A new update wakes it on a device's read.
+        let (_, newer) = boards(&[wake_prompt, "One more thing"]);
+        store.view(newer, "owner", false, None).await;
+        assert_eq!(wake(&store).await.as_deref(), Some("your_turn"));
+        // Nothing external: the device's copy is the operator's, keys and all.
+        let (owner, device) = boards(&["One more thing"]);
+        assert_eq!(owner, device);
     }
 
     /// A released snooze over two Fleet hosts: a device's read with one host

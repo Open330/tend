@@ -1471,7 +1471,12 @@ fn may_name_external(bytes: &[u8]) -> bool {
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
     };
-    has(b"xreq_") || has(b"xdispatch-") || has(b"_x") || has(b"-x") || has(b"\\u")
+    has(b"xreq_")
+        || has(b"xdispatch-")
+        || has(b"_x")
+        || has(b"-x")
+        || has(b"external:")
+        || has(b"\\u")
 }
 
 /// Whether `bytes` may hold one of tend's external wake prompts
@@ -1618,6 +1623,8 @@ fn redaction_slot(
 /// JSON) are never touched; they scrub each frame themselves.
 /// `"legacy_revision"` as it appears in a JSON answer.
 const LEGACY_REVISION_KEY: &str = "\"legacy_revision\"";
+/// `"legacy_updates"` as it appears in a JSON answer.
+const LEGACY_UPDATES_KEY: &str = "\"legacy_updates\"";
 
 fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
@@ -1634,6 +1641,7 @@ fn strip_legacy_revisions(value: &mut serde_json::Value) {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+                keys.remove(crate::decision_queue::LEGACY_UPDATES_FIELD);
                 // A unit's other revision (the operator's on a device's
                 // copy, the device's on the operator's): read before any
                 // answer, never part of one.
@@ -1741,7 +1749,8 @@ async fn redact_through(
     };
     // Nothing shaped like an external id, nor like the end of one: sent as
     // it is. The test reads the answer alone.
-    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes());
+    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes())
+        || memchr_contains(&bytes, LEGACY_UPDATES_KEY.as_bytes());
     if !legacy && !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
         return Response::from_parts(parts, Body::from(bytes));
     }
@@ -1793,7 +1802,10 @@ fn scrub_external_ids(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(text) => {
-            if crate::collaboration::external_shape_at(text).is_some() {
+            // An external endpoint's identity too (`external:<participant>:…`).
+            if crate::collaboration::external_shape_at(text).is_some()
+                || crate::collaboration::redact::names_external_session(text)
+            {
                 crate::collaboration::redact::PLACEHOLDER.clone_into(text);
             }
         }
@@ -3903,6 +3915,8 @@ mod tests {
             "superseded_by": "req_00000000feedface_1",
             "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
             "system_ask": {"covers": ["xdispatch-2843585f-x", "xreq_0123456789abcdef_8_x", "req_1_2"]},
+            "to_session": "external:p1:e1",
+            "from_session": "external review",
         });
         super::scrub_external_ids(&mut value);
         assert_eq!(
@@ -3913,6 +3927,8 @@ mod tests {
                 "superseded_by": "req_00000000feedface_1",
                 "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
                 "system_ask": {"covers": ["[external]", "[external]", "req_1_2"]},
+                "to_session": "[external]",
+                "from_session": "external review",
             })
         );
     }
@@ -3987,6 +4003,7 @@ mod tests {
         assert!(may_name_external(b"RESULT-XREQ_0123456789ABCDEF_9_X"));
         assert!(may_name_external(b"Xdispatch-1F2E"));
         assert!(may_name_external(br#"{"a":"\u0078req_1_2_x"}"#));
+        assert!(may_name_external(br#"{"a":"Ask EXTERNAL:p1:e1"}"#));
         assert!(!may_name_external(br#"{"a":"plain text"}"#));
         let app = router(public_read_state("tok"));
         let id = "RESULT-XREQ_0123456789ABCDEF_9_X";
@@ -6369,6 +6386,58 @@ mod tests {
             let body = body_json(response).await.to_string();
             assert!(body.contains("card_keys"), "{uri}: {body}");
             assert!(!body.contains("legacy_revision"), "{uri}: {body}");
+        }
+    }
+
+    /// The stored updates a device's copy of a question keeps beside its
+    /// keys for an older snooze (`legacy_updates`) never leave the server:
+    /// a question here and one on a Fleet host, each with an external wake
+    /// prompt as an update, carry them on the device's read inside, and no
+    /// answer to the device or to the operator holds them.
+    #[tokio::test]
+    async fn no_answer_carries_a_questions_stored_updates() {
+        let wake_prompt = "[tend] 2 external assignments have a new question from @muse.";
+        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
+        let console = super::super::external_work::relay_console;
+        for (store, session) in [(&*state.collaboration, "sess-here"), (&*remote, "sess-a")] {
+            let id = ask_on(store, session, "Merge it?").await;
+            let mut from = console();
+            from.console = false;
+            from.agent_session_id = session.into();
+            from.pane = "%7".into();
+            store
+                .update_request(&from, &id, wake_prompt.into())
+                .await
+                .unwrap();
+            let inside = crate::decision_queue::read_pending_for(
+                &crate::review::ReviewStore::in_memory(),
+                store,
+                &[],
+                10,
+                true,
+                crate::collaboration::ExternalCards::Hide,
+            )
+            .await;
+            assert!(
+                serde_json::to_string(&inside)
+                    .unwrap()
+                    .contains("legacy_updates"),
+                "{inside:?}"
+            );
+        }
+        let device = matrix_device(&app, Some("operate")).await;
+        for uri in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await.to_string();
+            assert!(body.contains("card_keys"), "{uri}: {body}");
+            assert!(body.contains("sess-a"), "{uri}: {body}");
+            assert!(!body.contains("legacy_updates"), "{uri}: {body}");
+        }
+        for uri in ["/api/decisions", "/api/home"] {
+            let body = owner_get(&app, uri).await.to_string();
+            assert!(body.contains("Merge it?"), "{uri}: {body}");
+            assert!(!body.contains("legacy_updates"), "{uri}: {body}");
         }
     }
 

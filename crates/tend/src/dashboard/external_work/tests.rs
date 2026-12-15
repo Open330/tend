@@ -4640,6 +4640,82 @@ async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_ow
     assert_eq!(text, unknown_text);
 }
 
+/// An external endpoint's identity (`external:<participant>:<engagement>`,
+/// the session id of an external participant's engagement) written into an
+/// ordinary question's body and `decision.needed`, and into a waiting
+/// agent's notification: a device's queue, its Home and Your turn, and the
+/// source read a Fleet host answers a device, never read either part; the
+/// owner reads every word.
+#[tokio::test]
+async fn an_external_endpoints_identity_reads_redacted_for_everyone_but_the_owner() {
+    use crate::collaboration::HumanAction;
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let identity = format!(
+        "{}{pid}:{}",
+        crate::collaboration::EXTERNAL_SESSION_PREFIX,
+        engagement.id
+    );
+    let question = env
+        .state
+        .collaboration
+        .create(
+            agent(None),
+            relay_console(),
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: format!("Ask {identity} which branch."),
+                decision: Some(crate::decision::Decision {
+                    needed: Some(format!("Can I reply to {identity}?")),
+                    ..crate::decision::Decision::default()
+                }),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut waiting = crate::agent_locator::tests::agent("waits", None);
+    waiting.state = crate::event::AgentState::WaitingInput;
+    waiting.last_notification = Some(format!("Reply to {identity}?"));
+    env.state.store.hydrate(vec![waiting]).await;
+    let leaks = |text: &str| text.contains(&pid) || text.contains(&engagement.id);
+    let device = device_token(&env).await;
+    for path in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+        env.state.home_sources.forget_boards().await;
+        let (status, read) = env.get(path, &device).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {read}");
+        let text = read.to_string();
+        assert!(!leaks(&text), "{path}: {text}");
+    }
+    let (_, queue) = env.get("/api/decisions", &device).await;
+    let text = queue.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(text.contains("Ask [external] which branch."), "{text}");
+    assert!(text.contains("Can I reply to [external]?"), "{text}");
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = owner.to_string();
+    assert!(
+        text.contains(&format!("Ask {identity} which branch.")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Reply to {identity}?")), "{text}");
+    let agents = env.state.store.snapshot().await;
+    let source = crate::decision_queue::read_pending_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        &agents,
+        50,
+        true,
+        crate::collaboration::ExternalCards::Hide,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(text.contains(&question) && !leaks(&text), "{text}");
+}
+
 /// A paired device's explicit approval decision is guarded at the write,
 /// like its plain answer: a card that is external by the time the reply
 /// commits (here, one the route never checked) reads as an unknown id and

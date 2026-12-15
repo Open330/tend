@@ -3625,6 +3625,34 @@ async fn public_search_and_filters_never_confirm_a_masked_field() {
             ..CollaborationQuery::default()
         };
         assert_eq!(total(operator).await.0, 1);
+        // An external endpoint's identity in a searched field is masked
+        // the same way: neither part of it finds the row for that reader.
+        store
+            .create(
+                pane("%3", "third"),
+                pane("%4", "fourth"),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    work_id: Some("External:pt9secret:eng9secret".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for part in ["pt9secret", "eng9secret"] {
+            assert_eq!(total(public(Some(part), None)).await.0, 0, "{part}");
+            assert_eq!(
+                total(public(Some(part), None)).await,
+                total(public(Some("zz9made"), None)).await
+            );
+            let operator = CollaborationQuery {
+                search: Some(part.into()),
+                ..CollaborationQuery::default()
+            };
+            assert_eq!(total(operator).await.0, 1, "{part}");
+        }
     }
 }
 

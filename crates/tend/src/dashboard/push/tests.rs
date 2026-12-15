@@ -712,6 +712,32 @@ async fn content_is_sent_only_when_both_sides_allow_it_at_send_time() {
     assert!(!without.to_string().contains(&id));
 }
 
+/// A content alert's preview never reads an external endpoint's identity
+/// (`external:<participant>:<engagement>`): the review it previews names
+/// one, so the phone gets the generic words; the operator's queue keeps it.
+#[tokio::test]
+async fn a_content_preview_never_reads_an_external_endpoints_identity() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], true)).await;
+    let (asks, _) = pair(&h.app, "asks").await;
+    register(&h.app, &asks, PHONE_A, "production", true).await;
+    tick(&h, 0).await;
+    let id = review(&h.state, "Reply to external:p1:e1 now?").await;
+    tick(&h, 15).await;
+    let sent = fake.take();
+    assert_eq!(sent.len(), 1);
+    let raw = sent[0].body.to_string();
+    assert!(!raw.contains("p1:e1"), "{raw}");
+    assert!(!raw.to_ascii_lowercase().contains("external:"), "{raw}");
+    let (status, owner) = call(&h.app, "GET", "/api/decisions", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    assert!(
+        owner.to_string().contains("Reply to external:p1:e1 now?"),
+        "{owner}"
+    );
+    assert!(owner.to_string().contains(&id), "{owner}");
+}
+
 #[tokio::test]
 async fn a_host_that_does_not_allow_content_never_sends_it() {
     let fake = Fake::start().await;

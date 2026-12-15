@@ -820,6 +820,10 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
             {"agent_session_id": "asks", "state": "waiting_input", "last_prompt": "fix toast",
              "started_at": "2026-11-16T00:00:00Z",
              "awaiting_reply": {"question": "Merge xreq_0123456789abcdef_9_x now?", "since": moment}},
+            {"agent_session_id": "endpoint", "state": "waiting_input", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z",
+             "last_notification": "Reply to external:p1:e1?",
+             "awaiting_reply": {"question": "Tell EXTERNAL:p1:e1 the branch?", "since": moment}},
         ]);
         json!({
             "generated_at": "2026-11-16T01:00:00Z",
@@ -852,6 +856,15 @@ fn the_device_fleet_shows_no_moment_of_an_external_wake() {
     let asks = &before["hosts"][0]["remote"]["agents"][2];
     assert_eq!(asks["agent_session_id"], "asks", "{before}");
     assert!(asks.get("awaiting_reply").is_none(), "{before}");
+    // An external endpoint's identity, in any case, goes the same way, on
+    // this host and on the Fleet host alike.
+    for host in 0..2 {
+        let endpoint = &before["hosts"][host]["remote"]["agents"][3];
+        assert_eq!(endpoint["agent_session_id"], "endpoint", "{before}");
+        assert!(endpoint.get("awaiting_reply").is_none(), "{before}");
+        assert!(endpoint.get("last_notification").is_none(), "{before}");
+    }
+    assert!(!before.to_string().contains("p1:e1"), "{before}");
 }
 
 #[tokio::test]

@@ -520,7 +520,7 @@ pub(in crate::dashboard) async fn board_sections(
 /// This host's [`board_sections`] entry.
 async fn local_board_section(state: &AppState, alias: String, limit: usize) -> serde_json::Value {
     let agents = state.store.snapshot().await;
-    let ((mut held, mut device), mut external) = tokio::join!(
+    let (views, mut external) = tokio::join!(
         crate::decision_queue::read_pending_both(
             &state.reviews,
             &state.collaboration,
@@ -536,14 +536,18 @@ async fn local_board_section(state: &AppState, alias: String, limit: usize) -> s
             ExternalCards::Only,
         ),
     );
+    let crate::decision_queue::QueueViews {
+        owner: mut held,
+        owner_shown,
+        device,
+        device_stored,
+    } = views;
+    let mut device = device.unwrap_or_default();
     super::turn_people::enrich(state, &mut held, None).await;
     super::turn_people::enrich(state, &mut device, None).await;
     super::turn_people::enrich(state, &mut external, None).await;
-    let shown: Vec<serde_json::Value> = device
-        .items
-        .iter()
-        .map(|item| serde_json::to_value(item).unwrap_or_default())
-        .collect();
+    let json =
+        |item: &crate::decision_queue::PendingItem| serde_json::to_value(item).unwrap_or_default();
     let mut section = json!({
         "alias": alias, "local": true, "control": true,
         "decides_reviews": true,
@@ -557,13 +561,32 @@ async fn local_board_section(state: &AppState, alias: String, limit: usize) -> s
         .pointer_mut("/queue/items")
         .and_then(serde_json::Value::as_array_mut)
     {
-        for (item, shown) in items.iter_mut().zip(shown) {
-            item["device_view"] = shown;
+        for (item, shown) in items.iter_mut().zip(&owner_shown) {
+            item["device_view"] = json(shown);
         }
     }
+    // A device's own page (ordered and bounded on what it receives), each
+    // card as stored with the device's words as `device_view`: the device's
+    // copy of the board is drafted from these ([`device_page_sections`]).
+    let mut page = serde_json::to_value(&device).unwrap_or_default();
+    page["items"] = device_stored
+        .iter()
+        .zip(&device.items)
+        .map(|(stored, shown)| {
+            let mut item = json(stored);
+            item["device_view"] = json(shown);
+            item
+        })
+        .collect();
+    section[DEVICE_PAGE] = page;
     add_external_cards(&mut section, &json!({"queue": external}));
     section
 }
+
+/// A section's own page for a paired device, where it differs from the
+/// operator's ([`local_board_section`]): taken out of the operator's
+/// sections, it replaces the queue in [`device_page_sections`].
+const DEVICE_PAGE: &str = "device_page";
 
 /// A queue item's identity within its host: kind and id.
 fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
@@ -735,6 +758,9 @@ pub(in crate::dashboard) fn owner_sections(
             // `device_unreadable` stays: the board leaves such a host's
             // approvals out of what a unit's revision says is visible.
             let mut section = section.clone();
+            if let Some(fields) = section.as_object_mut() {
+                fields.remove(DEVICE_PAGE);
+            }
             if let Some(items) = section
                 .pointer_mut("/queue/items")
                 .and_then(serde_json::Value::as_array_mut)
@@ -772,6 +798,7 @@ pub(in crate::dashboard) fn device_sections(
             if let Some(fields) = section.as_object_mut() {
                 fields.remove("external_truncated");
                 fields.remove("external_unavailable");
+                fields.remove(DEVICE_PAGE);
             }
             if let Some(items) = section
                 .pointer_mut("/queue/items")
@@ -786,6 +813,46 @@ pub(in crate::dashboard) fn device_sections(
             section
         })
         .collect()
+}
+
+/// The sections a paired device's own board is drafted from: per host its
+/// own page where the read gave one ([`DEVICE_PAGE`]: this host's, ordered
+/// and bounded on what the device receives), else the operator's items. It
+/// gives the cards as stored (for the draft) and as [`device_sections`]
+/// words them (for the device's copy): the same cards, so the draft and the
+/// copy agree, with that page's `truncated`.
+pub(in crate::dashboard) fn device_page_sections(
+    sections: &[serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let paged: Vec<serde_json::Value> = sections
+        .iter()
+        .map(|section| {
+            let mut section = section.clone();
+            let Some(page) = section
+                .as_object_mut()
+                .and_then(|fields| fields.remove(DEVICE_PAGE))
+            else {
+                return section;
+            };
+            // The operator's external cards stay for the operator's words
+            // ([`device_sections`] drops them).
+            let external: Vec<serde_json::Value> = section
+                .pointer("/queue/items")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| super::external_work::is_external_item(item))
+                .cloned()
+                .collect();
+            let mut items = page["items"].as_array().cloned().unwrap_or_default();
+            items.extend(external);
+            section["queue"]["items"] = json!(items);
+            section["queue"]["truncated"] = page["truncated"].clone();
+            section
+        })
+        .collect();
+    let visible = device_sections(&paged);
+    (owner_sections(&paged), visible)
 }
 
 /// Per host whose number is known, the audiences of the external cards
@@ -3404,5 +3471,66 @@ mod generation_tests {
         let mut moved = plain.clone();
         moved["since"] = json!("2026-12-14T00:00:45Z");
         assert!(!same(&moved));
+    }
+}
+
+#[cfg(test)]
+mod per_view_page_tests {
+    use crate::collaboration::{HumanAction, NewRequest, Participant};
+    use serde_json::Value;
+
+    /// This host's 300 questions of 16 KiB, each body one external row's id
+    /// (a device reads `[external]`): the operator's Home reads its page cut
+    /// within the budget, as main does; a device's board is drafted from its
+    /// own page, all 300 cards and not cut. The operator's sections never
+    /// carry the device's page.
+    #[tokio::test]
+    async fn each_board_reads_its_own_page() {
+        let state = crate::dashboard::AppState::new(
+            crate::Store::shared(),
+            std::sync::Arc::new(crate::dashboard::DashboardConfig::loopback_default()),
+            std::sync::Arc::new(crate::tmux::scanner::PaneCache::new(
+                std::time::Duration::from_secs(1),
+            )),
+            crate::session::PtySessionBackend::shared(),
+        );
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        for n in 0..300 {
+            state
+                .collaboration
+                .create(
+                    crate::collaboration::test_support::participant(
+                        &format!("%{n}"),
+                        &format!("sess-{n}"),
+                    ),
+                    Participant::operator_console(),
+                    NewRequest {
+                        body: body.clone(),
+                        human_action: Some(HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let sections = super::board_sections(&state, 300, false).await;
+        let own = super::owner_sections(&sections);
+        assert!(own[0].get(super::DEVICE_PAGE).is_none());
+        let owner_items = own[0]["queue"]["items"].as_array().unwrap();
+        assert!(owner_items.len() < 300, "{}", owner_items.len());
+        let bytes: usize = owner_items.iter().map(|item| item.to_string().len()).sum();
+        assert!(bytes <= crate::decision_queue::MAX_QUEUE_BYTES, "{bytes}");
+        assert_eq!(own[0]["queue"]["truncated"], true);
+        let (drafted, visible) = super::device_page_sections(&sections);
+        assert_eq!(drafted[0]["queue"]["items"].as_array().unwrap().len(), 300);
+        assert_eq!(visible[0]["queue"]["items"].as_array().unwrap().len(), 300);
+        assert_eq!(visible[0]["queue"]["truncated"], false);
+        assert!(!visible[0].to_string().contains("zzzz"));
+
+        let host = |board: &Value| board["decision_hosts"][0]["truncated"].clone();
+        let owner = crate::dashboard::home::board(&state, 300).await;
+        assert_eq!(host(&owner), true, "{}", owner["decision_hosts"]);
+        let (device, _) = crate::dashboard::home::device_raw_board(&state, 300, false).await;
+        assert_eq!(host(&device), false, "{}", device["decision_hosts"]);
     }
 }

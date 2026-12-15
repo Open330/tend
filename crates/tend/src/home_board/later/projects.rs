@@ -86,6 +86,10 @@ pub(crate) fn owner_sample(owner: &Value) -> Value {
     if let Some(fields) = owner.as_object_mut() {
         fields.remove(QUIET_SAMPLE);
     }
+    // Which cards are external participants' is read before redaction,
+    // which turns their sender (`external:<participant>:<engagement>`)
+    // into the placeholder.
+    flag_external(&mut owner);
     crate::collaboration::redact::redact_value(&mut owner);
     let activity = Activity::read(&owner);
     serde_json::to_value(QuietSample {
@@ -94,6 +98,25 @@ pub(crate) fn owner_sample(owner: &Value) -> Value {
         read: activity.read,
     })
     .unwrap_or_default()
+}
+
+/// Every object of `value` that is an external participant's card
+/// ([`crate::home_board::is_external_item`]) flagged `external`, so the
+/// classification holds once its sender is redacted.
+fn flag_external(value: &mut Value) {
+    let flagged = value.get("entry").is_some() && crate::home_board::is_external_item(value);
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(flag_external),
+        Value::Object(fields) => {
+            for child in fields.values_mut() {
+                flag_external(child);
+            }
+            if flagged {
+                fields.insert("external".into(), Value::Bool(true));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The snooze events (current and as a baseline saved before cards carried
@@ -142,26 +165,31 @@ pub(super) struct Activity {
     external: HashSet<String>,
     /// Whether `external` came from the canonical list on a device's board.
     canonical: bool,
-    /// The hosts whose queue this board did not read in full, a cut page
-    /// aside ([`unread_queues`]): the board may not fold an agent into its
-    /// question there, so a device's read decides nothing for them
+    /// The hosts whose queue this board did not read in full or read cut
+    /// ([`unread_queues`]): the board may not fold an agent into its
+    /// question there, or its page may hold other cards than the
+    /// operator's, so a device's read decides nothing for them
     /// ([`Activity::device_wake_reason`]).
     unread_queues: HashSet<String>,
     observed: OffsetDateTime,
 }
 
-/// The board's decision hosts it did not read in full, a cut page aside:
-/// one that needs an update, failed, or left a source out (`covers`
-/// short, or an `unavailable` note such as a failed human-request read).
+/// The board's decision hosts it did not read in full: one that needs an
+/// update, failed, or left a source out (`covers` short, or an
+/// `unavailable` note such as a failed human-request read), or whose page
+/// was cut (`truncated`: a device's page is cut on what the device
+/// receives, so it can hold cards the operator's page does not, and the
+/// other way round).
 fn unread_queues(board: &Value) -> HashSet<String> {
     board["decision_hosts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|host| {
-            host["covers"]
-                .as_array()
-                .is_none_or(|covers| covers.len() < 3)
+            host["truncated"] == true
+                || host["covers"]
+                    .as_array()
+                    .is_none_or(|covers| covers.len() < 3)
                 || host["unavailable"]
                     .as_array()
                     .is_some_and(|reasons| !reasons.is_empty())
@@ -196,17 +224,16 @@ fn external_card(card: &Value) -> bool {
 }
 
 /// The event a baseline saved before cards carried keys holds for a card:
-/// main's, from its revision as stored, with its updates as this board
-/// shows them.
+/// main's, from its revision and its updates as stored. A paired device's
+/// copy of a question whose updates its rewrite changed carries the stored
+/// ones beside its keys ([`crate::decision_queue::CardKeys::legacy_updates`],
+/// server-side only), so its read and the operator's compute the same event;
+/// any other card's updates are as stored on this board.
 fn legacy_event(card: &Value) -> String {
-    public_id(
-        &json!([
-            identity(card),
-            legacy_revision(card),
-            card["entry"]["updates"]
-        ])
-        .to_string(),
-    )
+    let updates = super::card_keys(card)
+        .and_then(|keys| keys.get(crate::decision_queue::LEGACY_UPDATES_FIELD))
+        .unwrap_or(&card["entry"]["updates"]);
+    public_id(&json!([identity(card), legacy_revision(card), updates]).to_string())
 }
 
 /// A card's snooze event: keyed when the card carries keys (a unit's from

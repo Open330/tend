@@ -3287,7 +3287,8 @@ fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
 }
 
 /// Whether a searched field may hold a word of the external shape (an
-/// `xreq_`/`xdispatch-` id, or an `_x`/`-x` tail; case ignored): for a
+/// `xreq_`/`xdispatch-` id, an `_x`/`-x` tail, or an external endpoint's
+/// `external:` identity; case ignored): for a
 /// reader who is not the operator such a field is matched as the
 /// placeholder alone ([`redact::PLACEHOLDER`]), never by what it holds, so
 /// neither a match nor a total confirms text the response masks. Broader
@@ -3296,7 +3297,7 @@ fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
 /// only harder to find, by its own visible content, never by what exists.
 fn may_hold_external(field: &str) -> bool {
     let field = field.to_ascii_lowercase();
-    ["xreq_", "xdispatch-", "_x", "-x"]
+    ["xreq_", "xdispatch-", "_x", "-x", EXTERNAL_SESSION_PREFIX]
         .iter()
         .any(|marker| field.contains(marker))
 }
@@ -3322,8 +3323,10 @@ fn masked_search_field_sql(expr: &str) -> String {
     format!(
         "CASE WHEN instr(lower({expr}), 'xreq_') > 0 OR instr(lower({expr}), 'xdispatch-') > 0 \
          OR instr(lower({expr}), '_x') > 0 OR instr(lower({expr}), '-x') > 0 \
+         OR instr(lower({expr}), '{session}') > 0 \
          THEN '{placeholder}' ELSE {expr} END",
         placeholder = redact::PLACEHOLDER,
+        session = EXTERNAL_SESSION_PREFIX,
     )
 }
 

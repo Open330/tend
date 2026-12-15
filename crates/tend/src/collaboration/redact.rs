@@ -1,7 +1,10 @@
 //! One redactor for every response a reader other than the operator gets:
 //! every word shaped like an external row's id (`xreq_…`, `xdispatch-…`,
 //! [`crate::collaboration::EXTERNAL_ID_PREFIXES`]), whole or cut off at a
-//! line's edge, in any string at any depth, becomes [`PLACEHOLDER`]. It
+//! line's edge, and every external endpoint's identity
+//! (`external:<participant>:<engagement>`,
+//! [`crate::collaboration::EXTERNAL_SESSION_PREFIX`]), in any string at any
+//! depth, becomes [`PLACEHOLDER`]. It
 //! reads the shape alone, never the store, so no answer can tell whether a
 //! value names a row that exists. It backs up the per-field rules
 //! (cards and fields left out, generic titles), so free text that names an
@@ -55,10 +58,44 @@ fn external_end(word: &str) -> bool {
             || rest.bytes().all(|b| matches!(b, b'a'..=b'f' | b'_' | b'-')))
 }
 
+/// The word `external` an external endpoint's identity starts with
+/// ([`crate::collaboration::EXTERNAL_SESSION_PREFIX`]).
+const SESSION_WORD: &str = "external";
+
+/// Where an external endpoint's identity (`external:<participant>`,
+/// `external:<participant>:<engagement>`, every further `:<id>` too) starts
+/// and ends in `text`, when the word at `from..to` begins one: the word is
+/// `external` (ASCII case ignored), whole or as its last `_`/`-` part
+/// (`to-external`), right before a `:` and an id character. The identity
+/// runs on through each `:` followed by an id character, so a text cut
+/// after its second `:` still loses the first part. `external: text` and a
+/// bare `external` are ordinary words.
+fn external_session(text: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    let word = &text[from..to];
+    let at = word.len().checked_sub(SESSION_WORD.len())?;
+    if !word.is_char_boundary(at)
+        || !word[at..].eq_ignore_ascii_case(SESSION_WORD)
+        || (at > 0 && !matches!(word.as_bytes()[at - 1], b'_' | b'-'))
+    {
+        return None;
+    }
+    let segment = |start: usize| -> Option<usize> {
+        let rest = text.get(start..)?.strip_prefix(':')?;
+        let len = rest.find(|c: char| !id_char(c)).unwrap_or(rest.len());
+        (len > 0).then_some(start + 1 + len)
+    };
+    let mut end = segment(to)?;
+    while let Some(next) = segment(end) {
+        end = next;
+    }
+    Some((from + at, end))
+}
+
 /// `text` with every word shaped like an external row's id
 /// ([`crate::collaboration::EXTERNAL_ID_PREFIXES`]), or its cut-off start,
 /// replaced by [`PLACEHOLDER`], and a line's first word that is the cut-off
-/// end of one too. It reads the text alone, never which rows exist, so a
+/// end of one too, and every external endpoint's identity
+/// ([`external_session`]). It reads the text alone, never which rows exist, so a
 /// value a caller sent and gets back reads the same whether or not such a
 /// row exists. `None` when nothing changed.
 #[must_use]
@@ -67,8 +104,22 @@ pub fn redact_text(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut changed = false;
+    // The end of an external endpoint's identity already replaced: its
+    // segments are not read again as words.
+    let mut consumed = 0;
     for (index, &(from, to)) in words.iter().enumerate() {
+        if from < consumed {
+            continue;
+        }
         let word = &text[from..to];
+        if let Some((at, end)) = external_session(text, from, to) {
+            out.push_str(&text[copied..at]);
+            out.push_str(PLACEHOLDER);
+            copied = end;
+            consumed = end;
+            changed = true;
+            continue;
+        }
         let before = &text[index.checked_sub(1).map_or(0, |i| words[i].1)..from];
         let starts_line = match before.rfind('\n') {
             Some(newline) => cut_filler(&before[newline + 1..]),
@@ -88,6 +139,15 @@ pub fn redact_text(text: &str) -> Option<String> {
     }
     out.push_str(&text[copied..]);
     changed.then_some(out)
+}
+
+/// Whether `text` holds an external endpoint's identity
+/// (`external:<participant>[:<engagement>]`, [`external_session`]).
+#[must_use]
+pub fn names_external_session(text: &str) -> bool {
+    words(text)
+        .iter()
+        .any(|&(from, to)| external_session(text, from, to).is_some())
 }
 
 fn words(text: &str) -> Vec<(usize, usize)> {
@@ -172,6 +232,67 @@ mod tests {
             None
         );
         assert_eq!(redact_text("cargo test — 한국어도"), None);
+    }
+
+    /// An external endpoint's identity, `external:<participant>:<engagement>`
+    /// ([`crate::collaboration::EXTERNAL_SESSION_PREFIX`]), reads as the
+    /// placeholder whole, in any case, after a `_`/`-` part, and cut after
+    /// either `:`; the classifier and the row projection take it as they
+    /// take a row id. `external` as an ordinary word, before `: ` or
+    /// inside a longer word, stays.
+    #[test]
+    fn an_external_endpoints_identity_becomes_the_placeholder() {
+        for (text, redacted) in [
+            ("Ask external:p1:e1 next", "Ask [external] next"),
+            ("external:p1:e1", "[external]"),
+            ("(EXTERNAL:P1:E1)", "([external])"),
+            (
+                "Ext from External:dots-participant:eng-secret.",
+                "Ext from [external].",
+            ),
+            (
+                "to-external:p1:e1 and x_external:p2",
+                "to-[external] and x_[external]",
+            ),
+            ("waiting on external:p1", "waiting on [external]"),
+            ("waiting on external:p1:", "waiting on [external]:"),
+            ("waiting on external:p1:e…", "waiting on [external]…"),
+            ("a external:p1:e1:more b", "a [external] b"),
+            (
+                "{\"session\":\"external:p1:e1\"}",
+                "{\"session\":\"[external]\"}",
+            ),
+        ] {
+            assert_eq!(redact_text(text).as_deref(), Some(redacted), "{text}");
+            assert!(names_external_session(text), "{text}");
+            assert!(crate::collaboration::stale_external_text(text), "{text}");
+        }
+        for text in [
+            "external: see the doc",
+            "an external participant",
+            "external",
+            "external:",
+            "external: p1",
+            "myexternal:p1:e1",
+            "externals:p1",
+            "external;p1",
+            "tend:external-outbound",
+        ] {
+            assert_eq!(redact_text(text), None, "{text}");
+            assert!(!names_external_session(text), "{text}");
+            assert!(!crate::collaboration::stale_external_text(text), "{text}");
+        }
+        let mut row = serde_json::json!({
+            "agent_session_id": "s1",
+            "last_notification": "Reply to external:p1:e1",
+            "recap": "plain",
+        });
+        assert_eq!(
+            crate::collaboration::public_omissions(&row),
+            vec!["last_notification".to_owned()]
+        );
+        redact_value(&mut row);
+        assert_eq!(row["last_notification"], "Reply to [external]");
     }
 
     #[test]
