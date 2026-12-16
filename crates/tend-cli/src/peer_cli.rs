@@ -104,7 +104,7 @@ async fn preview(client: &Client, config: &Config, request: &Value) -> Result<()
     let description = crate::mcp::preview_peer(client, request, config)
         .await
         .map_err(anyhow::Error::msg)?;
-    println!("Delegate to worker → {description}");
+    println!("Delivery preview → {description}");
     Ok(())
 }
 

@@ -64,6 +64,23 @@ pub struct CollaborationHealth {
     pub stale_queued: usize,
     pub stale_quiet_notices: usize,
     pub example_quiet_notice_ids: Vec<String>,
+    /// Ordinary agent requests still claimed without a reply more than 24h
+    /// after the claim, excluding ones already counted as interrupted and
+    /// human or Tend service questions. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stale_claimed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub example_stale_claimed_ids: Vec<String>,
+    /// Requests still queued more than 5 minutes after send to a pane whose
+    /// agent has not registered a session (`pending-pane:`/`pending-launch:`
+    /// placeholder). An early signal, independent of the 24h backlog: these
+    /// can also be counted in `stale_queued` once old enough. The mailbox
+    /// alone cannot tell a slow start from a pane that is gone, so this is
+    /// not evidence that any process exited. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub awaiting_registration: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub example_awaiting_registration_ids: Vec<String>,
     /// How agent requests that expected a reply ended, per 7-day bucket
     /// back from now (newest first), so a delivery default can be judged on
     /// evidence. Absent from older daemons.
@@ -100,6 +117,23 @@ pub struct WeeklyOutcome {
     /// Omitted when the bucket has no Worker requests or on older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_delivery: Option<WorkerDeliveryOutcome>,
+    /// User-authorized agent requests to a protected primary, kept apart
+    /// from Worker delivery. Omitted when none or on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_delivery: Option<PrimaryDeliveryOutcome>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrimaryDeliveryOutcome {
+    #[serde(default)]
+    pub requests: usize,
+    #[serde(default)]
+    pub still_queued_over_5m: usize,
+    /// Claimed more than 5 minutes after send.
+    #[serde(default)]
+    pub slow_claims: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_to_claim: Option<DeliveryPercentiles>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,24 +259,65 @@ fn first_delivery_evidence(
 
 impl WorkerDeliveryOutcome {
     fn record(&mut self, request: &CollaborationRequest, now: OffsetDateTime) {
-        const THRESHOLD: time::Duration = time::Duration::minutes(5);
         self.requests += 1;
         let Some(claimed_at) = request.claimed_at else {
-            if request.status == RequestStatus::Queued && now - request.created_at > THRESHOLD {
+            if request.status == RequestStatus::Queued && now - request.created_at > SLOW_CLAIM {
                 self.still_queued_over_5m += 1;
             }
             return;
         };
-        if claimed_at - request.created_at <= THRESHOLD {
+        if claimed_at - request.created_at <= SLOW_CLAIM {
             return;
         }
         let earliest = first_delivery_evidence(request, claimed_at);
         match earliest {
-            Some(at) if at - request.created_at <= THRESHOLD => self.slow_claim_early_evidence += 1,
+            Some(at) if at - request.created_at <= SLOW_CLAIM => {
+                self.slow_claim_early_evidence += 1;
+            }
             Some(_) => self.slow_claim_late_evidence += 1,
             None => self.slow_claim_no_evidence += 1,
         }
     }
+}
+
+const SLOW_CLAIM: time::Duration = time::Duration::minutes(5);
+
+impl PrimaryDeliveryOutcome {
+    fn record(
+        &mut self,
+        request: &CollaborationRequest,
+        now: OffsetDateTime,
+        claims: &mut Vec<u64>,
+    ) {
+        self.requests += 1;
+        let Some(claimed_at) = request.claimed_at else {
+            if request.status == RequestStatus::Queued && now - request.created_at > SLOW_CLAIM {
+                self.still_queued_over_5m += 1;
+            }
+            return;
+        };
+        if claimed_at > now {
+            return;
+        }
+        if claimed_at - request.created_at > SLOW_CLAIM {
+            self.slow_claims += 1;
+        }
+        collect_duration(claims, request.created_at, Some(claimed_at));
+    }
+}
+
+/// Ordinary user-authorized work to a protected primary: not a Worker, the
+/// operator console, an external endpoint or a Tend service question.
+fn is_primary_delivery(request: &CollaborationRequest) -> bool {
+    request.user_authorized
+        && request.to.launch_purpose == LaunchPurpose::Primary
+        && !request.to.is_external()
+        && !request.from.is_external()
+        && !request
+            .from
+            .agent_session_id
+            .starts_with(super::EXTERNAL_SESSION_PREFIX)
+        && request.system_ask.is_none()
 }
 
 /// Buckets reported by [`CollaborationStore::health`].
@@ -264,6 +339,7 @@ fn weekly_outcomes<'a>(
     let mut timings: Vec<WorkerTimingSamples> = (0..OUTCOME_WEEKS)
         .map(|_| WorkerTimingSamples::default())
         .collect();
+    let mut primary_claims: Vec<Vec<u64>> = (0..OUTCOME_WEEKS).map(|_| Vec::new()).collect();
     for request in requests {
         if !request.expects_reply
             || request.kind == RequestKind::Notice
@@ -290,6 +366,11 @@ fn weekly_outcomes<'a>(
                 .worker_delivery
                 .get_or_insert_with(WorkerDeliveryOutcome::default)
                 .record(request, now);
+        } else if is_primary_delivery(request) {
+            bucket
+                .primary_delivery
+                .get_or_insert_with(PrimaryDeliveryOutcome::default)
+                .record(request, now, &mut primary_claims[week]);
         }
         bucket.requests += 1;
         if request.reply.is_some() {
@@ -317,10 +398,46 @@ fn weekly_outcomes<'a>(
             worker.timings = timings.summarize();
         }
     }
+    for (week, claims) in weeks.iter_mut().zip(primary_claims) {
+        if let Some(primary) = &mut week.primary_delivery {
+            primary.created_to_claim = percentiles(claims);
+        }
+    }
     weeks
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 impl CollaborationRequest {
+    /// Include work sent by an operator to an agent. Human decisions and
+    /// interrupted originals have their own queues.
+    fn is_stale_claimed_agent_request(&self, cutoff: OffsetDateTime) -> bool {
+        self.status == RequestStatus::Claimed
+            && self.reply.is_none()
+            && self.expects_reply
+            && self.kind != RequestKind::Notice
+            && self.human_action.is_none()
+            && !self.to.console
+            && self.system_ask.is_none()
+            && !self.from.agent_session_id.starts_with("tend:")
+            && !self.peer_interrupted()
+            && self.claimed_at.is_some_and(|at| at < cutoff)
+    }
+
+    /// Queued for a placeholder recipient (a pane whose agent never
+    /// registered) since before `cutoff`. Human items are excluded: they go
+    /// to the console, never to a pending pane.
+    fn is_awaiting_registration(&self, cutoff: OffsetDateTime) -> bool {
+        self.status == RequestStatus::Queued
+            && !self.to.console
+            && !self.to.is_external()
+            && super::is_pending_session(&self.to.agent_session_id)
+            && self.created_at < cutoff
+    }
+
     pub fn is_undelivered_quiet_notice(&self) -> bool {
         self.kind == RequestKind::Notice
             && !self.expects_reply
@@ -347,11 +464,19 @@ impl CollaborationStore {
     pub async fn health(&self) -> Result<CollaborationHealth, CollaborationError> {
         self.ensure_enabled()?;
         let requests = self.requests.read().await;
-        let cutoff = OffsetDateTime::now_utc() - time::Duration::days(1);
+        let now = OffsetDateTime::now_utc();
+        let cutoff = now - time::Duration::days(1);
+        let registration_cutoff = now - SLOW_CLAIM;
         let mut health = CollaborationHealth::default();
         let mut interrupted_examples = Vec::new();
         let mut quiet_examples = Vec::new();
+        let mut stale_claimed_examples = Vec::new();
+        let mut registration_examples = Vec::new();
         for request in requests.values() {
+            if request.is_awaiting_registration(registration_cutoff) {
+                health.awaiting_registration += 1;
+                sample(&mut registration_examples, request);
+            }
             health.pending_recovery_decisions += usize::from(
                 request.from.agent_session_id == "tend:peer-recovery"
                     && request.needs_human_response(),
@@ -374,10 +499,22 @@ impl CollaborationStore {
                     sample(&mut quiet_examples, request);
                 }
             }
+            if request.is_stale_claimed_agent_request(cutoff) {
+                health.stale_claimed += 1;
+                sample(&mut stale_claimed_examples, request);
+            }
         }
-        health.weekly_outcomes = weekly_outcomes(requests.values(), OffsetDateTime::now_utc());
+        health.example_awaiting_registration_ids = registration_examples
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        health.weekly_outcomes = weekly_outcomes(requests.values(), now);
         health.example_request_ids = interrupted_examples.into_iter().map(|(_, id)| id).collect();
         health.example_quiet_notice_ids = quiet_examples.into_iter().map(|(_, id)| id).collect();
+        health.example_stale_claimed_ids = stale_claimed_examples
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
         Ok(health)
     }
 }
@@ -474,6 +611,70 @@ mod tests {
                     }),
                 },
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn primary_delivery_counts_only_user_authorized_ordinary_requests() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut request = store
+            .create(
+                participant("sender"),
+                participant("primary"),
+                NewRequest {
+                    body: "primary delivery test".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        request.user_authorized = true;
+        let sent = request.created_at;
+        let after = |minutes| sent + time::Duration::minutes(minutes);
+        let mut rows = vec![request.clone()]; // Still queued over 5m.
+        request.claimed_at = Some(after(2));
+        rows.push(request.clone());
+        request.claimed_at = Some(after(9));
+        rows.push(request.clone()); // Slow claim.
+        let mut excluded = request.clone();
+        excluded.user_authorized = false;
+        rows.push(excluded);
+        let mut excluded = request.clone();
+        excluded.from.agent_session_id = "tend:service".into();
+        rows.push(excluded);
+        let mut excluded = request.clone();
+        excluded.from.agent_session_id = format!("{}p:e", super::super::EXTERNAL_SESSION_PREFIX);
+        rows.push(excluded);
+        let mut excluded = request.clone();
+        excluded.to.console = true;
+        rows.push(excluded);
+        request.to.launch_purpose = LaunchPurpose::Worker;
+        rows.push(request); // Counted as Worker delivery, not primary.
+        let weeks = weekly_outcomes(rows.iter(), after(12));
+        assert_eq!(
+            weeks[0].primary_delivery,
+            Some(PrimaryDeliveryOutcome {
+                requests: 3,
+                still_queued_over_5m: 1,
+                slow_claims: 1,
+                created_to_claim: Some(DeliveryPercentiles {
+                    samples: 2,
+                    p50_ms: 120_000,
+                    p95_ms: 540_000,
+                }),
+            })
+        );
+        assert_eq!(weeks[0].worker_delivery.as_ref().unwrap().requests, 1);
+        assert!(weeks[1].primary_delivery.is_none());
+        let legacy: WeeklyOutcome = serde_json::from_value(serde_json::json!({
+            "since": "2026-12-01", "requests": 0, "replied": 0, "expired": 0, "open": 0,
+            "reply_overdue": 0, "wake_unsubmitted": 0, "other_interruptions": 0,
+            "primary_delivery": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.primary_delivery,
+            Some(PrimaryDeliveryOutcome::default())
         );
     }
 
@@ -579,6 +780,154 @@ mod tests {
         assert!(serialized.len() < 1500);
         assert_eq!(*store.requests.read().await, before);
         assert!(!changes.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn health_reports_long_claimed_agent_requests_apart_from_interruptions() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let old = OffsetDateTime::now_utc() - time::Duration::days(2);
+        let mut stale_ids = Vec::new();
+        for index in 0..11 {
+            let mut request = store
+                .create(
+                    participant("a"),
+                    participant("b"),
+                    NewRequest {
+                        body: format!("PRIVATE claimed-{index}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            request.status = RequestStatus::Claimed;
+            request.created_at = old - time::Duration::minutes(index);
+            request.claimed_at = Some(old);
+            match index {
+                0 => {
+                    request.from = Participant::console(request.from.room.clone());
+                    stale_ids.push((request.created_at, request.id.clone()));
+                }
+                // Claimed recently even though sent long ago.
+                4 => request.claimed_at = Some(OffsetDateTime::now_utc()),
+                // Legacy row without a recorded claim time.
+                5 => request.claimed_at = None,
+                // Already reported as an interruption.
+                6 => {
+                    request.interruption = Some(PeerInterruption {
+                        request_id: request.id.clone(),
+                        reason: "reply_overdue".into(),
+                        active: true,
+                        observed_at: old,
+                        reset_at: None,
+                        action_request_id: None,
+                        decision: None,
+                        healthy_since: None,
+                        reason_since: None,
+                    });
+                }
+                // A person's question.
+                7 => {
+                    request.kind = RequestKind::Question;
+                    request.human_action = Some(HumanAction::Choice);
+                    request.to = Participant::console(request.from.room.clone());
+                }
+                // Tend's own service request.
+                8 => request.from.agent_session_id = "tend:peer-recovery".into(),
+                // A notice owes no reply.
+                9 => {
+                    request.kind = RequestKind::Notice;
+                    request.expects_reply = false;
+                }
+                // Finished requests are not stale claims.
+                10 => request.status = RequestStatus::Completed,
+                _ => stale_ids.push((request.created_at, request.id.clone())),
+            }
+            store
+                .requests
+                .write()
+                .await
+                .insert(request.id.clone(), request);
+        }
+        let before = store.requests.read().await.clone();
+        let changes = store.subscribe();
+        let health = store.health().await.unwrap();
+        assert_eq!(health.stale_claimed, 4);
+        assert_eq!(health.interrupted_requests, 1);
+        stale_ids.sort_unstable();
+        let expected: Vec<_> = stale_ids.into_iter().take(3).map(|(_, id)| id).collect();
+        assert_eq!(health.example_stale_claimed_ids, expected);
+        let serialized = serde_json::to_string(&health).unwrap();
+        assert!(!serialized.contains("PRIVATE"));
+        assert_eq!(*store.requests.read().await, before);
+        assert!(!changes.has_changed().unwrap());
+        // Older clients and daemons see the same wire shape when nothing is stale.
+        let empty = serde_json::to_value(CollaborationHealth::default()).unwrap();
+        assert!(empty.get("stale_claimed").is_none());
+        assert!(empty.get("example_stale_claimed_ids").is_none());
+        let legacy: CollaborationHealth = serde_json::from_value(serde_json::json!({
+            "interrupted_requests": 0, "binding_unavailable": 0,
+            "pending_recovery_decisions": 0, "example_request_ids": [],
+            "stale_queued": 0, "stale_quiet_notices": 0, "example_quiet_notice_ids": []
+        }))
+        .unwrap();
+        assert_eq!(legacy.stale_claimed, 0);
+    }
+
+    #[tokio::test]
+    async fn health_flags_requests_waiting_on_an_unregistered_pane_early() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let now = OffsetDateTime::now_utc();
+        let mut expected = Vec::new();
+        for index in 0..6 {
+            let mut request = store
+                .create(
+                    participant("a"),
+                    participant("b"),
+                    NewRequest {
+                        body: format!("PRIVATE pending-{index}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            request.to.agent_session_id =
+                format!("{}default:%{index}", super::super::PENDING_SESSION_PREFIX);
+            request.created_at = now - time::Duration::minutes(10 + index);
+            match index {
+                // Too recent for an early warning.
+                1 => request.created_at = now - time::Duration::minutes(2),
+                // Already claimed by the session that registered there.
+                2 => request.status = RequestStatus::Claimed,
+                // A registered recipient is not awaiting registration.
+                3 => request.to.agent_session_id = "registered".into(),
+                // A launch placeholder counts too, and so does one past 24h.
+                4 => {
+                    request.to.agent_session_id = "pending-launch:l1".into();
+                    request.created_at = now - time::Duration::days(2);
+                    expected.push((request.created_at, request.id.clone()));
+                }
+                _ => expected.push((request.created_at, request.id.clone())),
+            }
+            store
+                .requests
+                .write()
+                .await
+                .insert(request.id.clone(), request);
+        }
+        let before = store.requests.read().await.clone();
+        let health = store.health().await.unwrap();
+        assert_eq!(health.awaiting_registration, 3);
+        expected.sort_unstable();
+        let expected: Vec<_> = expected.into_iter().take(3).map(|(_, id)| id).collect();
+        assert_eq!(health.example_awaiting_registration_ids, expected);
+        // Separate from the 24h backlog, which sees only the 2-day-old one.
+        assert_eq!(health.stale_queued, 1);
+        let serialized = serde_json::to_string(&health).unwrap();
+        assert!(!serialized.contains("PRIVATE"));
+        assert_eq!(*store.requests.read().await, before);
+        let empty = serde_json::to_value(CollaborationHealth::default()).unwrap();
+        assert!(empty.get("awaiting_registration").is_none());
+        assert!(empty.get("example_awaiting_registration_ids").is_none());
     }
 
     #[tokio::test]

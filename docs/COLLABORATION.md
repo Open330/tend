@@ -103,6 +103,23 @@ pane ID closes the reservation as Failed; `worker_spawn_failed` permits a retry
 after correcting the error. Missing replies or partial creation remain uncertain.
 Failed records expire after seven days on load/acquisition; uncertain records and
 purpose-grant history are not automatically removed.
+
+A request saved for a launch before its worker could take it is expired when
+that launch closes first, for example when the fenced worker process is
+observed to exit. `delivery_state` stays `expired`, but exact MCP outcomes
+(`tend_wait`, `tend_inbox view=report`, and the `tend_call_peer` result) add
+`closure_reason="worker_launch_closed_before_delivery"`, a
+`worker_launch_closure` object (`launch_id`, `reason`, `detail`, `closed_at`,
+`delivered=false`, `resubmitted=false`, `next_action`), and set
+`delivery_diagnostics.stage` to `closed_before_delivery`. `reason` is one of
+`process_exited`, `create_rejected`, `failed_before_begin`,
+`reservation_expired`, `released`, `moved`, `became_ineligible`, `drained`,
+`binding_refused` or `other`. An ordinary expiry, or a request that was
+already claimed, never carries these fields. No agent received the request
+and Tend never resends it. Repeating the call with the same `dispatch_id`
+returns the closed request rather than a second one; after fixing the cause,
+send one new request with a new `dispatch_id`. A `worker_spawn_failed` result
+without a saved request also reports `close_reason` and `close_detail`.
 Pane marks alone never establish worker purpose. A consumed grant
 cannot bootstrap another conversation in the same CLI (including `/new`).
 
@@ -437,6 +454,23 @@ worker. Then use `tend delegate codex "Review the change"` to delegate the
 request. `tend peer` remains available. Use exact pane IDs, role selectors and
 project/task/role paths for advanced targeting. The send resolves the target
 again against the live room.
+
+When a preview names a protected primary, check whether it needs explicit
+acceptance or will wait for a turn boundary. For an authorized delivery, the
+receipt distinguishes waiting for the next prompt or end of turn from a hook
+offer still awaiting a claim. Keep the same request ID in either case.
+
+`tend doctor -v` reports weekly delivery times separately for workers and
+user-authorized requests to primary sessions. The latter shows claims over
+five minutes, requests still queued past five minutes and the median and 95th
+percentile of recorded send-to-claim times. Only requests expecting a reply
+are included.
+
+`tend doctor` separately reports agent requests still awaiting a reply more
+than 24 hours after a claim. It includes tasks sent by the operator, excludes
+human decisions and reports active interruptions separately. Inspect a sample
+with `tend msg list --request-id REQUEST --full` and check existing work before
+considering a handoff. The check leaves the request open.
 
 ## Quiet progress and actionable notifications
 

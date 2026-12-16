@@ -269,7 +269,13 @@ scope = "host"`이면 어떤 pane이든 닿으며, 서버 사이에 겹치는 id
 작업용으로 띄운 그 Work의 agent를 agent session 기준으로 세고, 오래 대기(24시간
 초과)·오류·역할 겹침 수를 보여줍니다. 읽기 전용이며, 호스트 전체를 대상으로 기본 dry-run이고 열린 작업이 있는
 worker는 건너뛰며 오류 worker는 `--error`일 때만 다루는 `tend workers prune`을
-안내합니다. `b`(또는 `M`)는 그
+안내합니다. 미리 확인한 워커만 정리하려면 미리보기에 표시된 전체 세션 ID를 복사해
+`tend workers prune --session-id ID`로 대상을 좁히세요. 여러 개를 선택할 때는
+`--session-id ID`를 반복하고 실행할 때도 그대로 두고 `--execute`를 추가합니다.
+ID가 하나라도 없거나 모호하면 정리를 시작하지 않습니다. 데몬은 선택한 워커의
+종료 가능 여부를 다시 확인합니다.
+
+`b`(또는 `M`)는 그
 agent의 메일함을 행동하기 전까지 읽기 전용으로 열고, `i`는 대기 중인 요청을 claim,
 `e`는 답장하며 둘 다 console이 아니라 그 agent로서 동작합니다. 어느 메일함에서든
 Sent 탭의 `x`는 이 console이 보냈고 아직 대기 중인 요청을 확인 뒤 철회합니다.
@@ -412,6 +418,39 @@ tracked agent를, session은 window index와 pane index가 낮은 순서의 agen
 하나의 결합 stream이므로 `Tab`, `m`, `i`, `e`가 비활성화됩니다.
 console이 발신자이므로 일반 shell pane에서 watch를 열어도 협업이 그대로
 동작합니다.
+
+### 오래 묵은 항목 정리하기
+
+아무도 처리하지 않은 review 결과와, 수신자가 claim만 하고 답하지 않은 요청은 눈에
+띄지 않게 쌓입니다. `tend review backlog`는 둘을 읽기 전용으로 보여 줍니다.
+
+```sh
+tend review backlog                    # 24h 넘은 것, 섹션마다 20줄
+tend review backlog --older-than 3d --limit 50
+tend review backlog --summaries        # 결과 summary 첫 줄도 표시
+tend review backlog --json
+```
+
+각 줄에는 고정 id(`rv_…` 또는 `req_…`), 나이(review는 요청 시점부터, 요청은
+claim 시점부터), 그리고 처리할 `next:` 명령이 붙습니다. 결과에는 `tend review
+show`와 `accept|return|withdraw`, claim에는 `tend msg list --scope all
+--request-id`가, 중단된 시도에는 `tend msg retire` 미리보기가 더해집니다. 이 명령
+자체는 아무것도 바꾸지 않습니다.
+
+대괄호 안의 신호는 믿을 수 있을 때만 표시합니다. `recipient_not_tracked`는
+수신자가 이 호스트의 pane agent인데 daemon의 agent 목록에 더 이상 없다는 뜻이고,
+`recipient_unregistered`는 요청이 아직 agent가 등록되지 않은 pane을 가리킨다는
+뜻이며, `interrupted`는 tend가 그 시도를 중단으로 기록했다는 뜻입니다.
+`session_not_tracked`와 `deadline_passed`는 review 결과에 붙습니다. Fleet으로
+중계된 수신자와 external 수신자는 판단하지 않고, daemon이 agent를 하나도 보여 주지
+않으면 모두를 표시하는 대신 liveness를 확인하지 않았다고 출력합니다. retire나
+withdraw 전에 `tend status --all`로 확인하세요.
+
+읽기는 제한됩니다. 열린 review 항목은 오래된 순 한 페이지, claim된 요청은 cutoff
+이전에 생성된 것만 metadata 한 페이지로 읽으므로 요청 본문과 전체 이력은 오가지
+않습니다. 개수 뒤 `+`나 `… more: --limit N`은 더 있다는 뜻입니다. 요청을 페이지로
+읽지 못하는 오래된 daemon이면 전체 이력을 읽지 않고 그 섹션을 unavailable로
+표시합니다. 사람에게 온 질문은 계속 `tend review queue`에 있습니다.
 
 ## Preview
 

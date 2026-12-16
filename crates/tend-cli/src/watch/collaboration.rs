@@ -195,14 +195,27 @@ pub(super) async fn watch_history(
         .changes
         .as_ref()
         .is_none_or(|changes| changes.has_changed().is_err())
+        && app
+            .collaboration_history
+            .subscribe_retry_after
+            .is_none_or(|deadline| std::time::Instant::now() >= deadline)
     {
         let mut changes = collaboration_revision_updates(client.clone());
         // Establish the subscription before the first snapshot. Otherwise the
         // later ACK changes None to Some(0) and repeats the entire history read.
         // The client bounds the handshake; rejection closes this channel and
         // retains the legacy polling fallback. Events racing the read stay dirty.
-        let _ = changes.changed().await;
-        app.collaboration_history.changes = Some(changes);
+        // A rejected handshake must not stall every subsequent poll. Keep
+        // fetching snapshots until a retry succeeds. A previously healthy
+        // stream that drops can reconnect immediately.
+        if changes.changed().await.is_ok() {
+            app.collaboration_history.subscribe_retry_after = None;
+            app.collaboration_history.changes = Some(changes);
+        } else {
+            app.collaboration_history.subscribe_retry_after =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            app.collaboration_history.changes = None;
+        }
         app.collaboration_history.revision = None;
     }
     // Read the revision before the snapshot. A racing update remains dirty.
@@ -531,6 +544,15 @@ fn apply_hidden_mailbox(
 }
 
 pub(super) async fn refresh_watch_collaboration(client: &Client, app: &mut App) {
+    read_watch_collaboration(client, app).await;
+    // Opening the mailbox and explicit actions also satisfy the periodic
+    // poll. Hidden badge reads must never postpone loading visible history.
+    if app.collaboration_mailbox.open || app.watch_cfg.screen == WatchScreen::Collab {
+        app.collaboration_history.last_visible_refresh = Some(std::time::Instant::now());
+    }
+}
+
+async fn read_watch_collaboration(client: &Client, app: &mut App) {
     let selected_request_id = selected_collaboration_request(app).map(|request| request.id.clone());
     let Some(origin) = app.collaboration.origin.clone() else {
         app.collaboration = WatchCollaboration {

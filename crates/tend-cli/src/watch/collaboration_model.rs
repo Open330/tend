@@ -6,6 +6,8 @@ use super::{
 
 #[derive(Debug, Default)]
 pub(super) struct WatchHistoryCache {
+    pub(super) last_visible_refresh: Option<std::time::Instant>,
+    pub(super) subscribe_retry_after: Option<std::time::Instant>,
     pub(super) changes: Option<tokio::sync::watch::Receiver<Option<u64>>>,
     pub(super) revision: Option<u64>,
     pub(super) previews: Vec<CollaborationRequest>,
@@ -13,6 +15,18 @@ pub(super) struct WatchHistoryCache {
     pub(super) search_full: Option<Vec<CollaborationRequest>>,
     pub(super) detail: Option<CollaborationRequest>,
     pub(super) detail_failure: Option<(String, std::time::Instant)>,
+}
+
+impl WatchHistoryCache {
+    pub(super) fn poll_due(&self, now: std::time::Instant, changed: bool) -> bool {
+        let interval = if changed {
+            std::time::Duration::from_millis(200)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        self.last_visible_refresh
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

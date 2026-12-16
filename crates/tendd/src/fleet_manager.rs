@@ -298,6 +298,77 @@ fn local_host(
     }
 }
 
+type CommandReply = oneshot::Sender<Result<FleetCommandResult, String>>;
+
+/// A `decision_queue` read of this host's own queue.
+fn is_local_decision_read(command: &HostCommand) -> bool {
+    command.expected_node.is_none()
+        && matches!(command.operation, FleetOperation::DecisionQueue { .. })
+}
+
+/// `first` and the local decision queue reads queued right behind it,
+/// with the first other command, which must run after them. Every read
+/// taken here arrived before any of their reads starts, so sharing one
+/// read among them answers each with the queue as of after it asked.
+fn take_local_decision_reads(
+    first: HostCommand,
+    commands: &mut mpsc::Receiver<HostCommand>,
+) -> (Vec<(usize, CommandReply)>, Option<HostCommand>) {
+    let mut reads = Vec::new();
+    let mut next = Some(first);
+    while let Some(command) = next.take() {
+        if !is_local_decision_read(&command) {
+            return (reads, Some(command));
+        }
+        let FleetOperation::DecisionQueue { limit } = command.operation else {
+            unreachable!("checked above");
+        };
+        reads.push((limit, command.reply));
+        next = commands.try_recv().ok();
+    }
+    (reads, None)
+}
+
+/// Answer local decision queue reads that waited together with as few
+/// reads of the daemon as answer each exactly: one per page, largest
+/// first, and none for a page a whole queue already read answers
+/// (`PendingQueue::answers_limit`). Returns how many reads it made.
+async fn serve_local_decision_reads<F, Fut>(reads: Vec<(usize, CommandReply)>, mut read: F) -> usize
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<tend::decision_queue::PendingQueue, String>>,
+{
+    let page = |limit: usize| limit.clamp(1, tend::decision_queue::MAX_QUEUE_LIMIT);
+    let mut pages: Vec<usize> = reads.iter().map(|(limit, _)| page(*limit)).collect();
+    pages.sort_unstable_by(|a, b| b.cmp(a));
+    pages.dedup();
+    let mut answers: Vec<(usize, Result<tend::decision_queue::PendingQueue, String>)> = Vec::new();
+    let mut made = 0;
+    for limit in pages {
+        let shared = answers.iter().find_map(|(_, answer)| match answer {
+            Ok(queue) if queue.answers_limit(limit) => Some(queue.clone()),
+            _ => None,
+        });
+        let answer = if let Some(queue) = shared {
+            Ok(queue)
+        } else {
+            made += 1;
+            read(limit).await
+        };
+        answers.push((limit, answer));
+    }
+    for (limit, reply) in reads {
+        audit_operation(LOCAL_HOST_ALIAS, "decision_queue", 0);
+        let answer = answers
+            .iter()
+            .find(|(page_limit, _)| *page_limit == page(limit))
+            .map(|(_, answer)| answer.clone())
+            .expect("every page was answered");
+        let _ = reply.send(answer.map(FleetCommandResult::decision_queue));
+    }
+    made
+}
+
 struct LocalTask {
     fleet: FleetConfig,
     store: Arc<FleetStore>,
@@ -357,21 +428,52 @@ impl LocalTask {
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
-                    if command.expected_node.is_some() {
-                        let _ = command.reply.send(Err("this Fleet command requires a remote relay".into()));
-                        continue;
+                    if is_local_decision_read(&command) {
+                        // Reads already waiting behind it share its reads;
+                        // the first other command waits its turn, in order.
+                        let (reads, held) = take_local_decision_reads(command, &mut self.commands);
+                        let client = &self.client;
+                        serve_local_decision_reads(reads, |limit| async move {
+                            client
+                                .decision_queue(&tend::decision_queue::operator_origin(), limit)
+                                .await
+                                .map_err(|error| error.to_string())
+                        })
+                        .await;
+                        if let Some(command) = held {
+                            self.run_command(command).await;
+                        }
+                    } else {
+                        self.run_command(command).await;
                     }
-                    // A `work` child may run for its whole budget; never let
-                    // it stall local refreshes and transition handling.
-                    let Some(command) = self.spawn_work_command(command) else { continue; };
-                    let Some(command) = spawn_worktree_inventory(command) else { continue; };
-                    let Some(command) = spawn_worktree_change(command) else { continue; };
-                    let Some(command) = spawn_server_inventory(command, &self.agents) else { continue; };
-                    let result = self.execute(command.operation).await;
-                    let _ = command.reply.send(result);
                 }
             }
         }
+    }
+
+    async fn run_command(&self, command: HostCommand) {
+        if command.expected_node.is_some() {
+            let _ = command
+                .reply
+                .send(Err("this Fleet command requires a remote relay".into()));
+            return;
+        }
+        // A `work` child may run for its whole budget; never let
+        // it stall local refreshes and transition handling.
+        let Some(command) = self.spawn_work_command(command) else {
+            return;
+        };
+        let Some(command) = spawn_worktree_inventory(command) else {
+            return;
+        };
+        let Some(command) = spawn_worktree_change(command) else {
+            return;
+        };
+        let Some(command) = spawn_server_inventory(command, &self.agents) else {
+            return;
+        };
+        let result = self.execute(command.operation).await;
+        let _ = command.reply.send(result);
     }
 
     /// Run a `work_command` on this host in its own task, or hand any other
@@ -1557,12 +1659,23 @@ impl DecisionQueueReuse {
         pending: &HashMap<String, PendingRequest>,
         now: Instant,
     ) -> DecisionQueueServe {
-        if let Some(fresh) = self.fresh.get(&limit) {
-            if fresh.epoch == self.epoch
+        let current = |fresh: &FreshDecisionQueue| {
+            fresh.epoch == self.epoch
                 && now.saturating_duration_since(fresh.at) < DECISION_QUEUE_REUSE
-            {
-                return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
-            }
+        };
+        if let Some(fresh) = self.fresh.get(&limit).filter(|fresh| current(fresh)) {
+            return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
+        }
+        // Another page under the same rules, when it holds the whole queue
+        // and fits this limit: exactly what this page's read would return
+        // (`PendingQueue::answers_limit`). Home's limit-100 and push's
+        // limit-500 polls of a short queue share one read.
+        if let Some(fresh) = self
+            .fresh
+            .values()
+            .find(|fresh| current(fresh) && fresh.queue.answers_limit(limit))
+        {
+            return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
         }
         if let Some((id, epoch)) = self.inflight.get(&limit) {
             if *epoch == self.epoch && pending.contains_key(id) {
@@ -3006,10 +3119,10 @@ mod tests {
             reuse.serve(100, &pending, now + Duration::from_secs(9)),
             DecisionQueueServe::Fresh(kept) if *kept == queue
         ));
-        // Another page is its own read.
+        // The whole (empty) queue answers any other page too.
         assert!(matches!(
             reuse.serve(500, &pending, now),
-            DecisionQueueServe::Read
+            DecisionQueueServe::Fresh(kept) if *kept == queue
         ));
         // Past the window the host is asked again.
         assert!(matches!(
@@ -3116,16 +3229,18 @@ mod tests {
         }));
     }
 
-    /// The caller mix seen live: Home rebuilds (2s reuse) and
-    /// `/api/decisions` polls from a few clients, about one limit-100 read
-    /// every 2.3s, plus push's limit-500 read every 15s. Over five quiet
-    /// minutes the host is asked once per page per reuse window.
-    #[test]
-    fn the_observed_caller_mix_reads_the_host_once_per_window() {
+    /// The caller mix seen live, over five quiet minutes: Home rebuilds
+    /// (2s reuse) and `/api/decisions` polls from a few clients, about one
+    /// limit-100 read every 2.3s, plus push's limit-500 read every 15s.
+    /// `queue(limit)` is the host's answer to a read of that page. Returns
+    /// (asks, host reads by page).
+    fn observed_caller_mix(
+        queue: impl Fn(usize) -> tend::decision_queue::PendingQueue,
+    ) -> (usize, HashMap<usize, usize>) {
         let mut reuse = DecisionQueueReuse::default();
         let mut pending = HashMap::new();
         let start = Instant::now();
-        let mut reads = 0;
+        let mut reads: HashMap<usize, usize> = HashMap::new();
         let mut asks = 0;
         let mut ms = 0_u64;
         while ms < 300_000 {
@@ -3139,23 +3254,216 @@ mod tests {
             for limit in pages {
                 asks += 1;
                 let now = start + Duration::from_millis(ms);
-                if matches!(reuse.serve(limit, &pending, now), DecisionQueueServe::Read) {
-                    reads += 1;
-                    let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
-                    let id = format!("r{reads}");
-                    let epoch = reuse.epoch;
-                    let (request, _response) = pending_read(epoch);
-                    pending.insert(id.clone(), request);
-                    reuse.sent(limit, id.clone());
-                    pending.remove(&id);
-                    reuse.answered(limit, &id, epoch, Some(&queue), now);
+                match reuse.serve(limit, &pending, now) {
+                    DecisionQueueServe::Read => {
+                        *reads.entry(limit).or_default() += 1;
+                        let id = format!("r{asks}");
+                        let epoch = reuse.epoch;
+                        let (request, _response) = pending_read(epoch);
+                        pending.insert(id.clone(), request);
+                        reuse.sent(limit, id.clone());
+                        pending.remove(&id);
+                        reuse.answered(limit, &id, epoch, Some(&queue(limit)), now);
+                    }
+                    // Whatever answers, it is what this page's read returns.
+                    DecisionQueueServe::Fresh(kept) => assert_eq!(*kept, queue(limit)),
+                    DecisionQueueServe::Join(_) => unreachable!("reads answer at once here"),
                 }
             }
             ms += 100;
         }
+        (asks, reads)
+    }
+
+    fn local_command(
+        operation: FleetOperation,
+    ) -> (
+        HostCommand,
+        oneshot::Receiver<Result<FleetCommandResult, String>>,
+    ) {
+        let (reply, response) = oneshot::channel();
+        (
+            HostCommand {
+                expected_node: None,
+                operation,
+                reply,
+            },
+            response,
+        )
+    }
+
+    fn local_queue_read(
+        limit: usize,
+    ) -> (
+        HostCommand,
+        oneshot::Receiver<Result<FleetCommandResult, String>>,
+    ) {
+        local_command(FleetOperation::DecisionQueue { limit })
+    }
+
+    /// Serve `reads` against a host whose answer to a read of a page is
+    /// `queue(page)`; the pages the daemon was asked for.
+    async fn serve_counting(
+        reads: Vec<(usize, CommandReply)>,
+        queue: impl Fn(usize) -> Result<tend::decision_queue::PendingQueue, String>,
+    ) -> Vec<usize> {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let made = serve_local_decision_reads(reads, |limit| {
+            asked.lock().unwrap().push(limit);
+            let answer = queue(limit);
+            async move { answer }
+        })
+        .await;
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(made, asked.len());
+        asked
+    }
+
+    /// Home's limit-100 and push's limit-500 reads queued together on the
+    /// local host: one daemon read answers all of them while the queue is
+    /// whole, and a command queued between reads keeps them apart.
+    #[tokio::test]
+    async fn queued_local_decision_reads_share_one_read() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (first, first_reply) = local_queue_read(100);
+        let mut replies = vec![first_reply];
+        for limit in [500, 100, 0] {
+            let (command, reply) = local_queue_read(limit);
+            tx.send(command).await.unwrap();
+            replies.push(reply);
+        }
+        let (write, _write_reply) = local_command(FleetOperation::WorkCommand {
+            args: vec!["done".into()],
+            stdin: None,
+        });
+        tx.send(write).await.unwrap();
+        let (behind, _behind_reply) = local_queue_read(100);
+        tx.send(behind).await.unwrap();
+
+        let (reads, held) = take_local_decision_reads(first, &mut rx);
+        assert_eq!(reads.len(), 4);
+        assert!(matches!(
+            held.map(|command| command.operation),
+            Some(FleetOperation::WorkCommand { .. })
+        ));
+        // The read queued after the write is not taken: it must see it.
+        assert!(matches!(
+            rx.try_recv().map(|command| command.operation),
+            Ok(FleetOperation::DecisionQueue { limit: 100 })
+        ));
+
+        let whole = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        let asked = serve_counting(reads, |_| Ok(whole.clone())).await;
+        assert_eq!(asked, [500], "one read for four callers");
+        for mut reply in replies {
+            let result = reply.try_recv().unwrap().unwrap();
+            assert_eq!(result.decision_queue.as_deref(), Some(&whole));
+        }
+    }
+
+    /// A queue cut by a page is read per page; a failed read fails only
+    /// the callers of its page.
+    #[tokio::test]
+    async fn local_reads_of_a_long_queue_keep_their_own_pages() {
+        let page_of = |limit| {
+            let mut queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+            queue.truncated = true;
+            queue
+        };
+        let mut reads = Vec::new();
+        let mut replies = Vec::new();
+        for limit in [100, 500, 100] {
+            let (command, reply) = local_queue_read(limit);
+            let FleetOperation::DecisionQueue { limit } = command.operation else {
+                unreachable!()
+            };
+            reads.push((limit, command.reply));
+            replies.push((limit, reply));
+        }
+        let asked = serve_counting(reads, |limit| Ok(page_of(limit))).await;
+        assert_eq!(asked, [500, 100]);
+        for (limit, mut reply) in replies {
+            let result = reply.try_recv().unwrap().unwrap();
+            assert_eq!(result.decision_queue.as_deref(), Some(&page_of(limit)));
+        }
+
+        let (a, mut a_reply) = local_queue_read(500);
+        let (b, mut b_reply) = local_queue_read(100);
+        let reads = vec![(500, a.reply), (100, b.reply)];
+        let asked = serve_counting(reads, |limit| {
+            if limit == 500 {
+                Err("daemon busy".into())
+            } else {
+                Ok(page_of(limit))
+            }
+        })
+        .await;
+        assert_eq!(asked, [500, 100], "an error answers no other page");
+        assert_eq!(a_reply.try_recv().unwrap().unwrap_err(), "daemon busy");
+        assert!(b_reply.try_recv().unwrap().is_ok());
+    }
+
+    /// A read meant for a remote relay is never taken into a local batch.
+    #[test]
+    fn a_relay_bound_read_ends_the_local_batch() {
+        let (_tx, mut rx) = mpsc::channel::<HostCommand>(1);
+        let (mut remote, _reply) = local_queue_read(100);
+        remote.expected_node = Some(NodeId::generate());
+        let (reads, held) = take_local_decision_reads(remote, &mut rx);
+        assert!(reads.is_empty());
+        assert!(held.is_some_and(|command| command.expected_node.is_some()));
+    }
+
+    /// A quiet host with a short queue: the limit-500 polls ride the
+    /// limit-100 page (before cross-page reuse: 27 + 20 reads).
+    #[test]
+    fn the_observed_caller_mix_reads_the_host_once_per_window() {
+        let short = |limit| tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+        let (asks, reads) = observed_caller_mix(short);
         assert_eq!(asks, 131 + 20);
-        eprintln!("caller mix: {asks} asks, {reads} host reads");
-        assert!(reads <= 27 + 20, "{reads} host reads for {asks} asks");
+        let total: usize = reads.values().sum();
+        eprintln!("caller mix: {asks} asks, {total} host reads {reads:?}");
+        // Any page read covers both for the window: reads are 10s apart
+        // (27 here, 3 of them limit-500 polls that found the window ended).
+        assert!(total <= 28, "{total} host reads for {asks} asks: {reads:?}");
+        assert!(reads.get(&500).copied().unwrap_or(0) <= 3, "{reads:?}");
+    }
+
+    /// A queue longer than the smaller page: each page is still read on its
+    /// own, as a limit-500 read sees items a limit-100 page cut.
+    #[test]
+    fn a_page_cut_short_answers_only_itself() {
+        // More than 500 waiting: every page is cut.
+        let long = |limit| {
+            let mut queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+            queue.truncated = true;
+            queue
+        };
+        let (_, reads) = observed_caller_mix(long);
+        assert_eq!(reads.get(&500), Some(&20), "{reads:?}");
+
+        let pending = HashMap::new();
+        let now = Instant::now();
+        let mut reuse = DecisionQueueReuse::default();
+        let whole = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        let mut unreadable = whole.clone();
+        unreadable.unavailable.push("review items: closed".into());
+        reuse.answered(500, "r1", reuse.epoch, Some(&unreadable), now);
+        assert!(
+            matches!(reuse.serve(100, &pending, now), DecisionQueueServe::Read),
+            "a page missing a source answers only itself"
+        );
+        // A whole queue from another page still ends with any change.
+        reuse.answered(500, "r2", reuse.epoch, Some(&whole), now);
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Fresh(kept) if *kept == whole
+        ));
+        reuse.invalidate();
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Read
+        ));
     }
 
     #[test]
