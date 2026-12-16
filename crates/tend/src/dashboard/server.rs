@@ -8187,7 +8187,7 @@ mod tests {
                     review_id,
                     host: "local".into(),
                     evidence: DiffStatus::Available {
-                        patch_digest: None,
+                        patch_digest: Some("d".repeat(64)),
                         base_revision: "a".repeat(40),
                         revision: "b".repeat(40),
                         checkout_name: None,
@@ -8212,6 +8212,16 @@ mod tests {
         let shown = body_json(matrix_call(&app, "GET", uri, &as_bearer(&device), None).await).await;
         let text = shown["diff"].as_str().unwrap_or_else(|| panic!("{shown}"));
         assert_eq!(text, "diff --git a/log b/log\n[external]\n", "{text}");
+        // The tree id and patch digest, which would confirm the hidden
+        // content, read on a device as a digest of the diff it reads.
+        assert_eq!(owner["revision"], "b".repeat(40), "{owner}");
+        assert_eq!(owner["patch_digest"], "d".repeat(64), "{owner}");
+        let hash = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        };
+        assert_eq!(shown["revision"], hash.as_str(), "{shown}");
+        assert_eq!(shown["patch_digest"], hash.as_str(), "{shown}");
         source.await.unwrap();
     }
 

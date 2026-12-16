@@ -805,17 +805,14 @@ fn holds_external_wake(text: &str) -> bool {
 /// each line's `+`, `-` or ` ` taken off, holds an external wake prompt
 /// ([`holds_external_wake`]) reads as its `diff --git` line and
 /// [`crate::collaboration::redact::PLACEHOLDER`], nothing of its content.
-/// No `index` line (blob digests of the content) is kept. A `truncated`
-/// diff's last line, which the bound cut, is withheld whole: an older
-/// host cuts without reading past the bound, and a cut id is no shape the
-/// redactor knows. The operator reads the diff as it is.
+/// So does every binary section (`GIT binary patch` data or `Binary files`,
+/// which no text line shows) and, when the diff is `truncated`, its last
+/// section whole: the bound may have cut a wake's or an id's line, and what
+/// is left of it is no shape the classifier or the redactor knows. No
+/// `index` line (blob digests of the content) is kept. The operator reads
+/// the diff as it is.
 #[must_use]
 pub fn device_diff(diff: &str, truncated: bool) -> String {
-    let diff = if truncated && !diff.ends_with('\n') {
-        diff.rfind('\n').map_or("", |newline| &diff[..=newline])
-    } else {
-        diff
-    };
     let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for line in diff.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
@@ -825,8 +822,10 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
             section.push(line);
         }
     }
+    sections.retain(|section| !section.is_empty());
+    let last = sections.len().saturating_sub(1);
     let mut out = String::with_capacity(diff.len());
-    for section in sections {
+    for (at, section) in sections.into_iter().enumerate() {
         let side = |keep: char| -> String {
             section
                 .iter()
@@ -836,12 +835,22 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if holds_external_wake(&side('-')) || holds_external_wake(&side('+')) {
+        let binary = section
+            .iter()
+            .any(|line| line.starts_with("GIT binary patch") || line.starts_with("Binary files "));
+        if (truncated && at == last)
+            || binary
+            || holds_external_wake(&side('-'))
+            || holds_external_wake(&side('+'))
+        {
             if let Some(header) = section
                 .first()
                 .filter(|line| line.starts_with("diff --git "))
             {
                 out.push_str(header);
+                if !header.ends_with('\n') {
+                    out.push('\n');
+                }
             }
             out.push_str(crate::collaboration::redact::PLACEHOLDER);
             out.push('\n');
@@ -854,6 +863,30 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
         }
     }
     out
+}
+
+/// Review evidence as a paired device reads it: the diff per
+/// [`device_diff`], and the Git tree id and patch digest, which confirm the
+/// whole content including what the diff hides, each replaced by a SHA-256
+/// of the diff the device reads. Nothing a device sends back to decide
+/// carries them (a decision names the item's `generation`).
+pub fn project_for_device(evidence: &mut DiffStatus) {
+    use sha2::{Digest, Sha256};
+    if let DiffStatus::Available {
+        diff,
+        truncated,
+        revision,
+        patch_digest,
+        ..
+    } = evidence
+    {
+        *diff = device_diff(diff, *truncated);
+        let shown = format!("{:x}", Sha256::digest(diff.as_bytes()));
+        if patch_digest.is_some() {
+            *patch_digest = Some(shown.clone());
+        }
+        *revision = shown;
+    }
 }
 
 #[cfg(test)]
@@ -935,23 +968,106 @@ mod tests {
     }
 
     /// A truncated diff, as an older host cuts it (no lookahead, so a
-    /// generated id glued to letters may be cut mid-way): a device never
-    /// gets its last, cut line.
+    /// generated id glued to letters may be cut mid-way, or a wake's last
+    /// line cut before its mark): a device never gets its last section.
     #[test]
-    fn a_devices_truncated_diff_withholds_its_cut_line() {
+    fn a_devices_truncated_diff_withholds_its_last_section() {
         let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
         let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let first = "diff --git a/ok b/ok\n--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-old\n+new\n";
         let diff = format!(
-            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+kept\n+my{}",
+            "{first}diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+kept\n+my{}",
             &id[..20]
         );
         assert_eq!(crate::collaboration::redact::redact_text(&diff), None);
         let shown = super::device_diff(&diff, true);
-        assert!(shown.ends_with("+kept\n"), "{shown}");
-        assert!(!shown.contains("external_"), "{shown}");
-        // Not truncated, or cut at a line's end: every line stays.
+        assert_eq!(shown, format!("{first}diff --git a/f b/f\n[external]\n"));
+        // A wake whose last line the bound cut inside "@muse (external
+        // participant) posted": the header line left reads as no wake.
+        let mark = crate::collaboration::EXTERNAL_NOTICE_MARK;
+        let wake = format!(
+            "[tend] Update on your delegated work\n@muse{mark}posted 1 new update(s): the vendor list is private"
+        );
+        assert!(crate::collaboration::external_wake_prompt(&wake));
+        let lines: Vec<String> = wake.lines().map(|line| format!("+{line}")).collect();
+        let whole = format!(
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -0,0 +1,2 @@\n{}",
+            lines.join("\n")
+        );
+        let cut = &whole[..whole.find(mark).unwrap() + 5];
+        assert!(!super::holds_external_wake(cut), "{cut}");
+        for diff in [cut.to_owned(), format!("{first}{cut}")] {
+            let shown = super::device_diff(&diff, true);
+            assert!(
+                shown.ends_with("diff --git a/log b/log\n[external]\n"),
+                "{shown}"
+            );
+            assert!(!shown.contains("muse"), "{shown}");
+        }
+        // Cut at a line's end, the last section still goes; not truncated,
+        // every line stays.
+        let at_line = format!("{first}diff --git a/g b/g\n+a\n");
+        assert_eq!(
+            super::device_diff(&at_line, true),
+            format!("{first}diff --git a/g b/g\n[external]\n")
+        );
+        assert_eq!(super::device_diff(&at_line, false), at_line);
         assert_eq!(super::device_diff("+a\n+b", false), "+a\n+b");
-        assert_eq!(super::device_diff("+a\n", true), "+a\n");
+    }
+
+    /// A binary section (`--binary` data a device could decode, or git's
+    /// "Binary files" line) reads as its header and the placeholder, a wake
+    /// in it or not; a text section beside it stays.
+    #[test]
+    fn a_devices_diff_withholds_every_binary_section() {
+        let text = "diff --git a/ok b/ok\n--- a/ok\n+++ b/ok\n@@ -1 +1 @@\n-old\n+new\n";
+        let patch = "diff --git a/b.bin b/b.bin\nnew file mode 100644\nindex 0000000..1111111\nGIT binary patch\nliteral 12\nTcmZ?d00001\n\nliteral 0\nHcmV?d00001\n\n";
+        let named = "diff --git a/c.bin b/c.bin\nindex 2222222..3333333 100644\nBinary files a/c.bin and b/c.bin differ\n";
+        let shown = super::device_diff(&format!("{patch}{text}{named}"), false);
+        assert_eq!(
+            shown,
+            format!("diff --git a/b.bin b/b.bin\n[external]\n{text}diff --git a/c.bin b/c.bin\n[external]\n")
+        );
+    }
+
+    /// A device's evidence: the tree id and the patch digest, which would
+    /// confirm hidden content, are a digest of the diff the device reads;
+    /// a check run with no filed patch keeps none.
+    #[test]
+    fn a_devices_evidence_ids_are_of_the_diff_it_reads() {
+        use sha2::{Digest, Sha256};
+        let evidence = |digest: Option<&str>| super::DiffStatus::Available {
+            patch_digest: digest.map(str::to_owned),
+            base_revision: "b".repeat(40),
+            revision: "c".repeat(40),
+            checkout_name: None,
+            summary: super::DiffSummary::default(),
+            files: Vec::new(),
+            files_omitted: 0,
+            private_paths_omitted: 0,
+            diff: "diff --git a/f b/f\nindex 1111111..2222222 100644\n+x\n".into(),
+            truncated: false,
+        };
+        let shown = "diff --git a/f b/f\n+x\n";
+        let hash = format!("{:x}", Sha256::digest(shown.as_bytes()));
+        for (digest, expected) in [(Some("d".repeat(64)), Some(hash.clone())), (None, None)] {
+            let mut projected = evidence(digest.as_deref());
+            super::project_for_device(&mut projected);
+            let super::DiffStatus::Available {
+                patch_digest,
+                base_revision,
+                revision,
+                diff,
+                ..
+            } = projected
+            else {
+                panic!("available");
+            };
+            assert_eq!(diff, shown);
+            assert_eq!(revision, hash);
+            assert_eq!(patch_digest, expected);
+            assert_eq!(base_revision, "b".repeat(40));
+        }
     }
 
     /// The real reader: a patch whose 96 KiB bound falls inside a generated
