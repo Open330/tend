@@ -87,7 +87,7 @@ impl ReviewSubmissionCheck {
 /// it is cut, reads [`crate::collaboration::redact::PLACEHOLDER`]; anything
 /// else, and everything the operator reads, is [`receipt_excerpt`].
 pub(crate) fn receipt_excerpt_for(text: &str, device: bool) -> String {
-    if device && crate::collaboration::external_wake_prompt(text) {
+    if device && crate::collaboration::holds_external_wake(text) {
         crate::collaboration::redact::PLACEHOLDER.to_owned()
     } else {
         receipt_excerpt(text)
@@ -193,6 +193,14 @@ pub enum Evidence {
         /// is cleared on the way in.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         verified: bool,
+        /// The check's whole output, classified before its tail was cut,
+        /// held one of tend's external wake prompts
+        /// ([`crate::collaboration::holds_external_wake`]): a paired device
+        /// reads its `tail` as the placeholder
+        /// ([`crate::collaboration::hide_external_wake_value`]). A claim only
+        /// ever withholds more.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external_output: bool,
     },
     /// A file or directory.
     Path { path: String },
@@ -308,6 +316,7 @@ impl Evidence {
                     },
                     tail: None,
                     verified: false,
+                    external_output: false,
                 },
                 "path" => Self::Path { path: value },
                 other => return Err(format!("unknown evidence kind {other:?}")),
@@ -372,7 +381,32 @@ fn check_repo(repo: &str) -> Result<(), String> {
 /// keep the last [`MAX_TAIL_BYTES`] bytes on a line boundary when possible.
 #[must_use]
 pub fn clean_tail(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_TAIL_BYTES * 2));
+    let out = clean_output(raw);
+    let trimmed = out.trim();
+    if trimmed.len() <= MAX_TAIL_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut start = trimmed.len() - MAX_TAIL_BYTES;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    // Never inside an external id: a reader other than the operator reads
+    // the stored tail redacted, and an id's last hex digits left at the cut
+    // are no shape the redactor knows.
+    let start = crate::collaboration::redact::shape_safe_start(trimmed, start);
+    let tail = &trimmed[start..];
+    // Prefer starting on a whole line.
+    match tail.find('\n') {
+        Some(newline) if newline + 1 < tail.len() => tail[newline + 1..].to_owned(),
+        _ => tail.to_owned(),
+    }
+}
+
+/// `raw` without ANSI escape sequences and without any control character
+/// but newline and tab, whole ([`clean_tail`] then keeps its end).
+#[must_use]
+pub(crate) fn clean_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
@@ -404,24 +438,7 @@ pub fn clean_tail(raw: &str) -> String {
             out.push(c);
         }
     }
-    let trimmed = out.trim();
-    if trimmed.len() <= MAX_TAIL_BYTES {
-        return trimmed.to_owned();
-    }
-    let mut start = trimmed.len() - MAX_TAIL_BYTES;
-    while !trimmed.is_char_boundary(start) {
-        start += 1;
-    }
-    // Never inside an external id: a reader other than the operator reads
-    // the stored tail redacted, and an id's last hex digits left at the cut
-    // are no shape the redactor knows.
-    let start = crate::collaboration::redact::shape_safe_start(trimmed, start);
-    let tail = &trimmed[start..];
-    // Prefer starting on a whole line.
-    match tail.find('\n') {
-        Some(newline) if newline + 1 < tail.len() => tail[newline + 1..].to_owned(),
-        _ => tail.to_owned(),
-    }
+    out
 }
 
 /// What a text field may contain besides printable characters.

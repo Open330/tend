@@ -773,11 +773,34 @@ pub fn external_wake_prompt(prompt: &str) -> bool {
             }))
 }
 
-/// Every string of `value`, at any depth, that is one of tend's external
-/// wake prompts ([`external_wake_prompt`], classified on the whole string)
-/// reads [`redact::PLACEHOLDER`]. The one rule for every free-text field a
-/// paired device or a public reader gets from a decision or collaboration
-/// entry: a question's body, title, `decision.needed`, `recommendation`,
+/// Whether `text` holds one of tend's external wake prompts anywhere, not
+/// only from its start ([`external_wake_prompt`] read from its start and
+/// from every `[tend`, mid-line too), or any of their marks anywhere: the
+/// external notice mark ([`EXTERNAL_NOTICE_MARK`]) or "external
+/// assignments have a new question". A check's output, a summary, a tail
+/// or a capture can print one after lines of its own. The one test for
+/// free text a paired device or a public reader gets; the operator's own
+/// views keep [`external_wake_prompt`].
+#[must_use]
+pub fn holds_external_wake(text: &str) -> bool {
+    if text.contains(EXTERNAL_NOTICE_MARK)
+        || text.contains("external assignments have a new question")
+    {
+        return true;
+    }
+    // Every other wording tend has used starts at a `[tend` mark.
+    std::iter::once(0)
+        .chain(text.match_indices("[tend").map(|(at, _)| at))
+        .any(|at| text.get(at..).is_some_and(external_wake_prompt))
+}
+
+/// Every string of `value`, at any depth, that holds one of tend's external
+/// wake prompts anywhere ([`holds_external_wake`], read on the whole
+/// string) reads [`redact::PLACEHOLDER`]. A check's outcome (an object with
+/// `external_output: true`, its whole output classified before its tail
+/// was cut) reads its `tail` as the placeholder, without the flag. The one
+/// rule for every free-text field a paired device or a public reader gets
+/// from a decision or collaboration entry: a question's body, title, `decision.needed`, `recommendation`,
 /// options, an answer, update and progress bodies, receipt excerpts (taken
 /// whole, before they are cut). Ids and other structured strings are never
 /// wake prompts, so they are left as they are.
@@ -785,12 +808,21 @@ pub fn hide_external_wake_value(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(text) => {
-            if external_wake_prompt(text) {
+            if holds_external_wake(text) {
                 redact::PLACEHOLDER.clone_into(text);
             }
         }
         Value::Array(items) => items.iter_mut().for_each(hide_external_wake_value),
-        Value::Object(fields) => fields.values_mut().for_each(hide_external_wake_value),
+        Value::Object(fields) => {
+            if fields
+                .remove("external_output")
+                .is_some_and(|flag| flag != false)
+                && fields.contains_key("tail")
+            {
+                fields.insert("tail".into(), redact::PLACEHOLDER.into());
+            }
+            fields.values_mut().for_each(hide_external_wake_value);
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
@@ -826,7 +858,7 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
             let is_wake = |row: &serde_json::Map<String, serde_json::Value>, key: &str| {
                 row.get(key)
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(external_wake_prompt)
+                    .is_some_and(holds_external_wake)
             };
             if is_wake(row, "last_prompt") {
                 row.remove("last_prompt");
@@ -853,7 +885,7 @@ pub fn omit_external_wake(value: &mut serde_json::Value) {
 /// title, summary or message is replaced by a generic one on device output.
 #[must_use]
 pub fn stale_external_text(text: &str) -> bool {
-    external_wake_prompt(text) || redact::redact_text(text).is_some()
+    holds_external_wake(text) || redact::redact_text(text).is_some()
 }
 
 /// `hello` capability: `snapshot` and `subscribe` take `public_omissions`
@@ -8957,6 +8989,62 @@ impl CollaborationStore {
 
 #[cfg(test)]
 mod tests {
+    /// A wake printed after lines of its own, or mid-line, or only its
+    /// mark: [`super::holds_external_wake`] finds each where the
+    /// start-anchored classifier does not, and every device projection
+    /// that uses it reads such a string as the placeholder.
+    #[test]
+    fn an_embedded_wake_is_found_anywhere() {
+        let mark = super::EXTERNAL_NOTICE_MARK;
+        let notice =
+            format!("[tend:dispatch-secret-1] @muse{mark}an update: the vendor list is private");
+        let full = "[tend] reply from unknown@ about your work: ship it";
+        let nudge = "2 external assignments have a new question from @muse.";
+        assert!(super::external_wake_prompt(&notice) && super::external_wake_prompt(full));
+        let embedded = [
+            format!("build ok\n{notice}"),
+            format!("status: {full}"),
+            format!("ran 3 checks\n  {full}\nall green"),
+            format!("@muse{mark}1 new update(s)"),
+            format!("note: {nudge}"),
+        ];
+        for text in &embedded {
+            assert!(!super::external_wake_prompt(text), "{text}");
+            assert!(super::holds_external_wake(text), "{text}");
+            let mut value = serde_json::json!({"a": [text]});
+            super::hide_external_wake_value(&mut value);
+            assert_eq!(value["a"][0], super::redact::PLACEHOLDER, "{text}");
+            assert!(super::stale_external_text(text), "{text}");
+            assert_eq!(
+                crate::decision::receipt_excerpt_for(text, true),
+                super::redact::PLACEHOLDER
+            );
+            let mut row = serde_json::json!({"last_prompt": text, "state": "idle"});
+            super::omit_external_wake(&mut row);
+            assert_eq!(row, serde_json::json!({"state": "idle"}), "{text}");
+        }
+        for text in [
+            "build ok\n3 passed",
+            "[tend] a note",
+            "an external participant joined",
+        ] {
+            assert!(!super::holds_external_wake(text), "{text}");
+        }
+        // A check's outcome flagged `external_output`: its tail goes, the
+        // flag with it; unflagged, the tail stays.
+        let mut flagged =
+            serde_json::json!({"kind": "test", "tail": "line 9", "external_output": true});
+        super::hide_external_wake_value(&mut flagged);
+        assert_eq!(
+            flagged,
+            serde_json::json!({"kind": "test", "tail": super::redact::PLACEHOLDER})
+        );
+        let mut plain =
+            serde_json::json!({"kind": "test", "tail": "line 9", "external_output": false});
+        super::hide_external_wake_value(&mut plain);
+        assert_eq!(plain, serde_json::json!({"kind": "test", "tail": "line 9"}));
+    }
+
     /// A list preview's 256-character body never ends inside an external
     /// endpoint's generated id.
     #[tokio::test]

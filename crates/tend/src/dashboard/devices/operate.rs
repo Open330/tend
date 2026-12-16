@@ -78,7 +78,7 @@ const AWAITING_FIELDS: &[&str] = &["question", "since"];
 /// marker.
 fn bounded(field: &str, value: &Value) -> Option<Value> {
     match value {
-        Value::String(text) if crate::collaboration::external_wake_prompt(text) => None,
+        Value::String(text) if crate::collaboration::holds_external_wake(text) => None,
         Value::String(text) if text.len() > MAX_TEXT_BYTES => {
             let mut end = MAX_TEXT_BYTES;
             while !text.is_char_boundary(end) {

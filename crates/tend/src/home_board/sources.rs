@@ -345,8 +345,8 @@ impl HomeSources {
             // A device's title from an external wake prompt (classified on
             // the whole prompt, before its first line is taken) is generic.
             let title = if device
-                && (crate::collaboration::external_wake_prompt(&item.prompt)
-                    || item.title.as_deref().is_some_and(crate::collaboration::external_wake_prompt))
+                && (crate::collaboration::holds_external_wake(&item.prompt)
+                    || item.title.as_deref().is_some_and(crate::collaboration::holds_external_wake))
             {
                 crate::collaboration::redact::PLACEHOLDER
             } else {

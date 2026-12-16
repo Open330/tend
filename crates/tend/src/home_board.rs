@@ -147,7 +147,7 @@ pub fn device_row(agent: &mut Value) {
         fields.retain(|_, value| {
             !value
                 .as_str()
-                .is_some_and(crate::collaboration::external_wake_prompt)
+                .is_some_and(crate::collaboration::holds_external_wake)
         });
     }
     crate::collaboration::hide_external_wake_value(agent);

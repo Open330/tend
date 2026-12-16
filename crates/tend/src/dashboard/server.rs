@@ -1483,11 +1483,17 @@ fn may_name_external(bytes: &[u8]) -> bool {
 /// Whether `bytes` may hold one of tend's external wake prompts
 /// ([`crate::collaboration::external_wake_prompt`]): a quick look before
 /// parsing, never narrower than the classifier. Every wake it knows starts
-/// with `[tend` or names "external assignments have a new question"; a JSON
-/// `\u` escape is taken as a possible one (a letter may be written escaped).
+/// with `[tend`, names "external assignments have a new question" or holds
+/// the external notice mark ([`crate::collaboration::holds_external_wake`]);
+/// a check's outcome flagged `external_output` is one; a JSON `\u` escape is
+/// taken as a possible one (a letter may be written escaped).
 fn may_hold_external_wake(bytes: &[u8]) -> bool {
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
-    has(b"[tend") || has(b"external assignments have a new question") || has(b"\\u")
+    has(b"[tend")
+        || has(b"external assignments have a new question")
+        || has(crate::collaboration::EXTERNAL_NOTICE_MARK.as_bytes())
+        || has(b"\"external_output\"")
+        || has(b"\\u")
 }
 
 /// Marks a response that is an authorized `ext_*` tool result: an external
@@ -1818,7 +1824,7 @@ async fn redact_through(
     } else {
         // Not JSON after all: no id may pass in it either.
         let text = String::from_utf8_lossy(&bytes);
-        if crate::collaboration::external_wake_prompt(&text) {
+        if crate::collaboration::holds_external_wake(&text) {
             return Response::from_parts(
                 {
                     parts.headers.remove(header::CONTENT_LENGTH);
@@ -4097,6 +4103,16 @@ mod tests {
             b"3 external assignments have a new question"
         ));
         assert!(!may_hold_external_wake(br#"{"a":"plain text"}"#));
+        assert!(may_hold_external_wake(
+            format!(
+                r#"{{"a":"ok @muse{}x"}}"#,
+                crate::collaboration::EXTERNAL_NOTICE_MARK
+            )
+            .as_bytes()
+        ));
+        assert!(may_hold_external_wake(
+            br#"{"tail":"x","external_output":true}"#
+        ));
         let state = public_read_state("tok");
         let app = Router::new()
             .route(

@@ -3166,6 +3166,7 @@ async fn a_result_on_a_work_with_checks_is_filed_only_once_tend_has_run_them() {
                 passed: Some(true),
                 tail: None,
                 verified: true,
+                external_output: false,
             }],
             ..Decision::default()
         }),
@@ -3221,6 +3222,7 @@ async fn a_result_on_a_work_with_checks_is_filed_only_once_tend_has_run_them() {
             passed: Some(true),
             tail: Some("built ok".into()),
             verified: true,
+            external_output: false,
         }
     );
     assert!(matches!(
@@ -3413,6 +3415,7 @@ async fn pipeline_done_with_a_record_files_and_completes_in_one_call() {
                 passed: Some(true),
                 tail: None,
                 verified: true,
+                external_output: false,
             }],
             ..Decision::default()
         }),

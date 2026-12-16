@@ -781,35 +781,19 @@ fn diff_content(line: &str) -> Option<(char, &str)> {
     Some((side, &line[1..]))
 }
 
-/// Whether `text`, one side of a file's diff, holds one of tend's external
-/// wake prompts ([`crate::collaboration::external_wake_prompt`]) from any
-/// line on, or the external notice mark anywhere.
-fn holds_external_wake(text: &str) -> bool {
-    if text.contains(crate::collaboration::EXTERNAL_NOTICE_MARK) {
-        return true;
-    }
-    let mut rest = text;
-    loop {
-        if crate::collaboration::external_wake_prompt(rest) {
-            return true;
-        }
-        match rest.find('\n') {
-            Some(newline) => rest = &rest[newline + 1..],
-            None => return false,
-        }
-    }
-}
-
 /// A review diff as a paired device reads it. Each file's section whose old
 /// side (context and removed lines) or new side (context and added lines),
 /// each line's `+`, `-` or ` ` taken off, holds an external wake prompt
-/// ([`holds_external_wake`]) reads as its `diff --git` line and
+/// anywhere ([`crate::collaboration::holds_external_wake`]) reads as its
+/// `diff --git` line and
 /// [`crate::collaboration::redact::PLACEHOLDER`], nothing of its content.
 /// So does every binary section (`GIT binary patch` data or `Binary files`,
 /// which no text line shows) and, when the diff is `truncated`, its last
 /// section whole: the bound may have cut a wake's or an id's line, and what
 /// is left of it is no shape the classifier or the redactor knows. No
-/// `index` line (blob digests of the content) is kept. The operator reads
+/// `index` line (blob digests of the content) is kept, and a hunk header
+/// keeps only its ranges (its suffix is source text from above the hunk,
+/// on neither side). The operator reads
 /// the diff as it is.
 #[must_use]
 pub fn device_diff(diff: &str, truncated: bool) -> String {
@@ -840,8 +824,8 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
             .any(|line| line.starts_with("GIT binary patch") || line.starts_with("Binary files "));
         if (truncated && at == last)
             || binary
-            || holds_external_wake(&side('-'))
-            || holds_external_wake(&side('+'))
+            || crate::collaboration::holds_external_wake(&side('-'))
+            || crate::collaboration::holds_external_wake(&side('+'))
         {
             if let Some(header) = section
                 .first()
@@ -857,9 +841,21 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
             continue;
         }
         for line in section {
-            if !line.starts_with("index ") {
-                out.push_str(line);
+            if line.starts_with("index ") {
+                continue;
             }
+            // A hunk header's suffix is source text git copied from above
+            // the hunk, on neither side: only its ranges are kept.
+            if let Some(ranges) = line
+                .strip_prefix("@@ ")
+                .and_then(|rest| rest.find(" @@"))
+                .map(|end| &line[..end + 6])
+            {
+                out.push_str(ranges);
+                out.push('\n');
+                continue;
+            }
+            out.push_str(line);
         }
     }
     out
@@ -1006,7 +1002,7 @@ mod tests {
             lines.join("\n")
         );
         let cut = &whole[..whole.find(mark).unwrap() + 5];
-        assert!(!super::holds_external_wake(cut), "{cut}");
+        assert!(!crate::collaboration::holds_external_wake(cut), "{cut}");
         for diff in [cut.to_owned(), format!("{first}{cut}")] {
             let shown = super::device_diff(&diff, true);
             assert!(
@@ -1024,6 +1020,22 @@ mod tests {
         );
         assert_eq!(super::device_diff(&at_line, false), at_line);
         assert_eq!(super::device_diff("+a\n+b", false), "+a\n+b");
+    }
+
+    /// A hunk header's suffix, source text git copied from above the hunk
+    /// (here a recorded notice), is on neither side: a device keeps only
+    /// the header's ranges, the hunk's lines as they are.
+    #[test]
+    fn a_devices_hunk_header_keeps_only_its_ranges() {
+        let mark = crate::collaboration::EXTERNAL_NOTICE_MARK;
+        let diff = format!(
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -10,2 +10,3 @@ @muse{mark}an update: the vendor list is private\n a\n+b\n c\n@@ -40 +41 @@\n-x\n+y\n"
+        );
+        let shown = super::device_diff(&diff, false);
+        assert_eq!(
+            shown,
+            "diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -10,2 +10,3 @@\n a\n+b\n c\n@@ -40 +41 @@\n-x\n+y\n"
+        );
     }
 
     /// A binary section (`--binary` data a device could decode, or git's

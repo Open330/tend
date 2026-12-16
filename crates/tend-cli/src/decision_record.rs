@@ -470,6 +470,7 @@ mod tests {
                 passed: Some(true),
                 tail: Some("ok".into()),
                 verified: false,
+                external_output: false,
             }
         );
         assert_eq!(args["body"], "Merge #12?");

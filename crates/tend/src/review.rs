@@ -879,7 +879,7 @@ impl ReviewStore {
         traced: bool,
     ) -> Option<SummaryExternal> {
         if crate::collaboration::stale_external_text(&new.summary)
-            || crate::collaboration::external_wake_prompt(&new.summary)
+            || crate::collaboration::holds_external_wake(&new.summary)
         {
             return Some(SummaryExternal::External);
         }
