@@ -827,6 +827,36 @@ async fn check_collaboration(socket: &Path) -> Vec<CheckResult> {
     results
 }
 
+fn stale_claimed_line(health: &tend::collaboration::CollaborationHealth) -> String {
+    let examples = if health.example_stale_claimed_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Examples: {}.",
+            health.example_stale_claimed_ids.join(", ")
+        )
+    };
+    format!(
+        "{} ordinary agent request(s) claimed over 24h ago without a reply (not interrupted; human and Tend questions excluded).{} Inspect with `tend msg list --request-id REQUEST --full` and check the claimant's pane or existing work. A long claim does not show the work stopped; do not blindly resend.",
+        health.stale_claimed, examples
+    )
+}
+
+fn awaiting_registration_line(health: &tend::collaboration::CollaborationHealth) -> String {
+    let examples = if health.example_awaiting_registration_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Examples: {}.",
+            health.example_awaiting_registration_ids.join(", ")
+        )
+    };
+    format!(
+        "{} request(s) queued over 5m for a pane whose agent has not registered a session yet (separate from the 24h backlog; older ones may appear there too).{} Delivery waits for that pane's agent to register; it is not waiting on a primary turn. Inspect with `tend msg list --request-id REQUEST --full` and look at the addressed pane: a slow or stuck agent start keeps these queued. This does not show the process is gone; do not blindly resend.",
+        health.awaiting_registration, examples
+    )
+}
+
 fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<CheckResult> {
     let mut results = synthetic_verdicts(&health.synthetic_agents);
     results.push(if health.interrupted_requests == 0 && health.pending_recovery_decisions == 0 {
@@ -841,6 +871,14 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
     } else {
         CheckResult::Warn(format!("{} ordinary queued request(s) older than 24h; {} quiet undelivered notice(s) eligible for selective cleanup ({}). Preview with `tend msg expire --older-than 24h --quiet-only --request-id REQUEST --dry-run`; remove `--dry-run` only after reviewing. Other requests require individual review.",health.stale_queued,health.stale_quiet_notices,health.example_quiet_notice_ids.join(", ")))
     });
+    // Older daemons omit the count; reporting nothing keeps them from
+    // looking healthier than they are.
+    if health.awaiting_registration > 0 {
+        results.push(CheckResult::Warn(awaiting_registration_line(health)));
+    }
+    if health.stale_claimed > 0 {
+        results.push(CheckResult::Warn(stale_claimed_line(health)));
+    }
     for week in &health.weekly_outcomes {
         results.push(outcome_line(week));
         if let Some(worker) = &week.worker_delivery {
@@ -877,8 +915,26 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
                 )));
             }
         }
+        results.extend(primary_delivery_line(week).map(CheckResult::Ok));
     }
     results
+}
+
+/// Kept apart from Worker delivery: a primary is protected and only takes
+/// user-authorized work at its turn boundary.
+fn primary_delivery_line(week: &tend::collaboration::WeeklyOutcome) -> Option<String> {
+    let primary = week.primary_delivery.as_ref()?;
+    let claim = match &primary.created_to_claim {
+        Some(stage) => format!(
+            "send to claim p50/p95 {}/{} ms (n={})",
+            stage.p50_ms, stage.p95_ms, stage.samples
+        ),
+        None => "no claims".to_string(),
+    };
+    Some(format!(
+        "user-authorized requests to a primary {}..{}: {} sent, {} still queued over 5m, {} claimed after 5m; {claim}",
+        week.since, week.until, primary.requests, primary.still_queued_over_5m, primary.slow_claims,
+    ))
 }
 
 /// One informational line per rolling week of agent requests that expected a
@@ -2164,6 +2220,70 @@ mod tests {
     }
 
     #[test]
+    fn health_verdicts_report_long_claims_separately_without_resend_advice() {
+        let mut health = tend::collaboration::CollaborationHealth::default();
+        let quiet = health_verdicts(&health);
+        assert!(!quiet
+            .iter()
+            .any(|r| message(r).contains("claimed over 24h")));
+        health.stale_claimed = 5;
+        health.example_stale_claimed_ids = vec!["claimed-a".into(), "claimed-b".into()];
+        let results = health_verdicts(&health);
+        assert_eq!(results.len(), quiet.len() + 1);
+        let line = results
+            .iter()
+            .find(|r| message(r).contains("claimed over 24h"))
+            .expect("stale claim line");
+        assert!(matches!(line, CheckResult::Warn(_)));
+        let text = message(line);
+        assert!(text.contains("5 ordinary agent request(s)"), "{text}");
+        assert!(text.contains("claimed-a, claimed-b"), "{text}");
+        assert!(text.contains("not interrupted"), "{text}");
+        assert!(text.contains("do not blindly resend"), "{text}");
+        assert!(!text.contains("msg expire"), "{text}");
+        // Interruptions keep their own line and count.
+        assert!(results
+            .iter()
+            .any(|r| message(r).contains("no interrupted original")));
+        health.example_stale_claimed_ids.clear();
+        assert!(!stale_claimed_line(&health).contains("Examples"));
+    }
+
+    #[test]
+    fn health_verdicts_warn_early_about_unregistered_recipients_apart_from_backlog() {
+        let mut health = tend::collaboration::CollaborationHealth::default();
+        let quiet = health_verdicts(&health);
+        assert!(!quiet
+            .iter()
+            .any(|r| message(r).contains("has not registered a session")));
+        health.awaiting_registration = 2;
+        health.example_awaiting_registration_ids = vec!["pending-a".into(), "pending-b".into()];
+        let results = health_verdicts(&health);
+        assert_eq!(results.len(), quiet.len() + 1);
+        // The 24h backlog line is untouched by the early signal.
+        assert!(results
+            .iter()
+            .any(|r| message(r).contains("no ordinary queued request has waited over 24h")));
+        let line = results
+            .iter()
+            .find(|r| message(r).contains("not registered"))
+            .expect("awaiting registration line");
+        assert!(matches!(line, CheckResult::Warn(_)));
+        let text = message(line);
+        assert!(text.contains("2 request(s) queued over 5m"), "{text}");
+        assert!(text.contains("pending-a, pending-b"), "{text}");
+        assert!(text.contains("not waiting on a primary turn"), "{text}");
+        assert!(text.contains("does not show the process is gone"), "{text}");
+        assert!(
+            text.contains("tend msg list --request-id REQUEST --full"),
+            "{text}"
+        );
+        assert!(!text.contains("msg expire"), "{text}");
+        health.example_awaiting_registration_ids.clear();
+        assert!(!awaiting_registration_line(&health).contains("Examples"));
+    }
+
+    #[test]
     fn weekly_outcomes_are_informational_lines_with_shares() {
         let health = tend::collaboration::CollaborationHealth {
             weekly_outcomes: vec![tend::collaboration::WeeklyOutcome {
@@ -2178,6 +2298,7 @@ mod tests {
                 wake_unsubmitted: 1,
                 other_interruptions: 0,
                 worker_delivery: None,
+                primary_delivery: None,
             }],
             ..Default::default()
         };
@@ -2197,6 +2318,37 @@ mod tests {
             text.contains("1 wake_unsubmitted (2%)") || text.contains("1 wake_unsubmitted (3%)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn primary_delivery_has_its_own_weekly_line() {
+        let week = |primary: serde_json::Value| -> tend::collaboration::WeeklyOutcome {
+            serde_json::from_value(serde_json::json!({
+                "since": "2026-12-09", "until": "2026-12-16", "requests": 3, "replied": 0,
+                "expired": 0, "open": 3, "reply_overdue": 0, "wake_unsubmitted": 0,
+                "other_interruptions": 0, "primary_delivery": primary
+            }))
+            .unwrap()
+        };
+        let health = tend::collaboration::CollaborationHealth {
+            weekly_outcomes: vec![week(serde_json::json!({
+                "requests": 3, "still_queued_over_5m": 1, "slow_claims": 1,
+                "created_to_claim": {"samples": 2, "p50_ms": 120_000, "p95_ms": 540_000}
+            }))],
+            ..Default::default()
+        };
+        let text = message(health_verdicts(&health).last().unwrap()).to_string();
+        assert!(
+            text.contains("user-authorized requests to a primary 2026-12-09..2026-12-16: 3 sent, 1 still queued over 5m, 1 claimed after 5m; send to claim p50/p95 120000/540000 ms (n=2)"),
+            "{text}"
+        );
+        assert!(!text.contains("worker"), "{text}");
+        // Older daemons omit fields; nothing is fabricated.
+        let legacy = week(serde_json::json!({}));
+        assert!(primary_delivery_line(&legacy).unwrap().contains("0 sent"));
+        let mut absent = legacy;
+        absent.primary_delivery = None;
+        assert_eq!(primary_delivery_line(&absent), None);
     }
 
     #[cfg(unix)]

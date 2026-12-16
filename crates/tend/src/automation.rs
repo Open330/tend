@@ -60,6 +60,18 @@ pub const AUTOMATION_FILENAME: &str = "automation.json";
 /// that grows without limit.
 pub const MAX_LEDGER_ENTRIES: usize = 500;
 
+/// Handled waiting episodes kept per `(rule, pane)` identity in the
+/// ledger's episode index. Episodes of one identity only move forward, so
+/// past the newest few the rest are long over; this is a ceiling against
+/// pathological churn, not the normal way an episode leaves the index.
+pub const MAX_HANDLED_EPISODES_PER_IDENTITY: usize = 16;
+
+/// How long a handled episode whose pane no live row names any more is kept
+/// before it may be collected. A pane can vanish from the registry for a
+/// while (a backend restart, a listing that failed) and come back in the
+/// very same episode; only time makes that implausible.
+pub const HANDLED_EPISODE_ABSENT_TTL: time::Duration = time::Duration::days(7);
+
 /// Hard ceiling on firings per hour across every rule and every pane. Not
 /// configurable on purpose: `max_per_hour` bounds one rule against one
 /// pane, and this bounds the whole engine against a pathological fan-out
@@ -1638,6 +1650,15 @@ pub struct AutomationLedgerEntry {
 }
 
 impl AutomationLedgerEntry {
+    fn consumes_episode(&self) -> bool {
+        self.outcome != AutomationOutcome::Skipped
+            || (self.action == AutomationAction::PressEnter
+                && self
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(PRESS_ENTER_CHECKED)))
+    }
+
     /// The entry that ends an admitted operation.
     fn ends(&self, operation: &str) -> bool {
         self.operation.as_deref() == Some(operation)
@@ -1675,6 +1696,10 @@ fn charged(entries: &[AutomationLedgerEntry]) -> impl Iterator<Item = &Automatio
     )
 }
 
+/// A completed pre-send check consumes its waiting episode even if no key
+/// was sent. Scheduler skips have no such marker and remain retryable.
+pub const PRESS_ENTER_CHECKED: &str = "press_enter_checked: ";
+
 /// [`AutomationLedger::guard_state`] over `entries`.
 fn guard_from(
     entries: &[AutomationLedgerEntry],
@@ -1707,9 +1732,106 @@ fn guard_from(
     state.episode_handled = entries.iter().any(|entry| {
         entry.rule == rule
             && entry.pane == pane
-            && entry.outcome != AutomationOutcome::Skipped
             && entry.episode.as_deref() == Some(episode)
+            && entry.consumes_episode()
     });
+    state
+}
+
+/// One waiting episode a rule has already acted on (or judged, or admitted
+/// an operation for) against one pane.
+///
+/// This is the *current dedup state*, kept apart from the audit rows: the
+/// audit trail is trimmed to [`MAX_LEDGER_ENTRIES`] and an unrelated burst
+/// of skips can push a firing out of it, while the episode it consumed may
+/// still be the one the pane is waiting in. The index outlives the trim and
+/// a restart, and leaves only when the episode provably cannot come back
+/// (see [`AutomationLedger::retain_live_episodes`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandledEpisode {
+    pub rule: String,
+    pub pane: String,
+    pub episode: String,
+    /// When the entry that consumed it was recorded.
+    #[serde(with = "time::serde::rfc3339")]
+    pub handled_at: OffsetDateTime,
+}
+
+/// When the episode named by an [`AutomationSubject::episode`] key began:
+/// the part after the last `@`, RFC 3339 or (the fallback) a unix timestamp.
+fn episode_entered_at(episode: &str) -> Option<OffsetDateTime> {
+    let (_, at) = episode.rsplit_once('@')?;
+    OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .or_else(|| {
+            at.parse::<i64>()
+                .ok()
+                .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        })
+}
+
+fn episode_is_handled(handled: &[HandledEpisode], rule: &str, pane: &str, episode: &str) -> bool {
+    handled
+        .iter()
+        .any(|record| record.rule == rule && record.pane == pane && record.episode == episode)
+}
+
+/// Add `entry`'s episode to the index if `entry` consumes it.
+fn note_handled(handled: &mut Vec<HandledEpisode>, entry: &AutomationLedgerEntry) {
+    let Some(episode) = entry.episode.as_deref() else {
+        return;
+    };
+    if !entry.consumes_episode() {
+        return;
+    }
+    if episode_is_handled(handled, &entry.rule, &entry.pane, episode) {
+        return;
+    }
+    handled.push(HandledEpisode {
+        rule: entry.rule.clone(),
+        pane: entry.pane.clone(),
+        episode: episode.to_owned(),
+        handled_at: entry.fired_at,
+    });
+    // Per-identity ceiling: drop the identity's oldest episodes first (by
+    // when they began, then by when they were handled), which are the ones
+    // most surely over.
+    loop {
+        let same: Vec<usize> = handled
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.rule == entry.rule && record.pane == entry.pane)
+            .map(|(index, _)| index)
+            .collect();
+        if same.len() <= MAX_HANDLED_EPISODES_PER_IDENTITY {
+            break;
+        }
+        let Some(&oldest) = same.iter().min_by_key(|&&index| {
+            let record = &handled[index];
+            (
+                episode_entered_at(&record.episode).unwrap_or(record.handled_at),
+                record.handled_at,
+            )
+        }) else {
+            break;
+        };
+        handled.remove(oldest);
+    }
+}
+
+/// [`guard_from`] plus the durable episode index, which holds an episode
+/// the trimmed audit rows may no longer show.
+fn guard_with_index(
+    entries: &[AutomationLedgerEntry],
+    handled: &[HandledEpisode],
+    rule: &str,
+    pane: &str,
+    episode: &str,
+    now: OffsetDateTime,
+) -> GuardState {
+    let mut state = guard_from(entries, rule, pane, episode, now);
+    state.episode_handled =
+        state.episode_handled || episode_is_handled(handled, rule, pane, episode);
     state
 }
 
@@ -1717,16 +1839,29 @@ fn guard_from(
 struct LedgerSnapshot {
     #[serde(default)]
     entries: Vec<AutomationLedgerEntry>,
+    /// The episode index, always written. Absent (`None`) only from ledgers
+    /// written before it existed, and those alone are backfilled from their
+    /// audit rows on load: a present index is authoritative, so a record
+    /// collected on purpose does not come back from an audit row. An older
+    /// daemon ignores the field (and drops it on its next write), after
+    /// which the next upgrade backfills again from what audit rows remain.
+    #[serde(default)]
+    handled: Option<Vec<HandledEpisode>>,
 }
 
 /// Durable, bounded record of every automation decision.
 ///
 /// Doubles as the guard input: `cooldown` and `max_per_hour` are read from
-/// here, so restarting the daemon does not reset an agent's budget.
+/// here, so restarting the daemon does not reset an agent's budget. The
+/// one-firing-per-episode guard reads the audit rows *and* a separate
+/// [`HandledEpisode`] index that the audit trim does not touch.
 #[derive(Debug)]
 pub struct AutomationLedger {
     path: Option<PathBuf>,
     entries: RwLock<Vec<AutomationLedgerEntry>>,
+    /// Episodes already acted on, independent of the audit trim. Always
+    /// locked after `entries` when both are held.
+    handled: RwLock<Vec<HandledEpisode>>,
     /// Serializes each mutation with its snapshot write, so a reader never
     /// sees an entry the file does not have.
     write_lock: Mutex<()>,
@@ -1739,6 +1874,7 @@ impl AutomationLedger {
         Arc::new(Self {
             path: None,
             entries: RwLock::new(Vec::new()),
+            handled: RwLock::new(Vec::new()),
             write_lock: Mutex::new(()),
             recovery_failed: false,
         })
@@ -1761,22 +1897,41 @@ impl AutomationLedger {
                 },
             );
         let recovery_failed = loaded.is_err();
-        let mut entries = loaded.unwrap_or_default().entries;
+        let snapshot = loaded.unwrap_or_default();
+        let mut entries = snapshot.entries;
+        let handled = snapshot.handled.unwrap_or_else(|| {
+            // Backfill before the trim, so a ledger written before the
+            // index existed keeps every episode its audit rows remember.
+            let mut handled = Vec::new();
+            for entry in &entries {
+                note_handled(&mut handled, entry);
+            }
+            handled
+        });
         trim(&mut entries);
         Arc::new(Self {
             path,
             entries: RwLock::new(entries),
+            handled: RwLock::new(handled),
             write_lock: Mutex::new(()),
             recovery_failed,
         })
+    }
+
+    /// Push `entry` onto the audit rows and its episode onto the index,
+    /// then trim the audit rows. The caller holds `write_lock` and the
+    /// `entries` write lock.
+    async fn record(&self, entries: &mut Vec<AutomationLedgerEntry>, entry: AutomationLedgerEntry) {
+        note_handled(&mut *self.handled.write().await, &entry);
+        entries.push(entry);
+        trim(entries);
     }
 
     pub async fn append(&self, entry: AutomationLedgerEntry) {
         let _guard = self.write_lock.lock().await;
         {
             let mut entries = self.entries.write().await;
-            entries.push(entry);
-            trim(&mut entries);
+            self.record(&mut entries, entry).await;
         }
         self.persist().await;
     }
@@ -1829,18 +1984,22 @@ impl AutomationLedger {
             {
                 return Err("Ask judgment cooldown is active".into());
             }
-            if entry.episode.is_some()
-                && entries.iter().any(|previous| {
+            if let Some(episode) = entry.episode.as_deref() {
+                let in_audit = entries.iter().any(|previous| {
                     previous.rule == entry.rule
                         && previous.pane == entry.pane
-                        && previous.episode == entry.episode
-                        && previous.outcome != AutomationOutcome::Skipped
-                })
-            {
-                return Err("This episode has already been judged or handled".into());
+                        && previous.episode.as_deref() == Some(episode)
+                        && previous.consumes_episode()
+                });
+                let in_index = {
+                    let handled = self.handled.read().await;
+                    episode_is_handled(&handled, &entry.rule, &entry.pane, episode)
+                };
+                if in_audit || in_index {
+                    return Err("This episode has already been judged or handled".into());
+                }
             }
-            entries.push(entry);
-            trim(&mut entries);
+            self.record(&mut entries, entry).await;
         }
         self.persist_checked().await
     }
@@ -1864,7 +2023,58 @@ impl AutomationLedger {
         episode: &str,
         now: OffsetDateTime,
     ) -> GuardState {
-        guard_from(&self.entries.read().await, rule, pane, episode, now)
+        let entries = self.entries.read().await;
+        let handled = self.handled.read().await;
+        guard_with_index(&entries, &handled, rule, pane, episode, now)
+    }
+
+    /// The durable episode index, oldest first.
+    pub async fn handled_episodes(&self) -> Vec<HandledEpisode> {
+        self.handled.read().await.clone()
+    }
+
+    /// Collect handled episodes that provably cannot come back, given the
+    /// `(pane, episode)` of every live row. A record stays while any live
+    /// row is in its episode. It goes when its pane's live rows are all in
+    /// strictly *later* episodes (`state_entered_at` only moves forward, so
+    /// a later episode on the pane means this one ended), or when no live
+    /// row names its pane and it was handled more than
+    /// [`HANDLED_EPISODE_ABSENT_TTL`] ago. An empty or partial `live`
+    /// therefore only ever keeps records. Returns how many were collected.
+    pub async fn retain_live_episodes(
+        &self,
+        live: &[(String, String)],
+        now: OffsetDateTime,
+    ) -> usize {
+        let _guard = self.write_lock.lock().await;
+        let removed = {
+            let mut handled = self.handled.write().await;
+            let before = handled.len();
+            handled.retain(|record| {
+                let on_pane: Vec<&str> = live
+                    .iter()
+                    .filter(|(pane, _)| *pane == record.pane)
+                    .map(|(_, episode)| episode.as_str())
+                    .collect();
+                if on_pane.is_empty() {
+                    return now - record.handled_at <= HANDLED_EPISODE_ABSENT_TTL;
+                }
+                if on_pane.contains(&record.episode.as_str()) {
+                    return true;
+                }
+                let Some(began) = episode_entered_at(&record.episode) else {
+                    return true;
+                };
+                !on_pane.iter().all(|episode| {
+                    episode_entered_at(episode).is_some_and(|live_began| live_began > began)
+                })
+            });
+            before - handled.len()
+        };
+        if removed > 0 {
+            self.persist().await;
+        }
+        removed
     }
 
     /// Record `entry`, an `admitted` operation, if no entry already names
@@ -1894,16 +2104,19 @@ impl AutomationLedger {
             {
                 return Err(format!("operation {operation} is already on record"));
             }
-            let guards = guard_from(
+            let handled = self.handled.read().await;
+            let guards = guard_with_index(
                 &entries,
+                &handled,
                 &entry.rule,
                 &entry.pane,
                 entry.episode.as_deref().unwrap_or_default(),
                 entry.fired_at,
             );
+            // Released before `record` takes the write half.
+            drop(handled);
             check(guards)?;
-            entries.push(entry);
-            trim(&mut entries);
+            self.record(&mut entries, entry).await;
         }
         self.persist_checked().await
     }
@@ -1964,6 +2177,7 @@ impl AutomationLedger {
         };
         let snapshot = LedgerSnapshot {
             entries: self.entries.read().await.clone(),
+            handled: Some(self.handled.read().await.clone()),
         };
         let text = serde_json::to_string_pretty(&snapshot).map_err(|error| error.to_string())?;
         if let Some(parent) = path.parent() {
@@ -3902,6 +4116,35 @@ waaait = "5m"
     }
 
     #[tokio::test]
+    async fn checked_enter_consumes_only_its_episode_without_charging_the_budget() {
+        let mut row = entry("confirm", "%42", NOW, AutomationOutcome::Skipped);
+        row.action = AutomationAction::PressEnter;
+        let guards = |row: &AutomationLedgerEntry, episode| {
+            guard_from(std::slice::from_ref(row), "confirm", "%42", episode, NOW)
+        };
+        row.detail = Some(SkipReason::ConditionCleared.to_string());
+        assert!(!guards(&row, "Error@ep").episode_handled);
+        row.detail = Some(format!("{PRESS_ENTER_CHECKED}choice_not_visible"));
+        let state = guards(&row, "Error@ep");
+        assert!(state.episode_handled);
+        assert_eq!(state.fired_last_hour, 0);
+        assert_eq!(state.global_fired_last_hour, 0);
+        assert!(!guards(&row, "Error@other").episode_handled);
+        let ledger = AutomationLedger::in_memory();
+        ledger.append(row.clone()).await;
+        let mut judgment = row.clone();
+        judgment.outcome = AutomationOutcome::Judging;
+        judgment.detail = None;
+        assert!(ledger
+            .reserve_judgment(judgment, 6, time::Duration::ZERO)
+            .await
+            .unwrap_err()
+            .contains("already been judged or handled"));
+        row.action = AutomationAction::SendPrompt;
+        assert!(!guards(&row, "Error@ep").episode_handled);
+    }
+
+    #[tokio::test]
     async fn a_failed_attempt_still_consumes_its_episode() {
         // Retrying would re-send keystrokes into a pane that may have taken
         // the first ones; a failure is a stop, not a reason to try again.
@@ -4110,6 +4353,216 @@ waaait = "5m"
             )
             .await
             .is_err());
+    }
+
+    // --- episode index -----------------------------------------------------
+
+    fn episode_at(at: OffsetDateTime) -> String {
+        format!(
+            "Error@{}",
+            at.format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        )
+    }
+
+    /// The trim pushes a firing out of the audit rows; its episode stays
+    /// handled, in memory and across a reload, for the scheduler's guard,
+    /// a judgment reservation and an operation reservation alike.
+    #[tokio::test]
+    async fn a_trimmed_firing_still_holds_its_episode_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.json");
+        let ledger = AutomationLedger::load(Some(path.clone()));
+        ledger
+            .append(entry("resume", "%42", NOW, AutomationOutcome::Fired))
+            .await;
+        for _ in 0..(MAX_LEDGER_ENTRIES + 10) {
+            ledger
+                .append(entry("other", "%2", NOW, AutomationOutcome::Skipped))
+                .await;
+        }
+        let reloaded = AutomationLedger::load(Some(path));
+        for ledger in [&ledger, &reloaded] {
+            assert!(
+                !ledger.all().await.iter().any(|row| row.rule == "resume"),
+                "the firing must be out of the audit rows"
+            );
+            let guards = ledger.guard_state("resume", "%42", "Error@ep", NOW).await;
+            assert!(guards.episode_handled);
+            assert!(
+                !ledger
+                    .guard_state("resume", "%42", "Error@other", NOW)
+                    .await
+                    .episode_handled
+            );
+            assert!(
+                !ledger
+                    .guard_state("resume", "%7", "Error@ep", NOW)
+                    .await
+                    .episode_handled
+            );
+            assert!(ledger
+                .reserve_judgment(
+                    entry("resume", "%42", NOW, AutomationOutcome::Judging),
+                    6,
+                    time::Duration::ZERO
+                )
+                .await
+                .unwrap_err()
+                .contains("already been judged or handled"));
+            let seen = std::cell::Cell::new(None);
+            let mut admitted = operation(NOW, AutomationOutcome::Admitted, "k");
+            admitted.rule = "resume".into();
+            admitted.pane = "%42".into();
+            let _ = ledger
+                .reserve_operation(admitted, |guards| {
+                    seen.set(Some(guards));
+                    Err("stop".into())
+                })
+                .await;
+            assert!(seen.get().unwrap().episode_handled);
+        }
+    }
+
+    /// Skips that consume nothing stay out of the index; only entries that
+    /// consume their episode go in.
+    #[tokio::test]
+    async fn only_consuming_entries_enter_the_episode_index() {
+        let ledger = AutomationLedger::in_memory();
+        ledger
+            .append(entry("resume", "%42", NOW, AutomationOutcome::Skipped))
+            .await;
+        let mut test = entry("judge", "%42", NOW, AutomationOutcome::JudgeTest);
+        test.episode = None;
+        ledger.append(test).await;
+        assert!(ledger.handled_episodes().await.is_empty());
+        ledger
+            .append(entry("resume", "%42", NOW, AutomationOutcome::Failed))
+            .await;
+        ledger
+            .append(entry("resume", "%42", NOW, AutomationOutcome::Fired))
+            .await;
+        let handled = ledger.handled_episodes().await;
+        assert_eq!(handled.len(), 1, "one record per episode: {handled:?}");
+        assert_eq!(handled[0].episode, "Error@ep");
+    }
+
+    /// A ledger written before the index existed is backfilled from its
+    /// audit rows on load, so the upgrade itself loses no episode.
+    #[tokio::test]
+    async fn a_ledger_without_the_index_is_backfilled_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.json");
+        let legacy = serde_json::json!({
+            "entries": [entry("resume", "%42", NOW, AutomationOutcome::Fired)],
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let ledger = AutomationLedger::load(Some(path.clone()));
+        assert_eq!(ledger.handled_episodes().await.len(), 1);
+        for _ in 0..(MAX_LEDGER_ENTRIES + 10) {
+            ledger
+                .append(entry("other", "%2", NOW, AutomationOutcome::Skipped))
+                .await;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"handled\""), "the index is written back");
+        let reloaded = AutomationLedger::load(Some(path));
+        assert!(
+            reloaded
+                .guard_state("resume", "%42", "Error@ep", NOW)
+                .await
+                .episode_handled
+        );
+    }
+
+    /// Collection only ever drops what provably cannot recur: a later
+    /// episode on the pane, or a pane gone for longer than the TTL.
+    #[tokio::test]
+    async fn retain_live_episodes_collects_only_what_cannot_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.json");
+        let ledger = AutomationLedger::load(Some(path.clone()));
+        let began = NOW - time::Duration::hours(2);
+        let handled = episode_at(began);
+        let mut row = entry("resume", "%42", NOW, AutomationOutcome::Fired);
+        row.episode = Some(handled.clone());
+        ledger.append(row).await;
+        let live = |episode: &str| vec![("%42".to_owned(), episode.to_owned())];
+
+        // Nothing live at all, within the TTL: kept.
+        assert_eq!(ledger.retain_live_episodes(&[], NOW).await, 0);
+        // Still in the episode: kept, even with an unrelated later row
+        // sharing the pane id (another server's `%42`).
+        let mut both = live(&handled);
+        both.push(("%42".into(), episode_at(NOW)));
+        assert_eq!(ledger.retain_live_episodes(&both, NOW).await, 0);
+        // An *earlier* episode on the pane proves nothing: kept.
+        let earlier = episode_at(began - time::Duration::hours(1));
+        assert_eq!(ledger.retain_live_episodes(&live(&earlier), NOW).await, 0);
+        // An unparseable live key proves nothing either: kept.
+        assert_eq!(
+            ledger.retain_live_episodes(&live("Error@junk"), NOW).await,
+            0
+        );
+        assert_eq!(ledger.handled_episodes().await.len(), 1);
+        // A strictly later episode on the pane: collected, durably.
+        assert_eq!(
+            ledger
+                .retain_live_episodes(&live(&episode_at(NOW)), NOW)
+                .await,
+            1
+        );
+        assert!(ledger.handled_episodes().await.is_empty());
+        assert!(AutomationLedger::load(Some(path))
+            .handled_episodes()
+            .await
+            .is_empty());
+
+        // A pane gone from the registry: kept for the TTL, then collected.
+        let ledger = AutomationLedger::in_memory();
+        let mut row = entry("resume", "%42", NOW, AutomationOutcome::Fired);
+        row.episode = Some(handled);
+        ledger.append(row).await;
+        let elsewhere = vec![("%7".to_owned(), episode_at(NOW))];
+        let edge = NOW + HANDLED_EPISODE_ABSENT_TTL;
+        assert_eq!(ledger.retain_live_episodes(&elsewhere, edge).await, 0);
+        assert_eq!(
+            ledger
+                .retain_live_episodes(&elsewhere, edge + time::Duration::seconds(1))
+                .await,
+            1
+        );
+    }
+
+    /// The per-identity ceiling drops an identity's oldest episodes and
+    /// never touches another identity's.
+    #[tokio::test]
+    async fn the_episode_index_is_bounded_per_identity() {
+        let ledger = AutomationLedger::in_memory();
+        let mut other = entry("resume", "%7", NOW, AutomationOutcome::Fired);
+        other.episode = Some(episode_at(NOW - time::Duration::days(30)));
+        ledger.append(other).await;
+        let extra = 4;
+        for index in 0..(MAX_HANDLED_EPISODES_PER_IDENTITY + extra) {
+            let mut row = entry("resume", "%42", NOW, AutomationOutcome::Fired);
+            row.episode = Some(episode_at(
+                NOW + time::Duration::minutes(index.try_into().unwrap()),
+            ));
+            ledger.append(row).await;
+        }
+        let handled = ledger.handled_episodes().await;
+        let mine: Vec<_> = handled.iter().filter(|h| h.pane == "%42").collect();
+        assert_eq!(mine.len(), MAX_HANDLED_EPISODES_PER_IDENTITY);
+        assert!(handled.iter().any(|h| h.pane == "%7"));
+        let newest = episode_at(
+            NOW + time::Duration::minutes(
+                (MAX_HANDLED_EPISODES_PER_IDENTITY + extra - 1)
+                    .try_into()
+                    .unwrap(),
+            ),
+        );
+        assert!(mine.iter().any(|h| h.episode == newest));
+        assert!(!mine.iter().any(|h| h.episode == episode_at(NOW)));
     }
 
     // --- store -------------------------------------------------------------

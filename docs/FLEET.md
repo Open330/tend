@@ -355,6 +355,18 @@ consumer selects them. Window capture parallelism and payload sizes are also
 bounded. Prompt text is sent over stdin, never interpolated into a remote shell
 command, and is not included in manager audit logs.
 
+Decision queue reads (Home, `/api/decisions`, push, the app) are shared
+rather than repeated. For a remote host, the manager answers a page from the last
+read of it over the connection (`if_unchanged` token, in-flight joins, and the
+reuse window). Any mailbox revision, agent transition, changed snapshot, or
+write command on that host ends that reuse. A page that holds the whole queue,
+with nothing cut and every source read, also answers any other page that it
+fits. When the queue is short, the limit-100 and limit-500 polls share one read.
+A page that was cut answers only its own limit. On the local host, reads that
+queue up behind each other share one daemon read per page under the same rule.
+Every read they share starts after all of them asked. A command queued between
+reads keeps them apart, so a read never misses a write that was queued ahead of it.
+
 Mutating requests are never retried automatically. A result distinguishes text
 delivery from Enter submission so callers do not duplicate a prompt after a
 partial acknowledgement.

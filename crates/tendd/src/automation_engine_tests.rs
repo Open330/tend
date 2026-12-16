@@ -216,23 +216,6 @@ async fn automation_enter_sends_one_key_only_for_an_affirmative_choice() {
         ("  1. Yes\n› 2. No\nPress enter to continue", false),
         ("› Type your reply", false),
     ] {
-        let store = tend::Store::shared();
-        add_agent(&store, "%1", "waiting", AgentKind::ClaudeCode).await;
-        store
-            .apply(&AgentEvent::NotificationFired {
-                id: AgentId {
-                    kind: AgentKind::ClaudeCode,
-                    session_id: "waiting".into(),
-                    surface: None,
-                    pane: Some("%1".into()),
-                    tmux_socket: Some("default".into()),
-                    cwd: Some("/repo".into()),
-                },
-                level: tend::event::NotificationLevel::NeedsChoice,
-                message: "Confirm choice".into(),
-                at: OffsetDateTime::now_utc(),
-            })
-            .await;
         let sends = Arc::new(Mutex::new(Vec::new()));
         let backend: tend::SharedBackend = Arc::new(JudgmentBackend {
             inner: CollaborationWakeBackend {
@@ -241,18 +224,7 @@ async fn automation_enter_sends_one_key_only_for_an_affirmative_choice() {
             },
             screen: Arc::new(Mutex::new(screen.into())),
         });
-        let mut rule = tend::automation_defaults::rules()
-            .into_iter()
-            .find(|rule| rule.name == "confirm-selected-yes")
-            .unwrap();
-        rule.enabled = true;
-        rule.wait = Some(tend::automation::parse_wait("0s").unwrap());
-        let config = tend::automation::AutomationConfig {
-            rule: vec![rule],
-            ..Default::default()
-        };
-        let automation = AutomationStore::in_memory(config);
-        let mut engine = AutomationEngine::new(automation, store, vec![backend]);
+        let mut engine = waiting_enter_engine(backend, None).await;
         for _ in 0..2 {
             engine.rescan().await;
             engine.fire_due().await;
@@ -264,6 +236,101 @@ async fn automation_enter_sends_one_key_only_for_an_affirmative_choice() {
         };
         assert_eq!(*sends.lock().unwrap(), expected_sends, "{screen}");
     }
+}
+
+/// An engine with one agent waiting on a choice in `%1` and only the
+/// `confirm-selected-yes` rule, due at once.
+async fn waiting_enter_engine(
+    backend: tend::SharedBackend,
+    pattern: Option<&str>,
+) -> AutomationEngine {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "waiting", AgentKind::ClaudeCode).await;
+    store
+        .apply(&AgentEvent::NotificationFired {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: "waiting".into(),
+                surface: None,
+                pane: Some("%1".into()),
+                tmux_socket: Some("default".into()),
+                cwd: Some("/repo".into()),
+            },
+            level: tend::event::NotificationLevel::NeedsChoice,
+            message: "Confirm choice".into(),
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let mut rule = tend::automation_defaults::rules()
+        .into_iter()
+        .find(|rule| rule.name == "confirm-selected-yes")
+        .unwrap();
+    rule.screen = pattern.map(str::to_owned);
+    rule.enabled = true;
+    rule.wait = Some(tend::automation::parse_wait("0s").unwrap());
+    rule.jitter = Some(tend::automation::DurationSpec::seconds(0));
+    let config = tend::automation::AutomationConfig {
+        rule: vec![rule],
+        ..Default::default()
+    };
+    AutomationEngine::new(AutomationStore::in_memory(config), store, vec![backend])
+}
+
+#[tokio::test]
+async fn automation_enter_skips_a_negative_choice_or_unmatched_command_once() {
+    for (screen, pattern, expected) in [
+        (
+            "  1. Yes\n› 2. No\nPress enter to continue",
+            None,
+            "press_enter_checked: choice_not_visible",
+        ),
+        (
+            "› 1. Yes, continue\n  2. No\nPress enter to continue",
+            Some("cargo test"),
+            "press_enter_checked: approval_not_matched",
+        ),
+    ] {
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let backend: tend::SharedBackend = Arc::new(JudgmentBackend {
+            inner: CollaborationWakeBackend {
+                panes: vec![collaboration_pane("%1", "0")],
+                sends: sends.clone(),
+            },
+            screen: Arc::new(Mutex::new(screen.into())),
+        });
+        let mut engine = waiting_enter_engine(backend, pattern).await;
+        for _ in 0..3 {
+            engine.rescan().await;
+            engine.fire_due().await;
+        }
+        assert!(sends.lock().unwrap().is_empty());
+        let log = engine.automation.ledger().all().await;
+        // One look per episode, as when this was recorded as a failure: a
+        // skip must not reopen the episode to capture and try again.
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].outcome, AutomationOutcome::Skipped);
+        assert_eq!(log[0].detail.as_deref(), Some(expected));
+        assert!(engine.pending.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn automation_enter_capture_failure_is_a_coded_failure() {
+    // The shared fake backend captures nothing.
+    let (backends, sends) = automation_backend(vec![collaboration_pane("%1", "0")]);
+    let mut engine = waiting_enter_engine(backends.into_iter().next().unwrap(), None).await;
+    for _ in 0..3 {
+        engine.rescan().await;
+        engine.fire_due().await;
+    }
+    assert!(sends.lock().unwrap().is_empty());
+    let log = engine.automation.ledger().all().await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].outcome, AutomationOutcome::Failed);
+    assert_eq!(
+        log[0].detail.as_deref(),
+        Some("action_failed: capture_unavailable")
+    );
 }
 
 #[tokio::test]
@@ -311,6 +378,101 @@ async fn automation_fires_once_per_cap_episode() {
     assert_eq!(sends.lock().unwrap().len(), 2, "one prompt, one submit");
     let log = automation.ledger().all().await;
     assert_eq!(log.len(), 1, "{log:?}");
+}
+
+fn unrelated_skip(now: OffsetDateTime) -> AutomationLedgerEntry {
+    AutomationLedgerEntry {
+        rule: "other".into(),
+        pane: "%9".into(),
+        agent: AgentKind::ClaudeCode,
+        fired_at: now,
+        action: AutomationAction::SendPrompt,
+        outcome: AutomationOutcome::Skipped,
+        detail: None,
+        episode: None,
+        operation: None,
+        job: None,
+    }
+}
+
+/// The episode a firing consumed outlives the audit trim and a restart: a
+/// burst of unrelated rows pushes the firing (and with it the cooldown and
+/// hourly budget it charged) out of the 500-row audit trail, yet neither the
+/// same engine nor a restarted one types into the same waiting episode again.
+#[tokio::test]
+async fn automation_episode_dedup_survives_ledger_trim_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automation.json");
+    let store = tend::Store::shared();
+    add_capped_agent(&store, "%1", "capped").await;
+    let (backends, sends) = automation_backend(vec![collaboration_pane("%1", "0")]);
+    let automation = AutomationStore::new(
+        resume_rule_config(),
+        None,
+        tend::automation::AutomationLedger::load(Some(path.clone())),
+    );
+    let mut engine = AutomationEngine::new(automation.clone(), store.clone(), backends.clone());
+    engine.rescan().await;
+    engine.fire_due().await;
+    assert_eq!(sends.lock().unwrap().len(), 2, "one prompt, one submit");
+
+    let now = OffsetDateTime::now_utc();
+    for _ in 0..(tend::automation::MAX_LEDGER_ENTRIES + 10) {
+        automation.ledger().append(unrelated_skip(now)).await;
+    }
+    assert!(
+        !automation
+            .ledger()
+            .all()
+            .await
+            .iter()
+            .any(|entry| entry.pane == "%1"),
+        "the firing must have been trimmed out of the audit rows",
+    );
+    for _ in 0..2 {
+        engine.rescan().await;
+        engine.fire_due().await;
+    }
+    assert_eq!(sends.lock().unwrap().len(), 2, "same engine after the trim");
+
+    let restarted = AutomationStore::new(
+        resume_rule_config(),
+        None,
+        tend::automation::AutomationLedger::load(Some(path)),
+    );
+    let mut engine = AutomationEngine::new(restarted.clone(), store, backends);
+    for _ in 0..2 {
+        engine.rescan().await;
+        engine.fire_due().await;
+    }
+    assert_eq!(sends.lock().unwrap().len(), 2, "restarted engine");
+    let handled = restarted.ledger().handled_episodes().await;
+    assert_eq!(handled.len(), 1, "{handled:?}");
+    assert_eq!(handled[0].pane, "%1");
+}
+
+/// The registry's whole-pass rescan collects a handled episode once the
+/// pane is provably in a later one, and keeps it while it is still live.
+#[tokio::test]
+async fn automation_rescan_collects_only_superseded_handled_episodes() {
+    let store = tend::Store::shared();
+    add_capped_agent(&store, "%1", "capped").await;
+    let (backends, sends) = automation_backend(vec![collaboration_pane("%1", "0")]);
+    let automation = AutomationStore::in_memory(resume_rule_config());
+    let mut engine = AutomationEngine::new(automation.clone(), store.clone(), backends);
+    engine.rescan().await;
+    engine.fire_due().await;
+    assert_eq!(sends.lock().unwrap().len(), 2);
+    engine.rescan().await;
+    assert_eq!(
+        automation.ledger().handled_episodes().await.len(),
+        1,
+        "still waiting in the same episode"
+    );
+    // The agent moves on: a later episode on the same pane.
+    add_agent(&store, "%1", "capped", AgentKind::ClaudeCode).await;
+    engine.rescan().await;
+    assert!(automation.ledger().handled_episodes().await.is_empty());
 }
 
 #[tokio::test]

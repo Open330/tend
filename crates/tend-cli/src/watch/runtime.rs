@@ -920,7 +920,6 @@ pub async fn run(
     // forces the first in-loop frame; `Instant::now()` seeds the cadence.
     let mut needs_render = true;
     let mut last_render = std::time::Instant::now();
-    let mut last_mailbox_refresh = std::time::Instant::now();
     let mut last_board_refresh = std::time::Instant::now();
 
     loop {
@@ -1076,6 +1075,7 @@ pub async fn run(
                             // install, a shadowed `PATH`) must keep the bar up
                             // instead of reporting a fix that did not happen.
                             probe_version_skew(client, &mut app).await;
+                            app.collaboration_history.subscribe_retry_after = None;
                             if app.version_skew.is_some() {
                                 app.set_hint(
                                     "tendd restarted but is still a different build — check which binary is on PATH",
@@ -1909,13 +1909,12 @@ pub async fn run(
             last_board_refresh = std::time::Instant::now();
         }
         if (app.collaboration_mailbox.open || matches!(app.watch_cfg.screen, WatchScreen::Collab))
-            && (last_mailbox_refresh.elapsed() >= Duration::from_secs(2)
-                || (mailbox_changed
-                    && last_mailbox_refresh.elapsed() >= Duration::from_millis(200)))
+            && app
+                .collaboration_history
+                .poll_due(std::time::Instant::now(), mailbox_changed)
         {
             refresh_watch_collaboration(client, &mut app).await;
             sync_collab_screen_from_cache(&mut app);
-            last_mailbox_refresh = std::time::Instant::now();
             needs_render = true;
         }
 

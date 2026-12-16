@@ -60,6 +60,12 @@ an Enter/confirmation footer. A selected `No`, plain text input, an ambiguous
 screen or a failed capture receives no key. The live waiting state and episode
 are checked again after capture. The rule does not move the selection.
 
+In `tend automation log`, a completed check that found nothing to confirm
+appears as `skipped` with a detail such as `press_enter_checked: choice_not_visible`.
+Capture and delivery errors appear as `failed` with a reason such as
+`action_failed: capture_unavailable`. Both outcomes close the current waiting
+episode. A later refresh cannot send Enter again for that episode.
+
 ```console
 tend automation enable confirm-selected-yes
 tend automation disable confirm-selected-yes
@@ -433,6 +439,19 @@ this, and each layer is independent:
    daemon restart. A firing that was *attempted* and failed also consumes
    its episode: retrying would re-send keystrokes into a pane that may
    have taken the first ones.
+
+   Handled episodes are kept in their own index in the ledger file
+   (`handled`), apart from the audit rows, so trimming the audit trail to
+   its last 500 entries never forgets an episode a pane may still be
+   waiting in. Every entry that consumes an episode (a firing, a failure,
+   a checked Enter, an Ask judgment, an admitted swap) adds it. A record
+   leaves the index only when its episode provably cannot come back: the
+   daemon's periodic full rescan sees every live row on that pane in a
+   strictly later episode, or no live row has named the pane for 7 days.
+   A partial or empty registry view only ever keeps records. Each
+   `(rule, pane)` also keeps at most its 16 newest episodes, as a ceiling
+   against churn. A ledger written before the index existed is backfilled
+   from its audit rows on first load; an older `tendd` ignores the index.
 9. **The ledger** — every decision, including every fire-time skip and its
    reason, is appended to `$XDG_DATA_HOME/tend/automation.json` (last 500
    entries) and readable with `tend automation log`.
