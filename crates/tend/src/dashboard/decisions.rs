@@ -1830,8 +1830,23 @@ pub(super) async fn review_evidence_handler(
             // A paired device never reads a recorded external wake inside
             // the diff, a binary or cut section, or an id that confirms
             // hidden content, this host's or a Fleet host's.
+            // Its ids are a digest of the diff as sent, so the response is
+            // projected here, whole, and the middleware sends it as it is.
             if device.is_some() {
                 crate::review_evidence::project_for_device(&mut evidence.evidence);
+                let Ok(mut value) = serde_json::to_value(&evidence) else {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "review evidence could not be encoded",
+                    );
+                };
+                super::server::project_for_reader(&mut value);
+                crate::review_evidence::device_ids(&mut value);
+                let mut response = Json(value).into_response();
+                response
+                    .extensions_mut()
+                    .insert(super::server::ProjectedAtSource);
+                return response;
             }
             Json(evidence).into_response()
         }

@@ -865,28 +865,39 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
     out
 }
 
-/// Review evidence as a paired device reads it: the diff per
-/// [`device_diff`], and the Git tree id and patch digest, which confirm the
-/// whole content including what the diff hides, each replaced by a SHA-256
-/// of the diff the device reads. Nothing a device sends back to decide
-/// carries them (a decision names the item's `generation`).
+/// Review evidence's diff as a paired device reads it ([`device_diff`]).
+/// The reader projection and then [`device_ids`] follow, on the response.
 pub fn project_for_device(evidence: &mut DiffStatus) {
-    use sha2::{Digest, Sha256};
     if let DiffStatus::Available {
-        diff,
-        truncated,
-        revision,
-        patch_digest,
-        ..
+        diff, truncated, ..
     } = evidence
     {
         *diff = device_diff(diff, *truncated);
-        let shown = format!("{:x}", Sha256::digest(diff.as_bytes()));
-        if patch_digest.is_some() {
-            *patch_digest = Some(shown.clone());
-        }
-        *revision = shown;
     }
+}
+
+/// The Git tree id (`revision`) and patch digest (`patch_digest`) of review
+/// evidence a paired device reads, which would confirm the whole content
+/// including what its diff hides, each replaced by a SHA-256 of the `diff`
+/// in `value` as sent, after every projection of its text. Evidence with no
+/// filed patch keeps no digest. Nothing a device sends back to decide
+/// carries them (a decision names the item's `generation`).
+pub fn device_ids(value: &mut serde_json::Value) {
+    use sha2::{Digest, Sha256};
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(diff) = object.get("diff").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let shown = format!("{:x}", Sha256::digest(diff.as_bytes()));
+    if object
+        .get("patch_digest")
+        .is_some_and(|digest| !digest.is_null())
+    {
+        object.insert("patch_digest".into(), shown.clone().into());
+    }
+    object.insert("revision".into(), shown.into());
 }
 
 #[cfg(test)]
@@ -1031,13 +1042,13 @@ mod tests {
     }
 
     /// A device's evidence: the tree id and the patch digest, which would
-    /// confirm hidden content, are a digest of the diff the device reads;
-    /// a check run with no filed patch keeps none.
+    /// confirm hidden content, are a digest of the diff in the response;
+    /// evidence with no filed patch keeps none.
     #[test]
     fn a_devices_evidence_ids_are_of_the_diff_it_reads() {
         use sha2::{Digest, Sha256};
-        let evidence = |digest: Option<&str>| super::DiffStatus::Available {
-            patch_digest: digest.map(str::to_owned),
+        let mut evidence = super::DiffStatus::Available {
+            patch_digest: None,
             base_revision: "b".repeat(40),
             revision: "c".repeat(40),
             checkout_name: None,
@@ -1048,26 +1059,27 @@ mod tests {
             diff: "diff --git a/f b/f\nindex 1111111..2222222 100644\n+x\n".into(),
             truncated: false,
         };
+        super::project_for_device(&mut evidence);
         let shown = "diff --git a/f b/f\n+x\n";
+        let mut value = serde_json::to_value(&evidence).unwrap();
+        assert_eq!(value["diff"], shown);
         let hash = format!("{:x}", Sha256::digest(shown.as_bytes()));
-        for (digest, expected) in [(Some("d".repeat(64)), Some(hash.clone())), (None, None)] {
-            let mut projected = evidence(digest.as_deref());
-            super::project_for_device(&mut projected);
-            let super::DiffStatus::Available {
-                patch_digest,
-                base_revision,
-                revision,
-                diff,
-                ..
-            } = projected
-            else {
-                panic!("available");
-            };
-            assert_eq!(diff, shown);
-            assert_eq!(revision, hash);
-            assert_eq!(patch_digest, expected);
-            assert_eq!(base_revision, "b".repeat(40));
+        for (digest, expected) in [
+            (
+                serde_json::Value::from("d".repeat(64)),
+                serde_json::Value::from(hash.as_str()),
+            ),
+            (serde_json::Value::Null, serde_json::Value::Null),
+        ] {
+            value["patch_digest"] = digest;
+            super::device_ids(&mut value);
+            assert_eq!(value["revision"], hash.as_str());
+            assert_eq!(value["patch_digest"], expected);
+            assert_eq!(value["base_revision"], "b".repeat(40));
         }
+        let mut bare = serde_json::json!({"status": "available", "diff": "x", "revision": "c"});
+        super::device_ids(&mut bare);
+        assert!(bare.get("patch_digest").is_none(), "{bare}");
     }
 
     /// The real reader: a patch whose 96 KiB bound falls inside a generated

@@ -8172,8 +8172,14 @@ mod tests {
         let (runtime, mut commands) = FleetRuntime::new(store);
         let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime)));
         let device = matrix_device(&app, Some("operate")).await;
+        // A second file names an external id: the section stays, and the
+        // reader projection that follows redacts the id in it.
+        let named = format!(
+            "diff --git a/ok b/ok\n@@ -0,0 +1 @@\n+see {}\n",
+            crate::collaboration::redact::SAMPLE_IDENTITY
+        );
         let diff = format!(
-            "diff --git a/log b/log\nindex 0000000..822cc2f\n--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n",
+            "diff --git a/log b/log\nindex 0000000..822cc2f\n--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n{named}",
             crate::collaboration::EXTERNAL_NOTICE_MARK
         );
         let sent = diff.clone();
@@ -8211,9 +8217,23 @@ mod tests {
         assert_eq!(owner["diff"], diff.as_str(), "{owner}");
         let shown = body_json(matrix_call(&app, "GET", uri, &as_bearer(&device), None).await).await;
         let text = shown["diff"].as_str().unwrap_or_else(|| panic!("{shown}"));
-        assert_eq!(text, "diff --git a/log b/log\n[external]\n", "{text}");
+        let filtered = crate::review_evidence::device_diff(&diff, false);
+        assert_eq!(
+            filtered,
+            format!("diff --git a/log b/log\n[external]\n{named}")
+        );
+        assert!(
+            text.starts_with("diff --git a/log b/log\n[external]\ndiff --git a/ok b/ok\n"),
+            "{text}"
+        );
+        assert_ne!(text, filtered, "the reader projection changed it");
+        assert!(
+            !text.contains(crate::collaboration::redact::SAMPLE_IDENTITY),
+            "{text}"
+        );
         // The tree id and patch digest, which would confirm the hidden
-        // content, read on a device as a digest of the diff it reads.
+        // content, read on a device as a digest of the diff it receives,
+        // after both projections.
         assert_eq!(owner["revision"], "b".repeat(40), "{owner}");
         assert_eq!(owner["patch_digest"], "d".repeat(64), "{owner}");
         let hash = {
