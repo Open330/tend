@@ -32,9 +32,9 @@ pub use mailbox_snapshot::{MailboxSnapshot, MAILBOX_SNAPSHOT_CAPABILITY};
 pub use open_counts::{CollaborationOpenCounts, HUMAN_QUERY_CAPABILITY, OPEN_COUNTS_CAPABILITY};
 mod health;
 pub use health::{
-    CollaborationHealth, ExpireSample, ExpireSummary, WeeklyOutcome, WorkerDeliveryOutcome,
-    COLLABORATION_HEALTH_CAPABILITY, EXPIRE_SUMMARY_CAPABILITY, FILTERED_EXPIRE_CAPABILITY,
-    OUTCOME_WEEKS,
+    CollaborationHealth, ExpireSample, ExpireSummary, PrimaryDeliveryOutcome, WeeklyOutcome,
+    WorkerDeliveryOutcome, COLLABORATION_HEALTH_CAPABILITY, EXPIRE_SUMMARY_CAPABILITY,
+    FILTERED_EXPIRE_CAPABILITY, OUTCOME_WEEKS,
 };
 mod overview;
 pub use overview::{
@@ -43,9 +43,9 @@ pub use overview::{
 mod spawn_coordination;
 use spawn_coordination::{load_spawns, WorkerSpawnRecord};
 pub use spawn_coordination::{
-    WorkerSpawnAcquisition, WorkerSpawnAction, WorkerSpawnPhase, WorkerSpawnSpec,
-    WorkerSpawnTicket, WorkerSpawnView, WORKER_SPAWN_CAPABILITY, WORKER_SPAWN_MAILBOX_CAPABILITY,
-    WORKER_SPAWN_RELEASE_CAPABILITY,
+    WorkerLaunchCloseReason, WorkerLaunchClosure, WorkerSpawnAcquisition, WorkerSpawnAction,
+    WorkerSpawnPhase, WorkerSpawnSpec, WorkerSpawnTicket, WorkerSpawnView, WORKER_SPAWN_CAPABILITY,
+    WORKER_SPAWN_MAILBOX_CAPABILITY, WORKER_SPAWN_RELEASE_CAPABILITY,
 };
 mod purpose;
 mod worker_drain;
@@ -161,6 +161,9 @@ pub const CONSOLE_SESSION_ID: &str = "console";
 /// recipient is honoured.
 pub const PENDING_SESSION_PREFIX: &str = "pending-pane:";
 const PENDING_LAUNCH_PREFIX: &str = "pending-launch:";
+/// Stable marker on the console update Tend writes when a worker launch
+/// closes before delivery; `worker_launch_closure` keys on it.
+const WORKER_DELIVERY_CLOSED_PREFIX: &str = "Tend closed the request before terminal delivery: ";
 
 /// Is this the placeholder identity of a pane whose agent has not registered?
 #[must_use]
@@ -1769,9 +1772,69 @@ impl CollaborationRequest {
         self.status = RequestStatus::Expired;
         self.append_update(
             Participant::console(self.from.room.clone()),
-            format!("Tend closed the request before terminal delivery: {reason}"),
+            format!("{WORKER_DELIVERY_CLOSED_PREFIX}{reason}"),
             OffsetDateTime::now_utc(),
         );
+    }
+
+    /// Set only when Tend expired this request because its reserved worker
+    /// launch closed before any agent received it, as distinct from an
+    /// ordinary expiry. Derived from stored fields: no schema change, and
+    /// rows saved by older daemons classify the same way.
+    ///
+    /// The pane is deliberately not consulted: a launch that reached Begin
+    /// binds its pane into `to` while the recipient is still
+    /// `pending-launch:`, and `expire_closed_worker_requests` closes such a
+    /// row too. "Never delivered" is what matters, and that is exactly the
+    /// expiry's own gate: no claim, no notification, no wake delivery.
+    #[must_use]
+    pub fn worker_launch_closure(&self) -> Option<WorkerLaunchClosure> {
+        if self.status != RequestStatus::Expired
+            || self.claimed_at.is_some()
+            || self.notified_at.is_some()
+            || self.wake_delivery.is_some()
+        {
+            return None;
+        }
+        let launch_id = self
+            .to
+            .agent_session_id
+            .strip_prefix(PENDING_LAUNCH_PREFIX)?;
+        let (detail, at) = self.worker_launch_closure_update()?;
+        Some(WorkerLaunchClosure::new(
+            launch_id.to_owned(),
+            detail.to_owned(),
+            at,
+            &self.id,
+        ))
+    }
+
+    /// The newest console-authored launch-closure marker: its raw detail and time.
+    fn worker_launch_closure_update(&self) -> Option<(&str, OffsetDateTime)> {
+        self.updates.iter().rev().find_map(|update| {
+            update
+                .body
+                .strip_prefix(WORKER_DELIVERY_CLOSED_PREFIX)
+                .filter(|_| update.author.console)
+                .map(|detail| (detail, update.at))
+        })
+    }
+
+    /// For a redacted exact view: the launch-closure marker update with its
+    /// raw detail replaced by the canonical text of its classified reason, so
+    /// `worker_launch_closure` still resolves on the projection while no
+    /// launcher error text (paths, mux output) survives.
+    fn canonical_worker_launch_closure_update(&self) -> Option<CollaborationUpdate> {
+        let closure = self.worker_launch_closure()?;
+        let update = self.updates.iter().rev().find(|update| {
+            update.author.console && update.body.starts_with(WORKER_DELIVERY_CLOSED_PREFIX)
+        })?;
+        let mut update = update.clone();
+        update.body = format!(
+            "{WORKER_DELIVERY_CLOSED_PREFIX}{}",
+            closure.reason.canonical_detail()
+        );
+        Some(update)
     }
 
     pub fn observes_execution(&self) -> bool {
@@ -2468,12 +2531,25 @@ impl CollaborationReadView {
                     .filter(|reply| reply.operator_approval.is_some())
                     .map(|_| std::mem::take(&mut request.body));
                 let late_replies = std::mem::take(&mut request.late_replies);
+                let closure_update = request.canonical_worker_launch_closure_update();
                 request.omit_list_bodies();
                 if let Some(scope) = approval_scope {
                     request.body = scope;
                 }
                 request.reply = reply;
                 request.late_replies = late_replies;
+                // Exact wait/show must still report a launch closed before
+                // delivery. Keep its marker, canonical only: never raw detail.
+                if let Some(update) = closure_update {
+                    match request.updates.last_mut() {
+                        Some(last) if last.sequence == update.sequence => *last = update,
+                        Some(_) => {
+                            let at = request.updates.len() - 1;
+                            request.updates.insert(at, update);
+                        }
+                        None => request.updates.push(update),
+                    }
+                }
             }
             Self::Progress { after_update } => {
                 let updates = std::mem::take(&mut request.updates)
@@ -7255,7 +7331,10 @@ impl CollaborationStore {
                             .agent_session_id
                             .starts_with(PENDING_LAUNCH_PREFIX) =>
                 {
-                    request.expire_worker_delivery(&error.to_string());
+                    request.expire_worker_delivery(&format!(
+                        "{}{error}",
+                        spawn_coordination::BINDING_REFUSED_PREFIX
+                    ));
                 }
                 Err(_) => return Ok(None),
             }

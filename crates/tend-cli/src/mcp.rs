@@ -3015,7 +3015,23 @@ pub(crate) async fn preview_peer(
             client
                 .collaboration_preview_recipient(origin, &target)
                 .await
-                .map(|recipient| crate::mailbox_handlers::recipient_label(&recipient))
+                .map(|recipient| {
+                    let label = crate::mailbox_handlers::recipient_label(&recipient);
+                    if recipient.console
+                        || recipient.is_external()
+                        || recipient.launch_purpose != tend::collaboration::LaunchPurpose::Primary
+                    {
+                        return label;
+                    }
+                    let route = if args["user_authorized"] == true {
+                        "primary, waits for the next turn boundary"
+                    } else if kind == RequestKind::Review {
+                        "protected primary, review routing depends on recipient settings"
+                    } else {
+                        "protected primary, explicit acceptance required"
+                    };
+                    format!("{label} ({route})")
+                })
                 .map_err(|error| error.to_string())
         }
     };
@@ -3443,9 +3459,9 @@ pub(crate) async fn call_peer(
                             saved_before_start = Some(saved);
                         }
                         Ok(saved) => {
-                            return json_result(&crate::collaboration_output::mutation_receipt(
-                                &saved,
-                            ))
+                            let mut receipt = crate::collaboration_output::mutation_receipt(&saved);
+                            annotate_launch_closure(&mut receipt, &saved);
+                            return json_result(&receipt);
                         }
                         Err(receipt) => return receipt,
                     }
@@ -3488,12 +3504,16 @@ pub(crate) async fn call_peer(
                         if let Some(saved) = saved_before_start {
                             let closed =
                                 phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
-                            return json_result(&json!({
+                            let mut value = json!({
                                 "accepted":true, "sent":false, "delivery_state":if closed {"expired"} else {"held"},
                                 "request_id":saved.id, "dispatch_id":saved.dispatch_id,
                                 "launch_id":ticket.launch_id, "phase":phase, "detail":error,
                                 "next_step":"The request is saved. Inspect this launch and use tend_wait with the original request ID."
-                            }));
+                            });
+                            if let Some(record) = launch.as_ref().filter(|_| closed) {
+                                saved_launch_closed(&mut value, &saved.id, record);
+                            }
+                            return json_result(&value);
                         }
                         if let Some(record) = launch.as_ref().filter(|record| {
                             !context_bound
@@ -3512,10 +3532,21 @@ pub(crate) async fn call_peer(
                             ).await;
                         }
                         let failed = phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
-                        return json_result(&json!({
+                        let mut value = json!({
                             "sent":false, "reason":if failed { "worker_spawn_failed" } else { "launch_pending" }, "launch_id":ticket.launch_id,
                             "phase":phase, "error":error, "next_step":if failed { "Reservation closed; correct the reported failure and retry." } else { "Reconcile or explicitly release this launch before creating another worker." },
-                        }));
+                        });
+                        if let Some(detail) = launch
+                            .as_ref()
+                            .filter(|_| failed)
+                            .and_then(|record| record.detail.as_deref())
+                        {
+                            value["close_reason"] = json!(
+                                tend::collaboration::WorkerLaunchCloseReason::classify(detail)
+                            );
+                            value["close_detail"] = json!(detail);
+                        }
+                        return json_result(&value);
                     }
                 }
             }
@@ -6159,8 +6190,69 @@ fn request_ack(request: &CollaborationRequest) -> Value {
     value
 }
 
+/// The shared outcome projection already carries a pre-delivery launch
+/// closure (escaped detail, verify-before-resend step, diagnostics stage).
 fn request_outcome(request: &CollaborationRequest) -> Value {
     crate::collaboration_output::outcome(request)
+}
+
+/// The launch that held a saved request closed while this call was starting
+/// it. Its daemon-side expiry carries the same reason; report it now so the
+/// caller does not wait on a request that can no longer be delivered.
+fn saved_launch_closed(
+    value: &mut Value,
+    request_id: &str,
+    record: &tend::collaboration::WorkerSpawnView,
+) {
+    let closure = tend::collaboration::WorkerLaunchClosure::from_view(record, request_id);
+    put_launch_closure(
+        value,
+        crate::collaboration_output::launch_closure_value(&closure),
+    );
+}
+
+/// Tell a pre-delivery worker launch closure apart from an ordinary expiry on
+/// a bare mutation receipt. `delivery_state` stays `expired` for
+/// compatibility; the closure adds the precise reason and a recovery step
+/// that never resends on its own.
+fn annotate_launch_closure(value: &mut Value, request: &CollaborationRequest) {
+    if let Some(closure) = crate::collaboration_output::launch_closure(request) {
+        put_launch_closure(value, closure);
+    }
+}
+
+fn put_launch_closure(value: &mut Value, closure: Value) {
+    value["closure_reason"] = json!(crate::collaboration_output::LAUNCH_CLOSURE_REASON);
+    value["next_step"] = closure["next_action"].clone();
+    value["worker_launch_closure"] = closure;
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_launch_closure_keeps_the_shared_escaped_projection() {
+    let request =
+        crate::collaboration_output::launch_closed_fixture("worker exited\u{1b}[2J early");
+    let shared = crate::collaboration_output::launch_closure(&request).unwrap();
+    let outcome = request_outcome(&request);
+    assert_eq!(outcome, crate::collaboration_output::outcome(&request));
+    let mut receipt = crate::collaboration_output::mutation_receipt(&request);
+    annotate_launch_closure(&mut receipt, &request);
+    for value in [&outcome, &receipt] {
+        assert_eq!(value["worker_launch_closure"], shared);
+        assert_eq!(value["next_step"], shared["next_action"]);
+        assert_eq!(
+            value["closure_reason"],
+            crate::collaboration_output::LAUNCH_CLOSURE_REASON
+        );
+        let detail = value["worker_launch_closure"]["detail"].as_str().unwrap();
+        assert!(!detail.contains('\u{1b}') && detail.contains("\\x1b"));
+        let next = value["next_step"].as_str().unwrap();
+        assert!(next.contains("does not retry automatically") && next.contains("verify"));
+    }
+    assert_eq!(
+        outcome["delivery_diagnostics"]["next_action"],
+        shared["next_action"]
+    );
 }
 
 fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
@@ -8230,6 +8322,22 @@ mod tests {
         .await
         .unwrap();
         assert!(delegated.ends_with("/%2"), "{delegated}");
+        for (flag, hint) in [
+            ("user_authorized", "next turn boundary"),
+            ("context_bound", "explicit acceptance required"),
+        ] {
+            let preview = preview_peer(
+                &client,
+                &json!({"target":"%3","intent":"task","execute":true,(flag):true}),
+                &tend::config::Config::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                preview.contains("/%3") && preview.contains(hint),
+                "{preview}"
+            );
+        }
         assert!(client
             .collaboration_list(&origin, RequestMailbox::Sent)
             .await

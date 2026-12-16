@@ -1085,10 +1085,18 @@ pub(super) fn render_reply_output(
     full: bool,
 ) -> Result<String> {
     if body {
-        let reply = request
-            .reply
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no final reply received for {}", request.id))?;
+        let reply =
+            request.reply.as_ref().ok_or_else(|| {
+                match collaboration_output::launch_closure(request) {
+                    Some(closure) => anyhow::anyhow!(
+                        "{}: no final reply for {}. {}",
+                        collaboration_output::LAUNCH_CLOSURE_REASON,
+                        request.id,
+                        closure["next_action"].as_str().unwrap_or_default()
+                    ),
+                    None => anyhow::anyhow!("no final reply received for {}", request.id),
+                }
+            })?;
         // A reply to an external assignment is untrusted content the external
         // participant wrote: escape terminal controls and mark the source so it
         // cannot rewrite the operator's screen or pass as a trusted local result.
@@ -1137,6 +1145,18 @@ pub(super) fn print_collaboration_receipt(
             "queued  {}  to {}  (mailbox notice)",
             request.id,
             request.to.label()
+        ),
+        RequestStatus::Queued if collaboration_output::awaits_registration(request) => println!(
+            "queued  {}  to {}  ({})",
+            request.id,
+            request.to.label(),
+            collaboration_output::REGISTRATION_HINT
+        ),
+        RequestStatus::Queued if request.awaits_turn_boundary(&request.to) => println!(
+            "queued  {}  to {}  ({})",
+            request.id,
+            request.to.label(),
+            collaboration_output::primary_turn_hint(request)
         ),
         RequestStatus::Queued
             if !request.bypasses_primary_protection() && !request.to.accepts_peer_work() =>
@@ -1364,6 +1384,27 @@ mod reply_output_tests {
         );
         assert!(!rendered.contains('\u{1b}'), "escape control is sanitized");
         assert!(rendered.contains("\\x1b"));
+    }
+
+    #[test]
+    fn wait_reports_a_worker_launch_closure_with_safe_recovery() {
+        let request = crate::collaboration_output::launch_closed_fixture("pane vanished");
+        let error = render_reply_output(&request, true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("worker_launch_closed_before_delivery"),
+            "{error}"
+        );
+        assert!(error.contains("does not retry automatically") && error.contains("verify"));
+        let value: serde_json::Value =
+            serde_json::from_str(&render_reply_output(&request, false, false).unwrap()).unwrap();
+        assert_eq!(value["reason"], "worker_launch_closed_before_delivery");
+        assert_eq!(
+            value["delivery_diagnostics"]["stage"],
+            "closed_before_delivery"
+        );
+        assert!(!value.to_string().contains(&request.body));
     }
 
     #[test]

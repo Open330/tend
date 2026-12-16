@@ -536,6 +536,22 @@ pub struct PendingQueue {
     pub unanswerable_count: usize,
 }
 
+impl PendingQueue {
+    /// Whether this page, read at any limit, is exactly what a read of the
+    /// same state at `limit` returns: it holds the whole queue (nothing cut
+    /// by a limit or the byte budget, every source read) and no more items
+    /// than `limit`. Each source ([`read_pending`]) then had at most `limit`
+    /// entries, so a read at `limit` takes all of them in the same order and
+    /// cuts nothing; `turn_people` depends only on the items. A page cut
+    /// short, or with an unreadable source, answers only its own limit.
+    #[must_use]
+    pub fn answers_limit(&self, limit: usize) -> bool {
+        !self.truncated
+            && self.unavailable.is_empty()
+            && self.items.len() <= limit.clamp(1, MAX_QUEUE_LIMIT)
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
 fn is_zero(count: &usize) -> bool {
     *count == 0
@@ -2728,6 +2744,51 @@ mod tests {
         let short = assemble_queue(&humans, &agents, Vec::new(), 3);
         assert_eq!(short.items.len(), 3);
         assert!(short.truncated);
+    }
+
+    /// A complete page is the page every limit at least its length reads;
+    /// a page cut short, or one with a source missing, answers only itself.
+    #[test]
+    fn a_complete_page_answers_every_limit_it_fits() {
+        let agents = [
+            agent("1", "error", "2026-11-12T11:00:00Z"),
+            agent("2", "waiting_input", "2026-11-12T10:00:00Z"),
+        ];
+        let humans = [
+            human("rq_a", "2026-11-12T08:00:00Z", None),
+            recovery("rq_sys", "2026-11-12T07:00:00Z"),
+        ];
+        let reviews = || {
+            vec![
+                review("rv_a", datetime!(2026-11-12 06:00 UTC), None),
+                review("rv_b", datetime!(2026-11-12 09:00 UTC), None),
+            ]
+        };
+        let full = assemble_queue(&humans, &agents, reviews(), MAX_QUEUE_LIMIT);
+        assert_eq!(full.items.len(), 6);
+        for limit in [6, 7, 100, MAX_QUEUE_LIMIT, MAX_QUEUE_LIMIT + 1] {
+            assert!(full.answers_limit(limit), "{limit}");
+            // Each source as a store read at `limit` returns it.
+            let take = limit.clamp(1, MAX_QUEUE_LIMIT);
+            let mut page_reviews = reviews();
+            page_reviews.truncate(take);
+            let page = assemble_queue(
+                &humans[..humans.len().min(take)],
+                &agents,
+                page_reviews,
+                limit,
+            );
+            assert_eq!(page, full, "{limit}");
+            assert_eq!(queue_token(&page), queue_token(&full));
+        }
+        for limit in [0, 1, 5] {
+            assert!(!full.answers_limit(limit), "{limit}");
+        }
+        let cut = assemble_queue(&humans, &agents, reviews(), 5);
+        assert!(cut.truncated && !cut.answers_limit(5) && !cut.answers_limit(100));
+        let mut missing = full.clone();
+        missing.unavailable.push("review items: closed".into());
+        assert!(!missing.answers_limit(100));
     }
 
     #[test]

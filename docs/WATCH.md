@@ -345,7 +345,12 @@ the Work's agents that tend launched for peer work, matched by agent session,
 and how many are long idle (over 24h), in error, or possibly overlapping; it is
 read-only and points at `tend workers prune`, which plans host-wide, dry-runs
 by default, skips workers with open work, and takes errored ones only with
-`--error`. `b` (or `M`) opens that agent's
+`--error`. To narrow the plan to reviewed workers, copy each full agent session
+ID from the preview and repeat `--session-id ID` on `tend workers prune`.
+Keep those flags when adding `--execute`. A missing or ambiguous ID stops the
+run before any worker is reserved. The daemon still checks each worker.
+
+`b` (or `M`) opens that agent's
 mailbox, read-only until you act; `i` claims its queued requests and `e`
 replies, both as that agent, never as the console. In any mailbox, `x` on the
 Sent tab withdraws a request this console sent that is still queued, after a
@@ -497,6 +502,41 @@ selects a request, `i` claims pending incoming work, and `e` replies. Aggregate
 window/session history has one combined stream, so `Tab`, `m`, `i`, and `e`
 are disabled there. A watch opened from a normal shell still collaborates as
 the operator console; it never borrows an agent identity from the launch pane.
+
+### Triage what has sat too long
+
+Review results nobody disposed of and requests a recipient claimed but never
+answered pile up out of sight. `tend review backlog` lists both, read-only:
+
+```sh
+tend review backlog                    # older than 24h, 20 rows per section
+tend review backlog --older-than 3d --limit 50
+tend review backlog --summaries        # add each result's first summary line
+tend review backlog --json
+```
+
+Each row has the stable id (`rv_…` or `req_…`), its age (since the review was
+requested, or since the request was claimed), and `next:` commands that act on
+it — `tend review show` and `accept|return|withdraw` for a result; `tend msg
+list --scope all --request-id` for a claim, plus the `tend msg retire` preview
+for an interrupted attempt. The command itself changes nothing.
+
+Signals in brackets are shown only where they are reliable:
+`recipient_not_tracked` means the recipient is a pane agent on this host that
+the daemon's agent table no longer lists; `recipient_unregistered` means the
+request still names a pane whose agent never registered; `interrupted` means
+tend recorded the attempt as interrupted; `session_not_tracked` and
+`deadline_passed` apply to review results. Fleet-relayed and external
+recipients are never judged, and when the daemon lists no agents at all the
+output says liveness was not checked instead of flagging everyone. Confirm with
+`tend status --all` before retiring or withdrawing anything.
+
+Reads are bounded: one oldest-first page of open review items and one
+metadata-only page of claimed requests created before the cutoff, so request
+bodies and full history are never transferred. `+` after a count, or
+`… more: --limit N`, means more rows qualify. A daemon too old to page
+requests reports that section as unavailable rather than reading its whole
+history. The operator's own questions stay in `tend review queue`.
 
 ## Preview
 
