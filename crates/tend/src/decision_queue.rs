@@ -90,9 +90,29 @@ fn encoded_len<T: Serialize>(item: &T) -> usize {
 /// operator's pages are sized without them ([`main_len`]).
 const ADDED_ENTRY_KEYS: [&str; 3] = ["external", "card_keys", "summary_external"];
 
+/// Every key this tend adds inside an entry, at any depth: a check
+/// outcome's or a test's evidence `external_output` (in a review's
+/// verification and its decision's evidence). Left out of the operator's
+/// size too ([`main_len`]).
+const ADDED_NESTED_KEYS: [&str; 1] = ["external_output"];
+
+fn strip_added_nested(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for key in ADDED_NESTED_KEYS {
+                fields.remove(key);
+            }
+            fields.values_mut().for_each(strip_added_nested);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_added_nested),
+        _ => {}
+    }
+}
+
 /// An entry's size as main measures it for the operator's pages: its
-/// serialized size without [`ADDED_ENTRY_KEYS`], so what this tend adds to
-/// an entry never moves the operator's page or `truncated` from main's.
+/// serialized size without [`ADDED_ENTRY_KEYS`] and [`ADDED_NESTED_KEYS`],
+/// so what this tend adds to an entry never moves the operator's page or
+/// `truncated` from main's.
 /// (Provider approvals are attached after the bound, as on main.)
 fn main_len<T: Serialize>(item: &T) -> usize {
     let Ok(mut value) = serde_json::to_value(item) else {
@@ -103,6 +123,7 @@ fn main_len<T: Serialize>(item: &T) -> usize {
             fields.remove(key);
         }
     }
+    strip_added_nested(&mut value);
     encoded_len(&value)
 }
 
@@ -2144,7 +2165,13 @@ mod tests {
                 fields.remove(key);
             }
         }
-        serde_json::to_vec(&value).unwrap().len()
+        // A check's flag, wherever it sits, as its text: main never had it.
+        let text = serde_json::to_string(&value)
+            .unwrap()
+            .replace(r#","external_output":true"#, "")
+            .replace(r#""external_output":true,"#, "");
+        assert!(!text.contains("external_output"), "{text}");
+        text.len()
     }
 
     #[cfg(feature = "dashboard")]
@@ -2325,6 +2352,52 @@ mod tests {
         .await
         .owner
         .items
+    }
+
+    /// Reviews whose verification and decision evidence carry a check's
+    /// `external_output` flag (a check whose output held a wake or passed
+    /// its read budget), sized so the page fits the budget as main measures
+    /// it but not with the flags: the operator's page holds them all, not
+    /// truncated; one more byte per review and it would be.
+    #[test]
+    fn a_page_of_flagged_checks_is_sized_as_on_main() {
+        use crate::work_verify::{CheckOutcome, Verification};
+        let flagged = |filler: usize| {
+            let check = CheckOutcome {
+                command: "cargo test".into(),
+                name: None,
+                passed: true,
+                exit_code: Some(0),
+                timed_out: false,
+                tail: "x".repeat(filler),
+                external_output: true,
+            };
+            let mut item = review("r", OffsetDateTime::now_utc(), None);
+            item.decision = Some(crate::decision::Decision {
+                evidence: vec![check.evidence()],
+                ..crate::decision::Decision::default()
+            });
+            item.verification = Some(Verification::new(vec![check]));
+            PendingItem::Review(Box::new(item))
+        };
+        let probe = flagged(1);
+        let (main_probe, delivered_probe) = (main_shape_len(&probe), encoded_len(&probe));
+        // Each flag twice (the check and its evidence).
+        assert_eq!(
+            delivered_probe - main_probe,
+            2 * r#","external_output":true"#.len()
+        );
+        assert_eq!(main_len(&probe), main_probe);
+        // The tail is in both: an item's main size is `base + 2 * filler`.
+        let base = main_probe - 2;
+        let count = 400;
+        let filler = (MAX_QUEUE_BYTES / count - base) / 2;
+        let page: Vec<PendingItem> = (0..count).map(|_| flagged(filler)).collect();
+        let main_total: usize = page.iter().map(main_shape_len).sum();
+        let delivered_total: usize = page.iter().map(encoded_len).sum();
+        assert!(main_total <= MAX_QUEUE_BYTES && delivered_total > MAX_QUEUE_BYTES);
+        let (kept, cut) = bounded(page.into_iter(), MAX_QUEUE_LIMIT);
+        assert_eq!((kept.len(), cut), (count, false));
     }
 
     /// Questions and reviews (each review stored with its summary's

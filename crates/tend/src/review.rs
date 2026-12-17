@@ -362,6 +362,16 @@ impl ReviewItem {
         // The flag itself is never shown: a device reads a generic summary
         // the same whatever made it generic.
         self.summary_external = None;
+        // What Accept bound: its digest is of the raw tree delta (every
+        // changed blob's id), which would confirm content a device's diff
+        // hides. The generation and checkout binding stay.
+        if let Some(patch) = self
+            .disposition
+            .as_mut()
+            .and_then(|disposition| disposition.accepted_patch.as_mut())
+        {
+            patch.digest = None;
+        }
         // A Home action's key is a digest of the unit as the operator's
         // board had it (moments a device never sees included): only which
         // action it was, its prefix, is read.
@@ -2334,6 +2344,61 @@ fn dispose(
 
 #[cfg(test)]
 mod tests {
+    /// A device's copy of a decided review: what Accept bound keeps its
+    /// generation and checkout binding, never the raw tree delta's digest.
+    #[test]
+    fn a_devices_review_never_carries_the_accepted_patch_digest() {
+        use crate::review_evidence::filed::AcceptedPatch;
+        let mut item = ReviewItem {
+            id: "rv_1".into(),
+            target: ReviewTarget::Session {
+                provider: None,
+                session_id: "s".into(),
+            },
+            generation: 2,
+            verification: None,
+            patch_incomplete: None,
+            summary: "done".into(),
+            summary_external: Some(SummaryExternal::Ordinary),
+            card_keys: None,
+            anchor: None,
+            idempotency_key: None,
+            requested_at: OffsetDateTime::UNIX_EPOCH,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+            disposition: Some(ReviewDisposition {
+                kind: DispositionKind::Accepted,
+                by: ReviewActor {
+                    kind: ActorKind::User,
+                    label: None,
+                },
+                at: OffsetDateTime::UNIX_EPOCH,
+                note: None,
+                submission: None,
+                accepted_patch: Some(AcceptedPatch {
+                    digest: Some("d".repeat(64)),
+                    base_revision: None,
+                    incomplete: None,
+                    generation: 2,
+                    checkout_digest: "c".repeat(64),
+                }),
+            }),
+            work_close: None,
+            bound_by_launch: None,
+        };
+        let owner = serde_json::to_string(&item).unwrap();
+        assert!(owner.contains(&"d".repeat(64)));
+        item.hide_external_summary();
+        let device = serde_json::to_value(&item).unwrap();
+        let patch = &device["disposition"]["accepted_patch"];
+        assert!(patch.get("digest").is_none(), "{device}");
+        assert_eq!(patch["generation"], 2);
+        assert!(!device.to_string().contains(&"d".repeat(64)), "{device}");
+    }
+
     use super::*;
 
     fn session(id: &str) -> ReviewTarget {

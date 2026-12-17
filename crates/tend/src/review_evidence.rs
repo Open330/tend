@@ -788,9 +788,11 @@ fn diff_content(line: &str) -> Option<(char, &str)> {
 /// `diff --git` line and
 /// [`crate::collaboration::redact::PLACEHOLDER`], nothing of its content.
 /// So does every binary section (`GIT binary patch` data or `Binary files`,
-/// which no text line shows) and, when the diff is `truncated`, its last
-/// section whole: the bound may have cut a wake's or an id's line, and what
-/// is left of it is no shape the classifier or the redactor knows. No
+/// which no text line shows). When the diff is `truncated`, its last
+/// section reads as the placeholder alone, its `diff --git` line too: the
+/// bound may have cut a wake's or an id's line, the header's path
+/// included, and what is left of it is no shape the classifier or the
+/// redactor knows. No
 /// `index` line (blob digests of the content) is kept, and a hunk header
 /// keeps only its ranges (its suffix is source text from above the hunk,
 /// on neither side). The operator reads
@@ -822,8 +824,14 @@ pub fn device_diff(diff: &str, truncated: bool) -> String {
         let binary = section
             .iter()
             .any(|line| line.starts_with("GIT binary patch") || line.starts_with("Binary files "));
-        if (truncated && at == last)
-            || binary
+        // The bound may have cut the last section's own `diff --git` line
+        // (an id in a path cut short): that section goes whole.
+        if truncated && at == last {
+            out.push_str(crate::collaboration::redact::PLACEHOLDER);
+            out.push('\n');
+            continue;
+        }
+        if binary
             || crate::collaboration::holds_external_wake(&side('-'))
             || crate::collaboration::holds_external_wake(&side('+'))
         {
@@ -988,7 +996,15 @@ mod tests {
         );
         assert_eq!(crate::collaboration::redact::redact_text(&diff), None);
         let shown = super::device_diff(&diff, true);
-        assert_eq!(shown, format!("{first}diff --git a/f b/f\n[external]\n"));
+        assert_eq!(shown, format!("{first}[external]\n"));
+        // The bound inside the last section's own header (a path naming
+        // an id, cut short): the header goes too.
+        let header = format!("{first}diff --git a/my{}", &id[..20]);
+        assert_eq!(crate::collaboration::redact::redact_text(&header), None);
+        assert_eq!(
+            super::device_diff(&header, true),
+            format!("{first}[external]\n")
+        );
         // A wake whose last line the bound cut inside "@muse (external
         // participant) posted": the header line left reads as no wake.
         let mark = crate::collaboration::EXTERNAL_NOTICE_MARK;
@@ -1005,18 +1021,18 @@ mod tests {
         assert!(!crate::collaboration::holds_external_wake(cut), "{cut}");
         for diff in [cut.to_owned(), format!("{first}{cut}")] {
             let shown = super::device_diff(&diff, true);
+            assert!(shown.ends_with("[external]\n"), "{shown}");
             assert!(
-                shown.ends_with("diff --git a/log b/log\n[external]\n"),
+                !shown.contains("muse") && !shown.contains("a/log"),
                 "{shown}"
             );
-            assert!(!shown.contains("muse"), "{shown}");
         }
         // Cut at a line's end, the last section still goes; not truncated,
         // every line stays.
         let at_line = format!("{first}diff --git a/g b/g\n+a\n");
         assert_eq!(
             super::device_diff(&at_line, true),
-            format!("{first}diff --git a/g b/g\n[external]\n")
+            format!("{first}[external]\n")
         );
         assert_eq!(super::device_diff(&at_line, false), at_line);
         assert_eq!(super::device_diff("+a\n+b", false), "+a\n+b");
