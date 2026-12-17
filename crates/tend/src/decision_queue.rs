@@ -30,6 +30,12 @@ pub const DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "decision_history_closure
 /// them. `None` only when the queue cannot be serialized.
 #[must_use]
 pub fn queue_token(queue: &PendingQueue) -> Option<String> {
+    sized_queue_token(queue).map(|(_, token)| token)
+}
+
+/// The queue's JSON size alongside its [`queue_token`], from the one
+/// serialization. `None` only when the queue cannot be serialized.
+pub(crate) fn sized_queue_token(queue: &PendingQueue) -> Option<(usize, String)> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let bytes = serde_json::to_vec(queue).ok()?;
@@ -39,7 +45,7 @@ pub fn queue_token(queue: &PendingQueue) -> Option<String> {
     for byte in &digest[..16] {
         let _ = write!(token, "{byte:02x}");
     }
-    Some(token)
+    Some((bytes.len(), token))
 }
 
 /// Upper bound on one queue or history read.

@@ -504,18 +504,33 @@ async fn handle_request(
         } => {
             // As this host's operator console: the controller asking holds
             // the operator's Fleet control.
-            let queue = client
-                .decision_queue(&tend::decision_queue::operator_origin(), limit)
-                .await
-                .context("reading the decision queue")?;
+            let origin = tend::decision_queue::operator_origin();
             // A controller polling an unchanged queue gets its token back,
-            // not the whole queue again.
+            // not the whole queue again. The daemon checks the token against
+            // its own fresh read, so the queue does not cross IPC either; a
+            // daemon that answers in full (an older one) is compared here.
+            let result = match if_unchanged {
+                Some(token) => match client
+                    .decision_queue_if_changed(&origin, limit, &token)
+                    .await
+                    .context("reading the decision queue")?
+                {
+                    Some(queue) => {
+                        FleetCommandResult::decision_queue_since(queue, Some(token.as_str()))
+                    }
+                    None => FleetCommandResult::decision_queue_unchanged(token),
+                },
+                None => FleetCommandResult::decision_queue_since(
+                    client
+                        .decision_queue(&origin, limit)
+                        .await
+                        .context("reading the decision queue")?,
+                    None,
+                ),
+            };
             Ok(RelayFrame::Result {
                 request_id,
-                result: Box::new(FleetCommandResult::decision_queue_since(
-                    queue,
-                    if_unchanged.as_deref(),
-                )),
+                result: Box::new(result),
             })
         }
         RelayRequest::DecisionHistory {
@@ -1391,6 +1406,143 @@ mod tests {
     }
     use super::*;
     use tend::{BackendEndpoint, SessionKey, WindowKey};
+
+    /// The relay passes the controller's token on to the daemon: an unchanged
+    /// queue comes back as its token alone, a changed one in full.
+    #[tokio::test]
+    async fn conditional_decision_queue_reads_the_daemon_with_the_token() {
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, HumanAction, Participant, RequestStatus,
+            RoomId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("queue-relay.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@q".into(),
+        };
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = tend::AgentKind::Codex;
+        sender.agent_session_id = "asker".into();
+        sender.pane = "%1".into();
+        let request = mailbox
+            .create(
+                sender,
+                Participant::console(room),
+                tend::collaboration::NewRequest {
+                    body: "Ship it?".into(),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (shutdown, handle) = serve_mailbox(&socket, mailbox).await;
+        let client = Client::new(socket);
+        let revision = Arc::new(AtomicU64::new(0));
+        let read = |if_unchanged: Option<String>| {
+            let (client, revision) = (client.clone(), revision.clone());
+            async move {
+                let RelayFrame::Result { result, .. } = handle_request(
+                    RelayRequest::DecisionQueue {
+                        request_id: "q".into(),
+                        limit: 100,
+                        if_unchanged,
+                    },
+                    client,
+                    vec![],
+                    revision,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected a queue")
+                };
+                result
+            }
+        };
+
+        let full = read(None).await;
+        let queue = full.decision_queue.as_deref().expect("the queue");
+        assert!(!queue.items.is_empty() && !full.decision_queue_unchanged);
+        let token = full.decision_queue_token.clone().expect("a token");
+        // The daemon's own validator agrees with the relay's.
+        let daemon = client
+            .decision_queue_if_changed(&tend::decision_queue::operator_origin(), 100, &token)
+            .await
+            .unwrap();
+        assert_eq!(daemon, None, "the daemon left the unchanged queue out");
+
+        let same = read(Some(token.clone())).await;
+        assert!(same.decision_queue_unchanged && same.decision_queue.is_none());
+        assert_eq!(same.decision_queue_token.as_deref(), Some(token.as_str()));
+        assert!(
+            serde_json::to_vec(&same).unwrap().len() < serde_json::to_vec(&full).unwrap().len()
+        );
+
+        handle_request(
+            RelayRequest::CollaborationReply {
+                request_id: "reply".into(),
+                pane: queue_console_pane(),
+                collaboration_request_id: request.id.clone(),
+                status: RequestStatus::Completed,
+                body: "Yes".into(),
+                report: None,
+            },
+            client.clone(),
+            vec![],
+            revision.clone(),
+        )
+        .await
+        .unwrap();
+        let changed = read(Some(token.clone())).await;
+        assert!(!changed.decision_queue_unchanged && changed.decision_queue.is_some());
+        assert_ne!(
+            changed.decision_queue_token.as_deref(),
+            Some(token.as_str())
+        );
+        shutdown.send(()).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// Run a daemon IPC server over `mailbox` on `socket` until it listens.
+    async fn serve_mailbox(
+        socket: &std::path::Path,
+        mailbox: Arc<tend::collaboration::CollaborationStore>,
+    ) -> (
+        tokio::sync::broadcast::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server = tend::ipc::Server::new(socket.to_path_buf(), tend::Store::shared())
+            .with_collaboration(mailbox);
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        (shutdown, handle)
+    }
+
+    fn queue_console_pane() -> PaneKey {
+        PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        }
+    }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one isolated relay lifecycle: read, reply, reread, and peer denial

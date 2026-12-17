@@ -3,6 +3,7 @@ use super::{
     CollaborationError, CollaborationRequest, CollaborationStore, LaunchPurpose, RequestKind,
     RequestStatus,
 };
+use crate::event::AgentState;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -143,8 +144,59 @@ pub struct WorkerDeliveryOutcome {
     pub slow_claim_early_evidence: usize,
     pub slow_claim_late_evidence: usize,
     pub slow_claim_no_evidence: usize,
+    /// The same slow claims split by the recipient's state recorded at send
+    /// and whether a wake or offer was recorded by 5m. Evidence buckets, not
+    /// proven causes. `None` from older daemons, so they never read as
+    /// "nothing in any bucket".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_claim_causes: Option<SlowClaimCauses>,
     #[serde(default, skip_serializing_if = "WorkerDeliveryTimings::is_empty")]
     pub timings: WorkerDeliveryTimings,
+}
+
+/// Retained evidence around Worker requests claimed more than 5 minutes
+/// after send. Every slow claim lands in exactly one bucket, but a bucket is
+/// a hint, not a diagnosis: the recipient state is the addressee snapshot
+/// taken when the request was created (or when a pending pane's agent
+/// registered and adopted it), so it says nothing about the minutes that
+/// followed, and markers can be missing on older or retried rows. The
+/// field names are kept for wire compatibility; read them as the evidence
+/// described here, not as the cause they name.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlowClaimCauses {
+    /// Recorded Working at send, and no wake or offer recorded by 5m.
+    /// Consistent with Tend holding the wake for a turn boundary, but the
+    /// worker may have gone idle, stopped or lost a marker in between.
+    #[serde(default)]
+    pub busy_at_send: usize,
+    /// A wake or turn-boundary offer was recorded by 5m, yet the claim came
+    /// later. Transport was attempted; whether it reached the model (an
+    /// unsubmitted wake, a discarded offer, a long turn) is not recorded.
+    #[serde(default)]
+    pub transport_unacted: usize,
+    /// Recorded Idle at send, and no wake or offer recorded by 5m. Worth
+    /// inspecting per request; the state may have changed right after send.
+    #[serde(default)]
+    pub idle_without_transport: usize,
+    /// Any other recorded state (starting, waiting, stopped), or a request
+    /// readdressed after send, whose send-time state is not retained.
+    #[serde(default)]
+    pub unknown: usize,
+}
+
+impl SlowClaimCauses {
+    fn record(&mut self, request: &CollaborationRequest, early_evidence: bool) {
+        let state = request.rebound_from.is_empty().then_some(request.to.state);
+        if early_evidence {
+            self.transport_unacted += 1;
+        } else if state == Some(AgentState::Working) {
+            self.busy_at_send += 1;
+        } else if state == Some(AgentState::Idle) {
+            self.idle_without_transport += 1;
+        } else {
+            self.unknown += 1;
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +322,12 @@ impl WorkerDeliveryOutcome {
             return;
         }
         let earliest = first_delivery_evidence(request, claimed_at);
+        self.slow_claim_causes
+            .get_or_insert_with(SlowClaimCauses::default)
+            .record(
+                request,
+                earliest.is_some_and(|at| at - request.created_at <= SLOW_CLAIM),
+            );
         match earliest {
             Some(at) if at - request.created_at <= SLOW_CLAIM => {
                 self.slow_claim_early_evidence += 1;
@@ -588,6 +646,12 @@ mod tests {
                 slow_claim_early_evidence: 1,
                 slow_claim_late_evidence: 1,
                 slow_claim_no_evidence: 1,
+                // The recipient was recorded Idle at send in every row.
+                slow_claim_causes: Some(SlowClaimCauses {
+                    transport_unacted: 1,
+                    idle_without_transport: 2,
+                    ..SlowClaimCauses::default()
+                }),
                 timings: WorkerDeliveryTimings {
                     created_to_evidence: Some(DeliveryPercentiles {
                         samples: 3,
@@ -612,6 +676,78 @@ mod tests {
                 },
             })
         );
+    }
+
+    /// Busy-at-send delay (Tend held the wake for the worker's turn) is kept
+    /// apart from transport that was attempted and not acted on, and from
+    /// an idle recipient that got nothing.
+    #[tokio::test]
+    async fn slow_worker_claims_split_busy_at_send_from_transport_loss() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut worker = participant("worker");
+        worker.launch_purpose = LaunchPurpose::Worker;
+        let mut request = store
+            .create(
+                participant("sender"),
+                worker,
+                NewRequest {
+                    body: "busy worker".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        request.to.launch_purpose = LaunchPurpose::Worker;
+        let sent = request.created_at;
+        let after = |minutes| sent + time::Duration::minutes(minutes);
+        request.claimed_at = Some(after(12));
+        let mut rows = Vec::new();
+
+        // Working at send, wake typed when its turn ended at 11m.
+        let mut busy = request.clone();
+        busy.to.state = AgentState::Working;
+        busy.notified_at = Some(after(11));
+        rows.push(busy.clone());
+        // Working at send, but a wake was typed by 5m and sat unacted.
+        let mut lost = busy.clone();
+        lost.notified_at = Some(after(1));
+        rows.push(lost);
+        // Idle at send and nothing typed or offered before the claim.
+        let mut idle = request.clone();
+        idle.to.state = AgentState::Idle;
+        rows.push(idle);
+        // Readdressed after send: the snapshot is the successor's.
+        let mut moved = busy.clone();
+        moved.rebound_from = vec!["old-session".into()];
+        rows.push(moved);
+        // Claimed within 5m: not slow, counted nowhere.
+        let mut fast = busy;
+        fast.claimed_at = Some(after(3));
+        rows.push(fast);
+
+        let weeks = weekly_outcomes(rows.iter(), after(12));
+        let worker = weeks[0].worker_delivery.as_ref().unwrap();
+        assert_eq!(
+            worker.slow_claim_causes,
+            Some(SlowClaimCauses {
+                busy_at_send: 1,
+                transport_unacted: 1,
+                idle_without_transport: 1,
+                unknown: 1,
+            })
+        );
+        let slow = worker.slow_claim_early_evidence
+            + worker.slow_claim_late_evidence
+            + worker.slow_claim_no_evidence;
+        assert_eq!(slow, 4, "every slow claim lands in exactly one cause");
+
+        // An older daemon's report carries no split, not an all-zero one.
+        let legacy: WorkerDeliveryOutcome = serde_json::from_value(serde_json::json!({
+            "requests": 1, "still_queued_over_5m": 0, "slow_claim_early_evidence": 1,
+            "slow_claim_late_evidence": 0, "slow_claim_no_evidence": 0
+        }))
+        .unwrap();
+        assert!(legacy.slow_claim_causes.is_none());
     }
 
     #[tokio::test]

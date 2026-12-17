@@ -1,15 +1,16 @@
 //! `tend review backlog` — a read-only triage list of what has sat too long:
-//! open review results and requests a recipient claimed but never answered.
+//! open review results, requests a recipient claimed but never answered and,
+//! with `--queued`, requests nobody claimed.
 //!
 //! Each row carries its stable id, its age and the commands that act on it;
 //! nothing here changes the store. Reads are bounded: one oldest-first page
-//! of open review items and one metadata-only page of claimed requests whose
+//! of open review items and one metadata-only page per request section whose
 //! creation already predates the cutoff, so no body and no full history is
 //! ever transferred.
 
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use tend::collaboration::{
     CollaborationQuery, CollaborationReadView, CollaborationRequest, MailboxScope, Participant,
@@ -34,6 +35,9 @@ pub(super) const INTERRUPTED: &str = "interrupted";
 pub(super) const SESSION_NOT_TRACKED: &str = "session_not_tracked";
 /// The review's decision deadline has passed.
 pub(super) const DEADLINE_PASSED: &str = "deadline_passed";
+/// A one-way notice that waits for the recipient's next user turn and was
+/// never delivered.
+pub(super) const QUIET_NOTICE: &str = "quiet_notice";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct BacklogArgs {
@@ -52,6 +56,10 @@ pub(crate) struct BacklogArgs {
     /// are never read.
     #[arg(long)]
     summaries: bool,
+    /// Also list requests still queued (never claimed) past the age,
+    /// including quiet notices and ones for unregistered panes.
+    #[arg(long)]
+    queued: bool,
     #[arg(long)]
     json: bool,
 }
@@ -64,6 +72,10 @@ pub(super) struct Section<T> {
     /// Why this section could not be read, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+    /// Rows read per signal; a row may carry several. Only the rows read
+    /// are counted, so `more` means the true counts may be higher.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub signal_counts: BTreeMap<&'static str, usize>,
 }
 
 // Not derived: a derive would demand `T: Default` of every row type.
@@ -73,6 +85,31 @@ impl<T> Default for Section<T> {
             items: Vec::new(),
             more: false,
             unavailable: None,
+            signal_counts: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> Section<T> {
+    fn new(items: Vec<T>, more: bool, signals: impl Fn(&T) -> &[&'static str]) -> Self {
+        let mut signal_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for row in &items {
+            for signal in signals(row) {
+                *signal_counts.entry(*signal).or_default() += 1;
+            }
+        }
+        Self {
+            items,
+            more,
+            unavailable: None,
+            signal_counts,
+        }
+    }
+
+    fn unavailable(why: String) -> Self {
+        Self {
+            unavailable: Some(why),
+            ..Self::default()
         }
     }
 }
@@ -110,6 +147,22 @@ pub(super) struct ClaimRow {
 }
 
 #[derive(Debug, Serialize)]
+pub(super) struct QueuedRow {
+    pub id: String,
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    /// Seconds since the request was created.
+    pub age_secs: i64,
+    pub from: String,
+    pub to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    pub signals: Vec<&'static str>,
+    pub next: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub(super) struct Backlog {
     pub older_than_secs: i64,
     #[serde(with = "time::serde::rfc3339")]
@@ -118,6 +171,9 @@ pub(super) struct Backlog {
     pub liveness_checked: bool,
     pub reviews: Section<ReviewRow>,
     pub claims: Section<ClaimRow>,
+    /// Present only with `--queued`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued: Option<Section<QueuedRow>>,
 }
 
 pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
@@ -149,18 +205,31 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
             live.as_ref(),
             args.summaries,
         ),
-        Err(error) => Section {
-            unavailable: Some(error.to_string()),
-            ..Section::default()
-        },
+        Err(error) => Section::unavailable(error.to_string()),
     };
-    let claims = read_claims(client, now, cutoff, limit, live.as_ref()).await;
+    let claims = match read_requests(client, RequestStatus::Claimed, cutoff, limit).await {
+        Ok((requests, has_more)) => claim_rows(&requests, has_more, now, cutoff, live.as_ref()),
+        Err(why) => Section::unavailable(why),
+    };
+    let older_than_secs = args.older_than.whole_seconds();
+    let queued = if args.queued {
+        let read = read_requests(client, RequestStatus::Queued, cutoff, limit).await;
+        Some(match read {
+            Ok((requests, has_more)) => {
+                queued_rows(&requests, has_more, now, older_than_secs, live.as_ref())
+            }
+            Err(why) => Section::unavailable(why),
+        })
+    } else {
+        None
+    };
     let backlog = Backlog {
-        older_than_secs: args.older_than.whole_seconds(),
+        older_than_secs,
         cutoff,
         liveness_checked: live.is_some(),
         reviews,
         claims,
+        queued,
     };
     if args.json {
         println!("{}", serde_json::to_string(&backlog)?);
@@ -170,18 +239,18 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
     Ok(())
 }
 
-/// One bounded metadata page of claimed requests created before the cutoff.
-async fn read_claims(
+/// One bounded metadata page of requests in `status` created before the
+/// cutoff, with whether more follow.
+async fn read_requests(
     client: &Client,
-    now: OffsetDateTime,
+    status: RequestStatus,
     cutoff: OffsetDateTime,
     limit: usize,
-    live: Option<&HashSet<String>>,
-) -> Section<ClaimRow> {
+) -> Result<(Vec<CollaborationRequest>, bool), String> {
     // A claim is never older than its request, so filtering creation time
-    // in the store keeps every candidate; the claim time is judged here.
+    // in the store keeps every candidate; the claim time is judged later.
     let query = CollaborationQuery {
-        status: Some(RequestStatus::Claimed),
+        status: Some(status),
         until: Some(cutoff),
         limit: Some(limit),
         ..CollaborationQuery::default()
@@ -199,23 +268,11 @@ async fn read_claims(
         .await;
     match result {
         // An old daemon answers with its whole history; refuse to read it.
-        Ok(result) if result.legacy_requests.is_some() => Section {
-            unavailable: Some(
-                "this tendd cannot page requests; restart it with the same tend build".into(),
-            ),
-            ..Section::default()
-        },
-        Ok(result) => claim_rows(
-            &result.page.requests,
-            result.page.has_more,
-            now,
-            cutoff,
-            live,
-        ),
-        Err(error) => Section {
-            unavailable: Some(error.to_string()),
-            ..Section::default()
-        },
+        Ok(result) if result.legacy_requests.is_some() => {
+            Err("this tendd cannot page requests; restart it with the same tend build".into())
+        }
+        Ok(result) => Ok((result.page.requests, result.page.has_more)),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -246,6 +303,13 @@ pub(super) fn review_rows(
                     signals.push(SESSION_NOT_TRACKED);
                 }
             }
+            let mut next = vec![
+                format!("tend review show {}", item.id),
+                format!("tend review accept|return|withdraw {} --note TEXT", item.id),
+            ];
+            if signals.contains(&SESSION_NOT_TRACKED) {
+                next.push("tend status --all   (confirm the session is gone first)".into());
+            }
             ReviewRow {
                 id: item.id.clone(),
                 generation: item.generation,
@@ -254,10 +318,7 @@ pub(super) fn review_rows(
                 target: super::describe_target(&item.target),
                 summary: summaries.then(|| clip(super::first_line(&item.summary), 100)),
                 signals,
-                next: vec![
-                    format!("tend review show {}", item.id),
-                    format!("tend review accept|return|withdraw {} --note TEXT", item.id),
-                ],
+                next,
             }
         })
         .collect();
@@ -265,11 +326,7 @@ pub(super) fn review_rows(
     // reached an item newer than the cutoff. A decided item dropped from
     // the page says nothing about what follows it.
     let more = has_more && items.iter().all(|item| item.requested_at <= cutoff);
-    Section {
-        items: rows,
-        more,
-        unavailable: None,
-    }
+    Section::new(rows, more, |row| row.signals.as_slice())
 }
 
 /// Claims older than `cutoff` that still owe a reply, oldest claim first.
@@ -290,10 +347,55 @@ pub(super) fn claim_rows(
         })
         .collect();
     rows.sort_by_key(|row| (row.claimed_at, row.id.clone()));
-    Section {
-        items: rows,
-        more: has_more,
-        unavailable: None,
+    Section::new(rows, has_more, |row| row.signals.as_slice())
+}
+
+/// Signals shared by claimed and queued requests. Only the original request
+/// owns an interruption: recovery records merely mirror it.
+fn request_signals(
+    request: &CollaborationRequest,
+    live: Option<&HashSet<String>>,
+) -> Vec<&'static str> {
+    let mut signals = Vec::new();
+    if request.peer_interrupted() {
+        signals.push(INTERRUPTED);
+    }
+    if let Some(signal) = recipient_signal(request, live) {
+        signals.push(signal);
+    }
+    signals
+}
+
+/// The read-only next step for a recipient signal, if any.
+fn recipient_hint(signals: &[&'static str], pane: &str) -> Option<String> {
+    if signals.contains(&RECIPIENT_UNREGISTERED) {
+        Some(format!(
+            "tend status --all   (pane {} never registered an agent; is it still open?)",
+            clean(pane)
+        ))
+    } else if signals.contains(&RECIPIENT_NOT_TRACKED) {
+        Some("tend status --all   (confirm the recipient is gone before acting)".into())
+    } else {
+        None
+    }
+}
+
+fn retire_preview(id: &str) -> String {
+    format!("tend msg retire {id} --reason TEXT --evidence TEXT   (preview; --execute retires)")
+}
+
+fn kind_name(request: &CollaborationRequest) -> String {
+    serde_json::to_value(request.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn work_of(request: &CollaborationRequest) -> Option<String> {
+    match (&request.workspace_id, &request.work_id) {
+        (Some(workspace), Some(work)) => Some(format!("{workspace}/{work}")),
+        (None, Some(work)) => Some(work.clone()),
+        _ => None,
     }
 }
 
@@ -303,38 +405,89 @@ fn claim_row(
     now: OffsetDateTime,
     live: Option<&HashSet<String>>,
 ) -> ClaimRow {
-    let mut signals = Vec::new();
-    if request.interruption.is_some() {
-        signals.push(INTERRUPTED);
-    }
-    if let Some(signal) = recipient_signal(request, live) {
-        signals.push(signal);
-    }
+    let signals = request_signals(request, live);
     let id = &request.id;
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
-    if request.interruption.is_some() {
-        next.push(format!(
-            "tend msg retire {id} --reason TEXT --evidence TEXT   (preview; --execute retires)"
-        ));
-    } else if !signals.is_empty() {
-        next.push("tend status --all   (confirm the recipient is gone before acting)".into());
+    // An interrupted attempt has a dedicated, previewed exit; a claim whose
+    // recipient merely looks gone has none, so only confirm first.
+    if signals.contains(&INTERRUPTED) {
+        next.push(retire_preview(id));
+    } else if let Some(hint) = recipient_hint(&signals, &request.to.pane) {
+        next.push(hint);
     }
     ClaimRow {
         id: id.clone(),
-        kind: serde_json::to_value(request.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default(),
+        kind: kind_name(request),
         created_at: request.created_at,
         claimed_at,
         age_secs: (now - claimed_at).whole_seconds().max(0),
         from: who(&request.from),
         to: who(&request.to),
-        work: match (&request.workspace_id, &request.work_id) {
-            (Some(workspace), Some(work)) => Some(format!("{workspace}/{work}")),
-            (None, Some(work)) => Some(work.clone()),
-            _ => None,
-        },
+        work: work_of(request),
+        signals,
+        next,
+    }
+}
+
+/// Requests nobody claimed, created at least `older_than_secs` ago, oldest
+/// first. Questions for the operator are left to `tend review queue`.
+pub(super) fn queued_rows(
+    requests: &[CollaborationRequest],
+    has_more: bool,
+    now: OffsetDateTime,
+    older_than_secs: i64,
+    live: Option<&HashSet<String>>,
+) -> Section<QueuedRow> {
+    let cutoff = now - time::Duration::seconds(older_than_secs);
+    let mut rows: Vec<QueuedRow> = requests
+        .iter()
+        .filter(|request| {
+            request.status == RequestStatus::Queued
+                && !request.to.console
+                && request.created_at <= cutoff
+        })
+        .map(|request| queued_row(request, now, older_than_secs, live))
+        .collect();
+    rows.sort_by_key(|row| (row.created_at, row.id.clone()));
+    Section::new(rows, has_more, |row| row.signals.as_slice())
+}
+
+fn queued_row(
+    request: &CollaborationRequest,
+    now: OffsetDateTime,
+    older_than_secs: i64,
+    live: Option<&HashSet<String>>,
+) -> QueuedRow {
+    let mut signals = request_signals(request, live);
+    let quiet = request.is_undelivered_quiet_notice();
+    if quiet {
+        signals.push(QUIET_NOTICE);
+    }
+    let id = &request.id;
+    let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
+    if signals.contains(&INTERRUPTED) {
+        next.push(retire_preview(id));
+    } else {
+        let hint = recipient_hint(&signals, &request.to.pane);
+        // Expiry is only suggested where delivery looks unlikely; a live
+        // recipient's ordinary queue drains at its next turn boundary.
+        if hint.is_some() || quiet {
+            next.extend(hint);
+            next.push(format!(
+                "tend msg expire --older-than {older_than_secs}s --request-id {id}{} --dry-run   \
+                 (preview; without --dry-run expires)",
+                if quiet { " --quiet-only" } else { "" }
+            ));
+        }
+    }
+    QueuedRow {
+        id: id.clone(),
+        kind: kind_name(request),
+        created_at: request.created_at,
+        age_secs: (now - request.created_at).whole_seconds().max(0),
+        from: who(&request.from),
+        to: who(&request.to),
+        work: work_of(request),
         signals,
         next,
     }
@@ -352,7 +505,7 @@ fn recipient_signal(
         return None;
     }
     let session = to.agent_session_id.as_str();
-    if session.starts_with("pending-pane:") || session.starts_with("pending-launch:") {
+    if tend::collaboration::is_pending_session(session) {
         return Some(RECIPIENT_UNREGISTERED);
     }
     let live = live?;
@@ -382,19 +535,32 @@ fn clean(text: &str) -> String {
     tend::fleet::sanitize_terminal_text(text).replace(['\n', '\r', '\t'], " ")
 }
 
+/// A section's heading, unavailability and per-signal counts.
+fn header<T>(out: &mut String, title: &str, section: &Section<T>) {
+    let more = if section.more { "+" } else { "" };
+    let _ = writeln!(out, "{title} ({}{more})", section.items.len());
+    if let Some(why) = &section.unavailable {
+        let _ = writeln!(out, "  unavailable: {}", clean(why));
+    }
+    if !section.signal_counts.is_empty() {
+        let counts: Vec<String> = section
+            .signal_counts
+            .iter()
+            .map(|(signal, n)| format!("{signal} {n}{more}"))
+            .collect();
+        let _ = writeln!(out, "  by signal: {}", counts.join(" · "));
+    }
+}
+
 pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
     let mut out = String::new();
     let age = crate::attend::humanize_since(backlog.cutoff, now);
     let reviews = &backlog.reviews;
-    let _ = writeln!(
-        out,
-        "Open review results older than {age} ({}{})",
-        reviews.items.len(),
-        if reviews.more { "+" } else { "" }
+    header(
+        &mut out,
+        &format!("Open review results older than {age}"),
+        reviews,
     );
-    if let Some(why) = &reviews.unavailable {
-        let _ = writeln!(out, "  unavailable: {}", clean(why));
-    }
     for row in &reviews.items {
         let _ = write!(
             out,
@@ -416,42 +582,84 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
         out.push_str("  … more: --limit N\n");
     }
     let claims = &backlog.claims;
-    let _ = writeln!(
-        out,
-        "Claimed requests unanswered for over {age} ({}{})",
-        claims.items.len(),
-        if claims.more { "+" } else { "" }
+    header(
+        &mut out,
+        &format!("Claimed requests unanswered for over {age}"),
+        claims,
     );
-    if let Some(why) = &claims.unavailable {
-        let _ = writeln!(out, "  unavailable: {}", clean(why));
-    }
     for row in &claims.items {
-        let _ = write!(
-            out,
-            "  {}  {:>4}  {}  {} → {}",
-            clean(&row.id),
-            crate::attend::humanize_since(row.claimed_at, now),
-            row.kind,
-            clean(&row.from),
-            clean(&row.to),
+        request_line(
+            &mut out,
+            row.claimed_at,
+            now,
+            &row.id,
+            &row.kind,
+            &row.from,
+            &row.to,
         );
-        if let Some(work) = &row.work {
-            let _ = write!(out, "  {}", clean(work));
-        }
-        if !row.signals.is_empty() {
-            let _ = write!(out, "  [{}]", row.signals.join(", "));
-        }
-        out.push('\n');
-        let _ = writeln!(out, "      next: {}", clean(&row.next.join("  ·  ")));
+        request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
     }
     if claims.more {
         out.push_str("  … more: --limit N\n");
+    }
+    if let Some(queued) = &backlog.queued {
+        header(
+            &mut out,
+            &format!("Queued requests unclaimed for over {age}"),
+            queued,
+        );
+        for row in &queued.items {
+            request_line(
+                &mut out,
+                row.created_at,
+                now,
+                &row.id,
+                &row.kind,
+                &row.from,
+                &row.to,
+            );
+            request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
+        }
+        if queued.more {
+            out.push_str("  … more: --limit N\n");
+        }
     }
     if !backlog.liveness_checked {
         out.push_str("recipient liveness not checked: tendd listed no agents\n");
     }
     out.push_str("read-only: nothing was changed\n");
     out
+}
+
+fn request_line(
+    out: &mut String,
+    since: OffsetDateTime,
+    now: OffsetDateTime,
+    id: &str,
+    kind: &str,
+    from: &str,
+    to: &str,
+) {
+    let _ = write!(
+        out,
+        "  {}  {:>4}  {}  {} → {}",
+        clean(id),
+        crate::attend::humanize_since(since, now),
+        kind,
+        clean(from),
+        clean(to),
+    );
+}
+
+fn request_tail(out: &mut String, work: Option<&str>, signals: &[&str], next: &[String]) {
+    if let Some(work) = work {
+        let _ = write!(out, "  {}", clean(work));
+    }
+    if !signals.is_empty() {
+        let _ = write!(out, "  [{}]", signals.join(", "));
+    }
+    out.push('\n');
+    let _ = writeln!(out, "      next: {}", clean(&next.join("  ·  ")));
 }
 
 #[cfg(test)]
@@ -648,10 +856,8 @@ mod tests {
                 None,
                 false,
             ),
-            claims: Section {
-                unavailable: Some("this tendd cannot page requests".into()),
-                ..Section::default()
-            },
+            claims: Section::unavailable("this tendd cannot page requests".into()),
+            queued: None,
         };
         let out = render(&backlog, now);
         assert!(
@@ -674,5 +880,170 @@ mod tests {
         assert!(out.contains("recipient liveness not checked"), "{out}");
         assert!(out.ends_with("read-only: nothing was changed\n"), "{out}");
         assert!(!out.contains("Ported"), "{out}");
+        assert!(out.contains("  by signal: deadline_passed 1\n"), "{out}");
+        // Without --queued there is no queued section, in text or JSON.
+        assert!(!out.contains("Queued requests"), "{out}");
+        let json = serde_json::to_value(&backlog).unwrap();
+        assert!(json.get("queued").is_none(), "{json}");
+        assert!(json["claims"].get("signal_counts").is_none(), "{json}");
+        assert_eq!(json["reviews"]["signal_counts"]["deadline_passed"], 1);
+    }
+
+    fn interrupted(mut request: CollaborationRequest) -> CollaborationRequest {
+        request.interruption = Some(
+            serde_json::from_value(serde_json::json!({
+                "request_id": request.id, "reason": "agent_exited", "active": true,
+                "observed_at": "2026-12-12T00:00:00Z", "reset_at": null,
+                "action_request_id": null, "decision": null,
+            }))
+            .unwrap(),
+        );
+        request
+    }
+
+    #[test]
+    fn claims_count_signals_and_only_the_original_interruption_suggests_retire() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let cutoff = now - time::Duration::days(1);
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let old = Some("2026-12-12T00:00:00Z");
+        let mut mirror = interrupted(claim(
+            "req_mirror",
+            "2026-12-12T00:00:00Z",
+            old,
+            participant("s-live", None, false),
+        ));
+        // A recovery record mirrors its parent's interruption.
+        mirror.interruption.as_mut().unwrap().request_id = "req_parent".into();
+        let requests = vec![
+            interrupted(claim(
+                "req_int",
+                "2026-12-12T00:00:00Z",
+                old,
+                participant("s-dead", None, false),
+            )),
+            claim(
+                "req_unreg",
+                "2026-12-12T00:00:00Z",
+                old,
+                participant("pending-pane:%9", None, false),
+            ),
+            mirror,
+        ];
+        let section = claim_rows(&requests, true, now, cutoff, Some(&live));
+        let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(
+            by_id("req_int").signals,
+            [INTERRUPTED, RECIPIENT_NOT_TRACKED]
+        );
+        assert!(by_id("req_int").next[1].starts_with("tend msg retire req_int"));
+        assert_eq!(by_id("req_unreg").signals, [RECIPIENT_UNREGISTERED]);
+        assert!(
+            by_id("req_unreg").next[1].contains("pane %7 never registered"),
+            "{:?}",
+            by_id("req_unreg").next
+        );
+        assert!(by_id("req_mirror").signals.is_empty());
+        assert_eq!(by_id("req_mirror").next.len(), 1);
+        let counts: Vec<_> = section
+            .signal_counts
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (INTERRUPTED, 1),
+                (RECIPIENT_NOT_TRACKED, 1),
+                (RECIPIENT_UNREGISTERED, 1)
+            ]
+        );
+    }
+
+    fn queued(
+        id: &str,
+        created: &str,
+        to: serde_json::Value,
+        notice: bool,
+    ) -> CollaborationRequest {
+        let mut value = serde_json::json!({
+            "id": id, "from": participant("s-from", Some("lead"), false), "to": to,
+            "kind": if notice { "notice" } else { "review" }, "body": "secret task body",
+            "expects_reply": !notice, "work_mode": "read_only",
+            "status": "queued", "created_at": created,
+        });
+        if notice {
+            value["notify"] = false.into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn queued_rows_flag_quiet_and_unregistered_with_safe_previews() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let to = |session: &str| participant(session, None, false);
+        let requests = vec![
+            queued("req_quiet", "2026-12-13T00:00:00Z", to("s-live"), true),
+            queued(
+                "req_pending",
+                "2026-12-10T00:00:00Z",
+                to("pending-pane:%9"),
+                false,
+            ),
+            queued("req_waiting", "2026-12-14T00:00:00Z", to("s-live"), false),
+            // Too young, even though its recipient is gone.
+            queued("req_fresh", "2026-12-16T11:00:00Z", to("s-gone"), false),
+            // Operator questions belong to `tend review queue`.
+            queued(
+                "req_human",
+                "2026-12-01T00:00:00Z",
+                participant("", None, true),
+                false,
+            ),
+        ];
+        let section = queued_rows(&requests, false, now, 86_400, Some(&live));
+        let ids: Vec<_> = section.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["req_pending", "req_quiet", "req_waiting"]);
+        let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
+
+        let pending = by_id("req_pending");
+        assert_eq!(pending.signals, [RECIPIENT_UNREGISTERED]);
+        assert_eq!(pending.age_secs, 6 * 86_400 + 12 * 3_600);
+        assert!(pending.next[1].starts_with("tend status --all"));
+        assert!(pending.next[2]
+            .starts_with("tend msg expire --older-than 86400s --request-id req_pending --dry-run"));
+
+        let quiet = by_id("req_quiet");
+        assert_eq!(quiet.signals, [QUIET_NOTICE]);
+        assert!(quiet.next[1].contains("--request-id req_quiet --quiet-only --dry-run"));
+
+        // A live recipient's queue drains on its own: inspect only.
+        assert!(by_id("req_waiting").signals.is_empty());
+        assert_eq!(by_id("req_waiting").next.len(), 1);
+
+        assert_eq!(section.signal_counts[QUIET_NOTICE], 1);
+        assert_eq!(section.signal_counts[RECIPIENT_UNREGISTERED], 1);
+        let json = serde_json::to_string(&section).unwrap();
+        assert!(!json.contains("secret task body"), "{json}");
+
+        let backlog = Backlog {
+            older_than_secs: 86_400,
+            cutoff: now - time::Duration::days(1),
+            liveness_checked: true,
+            reviews: Section::default(),
+            claims: Section::default(),
+            queued: Some(section),
+        };
+        let out = render(&backlog, now);
+        assert!(
+            out.contains("Queued requests unclaimed for over 1d (3)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  by signal: quiet_notice 1 · recipient_unregistered 1\n"),
+            "{out}"
+        );
+        assert!(!out.contains("secret task body"), "{out}");
     }
 }

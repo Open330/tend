@@ -335,7 +335,9 @@ impl CollaborationStore {
     /// budget. A Stop offer also honours quiet requests and the wake policy;
     /// a prompt the user submitted may carry quiet ones. A single request
     /// larger than the budget is offered as a compact id so it cannot block
-    /// the queue behind it. Statuses are untouched.
+    /// the queue behind it; a worker's request that no longer fits in full
+    /// behind earlier offers goes out the same way when its id still fits.
+    /// Statuses are untouched.
     pub async fn offer_turn_boundary(
         &self,
         caller: &Participant,
@@ -415,6 +417,10 @@ impl CollaborationStore {
                 rows.push(request);
             }
         }
+        // A worker's queued request left behind by a reminder that took part
+        // of the budget waits a whole Stop (or more) otherwise; its compact id
+        // costs little, so it goes out now when that still fits.
+        let compact_behind = caller.accepts_peer_work();
         for mut request in candidates {
             if offers.len() == max_requests {
                 break;
@@ -427,7 +433,12 @@ impl CollaborationStore {
                 // Oversized head: offer its id so it still makes progress.
                 compact_payload(&request)
             } else {
-                break;
+                let compact = compact_payload(&request);
+                if !(compact_behind && used + compact.to_string().len() <= max_bytes) {
+                    // Oldest first: nothing newer jumps a request cut here.
+                    break;
+                }
+                compact
             };
             used += payload.to_string().len();
             request
@@ -1119,6 +1130,78 @@ mod tests {
             row.turn_offer.is_none(),
             "an offer cut by the budget is not recorded"
         );
+    }
+
+    async fn queued_for_worker(
+        store: &CollaborationStore,
+        from: Participant,
+        body: &str,
+    ) -> String {
+        store
+            .create(
+                from,
+                worker(),
+                NewRequest {
+                    body: body.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn worker_stop_within(store: &CollaborationStore, max_bytes: usize) -> Vec<Value> {
+        let offers = store
+            .offer_turn_boundary(&worker(), TurnBoundaryEvent::Stop, None, Some(max_bytes))
+            .await
+            .unwrap();
+        let total: usize = offers.iter().map(|offer| offer.to_string().len()).sum();
+        assert!(total <= max_bytes, "{total}");
+        offers
+    }
+
+    /// A reminder took part of the budget: a worker's queued request behind
+    /// it goes out as a compact id now, in order, instead of a later Stop.
+    #[tokio::test]
+    async fn a_workers_queued_request_behind_a_reminder_goes_out_compact_when_it_fits() {
+        let store = store();
+        store.set_hook_transport(true);
+        let claimed = claimed_by_worker(&store, "owes a reply").await;
+        let big = queued_for_worker(&store, sender(), &"x".repeat(2_000)).await;
+        let small = queued_for_worker(&store, sender(), "small").await;
+        let offers = worker_stop_within(&store, 2048).await;
+        assert_eq!(ids(&offers), vec![claimed, big.clone(), small.clone()]);
+        assert_eq!(offers[0]["offer"], "reply_reminder");
+        assert_eq!(offers[1]["offer"], "claim_to_read");
+        assert_eq!(offers[2]["offer"], "claim_before_acting");
+        for id in [&big, &small] {
+            let row = store.peek_for(&worker(), id).await.unwrap();
+            assert_eq!(row.status, RequestStatus::Queued, "an offer claims nothing");
+            assert_eq!(row.turn_offer.unwrap().stop_offers, 1);
+        }
+        // Recorded like any offer: not offered again within the backoff.
+        let again = worker_stop_within(&store, 2048).await;
+        assert!(!ids(&again).contains(&big) && !ids(&again).contains(&small));
+    }
+
+    /// When not even the compact id fits, the queue stops there: nothing is
+    /// recorded for it and nothing newer jumps ahead of it.
+    #[tokio::test]
+    async fn a_compact_id_that_does_not_fit_holds_the_queue_in_order() {
+        let store = store();
+        store.set_hook_transport(true);
+        let claimed = claimed_by_worker(&store, "owes a reply").await;
+        let mut loud = sender();
+        loud.alias = Some("a".repeat(900));
+        let blocked = queued_for_worker(&store, loud, "head").await;
+        let behind = queued_for_worker(&store, sender(), "small").await;
+        let offers = worker_stop_within(&store, 1024).await;
+        assert_eq!(ids(&offers), vec![claimed]);
+        for id in [&blocked, &behind] {
+            let row = store.peek_for(&worker(), id).await.unwrap();
+            assert!(row.turn_offer.is_none(), "a cut offer is not recorded");
+        }
     }
 
     #[tokio::test]
