@@ -787,6 +787,52 @@ two scopes:
   `handoff` guidance and are never re-routed). States, limits and audit
   lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).
 
+### Chat journal (`GET /api/device/fleet?chat_since=`)
+
+A snapshot shows each agent's latest answer and open question only, so an
+answer overwritten by the next one, a new agent's first answer, or a
+question asked and answered while the app slept never reach a chat
+client. `chat_since` asks `/api/device/fleet` for what changed in between,
+in the same answer as the snapshot:
+
+- **Opting in**: `?chat_since=start` answers the snapshot plus
+  `chat_cursor` (an opaque URL-safe string), `chat_events: []` and
+  `chat_gap: false`. The next request sends `?chat_since=<chat_cursor>`
+  and gets the events after it and a new cursor; every event up to that
+  cursor is reflected in the snapshot answered with it. Without the query
+  the answer is exactly as before. An older dashboard ignores the query
+  and answers no `chat_*` fields; the app then falls back to snapshots
+  only.
+- **Events**: `{"seq": <u64>, "host": "<alias>", "agent": {…}}`, the agent
+  cut and bounded exactly as in the snapshot (text at most 16 KiB), as it
+  was when recorded. `seq` only grows. An agent is recorded once when its
+  answer or its open question is new or changed (both at once: one
+  event). Clearing a question, a state change (such as going back to
+  working) or a moving clock records nothing.
+- **Kept**: in tendd's memory only, the last 256 events and at most 8 MiB
+  of text across them. Recording starts with the first `chat_since` request
+  after tendd starts and then continues while no client is connected.
+  Fleet only sees what host updates carry, so a change that came and went
+  inside one host update, or on a host that was unreachable, is not there.
+- **`chat_gap: true`**: some events may be missing; the client reconciles
+  from the snapshot in the same answer and keeps the new cursor. When the
+  cursor is of this tendd run but the events after it expired, the answer
+  also carries what is still kept. A cursor from before a restart, one
+  that is malformed, too long, edited, or another device's gets `chat_gap`,
+  no events, and a fresh cursor: what was missed then is not recoverable
+  beyond the snapshot (the latest answer and question of each agent).
+- **Cursor binding**: the cursor is sealed with HMAC-SHA256 over the
+  device id and the journal position, keyed by a random key held in
+  memory and replaced on every tendd start. A device cannot lower it to
+  read what was recorded before it paired, nor use another device's; a
+  re-paired device is a new device and starts over.
+- **Who**: the gate of `/api/device/fleet`: a device with `operate`
+  (decide-only 403, no token or the operator's token 401, no Fleet 503).
+  The events cover every host and agent the snapshot does, nothing more.
+- **Failure**: an event that cannot be serialized fails the request (500)
+  and no cursor is handed out, so the client retries from the cursor it
+  holds instead of skipping it.
+
 ### Live fleet signal (`GET /api/device/events`)
 
 An `operate` device may open `GET /api/device/events`, a
@@ -806,8 +852,18 @@ is served; an older dashboard answers 404 and the app keeps polling.
   carries a host, agent, revision or time.
 - **Source**: the Fleet cache `/api/device/fleet` reads, through its own
   change broadcast; every host insert or visible change is published there.
-  Mailbox-only notices are skipped. A receiver that falls behind counts as
-  a change.
+  While a device stream is open, every published change carries a
+  fingerprint of what `/api/device/fleet` answers for that host, without
+  the host's `last_seen_at` and each agent's `last_activity_at`, worked
+  out once by the store for all streams (from a copy of the host's own
+  fields and agents taken under the lock, hashed after it). A stream signals an update whose
+  fingerprint differs from the last one it saw for the host (a new host
+  included); since each update carries the host as it was then, a state
+  that came and went again is signalled too. Updates already in the look
+  taken before `ready` are not signalled again. Mailbox-only notices are
+  skipped without a look; a receiver that falls behind (or a resync)
+  signals and looks at every host again. Any update also re-authorizes the
+  device, so a revoked one ends then.
 - **Coalesced**: the first change after 200 ms of quiet is sent at once;
   more in the same 200 ms become one signal at its end (at most five a
   second).
@@ -827,7 +883,13 @@ Tend Chat fetches from one loop per connection: after each fetch it waits
 at least 1.5 s, then for the first of a signal, its poll timer (30 s while
 the signal is live, else its set interval) or the app coming to the front.
 A signal during the fetch or the wait is kept, so the change after it is
-always fetched. On iPhone it closes the stream in the background.
+always fetched. While the signal is live, wakes keep coming within 2 s of
+the wait's end and the fetches find nothing new (a dashboard that signals
+every small change), the wait after each grows to 2.5 and then 3 s, about
+half the fetches of a 1.5 s wait; a fetch that finds something steps it back at
+once, and a wake after a quieter spell brings it back to 1.5 s. Polling
+(no signal, or in the background) always waits 1.5 s. On iPhone it closes the stream in
+the background; on a Mac, while no window is visible.
 
 What is signalled, and what only a poll picks up:
 
@@ -837,9 +899,14 @@ What is signalled, and what only a poll picks up:
   the next `[fleet] refresh_secs` scan, and are signalled then. (Feeding
   the local store's other changes to the Fleet cache sooner is a planned
   follow-up.)
-- Timestamp-only changes are never signalled: a host's `last_seen_at`
-  moving without a state change, and the snapshot's `generated_at`, which
-  is new on every read. A poll picks them up.
+- Changes a device does not read, or reads only as a time, are never
+  signalled: relay latency, panes and other fields outside the device cut,
+  a host's `last_seen_at`, an agent's `last_activity_at` (in a busy Fleet
+  these tick nonstop), and the snapshot's `generated_at`, which is new on
+  every read. A poll picks them up. While a stream is open, a host change
+  costs one fingerprint, whatever the number of streams (about 0.2 ms for
+  a host of 50 agents, 0.3 ms with 2 KiB answers each, release build),
+  outside the hosts lock; with no stream open, none.
 
 Every operator route refuses a device token of either scope as it would
 refuse no credential at all: no `/api/fleet`, pane output or input, Fleet

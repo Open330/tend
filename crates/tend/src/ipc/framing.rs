@@ -330,6 +330,7 @@ pub(super) async fn stream_fleet_updates(
                         resync: true,
                         mailbox_revision: None,
                         content_revision: None,
+                        device_digest: None,
                     };
                     let bytes = encode_line(&update, protocol)?;
                     if writer.write_all(&bytes).await.is_err()

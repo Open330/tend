@@ -13,6 +13,8 @@
 //! lookup and `[fleet] capture_policy` are the operators' own. The answer is
 //! the sanitized text only, bounded; one capture per device at a time; each
 //! one, refused or not, is an audit line.
+mod chat_cursor;
+
 use super::DeviceAuth;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
@@ -55,6 +57,9 @@ const AGENT_FIELDS: &[&str] = &[
     "awaiting_reply",
     "last_prompt",
     "last_response",
+    // When that response landed: tells a repeated answer ("Done.") from
+    // the one already shown, and orders it in the chat.
+    "last_response_at",
     "last_notification",
     "recap",
     "ai_title",
@@ -199,7 +204,46 @@ pub(super) async fn hosts(State(state): State<AppState>) -> Response {
     }
 }
 
-pub(super) async fn fleet(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct FleetQuery {
+    /// `start`, or the `chat_cursor` of the last answer: opts into the chat
+    /// journal (`FleetStore::snapshot_with_chat`). Absent: the plain cut.
+    chat_since: Option<String>,
+}
+
+/// Each chat event as `{seq, host, agent}`, the agent cut as in [`cut`].
+/// An event that does not serialize fails the whole answer: dropping it
+/// would hide a missed answer behind a cursor that has moved past it.
+pub(super) fn chat_events(events: &[crate::fleet::ChatEvent]) -> Result<Vec<Value>, String> {
+    events
+        .iter()
+        .map(|event| {
+            let agent = serde_json::to_value(&event.agent).map_err(|error| error.to_string())?;
+            let agent = agent
+                .as_object()
+                .ok_or_else(|| format!("chat event {} is not an object", event.seq))?;
+            let agent = pick(agent, AGENT_FIELDS);
+            Ok(json!({ "seq": event.seq, "host": event.host, "agent": agent }))
+        })
+        .collect()
+}
+
+/// The journal cursor a device's `chat_since` stands for: `None` for
+/// `start`, else the cursor sealed for this device, or, when it does not
+/// open (edited, another device's, from before a restart), `""`, which the
+/// journal reads as unknown: `chat_gap` and a fresh baseline, no events.
+fn journal_since(device_id: &str, chat_since: &str) -> Option<String> {
+    if chat_since == "start" {
+        return None;
+    }
+    Some(chat_cursor::open(device_id, chat_since).unwrap_or_default())
+}
+
+pub(super) async fn fleet(
+    State(state): State<AppState>,
+    Extension(device): Extension<DeviceAuth>,
+    query: axum::extract::Query<FleetQuery>,
+) -> Response {
     let Some(fleet) = &state.fleet else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -207,9 +251,28 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
         )
             .into_response();
     };
-    let snapshot = fleet.store.snapshot_selected(None).await;
+    let (snapshot, chat) = match query.0.chat_since.as_deref() {
+        None => (fleet.store.snapshot_selected(None).await, None),
+        Some(since) => {
+            let since = journal_since(&device.id, since);
+            let (snapshot, chat) = fleet.store.snapshot_with_chat(since.as_deref()).await;
+            (snapshot, Some(chat))
+        }
+    };
     match serde_json::to_value(&snapshot) {
-        Ok(value) => Json(cut(&value)).into_response(),
+        Ok(value) => {
+            let mut out = cut(&value);
+            if let Some(chat) = chat {
+                let events = match chat_events(&chat.events) {
+                    Ok(events) => events,
+                    Err(error) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, &error),
+                };
+                out["chat_cursor"] = json!(chat_cursor::seal(&device.id, &chat.cursor));
+                out["chat_events"] = Value::Array(events);
+                out["chat_gap"] = json!(chat.gap);
+            }
+            Json(out).into_response()
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
@@ -1264,4 +1327,47 @@ pub(super) async fn home(
         crate::dashboard::decisions::history_json(&state, 100, false)
     );
     Json(device_board(&board, Some(&history))).into_response()
+}
+
+#[cfg(test)]
+mod chat_route_tests {
+    use super::*;
+
+    #[test]
+    fn chat_since_opens_only_this_devices_sealed_cursor() {
+        assert_eq!(journal_since("dev-a", "start"), None);
+        let sealed = chat_cursor::seal("dev-a", "e.3");
+        assert_eq!(journal_since("dev-a", &sealed).as_deref(), Some("e.3"));
+        // Another device's, or the journal's own unsealed: unknown, so gap.
+        assert_eq!(journal_since("dev-b", &sealed).as_deref(), Some(""));
+        assert_eq!(journal_since("dev-a", "e.0").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn chat_events_are_cut_like_the_snapshot() {
+        let agent: crate::state::Agent = serde_json::from_value(json!({
+            "kind": "claude_code", "agent_session_id": "s1", "pane": "%1",
+            "state": "idle", "pid": 42, "cwd": "/w",
+            "started_at": "2026-12-17T00:00:00Z",
+            "state_entered_at": "2026-12-17T00:00:00Z",
+            "last_activity_at": "2026-12-17T00:00:00Z",
+            "last_response": "x".repeat(40_000),
+            "last_response_at": "2026-12-17T00:00:01Z",
+        }))
+        .unwrap();
+        let events = chat_events(&[crate::fleet::ChatEvent {
+            seq: 7,
+            host: "mini".into(),
+            agent,
+        }])
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["seq"], 7);
+        assert_eq!(events[0]["host"], "mini");
+        let agent = &events[0]["agent"];
+        assert_eq!(agent["agent_session_id"], "s1");
+        assert_eq!(agent["last_response_at"], "2026-12-17T00:00:01Z");
+        assert!(agent["last_response"].as_str().unwrap().len() <= 16 * 1024 + 4);
+        assert!(agent.get("pid").is_none());
+    }
 }

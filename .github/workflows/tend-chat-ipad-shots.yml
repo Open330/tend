@@ -1,0 +1,71 @@
+name: Tend Chat iPad shots
+
+# Draws Tend Chat's home at iPad widths (full screen, Split View, Stage
+# Manager; with and without the side panel) in a simulator on the hosted
+# runner, and keeps the PNGs as an artifact: layouts no one checks by hand.
+# Run by hand, or by pushing a branch under ci/tend-chat-shots/.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["ci/tend-chat-shots/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  shots:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Select the newest Xcode
+        run: |
+          set -euo pipefail
+          best=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Build for an iPad simulator
+        working-directory: apps/tend-chat
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          udid=$(xcrun simctl list devices available -j \
+            | jq -r '[.devices[][] | select(.name | test("iPad Pro.*13"))][0].udid')
+          if [ -z "$udid" ] || [ "$udid" = null ]; then
+            udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPad"))][0].udid')
+          fi
+          [ -n "$udid" ] && [ "$udid" != null ] || { xcrun simctl list devices available; exit 1; }
+          xcrun simctl list devices | grep "$udid"
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          xcodebuild -project TendChat.xcodeproj -scheme TendChat \
+            -destination "id=$udid" -derivedDataPath .build/dd \
+            CODE_SIGN_IDENTITY=- build > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { grep -E ': error: ' "$RUNNER_TEMP/build.log" | sort -u; tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
+
+      - name: Draw the shots
+        working-directory: apps/tend-chat
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          app=$(find .build/dd/Build/Products -name "Tend Chat.app" -path "*iphonesimulator*" | head -1)
+          xcrun simctl install "$UDID" "$app"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          xcrun simctl launch --console-pty "$UDID" "$bundle" --render-ipad > "$RUNNER_TEMP/shots.log" 2>&1 &
+          for _ in $(seq 1 180); do grep -qE "ipad-shots (done|failed)" "$RUNNER_TEMP/shots.log" && break; sleep 1; done
+          cat "$RUNNER_TEMP/shots.log"
+          grep -q "ipad-shots done" "$RUNNER_TEMP/shots.log"
+          data=$(xcrun simctl get_app_container "$UDID" "$bundle" data)
+          mkdir -p "$RUNNER_TEMP/ipad-shots"
+          cp "$data"/Documents/ipad-shots/*.png "$RUNNER_TEMP/ipad-shots/"
+          ls -la "$RUNNER_TEMP/ipad-shots"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tend-chat-ipad-shots
+          path: ${{ runner.temp }}/ipad-shots
