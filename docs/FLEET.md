@@ -366,6 +366,10 @@ A page that was cut answers only its own limit. On the local host, reads that
 queue up behind each other share one daemon read per page under the same rule.
 Every read they share starts after all of them asked. A command queued between
 reads keeps them apart, so a read never misses a write that was queued ahead of it.
+The relay passes the `if_unchanged` token on to its own daemon, which still
+reads the queue fresh under the operator's scope and leaves it out of the IPC
+reply only when its token is exactly the one sent. A daemon without this
+answers in full, and the relay compares the token itself.
 
 Mutating requests are never retried automatically. A result distinguishes text
 delivery from Enter submission so callers do not duplicate a prompt after a

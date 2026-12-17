@@ -1428,16 +1428,24 @@ impl FleetCommandResult {
         if_unchanged: Option<&str>,
     ) -> Self {
         let token = crate::decision_queue::queue_token(&queue);
-        if token.is_some() && token.as_deref() == if_unchanged {
-            return Self {
+        match token {
+            Some(token) if Some(token.as_str()) == if_unchanged => {
+                Self::decision_queue_unchanged(token)
+            }
+            token => Self {
                 decision_queue_token: token,
-                decision_queue_unchanged: true,
-                ..Self::accepted("decision queue unchanged")
-            };
+                ..Self::decision_queue(queue)
+            },
         }
+    }
+
+    /// The queue is still the one `token` names: the token only.
+    #[must_use]
+    pub fn decision_queue_unchanged(token: String) -> Self {
         Self {
-            decision_queue_token: token,
-            ..Self::decision_queue(queue)
+            decision_queue_token: Some(token),
+            decision_queue_unchanged: true,
+            ..Self::accepted("decision queue unchanged")
         }
     }
 

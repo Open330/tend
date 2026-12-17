@@ -1764,10 +1764,27 @@ struct DecisionQueueRead {
 }
 
 impl DecisionQueueRead {
+    /// The page's own kept queue, else another page's that holds the whole
+    /// queue and fits `limit` (`PendingQueue::answers_limit`): a read at
+    /// `limit` of the same state sends exactly those bytes, so their token
+    /// is the one this page would carry. That only names a candidate; the
+    /// relay still compares it with the queue it reads now, and anything
+    /// changed comes back whole. Home's limit-100 and push's limit-500
+    /// polls of a short queue then share a token after an invalidation
+    /// instead of each reading the whole queue once more.
     fn of(cache: &DecisionQueueCache, limit: usize) -> Self {
+        let sent = cache.get(&limit).cloned().or_else(|| {
+            cache
+                .iter()
+                .filter(|(_, (_, queue))| queue.answers_limit(limit))
+                // Deterministic pick; each match is only a candidate the
+                // relay checks, so which one is sent never affects freshness.
+                .min_by_key(|(page, _)| **page)
+                .map(|(_, kept)| kept.clone())
+        });
         Self {
             limit,
-            sent: cache.get(&limit).cloned(),
+            sent,
             epoch: 0,
         }
     }
@@ -1795,6 +1812,16 @@ fn resolve_decision_queue_reply(
         let token = result.decision_queue_token.as_deref();
         return match read.sent {
             Some((sent, queue)) if Some(sent.as_str()) == token => {
+                // The relay matched the token against its read at this
+                // limit, so the queue is this page's too (it may have come
+                // from another page). Kept only when the page holds nothing
+                // yet: a concurrent read may have kept a newer one.
+                if !cache.contains_key(&limit) {
+                    if cache.len() >= DECISION_QUEUE_CACHE_PAGES {
+                        cache.clear();
+                    }
+                    cache.insert(limit, (sent, Arc::clone(&queue)));
+                }
                 result.decision_queue = Some(Box::new(
                     Arc::try_unwrap(queue).unwrap_or_else(|queue| (*queue).clone()),
                 ));
@@ -3530,6 +3557,81 @@ mod tests {
         );
         // Other pages are kept apart.
         assert!(!cache.contains_key(&500));
+    }
+
+    #[test]
+    fn a_whole_queue_kept_for_one_page_offers_its_token_to_another_page() {
+        // Home reads limit 100, push reads limit 500, alternating; the
+        // reuse window was invalidated, so each goes to the host. A short
+        // queue read at 100 is exactly what 500 reads, so 500 sends its token.
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+
+        let read = DecisionQueueRead::of(&cache, 500);
+        assert_eq!(read.if_unchanged().as_deref(), Some(token.as_str()));
+        // The relay still decides: it matched, so the queue comes back as a token.
+        let reply = queue_reply(&queue, read.if_unchanged().as_deref());
+        assert!(reply.decision_queue_unchanged && reply.decision_queue.is_none());
+        let served = resolve_decision_queue_reply(&mut cache, read, reply).unwrap();
+        assert!(!served.decision_queue_unchanged);
+        assert_eq!(served.decision_queue.as_deref(), Some(&queue));
+        // The page now holds its own entry for the next read.
+        assert_eq!(
+            cache.get(&500).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+    }
+
+    #[test]
+    fn a_changed_queue_on_another_page_comes_back_whole() {
+        // The borrowed token is only a candidate: the host's queue changed,
+        // so the relay sends it whole and the page keeps the new one.
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+
+        let mut changed = queue.clone();
+        changed.unanswerable_count = 1;
+        let read = DecisionQueueRead::of(&cache, 500);
+        let reply = queue_reply(&changed, read.if_unchanged().as_deref());
+        assert!(!reply.decision_queue_unchanged);
+        let served = resolve_decision_queue_reply(&mut cache, read, reply).unwrap();
+        assert_eq!(served.decision_queue.as_deref(), Some(&changed));
+        assert_eq!(
+            cache.get(&500).map(|(t, _)| t.clone()),
+            tend::decision_queue::queue_token(&changed)
+        );
+        // The other page keeps what it read; its own next read checks it.
+        assert_eq!(
+            cache.get(&100).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+
+        // An unchanged reply naming a token the read never sent is refused.
+        let read = DecisionQueueRead::of(&cache, 200);
+        let mut foreign = queue_reply(&queue, Some(&token));
+        foreign.decision_queue_token = Some("dq1:other".into());
+        assert!(resolve_decision_queue_reply(&mut cache, read, foreign).is_err());
+    }
+
+    #[test]
+    fn a_cut_or_partial_page_offers_no_token_to_another_page() {
+        let mut cache = DecisionQueueCache::new();
+        let mut cut = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        cut.truncated = true;
+        resolve_page(&mut cache, 100, queue_reply(&cut, None)).unwrap();
+        assert!(DecisionQueueRead::of(&cache, 500).if_unchanged().is_none());
+        // Its own page still uses it.
+        assert!(DecisionQueueRead::of(&cache, 100).if_unchanged().is_some());
+
+        let mut cache = DecisionQueueCache::new();
+        let mut partial = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        partial.unavailable.push("reviews".into());
+        resolve_page(&mut cache, 500, queue_reply(&partial, None)).unwrap();
+        assert!(DecisionQueueRead::of(&cache, 100).if_unchanged().is_none());
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub(super) async fn decision_response(
     body: RequestBody,
 ) -> (&'static str, Response) {
     match body {
-        RequestBody::DecisionQueue { limit, origin } => {
+        RequestBody::DecisionQueue { limit, origin, .. } => {
             let operator = operator_only(origin.as_ref()).is_none();
             let agents = store.decision_agents().await;
             let queue = crate::decision_queue::read_pending(
