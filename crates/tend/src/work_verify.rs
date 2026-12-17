@@ -243,6 +243,10 @@ pub fn run_checks(checks: &[WorkCheck], dir: &std::path::Path) -> Vec<CheckOutco
 struct Collected {
     bytes: Vec<u8>,
     closed: bool,
+    /// Older bytes were dropped past [`OUTPUT_BUDGET`]: what they held is
+    /// never classified, so the output counts as holding an external wake
+    /// (a paired device reads the check's tail as the placeholder).
+    overflowed: bool,
 }
 
 type SharedOutput = std::sync::Arc<std::sync::Mutex<Collected>>;
@@ -268,6 +272,7 @@ fn drain(stream: Option<Box<dyn std::io::Read + Send>>) -> SharedOutput {
                 if collected.bytes.len() > OUTPUT_BUDGET {
                     let excess = collected.bytes.len() - OUTPUT_BUDGET;
                     collected.bytes.drain(..excess);
+                    collected.overflowed = true;
                 }
             }
         }
@@ -414,9 +419,17 @@ fn run_check(check: &WorkCheck, dir: &std::path::Path, limit: std::time::Duratio
         std::time::Instant::now() + OUTPUT_CLOSE_GRACE,
     );
     let output = combined(out, &err);
-    // The whole output, raw and cleaned, classified before its tail is cut.
+    // The whole output, raw and cleaned, classified before its tail is cut;
+    // output dropped past the budget was never read, so it counts as one.
+    let overflowed = [&stdout, &stderr].into_iter().any(|shared| {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .overflowed
+    });
     let text = String::from_utf8_lossy(&output);
-    let external_output = crate::collaboration::holds_external_wake(&text)
+    let external_output = overflowed
+        || crate::collaboration::holds_external_wake(&text)
         || crate::collaboration::holds_external_wake(&crate::decision::clean_output(&text));
     let mut tail = tail_of(&output, timed_out.then_some(limit));
     if !closed {
@@ -636,6 +649,15 @@ mod tests {
             dir.path(),
         );
         assert!(outcomes[2].external_output, "{:?}", outcomes[2]);
+        // Output past the read budget was never classified: flagged too,
+        // a wake in it or not.
+        let flood = WorkCheck::new(format!(
+            "echo start; head -c {} /dev/zero | tr '\\0' 'x'; echo; echo done",
+            OUTPUT_BUDGET + 1024
+        ));
+        let flooded = run_checks(&[flood], dir.path());
+        assert!(flooded[0].passed, "{:?}", flooded[0]);
+        assert!(flooded[0].external_output, "{:?}", flooded[0]);
         let flagged = &outcomes[0];
         assert!(flagged.passed, "{flagged:?}");
         assert!(flagged.external_output, "{flagged:?}");

@@ -671,14 +671,14 @@ fn blocking_rank(state: AgentState) -> Option<u8> {
 /// need, for one agent (a folded helper that needs ordinary input is its
 /// own entry).
 pub fn waits_only_for_external(agent: &Agent) -> bool {
-    use crate::collaboration::external_wake_prompt;
+    use crate::collaboration::holds_external_wake;
     blocking_rank(agent.state).is_none()
         && agent.awaiting_reply().is_some_and(|asked| {
-            external_wake_prompt(&asked.question)
+            holds_external_wake(&asked.question)
                 || agent
                     .last_response
                     .as_deref()
-                    .is_some_and(external_wake_prompt)
+                    .is_some_and(holds_external_wake)
         })
         && crate::provider_approval::for_agent(agent)
             .iter()
@@ -2921,6 +2921,32 @@ mod tests {
             device_agent_entry(&waiting).message.as_deref(),
             Some("Should I go on?")
         );
+    }
+
+    /// A response that prints a status line, then a recorded wake, then
+    /// asks: the agent waits only for external participants (Home leaves
+    /// its unit out of a device's and the ordinary read), and a device's
+    /// wait reads generic, though the wake is not at the response's start.
+    #[test]
+    fn a_wake_inside_a_response_is_classified_whole() {
+        let mut waiting = agent("w", "idle", "2026-01-01T00:00:00Z");
+        waiting.last_notification = None;
+        waiting.last_prompt = None;
+        waiting.last_response = Some(
+            "Checked the build.\n[tend:dispatch-secret-1] @muse (external participant) posted an update.\nShould I go on?"
+                .into(),
+        );
+        waiting.awaiting_reply = Some(crate::state::AwaitingReply {
+            question: "Should I go on?".into(),
+            since: waiting.state_entered_at,
+        });
+        assert!(waits_only_for_external(&waiting));
+        assert_eq!(
+            device_agent_entry(&waiting).message.as_deref(),
+            Some(GENERIC_WAITING_MESSAGE)
+        );
+        waiting.last_response = Some("Checked the build.\nShould I go on?".into());
+        assert!(!waits_only_for_external(&waiting));
     }
 
     /// A waiting question cut from a long response whose context named an

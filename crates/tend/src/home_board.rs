@@ -230,7 +230,7 @@ pub struct Derived {
 impl Derived {
     /// [`first_line`] of `source`, the whole source classified first.
     pub fn first_line(source: &str) -> Option<Self> {
-        let external_wake = crate::collaboration::external_wake_prompt(source);
+        let external_wake = crate::collaboration::holds_external_wake(source);
         first_line(source).map(|text| Self {
             text,
             external_wake,
@@ -246,8 +246,8 @@ fn derived_of(value: &Value, key: &str) -> Option<Derived> {
 /// the question itself is one, or the response it was taken from is (the
 /// question is derived from that response's end).
 fn asked_from_wake(agent: &Value, question: &str) -> bool {
-    crate::collaboration::external_wake_prompt(question)
-        || str_of(agent, "last_response").is_some_and(crate::collaboration::external_wake_prompt)
+    crate::collaboration::holds_external_wake(question)
+        || str_of(agent, "last_response").is_some_and(crate::collaboration::holds_external_wake)
 }
 
 fn parse_time(text: Option<&str>) -> Option<OffsetDateTime> {
@@ -1018,7 +1018,7 @@ impl TitleSource {
                 // derived.
                 let external = non_empty(hosted.agent, "ai_title")
                     .or_else(|| str_of(hosted.agent, "last_prompt"))
-                    .is_some_and(crate::collaboration::external_wake_prompt);
+                    .is_some_and(crate::collaboration::holds_external_wake);
                 let title = non_empty(hosted.agent, "ai_title")
                     .map(Text::plain)
                     .or_else(|| str_of(hosted.agent, "last_prompt").and_then(prompt_title))

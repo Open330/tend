@@ -405,7 +405,7 @@ pub fn clean_tail(raw: &str) -> String {
 /// `raw` without ANSI escape sequences and without any control character
 /// but newline and tab, whole ([`clean_tail`] then keeps its end).
 #[must_use]
-pub(crate) fn clean_output(raw: &str) -> String {
+pub fn clean_output(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {

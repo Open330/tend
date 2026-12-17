@@ -4486,6 +4486,31 @@ async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
         plain.summary_external,
         Some(crate::review::SummaryExternal::Ordinary)
     );
+    // A text holding a wake below an ordinary first line: a summary taken
+    // from it is external, though that line alone reads as ordinary.
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: AgentId {
+                session_id: "review-embedded".into(),
+                pane: Some("%9".into()),
+                ..agent.clone()
+            },
+            prompt: format!("checked the build\n{wake}"),
+            at: now,
+        })
+        .await;
+    let embedded = client
+        .review_record(
+            &record("embedded", "checked the build"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        embedded.summary_external,
+        Some(crate::review::SummaryExternal::External)
+    );
     // Strong evidence only: an unrelated short text, a text inside the
     // summary, or a piece of a text never makes a summary ordinary.
     for (session, pane, prompt) in [

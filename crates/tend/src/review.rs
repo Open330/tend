@@ -887,7 +887,7 @@ impl ReviewStore {
         // Any trace of a wake, however loose, makes it external: that only
         // ever makes a device read it generic.
         if texts.iter().any(|text| {
-            crate::collaboration::external_wake_prompt(text) && derived_from(&new.summary, text)
+            crate::collaboration::holds_external_wake(text) && derived_from(&new.summary, text)
         }) {
             return Some(SummaryExternal::External);
         }

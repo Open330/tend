@@ -1505,6 +1505,10 @@ fn a_derived_first_line_carries_its_sources_wake_classification() {
     let plain = Derived::first_line("port the parser\nthen the tests").unwrap();
     assert_eq!(plain.text, "port the parser");
     assert!(!plain.external_wake);
+    // A wake below an ordinary first line is the source's too.
+    let below = Derived::first_line(&format!("checked the build\n{wake}")).unwrap();
+    assert_eq!(below.text, "checked the build");
+    assert!(below.external_wake);
 }
 
 /// The owner's board marks a unit whose line came from a wake
@@ -1555,9 +1559,42 @@ fn a_unit_from_a_wake_is_marked_and_a_device_loses_a_question_cut_from_one() {
         ..Default::default()
     };
     hide_external_wakes(&mut input);
-    let agent = &input.hosts[0].agents[0];
-    assert!(agent.get("last_response").is_none(), "{agent}");
-    assert!(agent.get("awaiting_reply").is_none(), "{agent}");
+    let row = &input.hosts[0].agents[0];
+    assert!(row.get("last_response").is_none(), "{row}");
+    assert!(row.get("awaiting_reply").is_none(), "{row}");
+
+    // A wake below a status line, in the prompt a title is taken from, or
+    // in the response a waiting question was cut from: still the unit's.
+    let embedded = format!("checked the build\n{wake}");
+    let mut asked = agent_with_question("q", &embedded);
+    asked["state"] = json!("idle");
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mini",
+            true,
+            vec![agent("t", "%1", "idle", &embedded, 5), asked],
+            vec![pane("%1", "/w/a")],
+        )],
+        ..Default::default()
+    });
+    let all: Vec<Value> = ["needs_you", "running", "finished"]
+        .iter()
+        .flat_map(|lane| items(&b, lane))
+        .collect();
+    for session in ["t", "q"] {
+        let unit = all
+            .iter()
+            .find(|u| u["source"]["session_id"] == session)
+            .unwrap_or_else(|| panic!("{session} in {b}"));
+        assert_eq!(unit["external_text"], true, "{session}: {b}");
+    }
+}
+
+fn agent_with_question(session: &str, response: &str) -> Value {
+    json!({
+        "agent_session_id": session, "state": "idle", "last_response": response,
+        "awaiting_reply": {"question": "Should I go on?", "since": at(1)},
+    })
 }
 
 /// A finished Work unit with an ordinary agent and one an external
