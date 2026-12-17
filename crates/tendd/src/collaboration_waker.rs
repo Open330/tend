@@ -905,7 +905,7 @@ fn requested_ago(created_at: time::OffsetDateTime, now: time::OffsetDateTime) ->
 
 /// Unbound delivery (placeholder recipient only); production always goes
 /// through [`deliver_full_collaboration_request_bound`].
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) async fn deliver_full_collaboration_request(
     collaboration: &CollaborationStore,
     recipient: &tend::collaboration::Participant,
