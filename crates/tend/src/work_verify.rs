@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(plain["external_output"], false, "{plain}");
         crate::collaboration::hide_external_wake_value(&mut plain);
         assert_eq!(plain["tail"], "fine");
-        assert!(plain.get("external_output").is_none(), "{plain}");
+        assert_eq!(plain["external_output"], false, "{plain}");
     }
 
     #[cfg(unix)]

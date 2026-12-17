@@ -6203,6 +6203,123 @@ mod tests {
         assert!(ids.iter().all(|id| text.contains(id.as_str())));
     }
 
+    /// Reviews whose tend-run check was classified ordinary
+    /// (`external_output: false`), filling most of a page's byte budget: a
+    /// paired device's queue and history (each projected for sizing, then
+    /// projected whole as the response) show every tail as it is, with the
+    /// operator's count and `truncated`, and keep the `false` that makes a
+    /// second pass read the tail as classified. The same check with no flag
+    /// (a released build's record) is withheld on both.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_devices_ordinary_check_tails_survive_every_projection() {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+        use crate::work_verify::{CheckOutcome, Verification};
+        let count = 400;
+        let tail = "ok line\n".repeat(8000 / 8);
+        let page_of = |flag: Option<bool>| {
+            let tail = tail.clone();
+            async move {
+                let state = state_with_token(MATRIX_TOKEN)
+                    .with_reviews(crate::review::ReviewStore::in_memory());
+                for n in 0..count {
+                    let check = CheckOutcome {
+                        command: "cargo test".into(),
+                        name: None,
+                        passed: true,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        tail: tail.clone(),
+                        external_output: flag,
+                    };
+                    state
+                        .reviews
+                        .create_verified(
+                            NewReview {
+                                target: ReviewTarget::Session {
+                                    provider: None,
+                                    session_id: format!("s{n}"),
+                                },
+                                summary: "check".into(),
+                                anchor: None,
+                                idempotency_key: None,
+                                requested_by: ReviewActor {
+                                    kind: ActorKind::Agent,
+                                    label: None,
+                                },
+                                decision: None,
+                            },
+                            Some(Verification::new(vec![check])),
+                        )
+                        .await
+                        .unwrap();
+                }
+                router(state)
+            }
+        };
+        let section = |answer: &Value, list: &str| -> (usize, bool, Vec<String>) {
+            let host = &answer["hosts"].as_array().unwrap()[0][list];
+            let items = host["items"].as_array().unwrap();
+            let tails = items
+                .iter()
+                .flat_map(|item| {
+                    item.pointer("/verification/checks")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .map(|check| check["tail"].as_str().unwrap().to_owned())
+                .collect();
+            (items.len(), host["truncated"] == true, tails)
+        };
+        for (flag, shown) in [(Some(false), true), (None, false)] {
+            let app = page_of(flag).await;
+            let device = matrix_device(&app, Some("operate")).await;
+            let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+            let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+            for (path, list) in [
+                ("/api/decisions?limit=500", "queue"),
+                ("/api/decisions/history?limit=500", "history"),
+            ] {
+                let read = |auth: &[(header::HeaderName, String)]| {
+                    let (app, auth) = (app.clone(), auth.to_vec());
+                    async move {
+                        let response = matrix_call(&app, "GET", path, &auth, None).await;
+                        assert_eq!(response.status(), StatusCode::OK, "{path}");
+                        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        (
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            bytes.len(),
+                        )
+                    }
+                };
+                let ((owner, _), (phone_answer, phone_len)) =
+                    (read(&bearer).await, read(&phone).await);
+                if shown && list == "queue" {
+                    // Within a tenth of the page's byte budget.
+                    let budget = crate::decision_queue::MAX_QUEUE_BYTES;
+                    assert!(phone_len > budget * 9 / 10, "{phone_len}");
+                }
+                let (owner_n, owner_cut, owner_tails) = section(&owner, list);
+                let (n, cut, tails) = section(&phone_answer, list);
+                assert_eq!((n, cut), (owner_n, owner_cut), "{path} {flag:?}");
+                assert!(owner_tails.iter().all(|t| *t == tail), "{path}");
+                if list == "queue" {
+                    assert_eq!((n, cut), (count, false), "{path} {flag:?}");
+                }
+                assert_eq!(tails.len(), n, "{path} {flag:?}");
+                let expected = if shown {
+                    tail.as_str()
+                } else {
+                    crate::collaboration::redact::PLACEHOLDER
+                };
+                assert!(tails.iter().all(|t| t == expected), "{path} {flag:?}");
+            }
+        }
+    }
+
     /// An ordinary question on the fixture's Fleet host, in project `ws`.
     async fn ask_on(store: &CollaborationStore, session: &str, body: &str) -> String {
         use crate::collaboration::{HumanAction, NewRequest};

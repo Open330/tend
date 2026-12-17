@@ -803,7 +803,10 @@ pub fn holds_external_wake(text: &str) -> bool {
 /// evidence (an object with a `command` and a `tail`) keeps its `tail` only
 /// when `external_output` is `false` (its whole output classified ordinary
 /// before the tail was cut); flagged or absent (never classified), the tail
-/// reads as the placeholder. The flag itself is left out. The one
+/// reads as the placeholder and the flag is left out. `false` stays, so the
+/// projection is idempotent: a value projected again (a page projected for
+/// sizing, then the response projected whole) keeps the same ordinary
+/// tails. The one
 /// rule for every free-text field a paired device or a public reader gets
 /// from a decision or collaboration entry: a question's body, title, `decision.needed`, `recommendation`,
 /// options, an answer, update and progress bodies, receipt excerpts (taken
@@ -822,8 +825,14 @@ pub fn hide_external_wake_value(value: &mut serde_json::Value) {
             // A check's outcome or a test's evidence (a `command` and a
             // `tail`): its tail is kept only when its whole output was
             // classified ordinary; flagged, or never classified (a record a
-            // released build stored), it goes.
+            // released build stored), it goes with its flag. `false` stays
+            // on the object: a second pass (the response projected whole
+            // after the page was sized) reads it as classified, not as a
+            // released build's record.
             let flag = fields.remove("external_output");
+            if flag == Some(Value::Bool(false)) {
+                fields.insert("external_output".into(), Value::Bool(false));
+            }
             let check_tail = fields.contains_key("command")
                 && fields
                     .get("tail")
@@ -9126,19 +9135,23 @@ mod tests {
             if let Some(flag) = flag {
                 flagged["external_output"] = flag.into();
             }
-            super::hide_external_wake_value(&mut flagged);
-            assert_eq!(
-                flagged,
-                serde_json::json!({"kind": "test", "command": "cargo test", "tail": super::redact::PLACEHOLDER}),
-                "{flag:?}"
-            );
+            // Projected twice (sized, then the response): the same.
+            for _ in 0..2 {
+                super::hide_external_wake_value(&mut flagged);
+                assert_eq!(
+                    flagged,
+                    serde_json::json!({"kind": "test", "command": "cargo test", "tail": super::redact::PLACEHOLDER}),
+                    "{flag:?}"
+                );
+            }
         }
+        // Classified ordinary: the tail and its `false` stay, on every pass.
         let mut plain = serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9", "external_output": false});
-        super::hide_external_wake_value(&mut plain);
-        assert_eq!(
-            plain,
-            serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9"})
-        );
+        let projected = plain.clone();
+        for _ in 0..2 {
+            super::hide_external_wake_value(&mut plain);
+            assert_eq!(plain, projected);
+        }
         // An empty tail, or a `tail` outside a check, is left as it is.
         let mut empty = serde_json::json!({"command": "cargo test", "tail": ""});
         super::hide_external_wake_value(&mut empty);
