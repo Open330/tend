@@ -11,6 +11,25 @@ fn field<T: serde::de::DeserializeOwned>(
     serde_json::from_value(response[name].clone()).map_err(RuntimeError::Json)
 }
 
+/// Read a conditional `decision_queue` reply. "Unchanged" is believed only
+/// with the very token that was sent and no queue beside it.
+fn conditional_queue(
+    response: &serde_json::Value,
+    if_unchanged: &str,
+) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
+    if response["decision_queue_unchanged"].as_bool() == Some(true) {
+        if response["decision_queue_token"].as_str() != Some(if_unchanged)
+            || !response["decision_queue"].is_null()
+        {
+            return Err(RuntimeError::Daemon(
+                "invalid conditional decision queue response".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    field(response, "decision_queue").map(Some)
+}
+
 impl Client {
     /// A paired device's capture of the exact pane `pane`, taken by the
     /// daemon and redacted there
@@ -364,6 +383,31 @@ impl Client {
             req["external"] = serde_json::json!(external);
         }
         field(&self.call_checked(&req).await?, "decision_queue")
+    }
+
+    /// A conditional [`Self::decision_queue`]: `None` when the daemon's fresh
+    /// read is still the queue `if_unchanged` names, the queue otherwise. A
+    /// daemon without the validator ignores it and answers in full. With
+    /// external participants' cards left out or alone
+    /// ([`Self::decision_queue_filtered`]): the token is of that read.
+    pub async fn decision_queue_if_changed(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        external: crate::collaboration::ExternalCards,
+        if_unchanged: &str,
+    ) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
+        let mut req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_queue",
+            "limit": limit,
+            "origin": origin,
+            "if_unchanged": if_unchanged,
+        });
+        if !external.is_include() {
+            req["external"] = serde_json::json!(external);
+        }
+        conditional_queue(&self.call_checked(&req).await?, if_unchanged)
     }
 
     /// Decided review items and answered human requests, newest first.
@@ -851,5 +895,45 @@ impl Client {
             "attempt": attempt,
         });
         self.call_checked(&req).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod conditional_queue_tests {
+    use super::conditional_queue;
+    use crate::decision_queue::{assemble_queue, queue_token};
+    use serde_json::json;
+
+    #[test]
+    fn unchanged_full_and_older_daemon_replies() {
+        let queue = assemble_queue(&[], &[], Vec::new(), 100);
+        let token = queue_token(&queue).unwrap();
+        let unchanged =
+            json!({"ok": true, "decision_queue_token": token, "decision_queue_unchanged": true});
+        assert_eq!(conditional_queue(&unchanged, &token).unwrap(), None);
+        // A new daemon's changed reply and an older daemon's plain one.
+        let changed =
+            json!({"ok": true, "decision_queue": queue, "decision_queue_token": "dq1:new"});
+        assert_eq!(
+            conditional_queue(&changed, &token).unwrap().as_ref(),
+            Some(&queue)
+        );
+        let older = json!({"ok": true, "decision_queue": queue});
+        assert_eq!(
+            conditional_queue(&older, &token).unwrap().as_ref(),
+            Some(&queue)
+        );
+    }
+
+    #[test]
+    fn an_unchanged_claim_must_name_the_sent_token() {
+        let queue = assemble_queue(&[], &[], Vec::new(), 100);
+        for reply in [
+            json!({"ok": true, "decision_queue_token": "dq1:other", "decision_queue_unchanged": true}),
+            json!({"ok": true, "decision_queue_unchanged": true}),
+            json!({"ok": true, "decision_queue": queue, "decision_queue_token": "dq1:a", "decision_queue_unchanged": true}),
+        ] {
+            assert!(conditional_queue(&reply, "dq1:a").is_err(), "{reply}");
+        }
     }
 }

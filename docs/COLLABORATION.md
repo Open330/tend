@@ -70,6 +70,40 @@ and claim to reply. The first hook-offer timestamp survives retries for new
 records. Older rows contribute the timestamps they still retain. A transport
 marker alone cannot establish when the model first saw a request.
 
+The same slow claims are also grouped by retained evidence: the recipient
+state recorded at send, and whether a wake or offer was recorded within five
+minutes. These groups are hints for where to look, not proven causes:
+
+- *recorded Working at send, no wake/offer by 5m*: consistent with Tend
+  holding the wake for the worker's turn boundary (it types on the Idle
+  transition, or with `hook_transport = "primary"` offers at Stop), but the
+  worker may have gone idle, stopped or missed a marker in between.
+- *wake/offer recorded by 5m, claimed later*: transport was attempted.
+  Whether the model saw it is not recorded. It could be an unsubmitted wake,
+  a discarded offer or a long turn.
+- *recorded Idle at send, no wake/offer by 5m*: candidates include input
+  readiness, a drain, a claim block or the hook-offer backoff, or a state
+  change right after send. Inspect the request.
+- *send-time state not retained*: any other recorded state, or a request
+  that followed its recipient to another session after send.
+
+The recorded state is the addressee snapshot from send time (for a pending
+pane, from when its agent registered); it does not describe the minutes after,
+and older or retried rows may lack markers. To look at one request, run
+`tend msg list --scope all --request-id REQUEST --full` and compare its
+`notified_at`, `turn_offer` and claim times with the recipient's pane
+(`tend status`). These are read-only steps; do not re-send or cancel a request
+on the bucket alone. The JSON keeps its field names (`busy_at_send`,
+`transport_unacted`, `idle_without_transport`, `unknown`) for compatibility.
+Older daemons do not report the split, and `tend doctor` then prints none.
+
+A busy worker is reached at its next safe turn boundary, never earlier:
+tendd rescans on every transition to `Idle` and types the wake then, and the
+hook transport offers queued requests at Stop. A Worker's mid-turn tool hooks
+are not used to deliver work, since that would redirect a running task.
+Shortening a busy-at-send wait therefore means a shorter turn or another idle
+worker, not a different transport.
+
 For one request, `tend msg list --request-id ID` shows its current stage,
 the next action, and any linked recovery request. The compact JSON and wait
 outcome expose these as `delivery_diagnostics`. Wake attempts and hook offers
@@ -193,7 +227,13 @@ on what the claim returns, so a lost hook response or a request cancelled in
 between is never executed from stale text. A request is offered through
 `Stop` at most three times, five minutes apart, so an agent that ignores it
 cannot loop its own turn; after that, and for quiet notices or
-`wake = "never"`, only a turn the user starts carries it. Offer attempts are
+`wake = "never"`, only a turn the user starts carries it. Offers share a
+per-response size budget and go out oldest first. A request that does not fit
+in full waits for a later boundary. For a Worker, its compact id (no body; the
+claim returns the full request) is still offered in that response if the
+remaining bytes fit, so a reply reminder that took part of the budget does not
+hold the queue behind it for a whole turn. If even the compact id does not fit,
+the queue stops there in order. Offer attempts are
 recorded on the request (`turn_offer`); they are attempts, not proof of
 delivery. A primary that is idle with no turn coming keeps the request queued
 until then.

@@ -212,6 +212,12 @@ pub(super) enum RequestBody {
         /// tendd ignores it and answers the whole queue.
         #[serde(default)]
         external: collaboration::ExternalCards,
+        /// The `decision_queue_token` of a prior read. When this fresh read
+        /// still has it, the reply carries only the token and
+        /// `decision_queue_unchanged`. Older daemons ignore it and answer
+        /// in full.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_unchanged: Option<String>,
     },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).
@@ -1848,6 +1854,13 @@ pub struct Response {
     /// `decision_queue_v1`: everything pending on the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    /// The validator of a conditional `decision_queue` read (`if_unchanged`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_queue_token: Option<String>,
+    /// The fresh queue still matched `if_unchanged`, so `decision_queue`
+    /// was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_queue_unchanged: bool,
     #[cfg(feature = "dashboard")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
@@ -2024,6 +2037,8 @@ impl Response {
             review_has_more: None,
             review_summary: None,
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             #[cfg(feature = "dashboard")]
             home_turn: None,
             home_older: None,

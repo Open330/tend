@@ -3153,3 +3153,195 @@ async fn external_progress_notice_wakes_are_known_in_every_transport() {
         }
     }
 }
+
+/// A `pending-pane:` request whose pane already has a real idle CLI row that
+/// the scan's participants do not (yet) list. Returns the scan inputs, the
+/// queued request and the placeholder `ready_collaboration_recipient` picks.
+struct BindFixture {
+    store: tend::SharedStore,
+    mailbox: Arc<CollaborationStore>,
+    request: CollaborationRequest,
+    participants: Vec<tend::collaboration::Participant>,
+    agents: Vec<tend::Agent>,
+    panes: Vec<PaneInfo>,
+    ready: tend::collaboration::Participant,
+}
+
+async fn bind_fixture(real_kind: AgentKind) -> BindFixture {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "sender", AgentKind::ClaudeCode).await;
+    let mut launched = collaboration_pane("%2", "1");
+    launched.agent_role = Some("peer".into());
+    launched.agent_program = Some("codex".into());
+    let panes = vec![collaboration_pane("%1", "0"), launched];
+    // The scan's participants predate the pane's registration.
+    let participants = worker_participants(&store.snapshot().await, &panes);
+    let sender = participants
+        .iter()
+        .find(|participant| participant.pane == "%1")
+        .unwrap()
+        .clone();
+    let mut pending = tend::collaboration::resolve_pending_pane_target(
+        &sender,
+        "pane:%2",
+        &participants,
+        &store.snapshot().await,
+        &panes,
+        tend::config::CollaborationScope::Window,
+    )
+    .expect("a launched agent pane is addressable by pane id");
+    pending.launch_purpose = tend::collaboration::LaunchPurpose::Worker;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    authorize_test_workers(&mailbox, &participants).await;
+    let request = mailbox
+        .create(
+            sender,
+            pending,
+            NewRequest {
+                body: "implement".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    add_agent(&store, "%2", "codex-session", real_kind).await;
+    let agents = store.snapshot().await;
+    let mut ready = ready_collaboration_recipient(&participants, &agents, &panes, &request)
+        .expect("the pane reads ready");
+    assert_eq!(
+        ready.agent_session_id, request.to.agent_session_id,
+        "selection itself still answers with the placeholder"
+    );
+    // What purpose enrichment supplies for a verified worker pane; the waker
+    // never reaches delivery for a primary placeholder.
+    ready.launch_purpose = tend::collaboration::LaunchPurpose::Worker;
+    BindFixture {
+        store,
+        mailbox,
+        request,
+        participants,
+        agents,
+        panes,
+        ready,
+    }
+}
+
+#[tokio::test]
+async fn a_proven_real_row_is_pinned_by_the_direct_wake_claim() {
+    let f = bind_fixture(AgentKind::Codex).await;
+    let bound =
+        delivery_bound_recipient(&f.participants, &f.agents, &f.panes, &f.request, &f.ready)
+            .expect("one real idle codex row on the exact pane is proof");
+    assert_eq!(bound.agent_session_id, "codex-session");
+    assert_eq!(
+        (&bound.pane, &bound.socket, &bound.room),
+        (&f.ready.pane, &f.ready.socket, &f.ready.room)
+    );
+    assert!(bound_row_is_current(&bound, &f.store.by_pane("%2").await));
+
+    let prepared = f
+        .mailbox
+        .prepare_direct_wake(&bound, &f.request.id)
+        .await
+        .unwrap()
+        .expect("the bound session addresses the pending request");
+    assert_eq!(prepared.to.agent_session_id, "codex-session", "pinned");
+    assert_eq!(prepared.to.roles, vec!["peer".to_string()]);
+}
+
+#[tokio::test]
+async fn binding_refuses_without_exact_proof() {
+    // Not an agent CLI.
+    let f = bind_fixture(AgentKind::Task).await;
+    assert!(
+        delivery_bound_recipient(&f.participants, &f.agents, &f.panes, &f.request, &f.ready)
+            .is_none()
+    );
+
+    let f = bind_fixture(AgentKind::Codex).await;
+    let bind = |participants: &[tend::collaboration::Participant],
+                agents: &[tend::Agent],
+                panes: &[PaneInfo],
+                ready: &tend::collaboration::Participant| {
+        delivery_bound_recipient(participants, agents, panes, &f.request, ready)
+    };
+
+    // The pane's program does not corroborate the row.
+    let mut panes = f.panes.clone();
+    panes[1].agent_program = Some("claude".into());
+    assert!(bind(&f.participants, &f.agents, &panes, &f.ready).is_none());
+    panes[1].agent_program = None;
+    assert!(bind(&f.participants, &f.agents, &panes, &f.ready).is_none());
+
+    // The pane was re-aliased / re-roled since the request was addressed.
+    let mut ready = f.ready.clone();
+    ready.roles = vec!["other".into()];
+    assert!(bind(&f.participants, &f.agents, &f.panes, &ready).is_none());
+
+    // Participants already know the session: they decide, not this fallback.
+    let mut participants = f.participants.clone();
+    let mut known = f.ready.clone();
+    known.agent_session_id = "codex-session".into();
+    known.state = tend::AgentState::Working;
+    participants.push(known);
+    assert!(bind(&participants, &f.agents, &f.panes, &f.ready).is_none());
+
+    // A second real row on the pane is ambiguity.
+    let mut agents = f.agents.clone();
+    let mut twin = agents
+        .iter()
+        .find(|agent| agent.session_id == "codex-session")
+        .unwrap()
+        .clone();
+    twin.session_id = "codex-other".into();
+    agents.push(twin);
+    assert!(bind(&f.participants, &agents, &f.panes, &f.ready).is_none());
+
+    // A busy row, or one on another endpoint, is not proof.
+    let mut agents = f.agents.clone();
+    for agent in &mut agents {
+        if agent.session_id == "codex-session" {
+            agent.state = tend::AgentState::Working;
+        }
+    }
+    assert!(bind(&f.participants, &agents, &f.panes, &f.ready).is_none());
+    let mut agents = f.agents.clone();
+    for agent in &mut agents {
+        if agent.session_id == "codex-session" {
+            agent.tmux_socket = None;
+        }
+    }
+    assert!(bind(&f.participants, &agents, &f.panes, &f.ready).is_none());
+
+    // Only pane-pending placeholders bind.
+    let mut request = f.request.clone();
+    request.to.agent_session_id = "pending-launch:abc".into();
+    let mut ready = f.ready.clone();
+    ready.agent_session_id = "pending-launch:abc".into();
+    assert!(
+        delivery_bound_recipient(&f.participants, &f.agents, &f.panes, &request, &ready).is_none()
+    );
+}
+
+/// The pre-submit identity guard: a binding proved at scan time is dropped
+/// if, under the pane guard, the row is no longer the pane's sole idle CLI.
+#[tokio::test]
+async fn a_binding_that_changed_since_the_scan_is_not_current() {
+    let f = bind_fixture(AgentKind::Codex).await;
+    let bound =
+        delivery_bound_recipient(&f.participants, &f.agents, &f.panes, &f.request, &f.ready)
+            .unwrap();
+    let mut rows = f.store.by_pane("%2").await;
+    assert!(bound_row_is_current(&bound, &rows));
+    for row in &mut rows {
+        row.state = tend::AgentState::Working;
+    }
+    assert!(!bound_row_is_current(&bound, &rows));
+    let mut replaced = f.store.by_pane("%2").await;
+    for row in &mut replaced {
+        if row.session_id == "codex-session" {
+            row.session_id = "codex-successor".into();
+        }
+    }
+    assert!(!bound_row_is_current(&bound, &replaced));
+}

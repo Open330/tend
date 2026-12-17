@@ -512,31 +512,50 @@ answered pile up out of sight. `tend review backlog` lists both, read-only:
 tend review backlog                    # older than 24h, 20 rows per section
 tend review backlog --older-than 3d --limit 50
 tend review backlog --summaries        # add each result's first summary line
+tend review backlog --queued           # also requests nobody claimed
 tend review backlog --json
 ```
 
 Each row has the stable id (`rv_…` or `req_…`), its age (since the review was
-requested, or since the request was claimed), and `next:` commands that act on
-it — `tend review show` and `accept|return|withdraw` for a result; `tend msg
-list --scope all --request-id` for a claim, plus the `tend msg retire` preview
-for an interrupted attempt. The command itself changes nothing.
+requested, the request was claimed, or a queued request was created), and
+`next:` commands — every one either read-only or a preview:
+
+| Row | Signal | next |
+|---|---|---|
+| result | any | `tend review show`, then `accept\|return\|withdraw` |
+| result | `session_not_tracked` | also `tend status --all` to confirm the session is gone |
+| claim/queued | any | `tend msg list --scope all --request-id` |
+| claim/queued | `interrupted` | `tend msg retire` preview (`--execute` retires) |
+| claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
+| queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
+
+A queued request for a live recipient with no signal gets only the inspect
+step: it is delivered at that agent's next turn boundary. The command itself
+changes nothing.
 
 Signals in brackets are shown only where they are reliable:
 `recipient_not_tracked` means the recipient is a pane agent on this host that
 the daemon's agent table no longer lists; `recipient_unregistered` means the
 request still names a pane whose agent never registered; `interrupted` means
-tend recorded the attempt as interrupted; `session_not_tracked` and
+tend recorded this request's own attempt as interrupted (recovery records that
+mirror it are not flagged); `quiet_notice` is a one-way notice still waiting
+for the recipient's next user turn; `session_not_tracked` and
 `deadline_passed` apply to review results. Fleet-relayed and external
 recipients are never judged, and when the daemon lists no agents at all the
 output says liveness was not checked instead of flagging everyone. Confirm with
-`tend status --all` before retiring or withdrawing anything.
+`tend status --all` before retiring, expiring or withdrawing anything.
+
+Each section opens with a `by signal:` line counting its rows per signal
+(`signal_counts` in JSON, omitted when empty); a row can carry more than one.
+Counts cover the rows read, so with `+` the true numbers may be higher.
 
 Reads are bounded: one oldest-first page of open review items and one
-metadata-only page of claimed requests created before the cutoff, so request
-bodies and full history are never transferred. `+` after a count, or
-`… more: --limit N`, means more rows qualify. A daemon too old to page
-requests reports that section as unavailable rather than reading its whole
-history. The operator's own questions stay in `tend review queue`.
+metadata-only page per request section (claimed, and queued with `--queued`)
+created before the cutoff, so request bodies and full history are never
+transferred. `+` after a count, or `… more: --limit N`, means more rows
+qualify. A daemon too old to page requests reports that section as unavailable
+rather than reading its whole history. The JSON `queued` key appears only with
+`--queued`. The operator's own questions stay in `tend review queue`.
 
 ## Preview
 
