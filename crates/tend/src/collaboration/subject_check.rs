@@ -244,6 +244,8 @@ enum Closer<'a> {
     Person {
         surface: &'a str,
         actor: Option<String>,
+        /// A paired device's: an external participant's card is no request.
+        device: bool,
     },
     /// tend, for agents' questions whose asker has been gone `after`.
     Tend { after: time::Duration },
@@ -1264,6 +1266,17 @@ impl CollaborationStore {
         request_id: &str,
         episode: &str,
     ) -> Result<KeepOutcome, CollaborationError> {
+        self.keep_unanswerable_as(request_id, episode, false).await
+    }
+
+    /// [`Self::keep_unanswerable`], for a paired device when `device`: an
+    /// external participant's card reads exactly as an unknown id.
+    pub async fn keep_unanswerable_as(
+        &self,
+        request_id: &str,
+        episode: &str,
+        device: bool,
+    ) -> Result<KeepOutcome, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
         let mut row = self
@@ -1271,6 +1284,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(request_id)
+            .filter(|row| !(device && super::involves_external(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.to_owned()))?;
         if !row.needs_human_response() {
@@ -1315,6 +1329,20 @@ impl CollaborationStore {
         surface: &str,
         actor: Option<String>,
     ) -> Result<CloseOutcome, CollaborationError> {
+        self.close_unanswerable_as(items, registry, surface, actor, false)
+            .await
+    }
+
+    /// [`Self::close_unanswerable`], for a paired device when `device`: an
+    /// external participant's card is skipped exactly as an unknown id is.
+    pub async fn close_unanswerable_as(
+        &self,
+        items: &[CloseItem],
+        registry: &crate::state::Store,
+        surface: &str,
+        actor: Option<String>,
+        device: bool,
+    ) -> Result<CloseOutcome, CollaborationError> {
         self.ensure_enabled()?;
         if !self.close_unanswerable_enabled() {
             return Err(CollaborationError::SubjectCheck(
@@ -1327,8 +1355,16 @@ impl CollaborationStore {
                 SURFACES.join(", ")
             )));
         }
-        self.close_pairs(Some(items), registry, &Closer::Person { surface, actor })
-            .await
+        self.close_pairs(
+            Some(items),
+            registry,
+            &Closer::Person {
+                surface,
+                actor,
+                device,
+            },
+        )
+        .await
     }
 
     /// `[collaboration] close_unanswerable_after`: close, as Close all
@@ -1411,7 +1447,11 @@ impl CollaborationStore {
                 outcome.skipped.push(skip("listed twice"));
                 continue;
             }
-            let Some(request) = snapshot.get(&item.request_id) else {
+            let device = matches!(closer, Closer::Person { device: true, .. });
+            let Some(request) = snapshot
+                .get(&item.request_id)
+                .filter(|request| !(device && super::involves_external(request)))
+            else {
                 outcome.skipped.push(skip("no such request"));
                 continue;
             };
@@ -1477,7 +1517,7 @@ impl CollaborationStore {
                 at: now,
             });
             row.closure = Some(match closer {
-                Closer::Person { surface, actor } => QuestionClosure {
+                Closer::Person { surface, actor, .. } => QuestionClosure {
                     reason: ClosureReason::SubjectGone,
                     cause: unanswerable.cause,
                     episode: item.episode.clone(),
@@ -1532,6 +1572,56 @@ impl CollaborationStore {
         &self,
         limit: usize,
     ) -> Result<FoldedPage, CollaborationError> {
+        self.open_human_requests_folded_for(limit, super::ExternalCards::Include)
+            .await
+    }
+
+    /// The open external participants' questions in the operator's queue
+    /// ([`super::hidden_from_devices`]), each as the little a paired
+    /// device's count of them needs: no page or byte limit, no sort, no
+    /// body. Unanswerable ones and FYIs are left out (neither waits on a
+    /// decision).
+    pub async fn open_external_questions(
+        &self,
+    ) -> Result<Vec<super::ExternalQuestion>, CollaborationError> {
+        self.ensure_enabled()?;
+        let now = OffsetDateTime::now_utc();
+        let requests = self.requests.read().await;
+        let confirmed = self.subject.snapshot();
+        Ok(requests
+            .values()
+            .filter(|request| {
+                request.needs_human_response()
+                    && super::hidden_from_devices(request)
+                    && !request.fyi
+                    && !crate::decision_queue::is_seen_fyi(request)
+                    && super::protected_review::handoff_pending(&requests, request)
+                    && unanswerable(
+                        request,
+                        confirmed
+                            .get(&request.id)
+                            .map(|(ep, at)| (ep.as_str(), *at)),
+                        now,
+                    )
+                    .is_none()
+            })
+            .map(|request| super::ExternalQuestion {
+                workspace_id: request.workspace_id.clone(),
+                work_id: request.work_id.clone(),
+                from_session_id: request.from.agent_session_id.clone(),
+            })
+            .collect())
+    }
+
+    /// [`Self::open_human_requests_folded`]; with `hide_external`, without
+    /// what a paired device never receives
+    /// ([`super::hidden_from_devices`]), left out before the page is cut and
+    /// the unanswerable counted.
+    pub async fn open_human_requests_folded_for(
+        &self,
+        limit: usize,
+        external: super::ExternalCards,
+    ) -> Result<FoldedPage, CollaborationError> {
         self.ensure_enabled()?;
         let now = OffsetDateTime::now_utc();
         let requests = self.requests.read().await;
@@ -1540,6 +1630,7 @@ impl CollaborationStore {
             .values()
             .filter(|request| {
                 request.needs_human_response()
+                    && external.keeps(request)
                     && !crate::decision_queue::is_seen_fyi(request)
                     && super::protected_review::handoff_pending(&requests, request)
             })
@@ -1589,6 +1680,15 @@ impl CollaborationStore {
 impl CollaborationStore {
     /// Make `id` an unanswerable question with `cause`, as a day of passes
     /// would (route tests outside this module). Returns its episode.
+    /// Make `id` as old as a question asked `by` ago (route tests outside
+    /// this module).
+    #[cfg(feature = "dashboard")]
+    pub(crate) async fn backdate_for_test(&self, id: &str, by: time::Duration) {
+        let mut row = self.requests.read().await.get(id).cloned().unwrap();
+        row.created_at -= by;
+        self.commit_request_rows(&[row]).await.unwrap();
+    }
+
     pub(crate) async fn fold_for_test(&self, id: &str, cause: GoneCause) -> String {
         let now = OffsetDateTime::now_utc();
         let mut row = self.requests.read().await.get(id).cloned().unwrap();

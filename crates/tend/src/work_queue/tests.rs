@@ -16,6 +16,7 @@ const NOW: OffsetDateTime = datetime!(2026-11-16 12:00 UTC);
 
 fn agent(session: &str, pane: &str, state: AgentState) -> Agent {
     Agent {
+        public_omit: None,
         ask_origin: None,
         kind: AgentKind::Codex,
         session_id: session.into(),

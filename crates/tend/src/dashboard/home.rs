@@ -39,25 +39,39 @@ pub(super) struct HomeQuery {
 
 /// Every host's agents and panes: the Fleet snapshot when Fleet runs (it
 /// always lists this host), else this host from its own registry.
+#[cfg(test)]
 async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
+    board_hosts_both(state).await.0
+}
+
+/// [`board_hosts`] twice from one snapshot: as they are, and as a paired
+/// device's board reads them, another Fleet host's agents as that host
+/// classifies them or without free text
+/// ([`crate::fleet::public_remote_agents`]).
+async fn board_hosts_both(state: &AppState) -> (Vec<BoardHost>, Vec<BoardHost>) {
+    let read = |value: &Value| -> Vec<BoardHost> {
+        value
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(home_board::host_from_snapshot)
+            .collect()
+    };
     if let Some(fleet) = &state.fleet {
         let snapshot = fleet.store.snapshot_selected(None).await;
         if let Ok(value) = serde_json::to_value(&snapshot) {
-            let hosts: Vec<BoardHost> = value
-                .get("hosts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(home_board::host_from_snapshot)
-                .collect();
+            let hosts = read(&value);
             if !hosts.is_empty() {
-                return hosts;
+                let mut public = value;
+                crate::fleet::public_remote_agents(&mut public);
+                return (hosts, read(&public));
             }
         }
     }
     let agents = state.store.snapshot().await;
     let scan = state.refresh_pane_scan().await;
-    vec![BoardHost {
+    let hosts = vec![BoardHost {
         alias: "this host".into(),
         node_id: None,
         local: true,
@@ -75,26 +89,65 @@ async fn board_hosts(state: &AppState) -> Vec<BoardHost> {
             .iter()
             .filter_map(|p| serde_json::to_value(p).ok())
             .collect(),
-    }]
+    }];
+    (hosts.clone(), hosts)
 }
 
 /// The board, built now: everything gathered, then the finished units'
 /// reviewed marks looked up by their exact keys.
+///
+/// It carries its own snooze sample (`snooze_sample`, taken out by the
+/// projection; [`home_board::owner_sample`]): this board's ordinary cards,
+/// redacted as a device's board reads them so the hashes match the
+/// device's. It never comes from the board kept for devices or from
+/// another read, so a snooze checked against this board saves as its
+/// baseline exactly what the operator saw.
 pub(in crate::dashboard) async fn board(state: &AppState, limit: usize) -> Value {
-    let (hosts, decisions) = tokio::join!(
-        board_hosts(state),
-        super::decisions::queue_sections(state, limit)
+    let (hosts, sections) = tokio::join!(
+        board_hosts_both(state),
+        super::decisions::board_sections(state, limit, false),
     );
-    let input = state.home_sources.gather(hosts, decisions).await;
+    let (canonical, shown) = hosts;
+    let decisions = super::decisions::owner_sections(&sections);
+    let input = state
+        .home_sources
+        .gather(canonical.clone(), decisions)
+        .await;
     let draft = home_board::draft(&input);
     let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
-    draft.finish(reviewed.as_ref())
+    let parts = draft.external_parts();
+    let key = unit_key(state).await;
+    // A unit with an external part is keyed from each copy as rendered, so
+    // the device's copy is rendered too (only then).
+    let mut board = draft.owner_copy(reviewed.as_ref());
+    let device = if home_board::needs_device_copy(&board, &parts) {
+        let visible = super::decisions::device_sections(&sections);
+        let device_input = device_input(state, &canonical, shown, visible).await;
+        Some(draft.device_copy(reviewed.as_ref(), &device_input))
+    } else {
+        None
+    };
+    let keys = home_board::unit_keys(&board, device.as_ref(), &parts, &key);
+    home_board::attach_unit_keys(&mut board, &keys, false);
+    board["snooze_sample"] = home_board::owner_sample(&board);
+    board
 }
 
-/// The push sender's broader queue read projected with the same page size
-/// as Home, so its app-icon badges can use the same scoped count.
-pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &[Value]) -> Value {
-    let sections = sections
+/// The key a unit's revisions are digested under: this install's, else
+/// this process's ([`crate::decision_queue::process_key`]), so a unit's two
+/// revisions and its external part never depend on the key being there.
+async fn unit_key(state: &AppState) -> [u8; 32] {
+    state
+        .reviews
+        .card_key()
+        .await
+        .unwrap_or_else(crate::decision_queue::process_key)
+}
+
+/// A queue read cut to Home's page size.
+#[cfg(test)]
+fn home_page(sections: &[Value]) -> Vec<Value> {
+    sections
         .iter()
         .cloned()
         .map(|mut section| {
@@ -109,9 +162,14 @@ pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &
             }
             section
         })
-        .collect();
+        .collect()
+}
+
+/// The operator's board from a given queue read, at Home's page size.
+#[cfg(test)]
+pub(in crate::dashboard) async fn board_from_queue(state: &AppState, sections: &[Value]) -> Value {
     let hosts = board_hosts(state).await;
-    let input = state.home_sources.gather(hosts, sections).await;
+    let input = state.home_sources.gather(hosts, home_page(sections)).await;
     home_board::build(&input)
 }
 
@@ -241,13 +299,221 @@ pub(crate) async fn scoped_board(
         .await
 }
 
+/// The board a paired device sees, unprojected: the operator's board,
+/// worded for the device ([`device_board_with`]), from the one queue read
+/// per host that decides the operator's board too
+/// ([`super::decisions::board_sections`]). Its cards, coverage and
+/// `truncated` are the device's own page of that read
+/// ([`super::decisions::device_page_sections`]: this host's ordered and
+/// bounded on what the device receives; a Fleet host's its device read,
+/// which the operator's board holds too). With `count`, also the external cards'
+/// audiences to count from
+/// ([`super::decisions::device_external_audiences`]); writes and the push
+/// sender pass `false`.
+pub(in crate::dashboard) async fn device_raw_board(
+    state: &AppState,
+    limit: usize,
+    count: bool,
+) -> (Value, super::decisions::ExternalAudiences) {
+    let (hosts, sections, counted) = tokio::join!(
+        board_hosts_both(state),
+        super::decisions::board_sections(state, limit, true),
+        async {
+            if count {
+                super::decisions::device_external_audiences(state).await
+            } else {
+                super::decisions::ExternalAudiences::default()
+            }
+        }
+    );
+    // The device's own page per host: a device's cards, coverage and
+    // `truncated` are the page it receives, never the operator's.
+    let (own, visible) = super::decisions::device_page_sections(&sections);
+    (device_board_with(state, hosts, own, visible).await, counted)
+}
+
+/// The one construction of a paired device's board: device Home and the
+/// push sender's badges both read [`device_raw_board`], so a badge never
+/// counts a card device Home leaves out.
+///
+/// It is the operator's board, built from the same reads as
+/// [`board`] (`hosts.0`, the agents as they are; `own`, the queue as the
+/// operator reads it): one draft decides every unit, its lane, its focus,
+/// its helpers and which cards Your turn holds, and gives each unit its keys
+/// ([`home_board::unit_keys`]). Only then is it worded for the device
+/// ([`home_board::BoardDraft::finish_for_device`]): its cards are the same
+/// read's items in a device's words (`visible`,
+/// [`super::decisions::device_sections`]: the same ordinary cards, no
+/// external one, a host it may not read only as needing an update) and its
+/// units' text from agent rows as a device reads them (`hosts.1`).
+async fn device_board_with(
+    state: &AppState,
+    (canonical, hosts): (Vec<BoardHost>, Vec<BoardHost>),
+    own: Vec<Value>,
+    visible: Vec<Value>,
+) -> Value {
+    let (hosts, visible) = device_rows(&canonical, hosts, visible);
+    let mut inputs = state
+        .home_sources
+        .gather_each(vec![(canonical, own, false), (hosts, visible, true)])
+        .await;
+    let input = inputs.pop().expect("the device's input");
+    let canonical = inputs.pop().expect("the board's input");
+    let draft = home_board::draft(&canonical);
+    let reviewed = home_board::accepted(&state.reviews, draft.finished_keys()).await;
+    let parts = draft.external_parts();
+    let (owner, mut board) = draft.finish_for_device(reviewed.as_ref(), &input);
+    let key = unit_key(state).await;
+    let keys = home_board::unit_keys(&owner, Some(&board), &parts, &key);
+    home_board::attach_unit_keys(&mut board, &keys, true);
+    board
+}
+
+/// A paired device's input for the operator's draft, read for words only
+/// ([`device_rows`]).
+async fn device_input(
+    state: &AppState,
+    canonical: &[BoardHost],
+    hosts: Vec<BoardHost>,
+    visible: Vec<Value>,
+) -> home_board::BoardInput {
+    let (hosts, visible) = device_rows(canonical, hosts, visible);
+    state.home_sources.gather_for(hosts, visible, true).await
+}
+
+/// A paired device's agent rows and queue sections, as its copy of the
+/// board is worded from them.
+fn device_rows(
+    canonical: &[BoardHost],
+    mut hosts: Vec<BoardHost>,
+    mut visible: Vec<Value>,
+) -> (Vec<BoardHost>, Vec<Value>) {
+    // A device's agent lines never read an external wake prompt (nor a
+    // question cut from one), nor any field naming an external row of this
+    // host.
+    for host in &mut hosts {
+        for agent in &mut host.agents {
+            home_board::device_row(agent);
+        }
+    }
+    // An agent the device's rows lack (a field naming an external row took
+    // its session) reads as its structural row: never its text.
+    for host in canonical {
+        let Some(shown) = hosts.iter_mut().find(|shown| shown.alias == host.alias) else {
+            continue;
+        };
+        for agent in &host.agents {
+            let session = agent.get("agent_session_id");
+            if session.is_some()
+                && !shown
+                    .agents
+                    .iter()
+                    .any(|row| row.get("agent_session_id") == session)
+            {
+                shown.agents.push(crate::fleet::structural_agent(agent));
+            }
+        }
+    }
+    visible
+        .iter_mut()
+        .for_each(super::external_work::strip_external_from_section);
+    (hosts, visible)
+}
+
+/// [`device_raw_board`] built in the last [`home_board::BOARD_REUSE`] when
+/// there is one, like [`shared_board`]. It holds nothing about a device's
+/// audience: each read projects it and counts its external cards for that
+/// device. Writes read [`device_raw_board`] afresh.
+async fn shared_device_board(
+    state: &AppState,
+    limit: usize,
+) -> (Value, super::decisions::ExternalAudiences) {
+    let mut last = state.home_sources.last_device_board.lock().await;
+    if let Some((at, kept)) = last.as_ref() {
+        if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
+            return kept.clone();
+        }
+    }
+    let built = device_raw_board(state, limit, true).await;
+    if limit == DEFAULT_LIMIT {
+        *last = Some((std::time::Instant::now(), built.clone()));
+    }
+    built
+}
+
+/// The operator's board a device's read evaluates snoozes on: the one the
+/// operator's own read built within [`home_board::BOARD_REUSE`] when there
+/// is one, else built now. It never stores what it builds, so a device's
+/// read never makes the operator's next read older.
+async fn owner_board_for_device(state: &AppState, limit: usize) -> Value {
+    {
+        let last = state.home_sources.last_board.lock().await;
+        if let Some((at, board)) = last.as_ref() {
+            if limit == DEFAULT_LIMIT && at.elapsed() < home_board::BOARD_REUSE {
+                return board.clone();
+            }
+        }
+    }
+    board(state, limit).await
+}
+
+/// Every snooze evaluated, and its wake saved, on the operator's board of
+/// `limit` cards (main's evaluation, as the operator's own read makes it),
+/// before a device-facing reader applies marks to the device's board: Home,
+/// the push sender's badges, and a device's writes that resolve a card on
+/// its board with marks applied (wait outside, snooze, Dismiss seen,
+/// Older; Later resolves on the board without marks). The
+/// device's page, cut and baseline never decide a wake. This is one
+/// operator board per call, of that page size, unless the operator's own
+/// read built one within the reuse window ([`owner_board_for_device`]).
+pub(in crate::dashboard) async fn evaluate_snoozes(state: &AppState, limit: usize, actor: &str) {
+    let owner = owner_board_for_device(state, limit).await;
+    let _ = state
+        .home_sources
+        .operator_board(owner, actor, false, None)
+        .await;
+}
+
+/// The board for a paired device's `/api/device/home` and
+/// `/api/decisions/turn`: first every snooze evaluated on the operator's
+/// board (the one write, as the operator's own read makes it), then
+/// [`device_raw_board`] projected for the device's person, which decides
+/// nothing, plus how many external cards wait
+/// per host for this device (`external_counts`, read only by the device
+/// projection, which never copies it out).
+pub(in crate::dashboard) async fn device_board_source(
+    state: &AppState,
+    limit: usize,
+    actor: &str,
+    decide_only: bool,
+    person: Option<&str>,
+) -> Value {
+    evaluate_snoozes(state, limit, actor).await;
+    let (board, counted) = shared_device_board(state, limit).await;
+    let counts = super::decisions::external_counts(&counted, person);
+    let mut scoped = state
+        .home_sources
+        .device_view(board, actor, decide_only, person)
+        .await;
+    scoped["external_counts"] = json!(counts);
+    scoped
+}
+
+/// `device`: a paired device's request, resolved on the board that device
+/// is shown ([`device_raw_board`], without external cards), so a card it
+/// saw is found even when hidden cards push it past the operator's page.
 pub(crate) async fn set_later(
     state: &AppState,
     actor: &str,
     request: home_board::LaterRequest,
     decide_only: bool,
+    device: bool,
 ) -> Result<(), String> {
-    let board = board(state, DEFAULT_LIMIT).await;
+    let board = if device {
+        device_raw_board(state, DEFAULT_LIMIT, false).await.0
+    } else {
+        board(state, DEFAULT_LIMIT).await
+    };
     state
         .home_sources
         .record_later(&board, actor, request, decide_only)
@@ -263,7 +529,7 @@ pub(super) async fn later_handler(
     let Some((actor, decide_only)) = later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match set_later(&state, &actor, request, decide_only).await {
+    match set_later(&state, &actor, request, decide_only, device.is_some()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => refusal(StatusCode::CONFLICT, &error),
     }
@@ -280,8 +546,14 @@ pub(super) async fn turn_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
-    let board = scoped_board(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await;
-    let mut response = super::devices::turn_board(&board);
+    // Only a paired device gets the device-only external handling (counts,
+    // recounted lanes); the operator's answer is unchanged.
+    let board = if device.is_some() {
+        device_board_source(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await
+    } else {
+        scoped_board(&state, DEFAULT_LIMIT, &actor, true, person.as_deref()).await
+    };
+    let mut response = super::devices::turn_board(&board, device.is_some());
     for key in [
         "hosts",
         "backlog",
@@ -310,6 +582,11 @@ pub(super) async fn turn_handler(
             .as_object_mut()
             .expect("counts object")
             .remove(key);
+    }
+    if device.is_some() {
+        // Every host's cards combined: projected here, never read back by
+        // the redactor (whose read-back limit would refuse a large one).
+        return super::server::projected_json(response);
     }
     Json(response).into_response()
 }
@@ -361,7 +638,15 @@ pub(super) async fn reviewed_handler(
     Json(body): Json<Reviewed>,
 ) -> Response {
     let (by, account) = super::decisions::operator_identity(&state, &headers, device.as_deref());
-    let board = board(&state, DEFAULT_LIMIT).await;
+    // A paired device marks what its own board shows: built from agent rows
+    // without tend's external wake prompts, so the review it records (and
+    // reads back, here and in history) never takes its summary from one.
+    // The owner's board is as before.
+    let board = if device.is_some() {
+        device_raw_board(&state, DEFAULT_LIMIT, false).await.0
+    } else {
+        board(&state, DEFAULT_LIMIT).await
+    };
     let (status, outcome, result) = match finished_unit(&board, &body.id) {
         None => (
             StatusCode::NOT_FOUND,
@@ -369,18 +654,32 @@ pub(super) async fn reviewed_handler(
             None,
         ),
         Some(unit) => {
-            let key = unit
+            let shown = unit
                 .get("review_key")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if key == body.review_key {
+            // A device's copy shows its own key (of what that copy
+            // renders, `device_review_key` in `home_board::later`); the record is
+            // the unit's key either way, which both boards read as marked.
+            let key = if device.is_some() {
+                unit.get("revision")
+                    .and_then(Value::as_str)
+                    .and_then(|revision| {
+                        Some(home_board::review_key(unit["id"].as_str()?, revision))
+                    })
+                    .unwrap_or_default()
+            } else {
+                shown.clone()
+            };
+            if !shown.is_empty() && !key.is_empty() && shown == body.review_key {
                 match state
                     .reviews
-                    .record(
+                    .record_classified(
                         new_review(&unit, &key, &by),
                         crate::review::DispositionKind::Accepted,
                         None,
+                        unit_text_external(&unit),
                     )
                     .await
                 {
@@ -405,9 +704,22 @@ pub(super) async fn reviewed_handler(
         }),
     )
     .await;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     match result {
-        Some((item, key)) => Json(json!({"review": item, "review_key": key})).into_response(),
+        Some((mut item, key)) => {
+            // A Looks Good replayed onto a review stored before an upgrade
+            // returns that review: a device never reads its summary when it
+            // came from an external wake prompt or names an external row.
+            if device.is_some() {
+                item.hide_external_summary();
+            }
+            let key = if device.is_some() {
+                body.review_key.clone()
+            } else {
+                key
+            };
+            Json(json!({"review": item, "review_key": key})).into_response()
+        }
         None => refusal(status, &outcome),
     }
 }
@@ -571,10 +883,11 @@ pub(super) async fn instruction_handler(
             }
             match state
                 .reviews
-                .record(
+                .record_classified(
                     review,
                     crate::review::DispositionKind::Returned,
                     Some(note.clone()),
+                    unit_text_external(unit),
                 )
                 .await
             {
@@ -599,9 +912,20 @@ pub(super) async fn instruction_handler(
     }
 }
 
+/// Whether a board unit's title or headline was derived from an external
+/// wake prompt ([`home_board::Derived`]): a record summarized from it keeps
+/// the flag ([`crate::review::ReviewStore::record_classified`]).
+fn unit_text_external(unit: &Value) -> bool {
+    unit.get("external_text").and_then(Value::as_bool) == Some(true)
+}
+
 /// The review record for a unit: on its Work or its agent's session,
 /// summarized by its line (or title), under the Mac's key.
-fn new_review(unit: &Value, key: &str, by: &str) -> crate::review::NewReview {
+pub(in crate::dashboard) fn new_review(
+    unit: &Value,
+    key: &str,
+    by: &str,
+) -> crate::review::NewReview {
     let source = unit.get("source").cloned().unwrap_or(Value::Null);
     let field = |name: &str| {
         source
@@ -654,5 +978,21 @@ fn truncate(text: &str, max: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    text[..crate::collaboration::redact::shape_safe_end(text, end)].to_owned()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    /// A review summary or record cut to its byte bound never ends inside
+    /// an external endpoint's generated id.
+    #[test]
+    fn a_recorded_summary_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let text = format!("{} {participant} done", "w".repeat(100 - 13));
+        let cut = super::truncate(&text, 100);
+        assert_eq!(cut, format!("{} ", "w".repeat(100 - 13)));
+        let recorded = super::record_text(&text, 103);
+        assert!(!recorded.contains("external_"), "{recorded}");
+    }
 }

@@ -13,6 +13,7 @@
         "label": "impl"
       },
       "summary": "check the migration",
+      "summary_external": "ordinary",
       "target": {
         "kind": "session",
         "provider": "claude",

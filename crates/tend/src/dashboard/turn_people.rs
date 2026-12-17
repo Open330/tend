@@ -119,18 +119,48 @@ impl Store {
     }
 }
 
-/// Carry audiences for queued decisions and live Work sessions. A queue from
-/// an older host has none. Session targets need a verified socket and pane.
-pub(crate) async fn enrich(
+/// Who a host's decisions are for: its console owner (every question's
+/// recipient, this host only) and the people bound to each Work.
+pub(crate) struct Audience {
+    console: Option<String>,
+    works: Option<BTreeMap<String, People>>,
+    sessions: HashMap<String, WorkIdentity>,
+}
+
+impl Audience {
+    /// The people one queued decision is for (`kind` is `human_request`,
+    /// `review` or `agent_waiting`), from its declared Work or its session's.
+    pub(crate) fn people(
+        &self,
+        kind: &str,
+        explicit: Option<WorkIdentity>,
+        session: Option<&String>,
+    ) -> Vec<String> {
+        let work = explicit.as_ref().or_else(|| self.sessions.get(session?));
+        let people = work.and_then(|w| self.works.as_ref()?.get(&serde_json::to_string(w).ok()?));
+        let recipient = self.console.as_ref().filter(|_| kind == "human_request");
+        let mut list: Vec<String> = Vec::new();
+        for person in recipient
+            .into_iter()
+            .chain(people.and_then(|p| p.started_by.as_ref()))
+            .chain(people.and_then(|p| p.assigned_to.as_ref()))
+        {
+            if !list.contains(person) {
+                list.push(person.clone());
+            }
+        }
+        list
+    }
+}
+
+/// The [`Audience`] of this host (`remote: None`) or a Fleet host; `None`
+/// when it names nobody (an older host, or no bindings and no console owner).
+pub(crate) async fn audience(
     state: &AppState,
-    queue: &mut PendingQueue,
     remote: Option<&crate::fleet::FleetHostSnapshot>,
-) {
+) -> Option<Audience> {
     let node = match remote {
-        Some(host) => match &host.node_id {
-            Some(id) => id.as_str(),
-            None => return,
-        },
+        Some(host) => host.node_id.as_ref()?.as_str(),
         None => "",
     };
     let console = remote
@@ -152,16 +182,34 @@ pub(crate) async fn enrich(
         .get(node)
         .cloned();
     if works.is_none() && console.is_none() {
-        return;
+        return None;
     }
     let sessions = if works.is_none() {
         HashMap::new()
     } else {
         work_sessions(state, remote).await
     };
+    Some(Audience {
+        console,
+        works,
+        sessions,
+    })
+}
+
+/// Carry audiences for queued decisions and live Work sessions. A queue from
+/// an older host has none. Session targets need a verified socket and pane.
+pub(crate) async fn enrich(
+    state: &AppState,
+    queue: &mut PendingQueue,
+    remote: Option<&crate::fleet::FleetHostSnapshot>,
+) {
+    let Some(audience) = audience(state, remote).await else {
+        return;
+    };
     // Work cards can need attention before their agent has a queue entry.
-    for (session, work) in &sessions {
-        let Some(people) = works
+    for (session, work) in &audience.sessions {
+        let Some(people) = audience
+            .works
             .as_ref()
             .and_then(|w| w.get(&serde_json::to_string(work).expect("Work identity serializes")))
         else {
@@ -206,17 +254,14 @@ pub(crate) async fn enrich(
                 Some(&wait.session_id),
             ),
         };
-        let work = explicit.as_ref().or_else(|| sessions.get(session?));
-        let people = work.and_then(|w| works.as_ref()?.get(&serde_json::to_string(w).ok()?));
-        let recipient = console.as_ref().filter(|_| kind == "human_request");
-        for person in recipient
-            .into_iter()
-            .chain(people.and_then(|p| p.started_by.as_ref()))
-            .chain(people.and_then(|p| p.assigned_to.as_ref()))
-        {
-            let list = queue.turn_people.entry(format!("{kind}:{id}")).or_default();
-            if !list.contains(person) {
-                list.push(person.clone());
+        let people = audience.people(kind, explicit, session);
+        if people.is_empty() {
+            continue;
+        }
+        let list = queue.turn_people.entry(format!("{kind}:{id}")).or_default();
+        for person in people {
+            if !list.contains(&person) {
+                list.push(person);
             }
         }
     }
@@ -349,7 +394,7 @@ pub(super) async fn assign_self(
         .record("", &work, &person, false)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(StatusCode::NO_CONTENT)
 }
 

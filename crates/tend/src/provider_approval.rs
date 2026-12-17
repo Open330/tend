@@ -124,6 +124,44 @@ pub(crate) fn for_agent(agent: &Agent) -> Vec<Card> {
     cards
 }
 
+/// Whether `card`'s tool or input is one of tend's external wake prompts or
+/// names an id of the external shape
+/// ([`crate::collaboration::stale_external_text`], the text alone, never
+/// which rows exist): a card a paired device never gets or decides.
+///
+/// Claude and Codex send the tool input as JSON: each string in it (keys
+/// and values, at any depth) is classified on its own whole text too, so a
+/// wake inside a JSON value is not hidden by the text around it.
+#[must_use]
+pub fn names_external(card: &Card) -> bool {
+    use crate::collaboration::stale_external_text;
+    fn any_string(value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => stale_external_text(text),
+            Value::Array(items) => items.iter().any(any_string),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| stale_external_text(key) || any_string(value)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+    stale_external_text(&card.tool)
+        || stale_external_text(&card.detail)
+        || serde_json::from_str::<serde_json::Value>(&card.detail).is_ok_and(|v| any_string(&v))
+}
+
+/// The pending card `id`, while it can still be answered.
+#[cfg(feature = "dashboard")]
+pub(crate) fn card(id: uuid::Uuid) -> Option<Card> {
+    PENDING
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|request| Instant::now() < request.deadline)
+        .map(|request| request.card.clone())
+}
+
 pub(crate) fn decide(id: uuid::Uuid, session: &str, choice: Choice) -> bool {
     let mut pending = PENDING.lock().unwrap();
     if !pending.get(&id).is_some_and(|request| {
@@ -139,6 +177,30 @@ pub(crate) fn decide(id: uuid::Uuid, session: &str, choice: Choice) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wake inside a JSON tool input (as Claude and Codex send it) makes
+    /// the card one a device never gets or decides; an ordinary input does
+    /// not.
+    #[test]
+    fn a_wake_inside_a_json_tool_input_names_external() {
+        let card = |detail: serde_json::Value| Card {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s".into(),
+            tool: "Bash".into(),
+            detail: detail.to_string(),
+        };
+        let wake = "[tend] a question from an external participant: which repo?";
+        for detail in [
+            serde_json::json!({"command": "echo hi", "description": wake}),
+            serde_json::json!({"edits": [{"old_string": "a", "new_string": wake}]}),
+            serde_json::json!({ wake: true }),
+        ] {
+            assert!(names_external(&card(detail.clone())), "{detail}");
+        }
+        assert!(!names_external(&card(
+            serde_json::json!({"command": "cargo test", "description": "run the tests"})
+        )));
+    }
 
     #[tokio::test]
     async fn a_decision_only_reaches_the_live_invocation_for_its_session() {

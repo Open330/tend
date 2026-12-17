@@ -126,6 +126,33 @@ pub fn agent_revision(agent: &crate::state::Agent) -> String {
     format!("{:x}", Sha256::digest(material.to_string()))[..16].to_owned()
 }
 
+/// [`agent_revision`] as a paired device may read and bind it. An agent
+/// whose row the device's projection changes (an external participant's
+/// wake, a field naming an external row: [`crate::home_board::device_row`])
+/// shows that device no moment of its activity, so its revision is of what
+/// the device's Fleet answer shows of it (its session, state and start),
+/// apart from the operator's: moving only that activity leaves it as it
+/// is. Any other agent's is the operator's revision, so a device's
+/// dismissal of it folds it for the operator too.
+#[must_use]
+pub fn device_agent_revision(agent: &crate::state::Agent) -> String {
+    if !device_hides(agent) {
+        return agent_revision(agent);
+    }
+    let material = serde_json::json!(["device", agent.session_id, agent.state, agent.started_at]);
+    format!("{:x}", Sha256::digest(material.to_string()))[..16].to_owned()
+}
+
+/// Whether a paired device's projection changes `agent`'s row.
+fn device_hides(agent: &crate::state::Agent) -> bool {
+    let Ok(row) = serde_json::to_value(agent) else {
+        return true;
+    };
+    let mut shown = row.clone();
+    crate::home_board::device_row(&mut shown);
+    shown != row
+}
+
 /// Whether `agent` is a row Dismiss seen takes: Working by its row, but no
 /// longer vouched for (`tend status`'s Unknown).
 #[must_use]

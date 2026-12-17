@@ -1,7 +1,7 @@
 //! Daemon-owned recovery records. No synthetic agent reply or automatic execution.
 use super::{
-    addresses, next_request_id, CollaborationError, CollaborationReply, CollaborationRequest,
-    CollaborationStore, HumanAction, Participant, RequestKind, RequestStatus, WorkMode,
+    addresses, CollaborationError, CollaborationReply, CollaborationRequest, CollaborationStore,
+    HumanAction, Participant, RequestKind, RequestStatus, WorkMode,
 };
 use crate::{Agent, AgentKind, AgentState};
 use serde::{Deserialize, Serialize};
@@ -349,23 +349,31 @@ impl CollaborationStore {
         let mut missing = self.missing_recipients.lock().await;
         missing.retain(|id, _| snapshot.get(id).is_some_and(|r| !r.status.is_terminal()));
         let mut changed = Vec::new();
-        // Open managed recovery items by (room, recipient session): a new
-        // interruption of a session that already has one joins it.
-        let mut open_by_subject: std::collections::HashMap<(String, String), String> = snapshot
-            .values()
-            .filter(|r| r.needs_human_response())
-            .filter(|r| {
-                super::system_asks::system_ask_kind(r)
-                    == Some(super::system_asks::SystemAskKind::Recovery)
-            })
-            .filter_map(|r| {
-                let state = r.system_ask.as_ref()?;
-                Some((
-                    (subject_room(&r.to.room), state.subject_session.clone()),
-                    r.id.clone(),
-                ))
-            })
-            .collect();
+        // Open managed recovery items by (room, recipient session, whether
+        // they are about external work): a new interruption of a session
+        // that already has one of the same visibility joins it, so an
+        // ordinary item never comes to wrap an external row (nor an
+        // external one an ordinary row) after its id was minted.
+        let mut open_by_subject: std::collections::HashMap<(String, String, bool), String> =
+            snapshot
+                .values()
+                .filter(|r| r.needs_human_response())
+                .filter(|r| {
+                    super::system_asks::system_ask_kind(r)
+                        == Some(super::system_asks::SystemAskKind::Recovery)
+                })
+                .filter_map(|r| {
+                    let state = r.system_ask.as_ref()?;
+                    Some((
+                        (
+                            subject_room(&r.to.room),
+                            state.subject_session.clone(),
+                            state.external || super::external_id_shape(&r.id),
+                        ),
+                        r.id.clone(),
+                    ))
+                })
+                .collect();
         for original in snapshot.values().filter(|r| {
             !r.to.console
                 && !r.to.is_external()
@@ -413,6 +421,9 @@ impl CollaborationStore {
                         reason_since: Some(now),
                     });
                 }
+                // Decided before any id is minted: an item about an
+                // external participant's work gets an external id.
+                let external = super::involves_external(&parent);
                 let info = parent.interruption.as_mut().expect("initialized");
                 // The condition is back: any healthy stretch is over.
                 info.healthy_since = None;
@@ -501,12 +512,13 @@ impl CollaborationStore {
                     let key = (
                         subject_room(&parent.from.room),
                         parent.to.agent_session_id.clone(),
+                        external,
                     );
                     if let Some(existing) = open_by_subject.get(&key) {
                         // Same recipient, same room: one item covers both.
                         info.action_request_id = Some(existing.clone());
                     } else {
-                        let id = next_request_id(now);
+                        let id = super::request_id_for(now, external);
                         info.action_request_id = Some(id.clone());
                         open_by_subject.insert(key, id.clone());
                         changed.push(recovery_action(&parent, id, now, current_reason));

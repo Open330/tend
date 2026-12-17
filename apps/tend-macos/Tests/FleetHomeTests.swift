@@ -551,6 +551,10 @@ private func claimed(from session: String, label: String = "claude@%1") -> Strin
     #expect(try label("[tend:req_18e6403616e79628_477] Review from codex@%39. Read one: tend_inbox(…)") == "codex@%39")
     #expect(try label("[tend:req_abc_1] New Review request via tend CLI representing claude@%22 (…)") == "claude@%22")
     #expect(try label("Main Claude %48 요청 req_18e64986abbf3ea0_4dc 를 정확히 claim(tend msg accept req_18e64986abbf3ea0_4dc --json)하고 회신하세요.") == "agent@%48")
+    #expect(try label("Main Claude %48 요청을 claim(tend msg accept xreq_18e64986abbf3ea0_4dc_x --json)하고 회신하세요.") == "agent@%48")
+    #expect(try label("[tend:xreq_18e6403616e79628_477_x] Review from codex@%39. Read one: tend_inbox(…)") == "codex@%39")
+    #expect(try label("Main Claude %48 요청을 claim(tend msg accept xdispatch-b405b317-9b23-40c9-8b7d-f129aadf6974-x --json)하고 회신하세요.") == "agent@%48")
+    #expect(try label("Main Claude %48 요청을 claim(tend_inbox(request_id=\"dispatch-b405b317-9b23-40c9-8b7d-f129aadf6974\"))하고 회신하세요.") == "agent@%48")
 }
 
 @Test func aTypedHandOverIsOnlyAHintAndKeepsItsCard() throws {

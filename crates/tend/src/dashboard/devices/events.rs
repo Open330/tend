@@ -9,7 +9,10 @@
 //! publishes there. Mailbox-only notices (no host content changed) are
 //! skipped, and timestamp-only changes are never published (a host's
 //! `last_seen_at` moving alone, the snapshot's `generated_at`): a poll picks
-//! those up. On the wire (`text/event-stream`):
+//! those up. A due signal is sent only when the device's answer itself
+//! changed since the last frame (a digest of it, those two moments left
+//! out), so an external participant's agent moving only a moment that
+//! answer hides signals nothing. On the wire (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
@@ -47,7 +50,7 @@ use axum::{
     Extension,
 };
 use futures::stream::{self, Stream};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -148,7 +151,41 @@ struct Watch {
     ends_at: Instant,
     sent: u64,
     started: bool,
+    /// What the device's Fleet answer was at the last frame
+    /// ([`answer_digest`]): a change that leaves it the same (a moment the
+    /// answer hides moving alone) sends nothing.
+    shown: Option<u64>,
     _slot: Slot,
+}
+
+/// A digest of `/api/device/fleet`'s answer for a serialized snapshot
+/// ([`super::operate::device_fleet`]), without the moments a poll picks up
+/// anyway (`generated_at`, a host's `last_seen_at`).
+pub(super) fn answer_digest(snapshot: Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut answer = super::operate::device_fleet(snapshot);
+    if let Some(fields) = answer.as_object_mut() {
+        fields.remove("generated_at");
+    }
+    for host in answer
+        .get_mut("hosts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        host.remove("last_seen_at");
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    answer.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// [`answer_digest`] of the Fleet store now, when it can be read.
+async fn current_digest(state: &AppState) -> Option<u64> {
+    let fleet = state.fleet.as_ref()?;
+    let snapshot = fleet.store.snapshot_selected(None).await;
+    serde_json::to_value(&snapshot).ok().map(answer_digest)
 }
 
 impl Watch {
@@ -165,6 +202,7 @@ impl Watch {
             if Instant::now() >= self.ends_at || !self.authorized() {
                 return None;
             }
+            self.shown = current_digest(&self.state).await;
             return Some(Event::default().event("ready").data("0").retry(RETRY));
         }
         loop {
@@ -177,6 +215,14 @@ impl Watch {
                         return None;
                     }
                     self.pending = None;
+                    // Only a change the device's answer shows: an external
+                    // participant's agent moving a moment the answer hides
+                    // never signals the device.
+                    let digest = current_digest(&self.state).await;
+                    if digest.is_some() && digest == self.shown {
+                        continue;
+                    }
+                    self.shown = digest;
                     self.last_signal = Some(Instant::now());
                     self.next_heartbeat = Instant::now() + HEARTBEAT;
                     self.sent += 1;
@@ -239,6 +285,7 @@ pub(super) async fn events(
         ends_at: now + LIFETIME,
         sent: 0,
         started: false,
+        shown: None,
         _slot: slot,
     };
     let frames = stream::unfold(watch, |mut watch| async move {
@@ -258,6 +305,53 @@ pub(super) async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent an external participant woke and an ordinary one: the
+    /// woken agent's moments moving alone leave the device's answer digest
+    /// the same (no `changed` signal), as do a new `generated_at` and a
+    /// host's `last_seen_at`; the ordinary agent's moment moving changes it.
+    #[test]
+    fn only_a_change_the_devices_answer_shows_moves_its_digest() {
+        let wake = format!(
+            "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let snapshot = |woken: &str, ordinary: &str, seen: &str| {
+            json!({
+                "generated_at": seen,
+                "hosts": [{"alias": "this", "local": true, "state": "online", "last_seen_at": seen,
+                    "remote": {"agents": [
+                        {"agent_session_id": "woken", "state": "idle", "last_prompt": wake.clone(),
+                         "started_at": "2026-11-16T00:00:00Z", "state_entered_at": woken,
+                         "last_activity_at": woken},
+                        {"agent_session_id": "ordinary", "state": "idle", "last_prompt": "fix toast",
+                         "started_at": "2026-11-16T00:00:00Z", "state_entered_at": ordinary,
+                         "last_activity_at": ordinary},
+                    ]}}],
+            })
+        };
+        let base = answer_digest(snapshot(
+            "2026-11-16T00:10:00Z",
+            "2026-11-16T00:05:00Z",
+            "2026-11-16T01:00:00Z",
+        ));
+        assert_eq!(
+            base,
+            answer_digest(snapshot(
+                "2026-11-16T00:50:00Z",
+                "2026-11-16T00:05:00Z",
+                "2026-11-16T01:05:00Z"
+            ))
+        );
+        assert_ne!(
+            base,
+            answer_digest(snapshot(
+                "2026-11-16T00:10:00Z",
+                "2026-11-16T00:06:00Z",
+                "2026-11-16T01:00:00Z"
+            ))
+        );
+    }
 
     #[test]
     fn the_first_change_after_a_quiet_window_is_sent_at_once() {

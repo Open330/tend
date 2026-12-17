@@ -521,6 +521,7 @@ mod tests {
 
     fn agent(kind: AgentKind, pane: Option<&str>, prompt: Option<&str>) -> Agent {
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -625,6 +626,20 @@ mod tests {
         assert_eq!(
             format_message(&t),
             "● → ▶ claude_code [main:2] needs input — \"do all\""
+        );
+    }
+
+    /// An owner-configured webhook previews the last prompt as on main,
+    /// tend's external wake prompt included (owner parity).
+    #[test]
+    fn format_message_previews_an_external_wake_for_the_owner() {
+        let wake = "[tend] 2 external assignments have a new question from @muse.";
+        let a = agent(AgentKind::Codex, Some("work:1"), Some(wake));
+        let t = transition(AgentState::Working, AgentState::WaitingInput, a);
+        assert!(
+            format_message(&t).contains("@muse"),
+            "{}",
+            format_message(&t)
         );
     }
 

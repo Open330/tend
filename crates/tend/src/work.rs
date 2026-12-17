@@ -1288,7 +1288,7 @@ impl<'a> AgentIndex<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn backlog_sorts_by_priority_then_age() {
         let at = |minute: u8| {
@@ -1341,7 +1341,7 @@ mod tests {
     use crate::process_tree::WorkloadSummary;
     use crate::tmux::scanner::TendPaneMetadata;
 
-    fn pane(id: &str, window: &str, managed: bool) -> PaneSummary {
+    pub(crate) fn pane(id: &str, window: &str, managed: bool) -> PaneSummary {
         PaneSummary {
             host: HostKind::Tmux,
             pane_id: id.into(),
@@ -1379,9 +1379,10 @@ mod tests {
         }
     }
 
-    fn agent(pane: &str, state: AgentState) -> Agent {
+    pub(crate) fn agent(pane: &str, state: AgentState) -> Agent {
         let now = OffsetDateTime::now_utc();
         Agent {
+            public_omit: None,
             ask_origin: None,
             kind: AgentKind::Codex,
             session_id: format!("s-{pane}"),

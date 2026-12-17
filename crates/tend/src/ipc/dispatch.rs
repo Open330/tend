@@ -292,6 +292,12 @@ fn route<'a>(
         | RequestBody::ExpectPrompt { .. }
         | RequestBody::ForgetExpectedPrompt { .. }
         | RequestBody::Capture { .. }) => Box::pin(agents::handle(ctx, conn, turn, body)),
+        RequestBody::DeviceCapture { pane } => Box::pin(async move {
+            turn.kind = "device_capture";
+            Ok(Flow::Respond(
+                Box::pin(decisions::device_capture(ctx, conn, pane)).await,
+            ))
+        }),
         RequestBody::ProviderPermissionDecide {
             id,
             session_id,

@@ -20,6 +20,7 @@
           "label": "Tend.app"
         },
         "summary": "Reviewed in Home",
+        "summary_external": "unknown",
         "target": {
           "kind": "session",
           "provider": "claude",

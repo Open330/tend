@@ -193,7 +193,7 @@ pub(super) async fn older(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::set(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -298,7 +298,7 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::batch(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -319,7 +319,7 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::dismiss_seen::run(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -376,7 +376,9 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => {
-                    match crate::dashboard::home::set_later(state, "owner", request, false).await {
+                    match crate::dashboard::home::set_later(state, "owner", request, false, false)
+                        .await
+                    {
                         Ok(()) => Response::ok(),
                         Err(error) => Response::err(error),
                     }
@@ -385,10 +387,13 @@ pub(super) async fn handle(
             }
         }
 
-        RequestBody::ReviewSubmissionCheck { check } => {
+        RequestBody::ReviewSubmissionCheck { check, device } => {
             *kind = "review_submission_check";
-            match Box::pin(check.read(reviews)).await {
-                Ok(receipt) => {
+            match Box::pin(check.read_for(reviews, device)).await {
+                Ok(mut receipt) => {
+                    if device {
+                        crate::collaboration::redact::redact_value(&mut receipt);
+                    }
                     let mut response = Response::ok();
                     response.review_submission_check = Some(Box::new(receipt));
                     response
@@ -647,6 +652,58 @@ async fn review_dispose(
     }
 }
 
+/// A paired device's capture of one exact pane, taken here and returned as
+/// sanitized text with this host's external row ids redacted from this
+/// daemon's own store. The caller supplies only which pane, never text, so
+/// the answer tells it nothing about which words are external ids beyond
+/// what that pane shows. Not to a caller that is a known agent row (an
+/// agent never reads for a device).
+pub(super) async fn device_capture(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    pane: crate::topology::PaneKey,
+) -> Response {
+    if caller_is_agent(ctx, conn).await {
+        return Response::err("an agent does not read for a device");
+    }
+    let host = pane.window.session.endpoint.host;
+    let Some(backend) = ctx
+        .backends
+        .iter()
+        .find(|backend| backend.kind() == host)
+        .cloned()
+    else {
+        return Response::err(format!("{host} backend is unavailable"));
+    };
+    let key = pane.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        let listed = backend
+            .list_panes()
+            .iter()
+            .any(|info| crate::topology::PaneKey::from_pane(backend.kind(), info) == key);
+        listed.then(|| {
+            backend.capture_pane_on(Some(&key.window.session.endpoint.socket), &key.pane_id)
+        })
+    })
+    .await;
+    let text = match captured {
+        Ok(Some(text)) => text,
+        Ok(None) => return Response::err("exact pane target is stale or no longer exists"),
+        Err(_) => return Response::err("capture task panicked"),
+    };
+    Response::with_capture(text.map(device_capture_text))
+}
+
+/// A device's capture text: sanitized, every external id redacted on the
+/// whole text, and only then bounded to its newest bytes. Bounded first,
+/// the cut could leave part of a generated id glued to the letters before
+/// it, which no rule reads as one.
+fn device_capture_text(raw: String) -> String {
+    let clean = crate::fleet::sanitize_terminal_text(&raw);
+    let redacted = crate::collaboration::redact::redact_text(&clean).unwrap_or(clean);
+    crate::fleet::sanitize_capture_text(redacted)
+}
+
 pub(super) async fn resolve_permission(
     ctx: &ServerCtx,
     conn: &mut Conn,
@@ -842,6 +899,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
         let by = crate::fleet_decisions::Decider {
             actor: &actor,
             surface,
+            device: false,
         };
         return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
             .await
@@ -856,6 +914,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",
+        device: false,
     };
     let (close, request_id, episode) = match body {
         RequestBody::DecisionKeepOnHost {
@@ -985,6 +1044,26 @@ async fn caller_is_agent(ctx: &ServerCtx, conn: &mut Conn) -> bool {
 }
 
 #[cfg(test)]
+mod capture_tests {
+    /// A device's capture is redacted on the whole text before it is
+    /// bounded: the front cut would otherwise keep only an id's last hex
+    /// digits, which no rule reads as one.
+    #[test]
+    fn a_devices_capture_is_redacted_before_it_is_bounded() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let raw = format!(
+            "my{id} {}",
+            "w".repeat(crate::fleet::FLEET_MAX_CAPTURE_BYTES - 21)
+        );
+        let text = super::device_capture_text(raw);
+        assert!(text.len() <= crate::fleet::FLEET_MAX_CAPTURE_BYTES);
+        assert!(!text.contains(&id[id.len() - 12..]), "{}", &text[..40]);
+        assert!(text.ends_with("www"));
+    }
+}
+
+#[cfg(test)]
 mod conditional_queue_tests {
     use super::{conditional_queue, RequestBody, Response};
     use crate::decision_queue::{assemble_queue, queue_token};
@@ -1026,6 +1105,8 @@ mod conditional_queue_tests {
                 disposition: None,
                 work_close: None,
                 bound_by_launch: None,
+                summary_external: None,
+                card_keys: None,
             })
             .collect();
         let queue = assemble_queue(&[], &[], items, 100);

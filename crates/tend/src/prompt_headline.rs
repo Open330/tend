@@ -18,6 +18,8 @@ pub fn prompt_headline(prompt: &str) -> Cow<'_, str> {
     if let Some(rest) = trimmed
         .strip_prefix("[tend:req_")
         .or_else(|| trimmed.strip_prefix("[tend:dispatch-"))
+        .or_else(|| trimmed.strip_prefix("[tend:xreq_"))
+        .or_else(|| trimmed.strip_prefix("[tend:xdispatch-"))
     {
         if let Some(headline) = peer_request(rest) {
             return Cow::Owned(headline);

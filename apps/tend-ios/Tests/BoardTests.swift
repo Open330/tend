@@ -23,6 +23,17 @@ final class BoardTests: XCTestCase {
         XCTAssertEqual(parts.percentEncodedFragment, "item=backlog:my%20workspace/task%2B1")
     }
 
+    /// External participants' cards never reach a device; tendd sends only
+    /// how many wait per host, and an older tendd (no field, or null) reads 0.
+    func testExternalWaitingIsACountThatDefaultsToZero() throws {
+        let home = try board(#"{"decision_hosts":[{"alias":"a","local":true,"external_waiting":2},{"alias":"b","external_waiting":null},{"alias":"c"}],"lanes":{"needs_you":{"groups":[]}}}"#)
+        XCTAssertEqual(home.decisionHosts.map(\.externalWaiting), [2, 0, 0])
+        struct Hosts: Decodable { let hosts: [HostQueue] }
+        let queue = #"{"hosts":[{"alias":"a","local":true,"control":true,"external_waiting":3,"queue":{"items":[]}},{"alias":"b","queue":{"items":[]}}]}"#
+        let hosts = try JSONDecoder().decode(Hosts.self, from: Data(queue.utf8)).hosts
+        XCTAssertEqual(hosts.map(\.externalWaiting), [3, 0])
+    }
+
     func testTheRecordedBoardDecodesLaneByLane() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "device-home", withExtension: "json"))
         let board = try JSONDecoder().decode(DeviceHome.self, from: Data(contentsOf: url))

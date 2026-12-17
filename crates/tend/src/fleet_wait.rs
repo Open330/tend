@@ -133,6 +133,8 @@ impl FleetRuntime {
                     FleetOperation::CollaborationGet {
                         pane: key.1.clone(),
                         request_id: key.2.clone(),
+                        peek: false,
+                        device: false,
                     },
                     COMMAND_TIMEOUT,
                 )
@@ -345,7 +347,10 @@ mod tests {
             runtime
                 .execute(
                     "local",
-                    FleetOperation::Capture { pane },
+                    FleetOperation::Capture {
+                        pane,
+                        device: false,
+                    },
                     Duration::from_secs(10),
                 )
                 .await

@@ -22,6 +22,10 @@ pub const BOARD_REUSE: Duration = Duration::from_secs(2);
 
 type Cached<T> = Arc<Mutex<Option<(Instant, T)>>>;
 
+/// Per host alias, the people each external card waiting there is for (see
+/// `dashboard::decisions::ExternalAudiences`).
+pub type ExternalAudiences = Vec<(String, Vec<Vec<String>>)>;
+
 /// The daemon's stores the board reads besides agents and decisions.
 #[derive(Clone, Default)]
 pub struct HomeSources {
@@ -33,6 +37,11 @@ pub struct HomeSources {
     swap_ready: Cached<Option<bool>>,
     /// The last board built and when.
     pub last_board: Cached<Value>,
+    /// The last board built for paired devices (without external cards) and
+    /// the sections their external counts are taken from, and when: devices
+    /// polling at once build it once, as the operator's readers do. The
+    /// audiences are per host, one list of people per external card.
+    pub(crate) last_device_board: Cached<(Value, ExternalAudiences)>,
     #[cfg(feature = "dashboard")]
     later: super::later::Store,
     #[cfg(feature = "dashboard")]
@@ -58,6 +67,21 @@ impl HomeSources {
             work_store,
             ..Self::default()
         }
+    }
+}
+
+impl HomeSources {
+    /// Forget the boards kept for reuse: after a write the next read builds
+    /// them again.
+    pub async fn forget_boards(&self) {
+        *self.last_board.lock().await = None;
+        *self.last_device_board.lock().await = None;
+    }
+
+    /// Forget only the board kept for paired devices (after a decision; the
+    /// operator's board keeps its reuse window as before).
+    pub async fn forget_device_board(&self) {
+        *self.last_device_board.lock().await = None;
     }
 }
 
@@ -103,6 +127,18 @@ impl HomeSources {
         self.later.claim_older_suggestion(actor).await
     }
 
+    /// A paired device's projection: like [`Self::operator_board`], but it
+    /// writes nothing (its board leaves external cards out).
+    pub(crate) async fn device_view(
+        &self,
+        board: Value,
+        actor: &str,
+        decide_only: bool,
+        person: Option<&str>,
+    ) -> Value {
+        self.later.view(board, actor, decide_only, person).await
+    }
+
     pub(crate) async fn preview_turn(&self, board: Value, actor: &str) -> Value {
         self.later.preview(board, actor).await
     }
@@ -113,8 +149,9 @@ impl HomeSources {
         actor: &str,
         cards: Vec<super::triage::Target>,
         raw: &Value,
+        device: bool,
     ) -> Result<Vec<super::triage::Receipt>, String> {
-        self.later.snooze(board, actor, cards, raw).await
+        self.later.snooze(board, actor, cards, raw, device).await
     }
 
     /// Dismiss seen on this projected board: preview, dismiss or undo.
@@ -123,20 +160,37 @@ impl HomeSources {
         board: &Value,
         agents: Option<&[crate::state::Agent]>,
         actor: &str,
+        listed_only: bool,
         request: super::dismiss::Request,
     ) -> Result<super::dismiss::Outcome, String> {
         use super::dismiss::Request;
-        let rows = super::later::seen_rows(board, agents);
+        let rows = super::later::seen_rows(board, agents, listed_only);
         let current = super::later::seen_current(board, agents);
         match request {
-            Request::Preview => Ok(super::later::seen_preview(&rows)),
+            Request::Preview => Ok(super::later::seen_preview(&rows, listed_only)),
             Request::Dismiss { targets } => {
                 self.later
-                    .dismiss_seen(actor, &rows, current, targets)
+                    .dismiss_seen(actor, &rows, current, targets, listed_only)
                     .await
             }
-            Request::Undo { batch } => self.later.undo_seen(actor, current, &batch).await,
+            Request::Undo { batch } => {
+                self.later
+                    .undo_seen(actor, current, &batch, listed_only)
+                    .await
+            }
         }
+    }
+
+    /// [`super::later::Store::retitle_seen_for_test`].
+    #[cfg(test)]
+    pub(crate) async fn retitle_seen_for_test(&self, actor: &str, title: &str) {
+        self.later.retitle_seen_for_test(actor, title).await;
+    }
+
+    /// [`super::later::Store::later_for_test`].
+    #[cfg(test)]
+    pub(crate) async fn later_for_test(&self, actor: &str, authority: &str, revision: &str) {
+        self.later.later_for_test(actor, authority, revision).await;
     }
 
     pub(crate) async fn record_later(
@@ -163,7 +217,32 @@ impl std::fmt::Debug for HomeSources {
 
 impl HomeSources {
     /// Everything the board needs besides the reviewed marks, read now.
-    pub async fn gather(&self, mut hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+    pub async fn gather(&self, hosts: Vec<BoardHost>, decisions: Vec<Value>) -> BoardInput {
+        self.gather_for(hosts, decisions, false).await
+    }
+
+    /// [`Self::gather`] for a paired device's board (`device`): every text a
+    /// line of the board is derived from is classified whole first, so one
+    /// of tend's external wake prompts never reaches a device as its first
+    /// line ([`super::hide_external_wakes`]).
+    pub async fn gather_for(
+        &self,
+        hosts: Vec<BoardHost>,
+        decisions: Vec<Value>,
+        device: bool,
+    ) -> BoardInput {
+        let mut inputs = self.gather_each(vec![(hosts, decisions, device)]).await;
+        inputs.pop().expect("one input per host set")
+    }
+
+    /// [`Self::gather_for`] once per set (`hosts`, `decisions`, `device`),
+    /// every set read from the same reads of this host's stores, so boards
+    /// built from them describe one snapshot. The project roots are observed
+    /// on the first set's local host and given to every set's.
+    pub async fn gather_each(
+        &self,
+        sets: Vec<(Vec<BoardHost>, Vec<Value>, bool)>,
+    ) -> Vec<BoardInput> {
         let now = time::OffsetDateTime::now_utc();
         let runs: Vec<Value> = match &self.pipeline_runs {
             Some(store) => store
@@ -190,7 +269,12 @@ impl HomeSources {
             Some(store) => Some(store.snapshot(false).await),
             None => None,
         };
-        if let Some(local) = hosts.iter_mut().find(|host| host.local) {
+        let mut sets = sets;
+        let mut observed = None;
+        if let Some(local) = sets
+            .first_mut()
+            .and_then(|(hosts, _, _)| hosts.iter_mut().find(|host| host.local))
+        {
             let paths = local
                 .agents
                 .iter()
@@ -208,33 +292,48 @@ impl HomeSources {
                 )
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            local.projects = super::ProjectObservation {
+            observed = Some(super::ProjectObservation {
                 roots: tokio::task::spawn_blocking(|| super::checkout_roots(paths))
                     .await
                     .unwrap_or_default(),
                 backlog: records.as_deref().map(super::backlog_events),
                 scheduled: schedule.as_ref().and_then(super::scheduled_events),
-            };
+            });
         }
         let backlog = records
             .iter()
             .flatten()
             .filter_map(|record| serde_json::to_value(record).ok())
             .collect();
-        BoardInput {
-            hosts,
-            runs,
-            decisions,
-            automation,
-            swap_ready: self.swap_ready().await,
-            reviewed: None,
-            backlog,
-            scheduled: Self::scheduled(schedule),
-            now: Some(now),
-        }
+        let backlog: Vec<Value> = backlog;
+        let swap_ready = self.swap_ready().await;
+        sets.into_iter()
+            .map(|(mut hosts, decisions, device)| {
+                if let (Some(observed), Some(local)) =
+                    (&observed, hosts.iter_mut().find(|host| host.local))
+                {
+                    local.projects = observed.clone();
+                }
+                let mut input = BoardInput {
+                    hosts,
+                    runs: runs.clone(),
+                    decisions,
+                    automation: automation.clone(),
+                    swap_ready,
+                    reviewed: None,
+                    backlog: backlog.clone(),
+                    scheduled: Self::scheduled(schedule.clone(), device),
+                    now: Some(now),
+                };
+                if device {
+                    super::hide_external_wakes(&mut input);
+                }
+                input
+            })
+            .collect()
     }
 
-    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>) -> Vec<Value> {
+    fn scheduled(snapshot: Option<crate::work_queue::QueueSnapshot>, device: bool) -> Vec<Value> {
         use crate::work_queue::{QueueState, QueueTarget};
         use serde_json::json;
 
@@ -243,7 +342,17 @@ impl HomeSources {
             let title = item.title.as_deref().map(str::trim).filter(|title| !title.is_empty())
                 .or_else(|| item.prompt.lines().map(str::trim).find(|line| !line.is_empty()))
                 .unwrap_or(&item.id);
-            let title: String = title.chars().take(160).collect();
+            // A device's title from an external wake prompt (classified on
+            // the whole prompt, before its first line is taken) is generic.
+            let title = if device
+                && (crate::collaboration::holds_external_wake(&item.prompt)
+                    || item.title.as_deref().is_some_and(crate::collaboration::holds_external_wake))
+            {
+                crate::collaboration::redact::PLACEHOLDER
+            } else {
+                title
+            };
+            let title = crate::collaboration::redact::cut_chars(title, 160).unwrap_or(title);
             let (state, project) = match &item.target {
                 QueueTarget::NewWork { request } => ("starting", request.workspace.as_deref()),
                 QueueTarget::Work { identity, .. } => ("sending", Some(identity.workspace_id.as_str())),
@@ -288,4 +397,55 @@ pub async fn accepted(
     keys: Vec<String>,
 ) -> Option<HashSet<String>> {
     reviews.accepted_keys(keys).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A queued item's 160-character title never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn a_scheduled_title_never_splits_an_external_id() {
+        use crate::work_queue::{
+            QueueActor, QueueItem, QueueItemView, QueueSnapshot, QueueState, QueueTarget,
+        };
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let now = time::OffsetDateTime::now_utc();
+        let item = QueueItem {
+            id: "q-1".into(),
+            revision: 1,
+            title: Some(format!("{} {participant} done", "w".repeat(160 - 13))),
+            prompt: "go".into(),
+            target: QueueTarget::Agent {
+                session_id: "s1".into(),
+                label: None,
+            },
+            created_by: QueueActor::Operator,
+            created_at: now,
+            updated_at: now,
+            state: QueueState::Waiting,
+            missing_since: None,
+            retry: crate::work_queue::RetryState::default(),
+        };
+        let snapshot = QueueSnapshot {
+            items: vec![QueueItemView {
+                item,
+                position: Some(0),
+                wait: None,
+            }],
+            revision: 1,
+            evaluated_at: None,
+            broken: None,
+            unsaved: false,
+            fences: Vec::new(),
+        };
+        for device in [false, true] {
+            let rows = HomeSources::scheduled(Some(snapshot.clone()), device);
+            let title = rows[0]["title"].as_str().unwrap();
+            assert!(!title.contains("external_"), "{title}");
+            assert!(title.starts_with("www"), "{title}");
+        }
+    }
 }

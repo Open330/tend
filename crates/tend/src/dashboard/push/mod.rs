@@ -327,7 +327,20 @@ impl Push {
         if rows.is_empty() {
             return;
         }
-        let sections = super::decisions::queue_sections(state, QUEUE_LIMIT).await;
+        // Pushes go only to paired devices, which never get an external
+        // participant's card: the queue is read as a device's (without
+        // them, at the source where the host can, stripped otherwise), so
+        // they make no alert, badge, body or sender label.
+        let (mut sections, _) =
+            super::decisions::device_queue_sections(state, QUEUE_LIMIT, false).await;
+        sections
+            .iter_mut()
+            .for_each(super::external_work::strip_external_from_section);
+        // And no text in them names an external row (by the id's shape;
+        // each Fleet host redacts its own at the source too).
+        for section in &mut sections {
+            crate::collaboration::redact::redact_value(section);
+        }
         let reads: Vec<tracker::HostRead> = sections.iter().map(host_read).collect();
         // Consent is read again here, after the queue: a registration that
         // changed meanwhile is the one sent to.
@@ -342,7 +355,11 @@ impl Push {
                 content: row.content,
             })
             .collect();
-        let board = super::home::board_from_queue(state, &sections).await;
+        // The same board device Home builds, so a badge counts exactly the
+        // Your Turn items device Home shows.
+        let board = super::home::device_raw_board(state, super::home::DEFAULT_LIMIT, false)
+            .await
+            .0;
         let mut by_scope = HashMap::new();
         let mut badges = BTreeMap::new();
         for device in state
@@ -357,9 +374,13 @@ impl Push {
             let badge = if let Some(badge) = by_scope.get(&key) {
                 *badge
             } else {
+                // Every snooze evaluated (and a wake saved) on the
+                // operator's board first, as device Home does; then the
+                // device's view, which records nothing.
+                super::home::evaluate_snoozes(state, super::home::DEFAULT_LIMIT, &actor).await;
                 let scoped = state
                     .home_sources
-                    .operator_board(board.clone(), &actor, !operate, None)
+                    .device_view(board.clone(), &actor, !operate, None)
                     .await;
                 let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
                 let badge = usize::try_from(count).unwrap_or(usize::MAX);

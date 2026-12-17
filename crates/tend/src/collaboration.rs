@@ -106,6 +106,9 @@ const UPDATE_HISTORY_MAX_BYTES: usize = 32768;
 /// (and one entry) so a pending question can always be answered.
 const OWNER_ANSWER_MAX_BYTES: usize = 8192;
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// External rows count on their own ([`request_id_for`]), so the ordinary
+/// `req_` sequence a reader sees shows no gap for an external row.
+static EXTERNAL_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct CollaborationOptions {
@@ -255,17 +258,59 @@ fn same_endpoint_in_room(left: &Participant, right: &Participant) -> bool {
     left.same_endpoint(right) && left.room == right.room
 }
 
+/// The id of the row sent under dispatch id `uuid`: `dispatch-<uuid>`, or
+/// for an external row ([`involves_external`]) `xdispatch-<uuid>-x`
+/// ([`redact`], [`EXTERNAL_ID_PREFIXES`]).
+#[must_use]
+pub fn dispatch_row_id(uuid: &impl std::fmt::Display, external: bool) -> String {
+    if external {
+        format!("xdispatch-{uuid}-x")
+    } else {
+        format!("dispatch-{uuid}")
+    }
+}
+
+/// How the id of a row an external participant is part of begins
+/// (`xreq_<nanos>_<n>_x`, `xdispatch-<uuid>-x`); every other row's id
+/// begins `req_` or `dispatch-`. A reader other than the operator finds
+/// such ids by their shape alone ([`redact`]), never by asking which rows
+/// exist.
+pub const EXTERNAL_ID_PREFIXES: [&str; 2] = ["xreq_", "xdispatch-"];
+
+/// Whether `id` has an external row's shape ([`EXTERNAL_ID_PREFIXES`],
+/// ASCII case ignored).
+#[must_use]
+pub fn external_id_shape(id: &str) -> bool {
+    EXTERNAL_ID_PREFIXES.iter().any(|prefix| {
+        id.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Where the first external id shape starts inside `text`, at any
+/// position, also inside a larger word (`result-xreq_…`, `foo_xdispatch-…`),
+/// ASCII case ignored ([`EXTERNAL_ID_PREFIXES`]).
+#[must_use]
+pub fn external_shape_at(text: &str) -> Option<usize> {
+    let lower = text.to_ascii_lowercase();
+    EXTERNAL_ID_PREFIXES
+        .iter()
+        .filter_map(|prefix| lower.find(prefix))
+        .min()
+}
+
 fn dispatch_request_id(
     input: &NewRequest,
     now: OffsetDateTime,
+    external: bool,
 ) -> Result<String, CollaborationError> {
     let id = if let Some(dispatch_id) = input.dispatch_id.as_deref() {
         let uuid = uuid::Uuid::parse_str(dispatch_id).map_err(|_| {
             CollaborationError::InvalidDispatch("dispatch_id must be a UUID".into())
         })?;
-        format!("dispatch-{uuid}")
+        dispatch_row_id(&uuid, external)
     } else {
-        next_request_id(now)
+        request_id_for(now, external)
     };
     if let Some(parent) = &input.delegation_parent {
         if parent.request_id.is_empty() || parent.request_id.len() > 256 {
@@ -604,6 +649,406 @@ pub const EXTERNAL_ROOM_HOST: &str = "external";
 /// (`pending-pane:`/`pending-launch:`) and console (`console`) namespaces, so
 /// pane adoption, successor scans and launch resolution never match it.
 pub const EXTERNAL_SESSION_PREFIX: &str = "external:";
+/// Agent-session-id of the outbound relay, the sender of the owner's approval
+/// cards for what goes out to an external participant.
+pub const EXTERNAL_OUTBOUND_SESSION: &str = "tend:external-outbound";
+
+/// An external participant's message or an outbound approval card: what a
+/// paired device never receives. Its reads leave these out before the page
+/// is cut, so nothing about them (a page slot, `more`, a count) shows.
+#[must_use]
+pub fn hidden_from_devices(request: &CollaborationRequest) -> bool {
+    let from = request.from.agent_session_id.as_str();
+    from == EXTERNAL_OUTBOUND_SESSION
+        || from.starts_with(EXTERNAL_SESSION_PREFIX)
+        || wraps_external(request)
+}
+
+/// A system ask that answers for an external participant's row (a gone
+/// sender's reply-wake item about an assignment sent to one,
+/// [`system_asks::SystemAskState::external`]).
+fn wraps_external(request: &CollaborationRequest) -> bool {
+    request
+        .system_ask
+        .as_ref()
+        .is_some_and(|state| state.external)
+}
+
+/// What every progress notice about an external participant's update
+/// says, after `[tend:<assignment>] @<name>`: the durable mark that tells
+/// one apart from any other console notice, including notices stored
+/// before they came from the external room ([`external_progress_notice`]).
+/// The retirement evidence of an outbound external dispatch the mailbox
+/// committed already cancelled because the engagement's deadline passed at
+/// the commit: it never reached the participant open. A recovery tells it
+/// apart from a row closed after it was delivered by this.
+pub const DISPATCH_AFTER_DEADLINE_EVIDENCE: &str =
+    "dispatch committed after the engagement deadline";
+
+pub const EXTERNAL_NOTICE_MARK: &str = " (external participant) posted ";
+
+/// Whether `request` is the dashboard's progress notice about an external
+/// participant's update on an assignment: a console notice whose body is
+/// `[tend:<assignment>] @<name> (external participant) posted ...`. Read on
+/// the stored row, so a notice written before notices came from the
+/// external room (from the dashboard's own console) is one too.
+#[must_use]
+pub fn external_progress_notice(request: &CollaborationRequest) -> bool {
+    request.kind == RequestKind::Notice
+        && request.from.console
+        && request.body.starts_with("[tend:")
+        && request.body.contains(EXTERNAL_NOTICE_MARK)
+}
+
+/// Whether an external participant is part of `request`: sent by or to an
+/// external endpoint or the outbound relay, or a progress notice about an
+/// external participant's update ([`external_progress_notice`]). Readers
+/// other than the operator never get these rows
+/// ([`CollaborationQuery::hide_external`]).
+#[must_use]
+pub fn involves_external(request: &CollaborationRequest) -> bool {
+    [&request.from, &request.to].into_iter().any(external_end)
+        || external_progress_notice(request)
+        || wraps_external(request)
+}
+
+/// An external endpoint or the outbound relay.
+fn external_end(end: &Participant) -> bool {
+    end.is_external()
+        || end.room.host == EXTERNAL_ROOM_HOST
+        || end.agent_session_id == EXTERNAL_OUTBOUND_SESSION
+        || end.agent_session_id.starts_with(EXTERNAL_SESSION_PREFIX)
+}
+
+/// Whether a row about to be created from these parts will be external
+/// ([`involves_external`]), so it is given an external id from the start.
+fn new_row_external(from: &Participant, to: &Participant, kind: RequestKind, body: &str) -> bool {
+    external_end(from)
+        || external_end(to)
+        || (kind == RequestKind::Notice
+            && from.console
+            && body.starts_with("[tend:")
+            && body.contains(EXTERNAL_NOTICE_MARK))
+}
+
+/// Whether `prompt` is tend's own wake or notice about an external
+/// participant's work: a question they posted, their update, their reply.
+/// Those name the assignment, the participant and what they did. The agent
+/// keeps it as typed (pane matching, attribution and delivery receipts read
+/// it), and every response a public reader or a paired device gets leaves
+/// such a `last_prompt` out ([`omit_external_wake`]).
+///
+/// It knows this version's wording and the earlier one: a batched question
+/// nudge without the `[tend]` mark, and a reply from an external endpoint
+/// labelled `unknown@` (no agent kind, no pane), as a snapshot or prompt
+/// history saved before can still hold.
+#[must_use]
+pub fn external_wake_prompt(prompt: &str) -> bool {
+    let text = prompt.trim_start();
+    // A review decision's recorded note ([`crate::review::decision_note`]):
+    // `chose: <option>`, then the person's own words on the lines after.
+    // Each part is classified on its whole text, so a wake in either one
+    // is not hidden behind the prefix (notes already stored included).
+    if let Some(rest) = text.strip_prefix("chose: ") {
+        let (option, note) = rest.split_once('\n').unwrap_or((rest, ""));
+        if external_wake_prompt(option) || (!note.trim().is_empty() && external_wake_prompt(note)) {
+            return true;
+        }
+    }
+    let line = text.lines().next().unwrap_or("");
+    // A progress notice's body, anywhere in the prompt: the full and
+    // operator-full transports carry it below the first line.
+    (text.starts_with("[tend") && text.contains(EXTERNAL_NOTICE_MARK))
+        || (text.starts_with("[tend")
+            && (line.contains("external participant") || line.contains("external assignment")))
+        || (line.contains(" external assignments have a new question")
+            && line
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| n.parse::<usize>().is_ok()))
+        || (text.starts_with("[tend")
+            && line.match_indices("reply from unknown@").any(|(at, m)| {
+                // `unknown@` with no pane after it: an external endpoint.
+                line[at + m.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c == '%' || c.is_alphanumeric()))
+            }))
+}
+
+/// Whether `text` holds one of tend's external wake prompts anywhere, not
+/// only from its start ([`external_wake_prompt`] read from its start and
+/// from every `[tend`, mid-line too), or any of their marks anywhere: the
+/// external notice mark ([`EXTERNAL_NOTICE_MARK`]) or "external
+/// assignments have a new question". A check's output, a summary, a tail
+/// or a capture can print one after lines of its own. The one test for
+/// free text a paired device or a public reader gets; the operator's own
+/// views keep [`external_wake_prompt`].
+#[must_use]
+pub fn holds_external_wake(text: &str) -> bool {
+    if text.contains(EXTERNAL_NOTICE_MARK)
+        || text.contains("external assignments have a new question")
+    {
+        return true;
+    }
+    // Every other wording tend has used starts at a `[tend` mark.
+    std::iter::once(0)
+        .chain(text.match_indices("[tend").map(|(at, _)| at))
+        .any(|at| text.get(at..).is_some_and(external_wake_prompt))
+}
+
+/// Every string of `value`, at any depth, that holds one of tend's external
+/// wake prompts anywhere ([`holds_external_wake`], read on the whole
+/// string) reads [`redact::PLACEHOLDER`]. A check's outcome or a test's
+/// evidence (an object with a `command` and a `tail`) keeps its `tail` only
+/// when `external_output` is `false` (its whole output classified ordinary
+/// before the tail was cut); flagged or absent (never classified), the tail
+/// reads as the placeholder and the flag is left out. `false` stays, so the
+/// projection is idempotent: a value projected again (a page projected for
+/// sizing, then the response projected whole) keeps the same ordinary
+/// tails. The one
+/// rule for every free-text field a paired device or a public reader gets
+/// from a decision or collaboration entry: a question's body, title, `decision.needed`, `recommendation`,
+/// options, an answer, update and progress bodies, receipt excerpts (taken
+/// whole, before they are cut). Ids and other structured strings are never
+/// wake prompts, so they are left as they are.
+pub fn hide_external_wake_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            if holds_external_wake(text) {
+                redact::PLACEHOLDER.clone_into(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(hide_external_wake_value),
+        Value::Object(fields) => {
+            // A check's outcome or a test's evidence (a `command` and a
+            // `tail`): its tail is kept only when its whole output was
+            // classified ordinary; flagged, or never classified (a record a
+            // released build stored), it goes with its flag. `false` stays
+            // on the object: a second pass (the response projected whole
+            // after the page was sized) reads it as classified, not as a
+            // released build's record.
+            let flag = fields.remove("external_output");
+            if flag == Some(Value::Bool(false)) {
+                fields.insert("external_output".into(), Value::Bool(false));
+            }
+            let check_tail = fields.contains_key("command")
+                && fields
+                    .get("tail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tail| !tail.is_empty());
+            if check_tail && flag != Some(Value::Bool(false)) {
+                fields.insert("tail".into(), redact::PLACEHOLDER.into());
+            }
+            fields.values_mut().for_each(hide_external_wake_value);
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// [`hide_external_wake_value`] over a typed response, through its JSON
+/// form; a value that does not read back (only strings change, so it never
+/// should) is replaced by its default, so nothing unclassified is returned.
+pub fn hide_external_wake_typed<T>(typed: &mut T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + Default,
+{
+    let classified = serde_json::to_value(&*typed).ok().and_then(|mut value| {
+        hide_external_wake_value(&mut value);
+        serde_json::from_value(value).ok()
+    });
+    *typed = classified.unwrap_or_else(|| {
+        tracing::warn!("a classified response did not read back; sending it empty");
+        T::default()
+    });
+}
+
+/// Take `last_prompt` out of a serialized agent row (or every row of an
+/// array, or of an object's `agents`) when it is an external wake prompt
+/// ([`external_wake_prompt`]): the field is left out entirely, with no
+/// marker. A `last_response` that is one goes too, and with it
+/// `awaiting_reply`, whose question is cut from that response's end and
+/// so no longer shows where it came from. For responses read by anyone
+/// but the operator.
+pub fn omit_external_wake(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(omit_external_wake),
+        serde_json::Value::Object(row) => {
+            let is_wake = |row: &serde_json::Map<String, serde_json::Value>, key: &str| {
+                row.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(holds_external_wake)
+            };
+            if is_wake(row, "last_prompt") {
+                row.remove("last_prompt");
+            }
+            if is_wake(row, "last_response") {
+                row.remove("last_response");
+                row.remove("awaiting_reply");
+            }
+            for child in row.values_mut() {
+                if child.is_array() || child.is_object() {
+                    omit_external_wake(child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Text a paired device must not get: derived from one of tend's external
+/// wake prompts ([`external_wake_prompt`], every wording it has had) or
+/// naming an id of the external shape, whole or cut at a line's edge
+/// ([`redact::redact_text`]). It reads the text alone, never which rows
+/// exist, so a made-up `xreq_…` reads exactly as a real one. Such a stored
+/// title, summary or message is replaced by a generic one on device output.
+#[must_use]
+pub fn stale_external_text(text: &str) -> bool {
+    holds_external_wake(text) || redact::redact_text(text).is_some()
+}
+
+/// `hello` capability: `snapshot` and `subscribe` take `public_omissions`
+/// and write each agent record with its own list of the fields a reader
+/// other than the operator never gets ([`public_omissions`],
+/// [`crate::state::Agent::public_omit`]), so a Fleet relay can send its
+/// host's public agent view (`fleet_agent_public_view_v1`).
+pub const AGENT_PUBLIC_VIEW_CAPABILITY: &str = "agent_public_view_v1";
+
+/// A copy of `agent` carrying, inside the record, the fields of that exact
+/// record a reader other than the operator never gets
+/// ([`public_omissions`]).
+#[must_use]
+pub fn with_public_omissions(agent: &crate::state::Agent) -> crate::state::Agent {
+    let mut copy = agent.clone();
+    copy.public_omit = None;
+    // A record that cannot be read whole carries no list: such a reader
+    // gets it without free text.
+    copy.public_omit = serde_json::to_value(&copy)
+        .ok()
+        .map(|value| public_omissions(&value));
+    copy
+}
+
+/// The top-level fields of a serialized agent row that a reader other than
+/// the operator never gets: an external wake prompt ([`omit_external_wake`])
+/// and any field whose text names an id of the external shape
+/// ([`omit_external_mentions`]), a whole field even when only part of it
+/// names one (`awaiting_reply` whose question names one).
+#[must_use]
+pub fn public_omissions(agent: &serde_json::Value) -> Vec<String> {
+    let mut public = agent.clone();
+    omit_external_wake(&mut public);
+    omit_external_mentions(&mut public);
+    agent
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(field, value)| public.get(field.as_str()) != Some(value))
+        .map(|(field, _)| field.clone())
+        .collect()
+}
+
+/// Take out of a serialized response, at any depth, every string that names
+/// an id of the external shape, whole or cut at a line's edge
+/// ([`redact::redact_text`]): an object's field is left out entirely, an
+/// array's item dropped. For agent records read by anyone but the operator:
+/// an agent's `pending_command` (`tend msg wait <id>` after a reply wake),
+/// or any other field that came to hold such an id, never shows it. It
+/// reads the text alone, never which rows exist; an id of a row made before
+/// external ids had their own shape (`req_…`) is not recognised in text.
+pub fn omit_external_mentions(value: &mut serde_json::Value) {
+    let named = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|s| redact::redact_text(s).is_some())
+    };
+    match value {
+        serde_json::Value::Array(items) => {
+            items.retain(|item| !named(item));
+            for item in items {
+                omit_external_mentions(item);
+            }
+        }
+        serde_json::Value::Object(row) => {
+            // A waiting question is cut from the last response, its context
+            // cut at the front: when that whole response names an external
+            // row or identity, the question goes with it, whatever part of
+            // the name the cut left.
+            if row.get("last_response").is_some_and(named) {
+                row.remove("awaiting_reply");
+            }
+            row.retain(|_, field| !named(field));
+            for field in row.values_mut() {
+                omit_external_mentions(field);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The SQL form of `NOT` [`involves_external`], over the indexed endpoint
+/// columns and a progress notice's stored body (constants only, no values
+/// bound).
+fn not_external_clause() -> String {
+    format!(
+        "NOT (from_room_host = '{EXTERNAL_ROOM_HOST}' OR to_room_host = '{EXTERNAL_ROOM_HOST}' \
+         OR substr(from_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
+         OR substr(to_agent_session_id, 1, {n}) = '{EXTERNAL_SESSION_PREFIX}' \
+         OR from_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
+         OR to_agent_session_id = '{EXTERNAL_OUTBOUND_SESSION}' \
+         OR (kind = 'notice' AND COALESCE(json_extract(payload, '$.from.console'), 0) = 1 \
+             AND substr(COALESCE(json_extract(payload, '$.body'), ''), 1, 6) = '[tend:' \
+             AND instr(COALESCE(json_extract(payload, '$.body'), ''), '{EXTERNAL_NOTICE_MARK}') > 0) \
+         OR COALESCE(json_extract(payload, '$.system_ask.external'), 0) = 1)",
+        n = EXTERNAL_SESSION_PREFIX.len(),
+    )
+}
+
+/// One open external participant's question, as a paired device's count of
+/// them reads it ([`CollaborationStore::open_external_questions`]): only
+/// what decides whom it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalQuestion {
+    pub workspace_id: Option<String>,
+    pub work_id: Option<String>,
+    pub from_session_id: String,
+}
+
+/// Which external participants' cards a decision read keeps
+/// ([`hidden_from_devices`]). Paired devices read with `Hide`; their count of
+/// waiting external cards reads `Only`. `Ordinary` is the operator's read
+/// of the same cards as `Hide` (left out at the source, so they take no page
+/// slot), in the operator's words: what Home's board holds for a Fleet host
+/// besides its external cards (`decision_ordinary_v1`). The default,
+/// `Include`, is the operator's read and is never written on the wire, so an
+/// older peer sees the request it knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCards {
+    #[default]
+    Include,
+    Hide,
+    Only,
+    Ordinary,
+}
+
+impl ExternalCards {
+    #[must_use]
+    pub fn is_include(&self) -> bool {
+        *self == Self::Include
+    }
+
+    /// Whether a read with this filter keeps `request`.
+    #[must_use]
+    pub fn keeps(self, request: &CollaborationRequest) -> bool {
+        match self {
+            Self::Include => true,
+            Self::Hide | Self::Ordinary => !hidden_from_devices(request),
+            Self::Only => hidden_from_devices(request),
+        }
+    }
+}
 
 /// A mailbox endpoint that is an external participant's engagement rather than
 /// a pane-hosted agent or the operator console. It is keyed by participant and
@@ -946,7 +1391,9 @@ pub struct ReplyWakeBatch {
     /// Reserved replies, oldest reply first.
     pub requests: Vec<CollaborationRequest>,
     /// Further owed replies for the same sender that did not fit this batch.
-    /// They stay owed and are offered by a later batch.
+    /// They stay owed and are offered by a later batch. A reply wake counts
+    /// only ordinary ones (an external participant's reply is never
+    /// counted ahead of the batch that names it).
     pub remaining: usize,
 }
 
@@ -1059,6 +1506,9 @@ struct OperatorGuard {
     submission: Option<crate::decision::Submission>,
     /// Seen's mark (`fyi.rs`), written with its reply.
     seen: Option<fyi::SeenMark>,
+    /// A paired device's answer: an external row ([`involves_external`])
+    /// reads as no such request, checked under the transaction lock.
+    device: bool,
 }
 
 /// A progress report or guidance update, separate from the one terminal reply.
@@ -2082,11 +2532,9 @@ impl CollaborationReadView {
             Self::Full => {}
             Self::Metadata => request.omit_list_bodies(),
             Self::Preview => {
-                let body = request.body.chars().take(256).collect();
-                let reply = request
-                    .reply
-                    .as_ref()
-                    .map(|reply| reply.body.chars().take(256).collect::<String>());
+                let preview = |text: &str| redact::cut_chars(text, 256).unwrap_or(text).to_owned();
+                let body = preview(&request.body);
+                let reply = request.reply.as_ref().map(|reply| preview(&reply.body));
                 request.omit_list_bodies();
                 request.body = body;
                 if let (Some(reply), Some(body)) = (&mut request.reply, reply) {
@@ -2179,7 +2627,14 @@ impl CollaborationRequest {
 /// Indexed collaboration-history filters. `since` is inclusive; `cursor` is
 /// exclusive. Room matching is exact across host, socket and tmux window id.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent wire filters, each defaulting off
 pub struct CollaborationQuery {
+    /// Leave out every row an external participant is part of
+    /// ([`involves_external`]) before paging/counting: what a reader who is
+    /// not the operator (a `public_read` visitor, a viewer, a paired device)
+    /// gets, so no participant or engagement id, page slot or total shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_external: bool,
     /// Apply the canonical pending-human-response predicate before paging/counting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub human_only: bool,
@@ -2952,10 +3407,77 @@ fn collaboration_search_paths() -> &'static [&'static str] {
     ]
 }
 
-fn collaboration_search_text(request: &CollaborationRequest, bodies: bool) -> String {
-    let value = serde_json::to_value(request).expect("collaboration request serializes");
-    let mut fields = collaboration_search_paths()
+/// The search paths a reader matches: one who is not the operator never
+/// matches a row by its link to another (`thread_id`, `parent_request_id`),
+/// which can name an external row that reader does not get
+/// ([`CollaborationQuery::hide_external`]).
+fn searched_paths(hide_external: bool) -> impl Iterator<Item = &'static str> {
+    collaboration_search_paths()
         .iter()
+        .copied()
+        .filter(move |path| {
+            !hide_external || !matches!(*path, "$.thread_id" | "$.parent_request_id")
+        })
+}
+
+/// Whether a searched field may hold a word of the external shape (an
+/// `xreq_`/`xdispatch-` id, an `_x`/`-x` tail, or a generated external
+/// participant or engagement id, `external_`/`engagement_`; case
+/// ignored): for a
+/// reader who is not the operator such a field is matched as the
+/// placeholder alone ([`redact::PLACEHOLDER`]), never by what it holds, so
+/// neither a match nor a total confirms text the response masks. Broader
+/// than the redactor on purpose (it is also written in SQL,
+/// [`masked_search_field_sql`]): a field it catches that is not masked is
+/// only harder to find, by its own visible content, never by what exists.
+fn may_hold_external(field: &str) -> bool {
+    let field = field.to_ascii_lowercase();
+    [
+        "xreq_",
+        "xdispatch-",
+        "_x",
+        "-x",
+        "external_",
+        "engagement_",
+    ]
+    .iter()
+    .any(|marker| field.contains(marker))
+}
+
+/// Whether any value `query` carries may hold a word of the external shape
+/// ([`may_hold_external`]): every string of its serialized form, so a new
+/// filter is covered without being listed here. A query that cannot be
+/// read whole counts as one that may.
+fn query_may_name_external(query: &CollaborationQuery) -> bool {
+    fn any_string(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => may_hold_external(text),
+            serde_json::Value::Array(items) => items.iter().any(any_string),
+            serde_json::Value::Object(fields) => fields.values().any(any_string),
+            _ => false,
+        }
+    }
+    serde_json::to_value(query).map_or(true, |value| any_string(&value))
+}
+
+/// [`may_hold_external`] over a SQL text expression.
+fn masked_search_field_sql(expr: &str) -> String {
+    format!(
+        "CASE WHEN instr(lower({expr}), 'xreq_') > 0 OR instr(lower({expr}), 'xdispatch-') > 0 \
+         OR instr(lower({expr}), '_x') > 0 OR instr(lower({expr}), '-x') > 0 \
+         OR instr(lower({expr}), 'external_') > 0 OR instr(lower({expr}), 'engagement_') > 0 \
+         THEN '{placeholder}' ELSE {expr} END",
+        placeholder = redact::PLACEHOLDER,
+    )
+}
+
+fn collaboration_search_text(
+    request: &CollaborationRequest,
+    bodies: bool,
+    hide_external: bool,
+) -> String {
+    let value = serde_json::to_value(request).expect("collaboration request serializes");
+    let mut fields = searched_paths(hide_external)
         .filter_map(|path| {
             value.pointer(&format!(
                 "/{}",
@@ -2967,6 +3489,13 @@ fn collaboration_search_text(request: &CollaborationRequest, bodies: bool) -> St
             value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_string)
+        })
+        .map(|field| {
+            if hide_external && may_hold_external(&field) {
+                redact::PLACEHOLDER.to_owned()
+            } else {
+                field
+            }
         })
         .collect::<Vec<_>>();
     if bodies {
@@ -2994,9 +3523,15 @@ fn append_search_query_filters(
         }
     }
     if let Some(search) = &query.search {
-        let mut fields = collaboration_search_paths()
-            .iter()
+        let mut fields = searched_paths(query.hide_external)
             .map(|path| format!("COALESCE(CAST(json_extract(payload, '{path}') AS TEXT), '')"))
+            .map(|field| {
+                if query.hide_external {
+                    masked_search_field_sql(&field)
+                } else {
+                    field
+                }
+            })
             .collect::<Vec<_>>();
         if query.search_bodies {
             fields.extend(
@@ -3128,6 +3663,9 @@ fn query_connection(
     if let Some(kind) = query.kind {
         clauses.push("kind = ?".to_string());
         values.push(Value::Text(request_kind_name(kind).to_string()));
+    }
+    if query.hide_external {
+        clauses.push(not_external_clause());
     }
     if query.human_only {
         clauses.push("status IN ('queued', 'claimed') AND kind != 'notice' AND json_extract(payload, '$.to.console') = 1 AND json_extract(payload, '$.expects_reply') = 1".to_string());
@@ -3329,7 +3867,7 @@ fn request_matches_query(request: &CollaborationRequest, query: &CollaborationQu
         })
         && query.request_id.as_ref().is_none_or(|id| request.id == *id)
         && query.search.as_ref().is_none_or(|search| {
-            collaboration_search_text(request, query.search_bodies)
+            collaboration_search_text(request, query.search_bodies, query.hide_external)
                 .to_ascii_lowercase()
                 .contains(&search.to_ascii_lowercase())
         })
@@ -3352,6 +3890,7 @@ fn request_matches_query(request: &CollaborationRequest, query: &CollaborationQu
         && query.kind.is_none_or(|kind| request.kind == kind)
         && query.status.is_none_or(|status| request.status == status)
         && (!query.human_only || request.needs_human_response())
+        && (!query.hide_external || !involves_external(request))
         && query
             .room
             .as_ref()
@@ -3472,6 +4011,12 @@ pub struct CollaborationStore {
     /// reply) under the transaction lock, so a revoked/expired engagement cannot
     /// be written to even by a call that raced the close.
     external_closed_endpoints: std::sync::Mutex<HashMap<String, String>>,
+    /// The ids of external rows retention has removed, kept for good
+    /// (`collaboration_external_tombstones`): text stored elsewhere (a
+    /// review summary, an Undo title) can still name one, and readers other
+    /// than the operator must keep not learning it
+    /// ([`Self::external_request_ids`]).
+    external_tombstones: std::sync::Mutex<HashSet<String>>,
 }
 
 impl CollaborationStore {
@@ -3512,6 +4057,7 @@ impl CollaborationStore {
             external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
+            external_tombstones: std::sync::Mutex::new(HashSet::new()),
             changes,
         })
     }
@@ -3593,6 +4139,41 @@ impl CollaborationStore {
         for request in requests.values_mut() {
             request.normalize_loaded_reply_wake();
         }
+        // System asks written before they carried it: one that answers for
+        // an external participant's row is an external row itself.
+        let wrapping: Vec<String> = requests
+            .values()
+            .filter(|request| {
+                request
+                    .system_ask
+                    .as_ref()
+                    .is_some_and(|state| !state.external)
+                    && system_asks::wraps_external(request, |id| requests.get(id))
+            })
+            .map(|request| request.id.clone())
+            .collect();
+        for id in &wrapping {
+            if let Some(state) = requests
+                .get_mut(id)
+                .and_then(|request| request.system_ask.as_mut())
+            {
+                state.external = true;
+            }
+        }
+        if let (Some(database), false) = (&database, wrapping.is_empty()) {
+            database.with_connection(|connection| {
+                for id in &wrapping {
+                    write_request(connection, &requests[id], false)?;
+                }
+                Ok(())
+            })?;
+        }
+        let tombstones = match &database {
+            Some(database) => database.with_connection(|connection| {
+                external::load_tombstones(connection).map_err(CollaborationError::Database)
+            })?,
+            None => HashSet::new(),
+        };
         let (changes, _) = watch::channel(0);
         let store = Arc::new(Self {
             opts: options,
@@ -3620,6 +4201,7 @@ impl CollaborationStore {
             external_outbound: std::sync::RwLock::new(None),
             external_update_keys: std::sync::Mutex::new(HashMap::new()),
             external_closed_endpoints: std::sync::Mutex::new(HashMap::new()),
+            external_tombstones: std::sync::Mutex::new(tombstones),
             changes,
         });
         store.apply_retention().await?;
@@ -4031,15 +4613,28 @@ impl CollaborationStore {
         // Rechecked at the write boundary too: staging awaits after this.
         let external_deadline = input.external_expires_at;
         let now = OffsetDateTime::now_utc();
-        let id = dispatch_request_id(&input, now)?;
+        let external_row = new_row_external(&from, &to, input.kind, &body);
+        let id = dispatch_request_id(&input, now, external_row)?;
         {
             let requests = self.requests.read().await;
-            if let Some(existing) = requests.get(&id) {
+            // A dispatch id names one row whatever its shape: the row a
+            // retry finds may be one stored under the other shape (an
+            // external dispatch committed before external ids had their own
+            // shape is `dispatch-<uuid>`).
+            let other_shape = input
+                .dispatch_id
+                .as_deref()
+                .and_then(|dispatch_id| uuid::Uuid::parse_str(dispatch_id).ok())
+                .map(|uuid| dispatch_row_id(&uuid, !external_row));
+            if let Some(existing) = requests
+                .get(&id)
+                .or_else(|| other_shape.as_ref().and_then(|other| requests.get(other)))
+            {
                 let same = dispatch_matches(existing, &from, &to, &input, &body);
                 return if same {
                     Ok(existing.clone())
                 } else {
-                    Err(CollaborationError::DispatchConflict(id))
+                    Err(CollaborationError::DispatchConflict(existing.id.clone()))
                 };
             }
             // A repeated call without its dispatch ID may now see a ready
@@ -4091,6 +4686,19 @@ impl CollaborationStore {
         };
         let supplied_thread_id = normalize_optional_id(input.thread_id).or(inherited_thread);
         let parent_request_id = normalize_optional_id(input.parent_request_id);
+        // A thread id of the external shape is only ever an external row's:
+        // an ordinary row may not name one as its own thread, so no
+        // ordinary row's link (or a filter on it) says whether such a row
+        // exists.
+        if parent_request_id.is_none()
+            && supplied_thread_id.as_deref().is_some_and(external_id_shape)
+            && !new_row_external(&from, &to, input.kind, &body)
+        {
+            return Err(CollaborationError::InvalidDispatch(
+                "only an external participant's row may start a thread of the external shape"
+                    .into(),
+            ));
+        }
         let thread_id = if let Some(parent_request_id) = parent_request_id.as_deref() {
             let requests = self.requests.read().await;
             let parent = requests
@@ -4732,6 +5340,53 @@ impl CollaborationStore {
         .await
     }
 
+    /// A paired device's answer through the operator console: as
+    /// [`Self::reply_as_operator`] (or a plain reply without a key, or an
+    /// explicit approval decision), and an external row reads as
+    /// [`CollaborationError::NotFound`], decided on the row under the
+    /// transaction lock: a card that became external after the route's
+    /// check is never closed by a device.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_for_device(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        status: RequestStatus,
+        body: String,
+        report: Option<TaskReport>,
+        approval: Option<OperatorApproval>,
+        generation: Option<u64>,
+        submission: Option<crate::decision::Submission>,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        if !caller.console || submission.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(CollaborationError::InvalidOperatorApproval(
+                request_id.to_string(),
+            ));
+        }
+        let status = match approval.as_ref().map(|approval| approval.decision) {
+            Some(ApprovalDecision::Approved) => RequestStatus::Completed,
+            Some(ApprovalDecision::Declined) => RequestStatus::Declined,
+            None => status,
+        };
+        Box::pin(self.reply_with_provenance(
+            caller,
+            request_id,
+            status,
+            body,
+            Vec::new(),
+            report,
+            approval,
+            OperatorGuard {
+                generation,
+                submission,
+                device: true,
+                ..OperatorGuard::default()
+            },
+            None,
+        ))
+        .await
+    }
+
     /// The person declines `request_id` as the operator console, as the
     /// dashboard's decline records it (`decision_decline`): its asker gets
     /// `note`, or [`DECLINED_WITHOUT_REASON`] for none, whether or not it is
@@ -4753,6 +5408,23 @@ impl CollaborationStore {
             None,
         ))
         .await
+    }
+
+    /// The checks every reply's body passes before its request is looked
+    /// up: not empty once trimmed, within the message size. A route that
+    /// turns a request away without reaching the store runs them first, so
+    /// a hidden request and an unknown one answer a bad body alike.
+    pub fn check_reply_body(&self, body: &str) -> Result<(), CollaborationError> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(CollaborationError::EmptyMessage);
+        }
+        if body.len() > self.opts.max_message_bytes {
+            return Err(CollaborationError::MessageTooLarge(
+                self.opts.max_message_bytes,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn recover_start(
@@ -4805,6 +5477,7 @@ impl CollaborationStore {
             start_attempt,
             submission,
             seen,
+            device,
         } = guard;
         self.ensure_enabled()?;
         if !matches!(
@@ -4826,14 +5499,7 @@ impl CollaborationStore {
         // A refusal without a reason is no more useful than an empty
         // completion, so this holds for every terminal status.
         let body = body.trim().to_string();
-        if body.is_empty() {
-            return Err(CollaborationError::EmptyMessage);
-        }
-        if body.len() > self.opts.max_message_bytes {
-            return Err(CollaborationError::MessageTooLarge(
-                self.opts.max_message_bytes,
-            ));
-        }
+        self.check_reply_body(&body)?;
         let _transaction = self.transaction_lock.lock().await;
         let mut staged = self.stage_request_rows(&[request_id]).await;
         if staged
@@ -4858,6 +5524,12 @@ impl CollaborationStore {
             let request = requests
                 .get_mut(request_id)
                 .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            // Decided on the row as it stands now, under the lock: a card
+            // that became external since the device's read (a gone sender's
+            // item taking an external reply) is no such request for it.
+            if device && involves_external(request) {
+                return Err(CollaborationError::NotFound(request_id.to_string()));
+            }
             if !addresses(&request.to, caller) {
                 return Err(CollaborationError::NotParticipant(request_id.to_string()));
             }
@@ -5063,6 +5735,28 @@ impl CollaborationStore {
         self.read_for(caller, request_id, false).await
     }
 
+    /// A paired device's exact read (relayed over Fleet), under the
+    /// transaction lock: an external row (or a pruned one's id) reads
+    /// exactly as an unknown id, before anything else is looked at. The
+    /// caller redacts what it returns by shape ([`redact`]).
+    pub async fn peek_for_device(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let ids = self.external_request_ids().await;
+        if ids.contains(request_id) {
+            return Err(CollaborationError::NotFound(request_id.to_string()));
+        }
+        let request = self.read_for_locked(caller, request_id, false).await?;
+        if involves_external(&request) || external_id_shape(request_id) {
+            return Err(CollaborationError::NotFound(request_id.to_string()));
+        }
+        Ok(request)
+    }
+
     async fn read_for(
         &self,
         caller: &Participant,
@@ -5071,6 +5765,17 @@ impl CollaborationStore {
     ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
+        self.read_for_locked(caller, request_id, mark_reply_read)
+            .await
+    }
+
+    /// [`Self::read_for`] with the transaction lock already held.
+    async fn read_for_locked(
+        &self,
+        caller: &Participant,
+        request_id: &str,
+        mark_reply_read: bool,
+    ) -> Result<CollaborationRequest, CollaborationError> {
         let mut previous = None;
         let mut request = {
             let mut requests = self.requests.write().await;
@@ -5273,6 +5978,79 @@ impl CollaborationStore {
         query: &CollaborationQuery,
         offset: usize,
     ) -> Result<CollaborationPage, CollaborationError> {
+        if !query.hide_external {
+            return self
+                .query_page_locked(caller, mailbox, scope, query, offset)
+                .await;
+        }
+        // A reader who is not the operator learns no external row's id, and
+        // no filter confirms a value the response masks: when any value the
+        // query carries (every filter, the search text included, read off
+        // its serialized form, so a filter added later is covered too) may
+        // hold a word of the external shape ([`may_hold_external`]), it
+        // matches nothing, whether or not a row with such a value exists.
+        // Every other value can only equal or contain stored text that is
+        // shown as it is (the response masks only the external shape). The
+        // external rows themselves are left out of the query, and an
+        // ordinary row's link of the external shape (a human escalation
+        // under an external assignment) is left out of what it returns. All
+        // by shape alone: a row made before external ids had their own
+        // shape (`req_…`, `dispatch-…`) is hidden itself, but a link to it
+        // or a filter on its id reads as for any ordinary id.
+        if query_may_name_external(query) {
+            return Ok(CollaborationPage {
+                requests: Vec::new(),
+                total: 0,
+                has_more: false,
+                next_cursor: None,
+            });
+        }
+        let hidden = |id: &Option<String>| {
+            id.as_deref()
+                .is_some_and(|id| external_shape_at(id).is_some())
+        };
+        let mut page = self
+            .query_page_locked(caller, mailbox, scope, query, offset)
+            .await?;
+        for request in &mut page.requests {
+            if hidden(&request.parent_request_id) {
+                request.parent_request_id = None;
+            }
+            if hidden(&request.thread_id) {
+                request.thread_id = None;
+            }
+        }
+        Ok(page)
+    }
+
+    /// The ids of every external row ([`involves_external`]): what a reader
+    /// who is not the operator never learns, through a link, a filter or
+    /// any field of a row it does get. A thread rooted at an external row
+    /// carries its id.
+    ///
+    /// Includes the external rows retention has removed (tombstones), so a
+    /// text stored elsewhere that names one never shows it again.
+    pub async fn external_request_ids(&self) -> HashSet<String> {
+        let mut ids: HashSet<String> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| involves_external(request))
+            .map(|request| request.id.clone())
+            .collect();
+        ids.extend(self.external_tombstones.lock().unwrap().iter().cloned());
+        ids
+    }
+
+    async fn query_page_locked(
+        &self,
+        caller: &Participant,
+        mailbox: RequestMailbox,
+        scope: MailboxScope,
+        query: &CollaborationQuery,
+        offset: usize,
+    ) -> Result<CollaborationPage, CollaborationError> {
         if let Some(database) = &self.database {
             return database.with_connection(|connection| {
                 query_connection(
@@ -5340,7 +6118,15 @@ impl CollaborationStore {
         if request_ids.is_empty() {
             return Ok(0);
         }
-        self.delete_requests(&request_ids)?;
+        let external = {
+            let requests = self.requests.read().await;
+            request_ids
+                .iter()
+                .filter(|id| requests.get(*id).is_some_and(involves_external))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        self.delete_requests_keeping(&request_ids, &external)?;
         let mut requests = self.requests.write().await;
         for request_id in &request_ids {
             requests.remove(request_id);
@@ -5500,6 +6286,80 @@ impl CollaborationStore {
     /// always empty. The created attempt is the one `external_claim` accepts.
     /// A pane `from` keeps its reply-wake and sees the endpoint's updates on
     /// the request thread (external updates never wake; the metadata is read).
+    /// Whether `existing` is the external dispatch of `input` from `from`
+    /// to `endpoint`: the same identity check a retried dispatch with that
+    /// dispatch id gets ([`Self::external_dispatch`]: sender, recipient,
+    /// contract, body and every other field), so a row found under the id
+    /// is taken for this dispatch only when it is this dispatch.
+    #[must_use]
+    pub fn is_external_dispatch_of(
+        existing: &CollaborationRequest,
+        from: &Participant,
+        endpoint: &Participant,
+        input: &NewRequest,
+    ) -> bool {
+        let mut input = input.clone();
+        // As `external_dispatch` normalizes it before the commit.
+        input.paths.clear();
+        input.allow_path_overlap = false;
+        let body = input.body.trim().to_string();
+        // A request whose sender followed its slot ([`Self::rebind_sender`])
+        // is matched against the sender it was dispatched by: the first
+        // session it followed away from. Its present sender is a successor.
+        let original = existing
+            .sender_follow
+            .as_ref()
+            .and_then(|follow| follow.rebound_from.first());
+        if !from.console
+            && !existing.from.same_endpoint(from)
+            && original == Some(&from.agent_session_id)
+        {
+            let mut as_dispatched = existing.clone();
+            as_dispatched.from = from.clone();
+            return dispatch_matches(&as_dispatched, from, endpoint, &input, &body);
+        }
+        dispatch_matches(existing, from, endpoint, &input, &body)
+    }
+
+    /// How many assignments an external engagement holds open: the open
+    /// task requests the mailbox has bound to it under either dispatch id
+    /// shape (`xdispatch-<uuid>-x`, or `dispatch-<uuid>` as a released build
+    /// wrote it), whatever any outbound row says about them, plus each of
+    /// `unwritten` (dispatch uuids of rows on their way) the mailbox holds
+    /// under neither shape yet. Read in one pass under the transaction
+    /// lock, so a dispatch committing meanwhile is never missed.
+    pub async fn external_open_assignments(
+        &self,
+        engagement_id: &str,
+        unwritten: &[uuid::Uuid],
+    ) -> Result<usize, CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let requests = self.requests.read().await;
+        let open = requests
+            .values()
+            .filter(|request| {
+                !request.status.is_terminal()
+                    && request.kind == RequestKind::Task
+                    && request
+                        .to
+                        .external
+                        .as_ref()
+                        .is_some_and(|endpoint| endpoint.engagement_id == engagement_id)
+                    && (request.id.starts_with("dispatch-")
+                        || (request.id.starts_with("xdispatch-") && request.id.ends_with("-x")))
+            })
+            .count();
+        let pending = unwritten
+            .iter()
+            .filter(|uuid| {
+                !requests.contains_key(&dispatch_row_id(uuid, true))
+                    && !requests.contains_key(&dispatch_row_id(uuid, false))
+            })
+            .count();
+        Ok(open + pending)
+    }
+
     pub async fn external_dispatch(
         &self,
         from: Participant,
@@ -5760,6 +6620,56 @@ impl CollaborationStore {
         Ok(updated)
     }
 
+    /// The request as it stands when an owner answer with exactly this
+    /// body for `answers_seq` was already committed to it (the durable
+    /// owner-answer key), else `None`: whatever the request's state or its
+    /// engagement's liveness since. Writes nothing. The relay reads this
+    /// before any liveness check, so an answer that committed before a stop
+    /// is recorded as sent even after its engagement closed or expired.
+    pub async fn external_owner_answer_committed(
+        &self,
+        expected_endpoint: &Participant,
+        request_id: &str,
+        body: &str,
+        answers_seq: u64,
+    ) -> Result<Option<CollaborationRequest>, CollaborationError> {
+        self.ensure_enabled()?;
+        let Some(expected) = expected_endpoint.external.as_ref() else {
+            return Ok(None);
+        };
+        let body = body.trim();
+        let _transaction = self.transaction_lock.lock().await;
+        let staged = self.stage_request_rows(&[request_id]).await;
+        let Some(request) = staged.get(request_id) else {
+            return Ok(None);
+        };
+        let Some(live) = request.to.external.as_ref() else {
+            return Ok(None);
+        };
+        if external::endpoint_key(live) != external::endpoint_key(expected) {
+            return Ok(None);
+        }
+        let recipient_key = external::endpoint_key(live);
+        let payload = external::UpdatePayload {
+            body,
+            is_question: false,
+            recipient_key: &recipient_key,
+            attempt_id: "",
+            generation: answers_seq,
+        };
+        Ok(matches!(
+            self.check_update_key(
+                expected,
+                request_id,
+                external::KeyKind::OwnerAnswer,
+                &answers_seq.to_string(),
+                payload,
+            )?,
+            external::UpdateKeyCheck::Duplicate
+        )
+        .then(|| request.clone()))
+    }
+
     /// Append an **owner-approved answer authored by the console relay** into an
     /// external request's thread — the dashboard's in-process seam for replying
     /// to an external participant's question.
@@ -5803,9 +6713,12 @@ impl CollaborationStore {
     ///   approved while the engagement was still live. The close is the ordering
     ///   fence; the mailbox cannot observe the engagement transition otherwise.
     ///
-    /// This path also already refuses a non-open request, so a terminally closed
-    /// request's answer is refused regardless.
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // author/endpoint binding, liveness, durable at-most-one check and the append form one write boundary
+    /// This path also refuses a fresh answer to a non-open request. An exact
+    /// retry of an answer that already committed (the durable owner-answer
+    /// key, checked first) returns that answer whatever the request's state
+    /// or the engagement's liveness since.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    // author/endpoint binding, liveness, durable at-most-one check and the append form one write boundary
     pub async fn external_owner_answer(
         &self,
         author: &Participant,
@@ -5843,10 +6756,6 @@ impl CollaborationStore {
             });
         }
         let _transaction = self.transaction_lock.lock().await;
-        // A closed or expired engagement refuses the answer under the same lock
-        // the close takes, so an approval that raced the close is refused once it
-        // committed, and an answer past the engagement window is refused too.
-        self.ensure_endpoint_live(expected, expires_at)?;
         let mut staged = self.stage_request_rows(&[request_id]).await;
         // Binding and liveness under the write lock.
         let recipient_key = {
@@ -5865,12 +6774,12 @@ impl CollaborationStore {
                     "request {request_id} is no longer assigned to the approved endpoint"
                 )));
             }
-            if request.status.is_terminal() {
-                return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
-            }
             external::endpoint_key(live)
         };
-        // Durable at-most-one-answer-per-question check FIRST, comparing the
+        // Durable at-most-one-answer-per-question check FIRST (before the
+        // terminal and liveness checks: a retry of an answer that committed
+        // before a stop, on a question the participant has since finished or
+        // an engagement since closed, is that same answer, never a refusal), comparing the
         // stored payload fingerprint: an owner answer for this sequence with the
         // SAME body is an exact retry (return the current row, even after a newer
         // question arrived or the original question aged out); the same sequence
@@ -5904,6 +6813,17 @@ impl CollaborationStore {
                 });
             }
             external::UpdateKeyCheck::Fresh => {}
+        }
+        // A new answer: a closed or expired engagement refuses it under the
+        // same lock the close takes, so an approval that raced the close is
+        // refused once it committed, and an answer past the engagement window
+        // is refused too; so does a finished request.
+        self.ensure_endpoint_live(expected, expires_at)?;
+        if staged
+            .get(request_id)
+            .is_some_and(|request| request.status.is_terminal())
+        {
+            return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
         }
         // No prior answer: `answers_seq` must name a question update that is
         // still the latest one pending — it exists, is a question, and no later
@@ -6194,6 +7114,42 @@ impl CollaborationStore {
         Ok(cancelled)
     }
 
+    /// Append an `Updated` event for `request_id` to its external endpoint's
+    /// feed, with no new update: the relay restored a record the
+    /// participant reads (an owner answer it had committed earlier, whose
+    /// event a polling participant may already have consumed), so a poller
+    /// re-reads the request. Only for a request bound to that endpoint.
+    pub async fn external_announce_update(
+        &self,
+        endpoint: &Participant,
+        request_id: &str,
+    ) -> Result<(), CollaborationError> {
+        let external = Self::require_external(endpoint)?.clone();
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let bound = {
+            let requests = self.requests.read().await;
+            let request = requests
+                .get(request_id)
+                .ok_or_else(|| CollaborationError::NotFound(request_id.to_string()))?;
+            request.to.external.as_ref().is_some_and(|live| {
+                external::endpoint_key(live) == external::endpoint_key(&external)
+            })
+        };
+        if !bound {
+            return Err(CollaborationError::NotParticipant(request_id.to_string()));
+        }
+        self.persist_requests_with_events(
+            &[],
+            &[(
+                external,
+                external::ExternalEventKind::Updated,
+                request_id.to_string(),
+            )],
+            &[],
+        )
+    }
+
     /// Read an external endpoint's event feed after cursor `after`, oldest
     /// first. The feed is the only way an external endpoint learns of mailbox
     /// changes: it is never woken. A cursor is valid while its request rows are
@@ -6482,7 +7438,16 @@ impl CollaborationStore {
                 return Ok(None);
             }
             owed.sort();
-            let remaining = owed.len().saturating_sub(REPLY_WAKE_BATCH_LIMIT);
+            // Only ordinary replies past the batch are counted: the prompt
+            // says how many more follow, and a count that included an
+            // external participant's reply would tell anyone who reads the
+            // agent's last prompt that one exists (each external reply is
+            // marked in the batch that carries it instead).
+            let remaining = owed
+                .iter()
+                .skip(REPLY_WAKE_BATCH_LIMIT)
+                .filter(|(_, id)| requests.get(id).is_some_and(|r| !involves_external(r)))
+                .count();
             let token = self.reply_wake_tokens.fetch_add(1, Ordering::Relaxed);
             let reserved: Vec<_> = owed
                 .into_iter()
@@ -6789,6 +7754,20 @@ impl CollaborationStore {
         self.requests.read().await.get(id).cloned()
     }
 
+    /// Store row `from` under the id `to` instead, as a row written before
+    /// ids had their present shape would be (a legacy external
+    /// `dispatch-<uuid>` or `req_…`).
+    #[cfg(test)]
+    pub(crate) async fn rekey_for_test(&self, from: &str, to: &str) {
+        let mut requests = self.requests.write().await;
+        let mut row = requests.remove(from).expect("row to rekey");
+        row.id = to.to_owned();
+        if row.thread_id.as_deref() == Some(from) {
+            row.thread_id = Some(to.to_owned());
+        }
+        requests.insert(to.to_owned(), row);
+    }
+
     /// Total stored rows, for tests that assert a refused write created none.
     #[cfg(test)]
     pub(crate) async fn open_count_for_test(&self) -> usize {
@@ -6963,7 +7942,7 @@ impl CollaborationStore {
                             row.status = RequestStatus::Cancelled;
                             row.retirement = Some(RequestRetirement {
                                 reason: "engagement expired".into(),
-                                evidence: "dispatch committed after the engagement deadline".into(),
+                                evidence: DISPATCH_AFTER_DEADLINE_EVIDENCE.into(),
                                 at: now,
                             });
                         }
@@ -7168,15 +8147,33 @@ impl CollaborationStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn delete_requests(&self, request_ids: &[String]) -> Result<(), CollaborationError> {
+        self.delete_requests_keeping(request_ids, &[])
+    }
+
+    /// Delete `request_ids`, keeping the ids of the external rows among them
+    /// (`external`) as tombstones in the same transaction
+    /// ([`Self::external_request_ids`]).
+    fn delete_requests_keeping(
+        &self,
+        request_ids: &[String],
+        external: &[String],
+    ) -> Result<(), CollaborationError> {
         if !request_ids.is_empty() {
             self.read_revision.fetch_add(1, Ordering::SeqCst);
         }
         let Some(database) = &self.database else {
+            self.external_tombstones
+                .lock()
+                .unwrap()
+                .extend(external.iter().cloned());
             return Ok(());
         };
         database.with_connection(|connection| {
             let transaction = connection.transaction()?;
+            external::record_tombstones(&transaction, external)
+                .map_err(CollaborationError::Database)?;
             {
                 let mut statement =
                     transaction.prepare("DELETE FROM collaboration_requests WHERE id = ?1")?;
@@ -7194,6 +8191,10 @@ impl CollaborationStore {
             external::delete_keys_for_requests(&transaction, request_ids)
                 .map_err(CollaborationError::Database)?;
             transaction.commit()?;
+            self.external_tombstones
+                .lock()
+                .unwrap()
+                .extend(external.iter().cloned());
             Ok(())
         })
     }
@@ -7932,9 +8933,31 @@ pub async fn room_context(
 }
 
 fn next_request_id(now: OffsetDateTime) -> String {
+    request_id_for(now, false)
+}
+
+/// A new row's id: `req_<nanos>_<n>`, or for an external row
+/// `xreq_<nanos>_<n>_x` ([`EXTERNAL_ID_PREFIXES`]).
+fn request_id_for(now: OffsetDateTime, external: bool) -> String {
+    mint_request_id(now, external, &REQUEST_COUNTER, &EXTERNAL_REQUEST_COUNTER)
+}
+
+/// [`request_id_for`] over the given counters: an external row takes the
+/// next of `external_counter` only, an ordinary row of `ordinary` only.
+fn mint_request_id(
+    now: OffsetDateTime,
+    external: bool,
+    ordinary: &AtomicU64,
+    external_counter: &AtomicU64,
+) -> String {
     let nanos = now.unix_timestamp_nanos();
-    let counter = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("req_{nanos:x}_{counter:x}")
+    if external {
+        let counter = external_counter.fetch_add(1, Ordering::Relaxed);
+        format!("xreq_{nanos:x}_{counter:x}_x")
+    } else {
+        let counter = ordinary.fetch_add(1, Ordering::Relaxed);
+        format!("req_{nanos:x}_{counter:x}")
+    }
 }
 
 /// `claude`, then `claude2`, `claude3`… — the first name in the family the
@@ -8042,8 +9065,126 @@ pub(crate) mod test_support {
     }
 }
 
+#[cfg(all(test, feature = "dashboard"))]
+impl CollaborationStore {
+    /// Close a stored row in memory as `Cancelled` with this retirement
+    /// evidence, as the mailbox itself does (a dispatch committed past its
+    /// deadline, a revoke): for tests that need a row in that state without
+    /// racing a clock.
+    pub(crate) async fn cancel_in_memory_for_test(&self, request_id: &str, evidence: &str) {
+        let mut requests = self.requests.write().await;
+        let row = requests.get_mut(request_id).expect("a stored row");
+        row.status = RequestStatus::Cancelled;
+        row.retirement = Some(RequestRetirement {
+            reason: "test".into(),
+            evidence: evidence.into(),
+            at: OffsetDateTime::now_utc(),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A wake printed after lines of its own, or mid-line, or only its
+    /// mark: [`super::holds_external_wake`] finds each where the
+    /// start-anchored classifier does not, and every device projection
+    /// that uses it reads such a string as the placeholder.
+    #[test]
+    fn an_embedded_wake_is_found_anywhere() {
+        let mark = super::EXTERNAL_NOTICE_MARK;
+        let notice =
+            format!("[tend:dispatch-secret-1] @muse{mark}an update: the vendor list is private");
+        let full = "[tend] reply from unknown@ about your work: ship it";
+        let nudge = "2 external assignments have a new question from @muse.";
+        assert!(super::external_wake_prompt(&notice) && super::external_wake_prompt(full));
+        let embedded = [
+            format!("build ok\n{notice}"),
+            format!("status: {full}"),
+            format!("ran 3 checks\n  {full}\nall green"),
+            format!("@muse{mark}1 new update(s)"),
+            format!("note: {nudge}"),
+        ];
+        for text in &embedded {
+            assert!(!super::external_wake_prompt(text), "{text}");
+            assert!(super::holds_external_wake(text), "{text}");
+            let mut value = serde_json::json!({"a": [text]});
+            super::hide_external_wake_value(&mut value);
+            assert_eq!(value["a"][0], super::redact::PLACEHOLDER, "{text}");
+            assert!(super::stale_external_text(text), "{text}");
+            assert_eq!(
+                crate::decision::receipt_excerpt_for(text, true),
+                super::redact::PLACEHOLDER
+            );
+            let mut row = serde_json::json!({"last_prompt": text, "state": "idle"});
+            super::omit_external_wake(&mut row);
+            assert_eq!(row, serde_json::json!({"state": "idle"}), "{text}");
+        }
+        for text in [
+            "build ok\n3 passed",
+            "[tend] a note",
+            "an external participant joined",
+        ] {
+            assert!(!super::holds_external_wake(text), "{text}");
+        }
+        // A check's outcome flagged `external_output`, or never classified
+        // (no flag: a record a released build stored): its tail goes, the
+        // flag with it; classified ordinary, the tail stays.
+        for flag in [Some(true), None] {
+            let mut flagged =
+                serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9"});
+            if let Some(flag) = flag {
+                flagged["external_output"] = flag.into();
+            }
+            // Projected twice (sized, then the response): the same.
+            for _ in 0..2 {
+                super::hide_external_wake_value(&mut flagged);
+                assert_eq!(
+                    flagged,
+                    serde_json::json!({"kind": "test", "command": "cargo test", "tail": super::redact::PLACEHOLDER}),
+                    "{flag:?}"
+                );
+            }
+        }
+        // Classified ordinary: the tail and its `false` stay, on every pass.
+        let mut plain = serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9", "external_output": false});
+        let projected = plain.clone();
+        for _ in 0..2 {
+            super::hide_external_wake_value(&mut plain);
+            assert_eq!(plain, projected);
+        }
+        // An empty tail, or a `tail` outside a check, is left as it is.
+        let mut empty = serde_json::json!({"command": "cargo test", "tail": ""});
+        super::hide_external_wake_value(&mut empty);
+        assert_eq!(empty["tail"], "");
+        let mut other = serde_json::json!({"tail": "line 9"});
+        super::hide_external_wake_value(&mut other);
+        assert_eq!(other["tail"], "line 9");
+    }
+
+    /// A list preview's 256-character body never ends inside an external
+    /// endpoint's generated id.
+    #[tokio::test]
+    async fn a_list_preview_never_splits_an_external_id() {
+        let identity = super::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut request = mailbox
+            .create(
+                participant("%1", "sender"),
+                Participant::operator_console(),
+                NewRequest {
+                    body: format!("{} {id} done", "w".repeat(256 - 13)),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        super::CollaborationReadView::Preview.apply(&mut request);
+        assert!(!request.body.contains("external_"), "{}", request.body);
+        assert!(request.body.starts_with("www"), "{}", request.body);
+    }
+
     #[tokio::test]
     async fn overview_is_body_free_room_scoped_and_does_not_consume_messages() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
@@ -13054,6 +14195,27 @@ mod tests {
         );
     }
 
+    /// The fields a reader other than the operator never gets: an external
+    /// wake prompt, and any field naming an external row, whole (a nested
+    /// question too); the rest stay.
+    #[test]
+    fn public_omissions_name_the_fields_to_leave_out() {
+        let agent = serde_json::json!({
+            "agent_session_id": "s1",
+            "state": "idle",
+            "last_prompt": "[tend:req_zz_9] Completed reply from an external participant is ready.",
+            "pending_command": "tend msg wait xreq_ab_1_x",
+            "awaiting_reply": {"question": "reply to [tend:xreq_ab_1_x]?"},
+            "last_response": "about req_ab_10, not an external one",
+        });
+        let mut omitted = super::public_omissions(&agent);
+        omitted.sort();
+        assert_eq!(
+            omitted,
+            ["awaiting_reply", "last_prompt", "pending_command"]
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one planted history covers every whole-thread retention guard
     async fn retention_prunes_only_whole_old_terminal_threads() {
@@ -13196,6 +14358,7 @@ mod purpose_promote_tests;
 #[cfg(test)]
 mod recipient_slot_tests;
 mod recovery;
+pub mod redact;
 mod retirement;
 pub mod sender_follow;
 pub mod start_failed;

@@ -1931,3 +1931,58 @@ fn a_device_link_survives_a_restart_and_an_older_store_gains_the_table() {
     reopened.revoke_participant(&linked).unwrap();
     assert!(reopened.principal_for_device("dev_1").is_none());
 }
+
+/// A stored action or input level this build cannot read (a newer build
+/// wrote it) is reported on reload, never dropped or folded into a denial:
+/// an action missing from the readable set is `Unreadable`, not
+/// `ActionNotAllowed`.
+#[test]
+fn an_unreadable_stored_authority_is_no_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("external.sqlite3");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (engagement_id, access) = {
+        let ext = rt.block_on(External::open(Some(path.clone()))).unwrap();
+        let (id, access, _) = approve(&ext, "dots");
+        let engagement = ext
+            .open_engagement(
+                &id,
+                "local",
+                "ws",
+                "work-1",
+                i64::MAX,
+                vec![Action::Converse, Action::TextResult],
+                InputLevel::Excerpts,
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        drop(ext);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE engagements SET actions = 'converse,future_action', \
+                 input_level = 'future_level' WHERE id = ?1",
+                [&engagement.id],
+            )
+            .unwrap();
+        (engagement.id, access)
+    };
+    let reopened = rt.block_on(External::open(Some(path))).unwrap();
+    let engagement = reopened
+        .engagements()
+        .into_iter()
+        .find(|e| e.id == engagement_id)
+        .unwrap();
+    assert_eq!(engagement.actions, vec![Action::Converse]);
+    assert!(engagement.actions_unreadable);
+    assert!(engagement.input_level_unreadable);
+    let principal = reopened.authenticate(Some(&bearer(&access))).unwrap();
+    let gate =
+        |op| reopened.engagement_for(&principal, &engagement_id, op, "local", "ws", "work-1");
+    assert!(gate(Action::Converse).is_ok());
+    assert_eq!(
+        gate(Action::TextResult).unwrap_err(),
+        super::EngagementError::Unreadable
+    );
+}

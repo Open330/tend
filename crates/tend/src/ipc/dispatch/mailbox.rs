@@ -67,7 +67,7 @@ pub(super) async fn handle(
             collaboration_get(ctx, conn, turn, body).await
         }
         body @ RequestBody::CollaborationPeek { .. } => {
-            collaboration_peek(ctx, conn, turn, body).await
+            Box::pin(collaboration_peek(ctx, conn, turn, body)).await
         }
         body @ RequestBody::CollaborationWait { .. } => {
             collaboration_wait(ctx, conn, turn, body).await
@@ -1027,6 +1027,7 @@ async fn collaboration_reply(
         artifacts,
         view,
         report,
+        device,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply")
@@ -1049,13 +1050,35 @@ async fn collaboration_reply(
         )
         .await;
         let response = match topology.resolve_origin(&origin) {
-            Ok(current) => match collaboration
-                .reply_with_report(&current, &request_id, status, body, artifacts, report)
-                .await
-            {
-                Ok(request) => Response::with_collaboration_request(request),
-                Err(error) => Response::err(error.to_string()),
-            },
+            Ok(current) => {
+                if device {
+                    // A paired device's answer, relayed: an external row is no
+                    // such request, decided under the lock.
+                    device_response(
+                        collaboration
+                            .reply_for_device(
+                                &current,
+                                &request_id,
+                                status,
+                                body,
+                                report,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await,
+                        &request_id,
+                    )
+                } else {
+                    collaboration
+                        .reply_with_report(&current, &request_id, status, body, artifacts, report)
+                        .await
+                        .map_or_else(
+                            |error| Response::err(error.to_string()),
+                            Response::with_collaboration_request,
+                        )
+                }
+            }
             Err(error) => Response::err(error.to_string()),
         };
         *pending_audit = Some(collaboration_audit_entry(
@@ -1087,6 +1110,7 @@ async fn collaboration_reply_submitted(
         body,
         generation,
         submission,
+        device,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_reply_submitted")
@@ -1107,21 +1131,41 @@ async fn collaboration_reply_submitted(
     )
     .await;
     let response = match topology.resolve_origin(&origin) {
-        Ok(current) => match collaboration
-            .reply_as_operator(
-                &current,
-                &request_id,
-                status,
-                body,
-                None,
-                generation,
-                Some(submission),
-            )
-            .await
-        {
-            Ok(request) => Response::with_collaboration_request(request),
-            Err(error) => Response::err(error.to_string()),
-        },
+        Ok(current) => {
+            if device {
+                device_response(
+                    collaboration
+                        .reply_for_device(
+                            &current,
+                            &request_id,
+                            status,
+                            body,
+                            None,
+                            None,
+                            generation,
+                            Some(submission),
+                        )
+                        .await,
+                    &request_id,
+                )
+            } else {
+                collaboration
+                    .reply_as_operator(
+                        &current,
+                        &request_id,
+                        status,
+                        body,
+                        None,
+                        generation,
+                        Some(submission),
+                    )
+                    .await
+                    .map_or_else(
+                        |error| Response::err(error.to_string()),
+                        Response::with_collaboration_request,
+                    )
+            }
+        }
         Err(error) => Response::err(error.to_string()),
     };
     turn.pending_audit = Some(collaboration_audit_entry(
@@ -1130,6 +1174,40 @@ async fn collaboration_reply_submitted(
         &response,
     ));
     Ok(Flow::Respond(response))
+}
+
+/// A paired device's collaboration response: every free-text field that is
+/// one of tend's external wake prompts reads the placeholder
+/// ([`crate::collaboration::hide_external_wake_value`]), then every text
+/// loses this daemon's external row ids
+/// ([`crate::collaboration::redact::redact_value`]). A
+/// request that does not read back after that (only strings change, so it
+/// never should) is answered as not found, never returned unclassified.
+fn device_response(
+    result: Result<CollaborationRequest, crate::collaboration::CollaborationError>,
+    request_id: &str,
+) -> Response {
+    match result {
+        Ok(request) => serde_json::to_value(&request)
+            .ok()
+            .and_then(|mut value| {
+                crate::collaboration::hide_external_wake_value(&mut value);
+                crate::collaboration::redact::redact_value(&mut value);
+                serde_json::from_value(value).ok()
+            })
+            .map_or_else(
+                || {
+                    Response::err(
+                        crate::collaboration::CollaborationError::NotFound(request_id.to_owned())
+                            .to_string(),
+                    )
+                },
+                Response::with_collaboration_request,
+            ),
+        // An error names only the id the caller asked for, as it would an
+        // unknown one: redacting it would tell an external row apart.
+        Err(error) => Response::err(error.to_string()),
+    }
 }
 
 async fn observe_recipient(
@@ -1231,6 +1309,7 @@ async fn collaboration_peek(
         origin,
         request_id,
         view,
+        device,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_peek")
@@ -1250,7 +1329,17 @@ async fn collaboration_peek(
             collaboration_actor.take_request_panes(),
         )
         .await;
+        // A device's read: an external row reads exactly as an unknown id
+        // (the store checks under its lock); what is returned is classified
+        // here ([`device_response`]).
         let response = match topology.resolve_origin(&origin) {
+            Ok(current) if device => {
+                let read = match collaboration.peek_for_device(&current, &request_id).await {
+                    Ok(request) => Ok(observe_recipient(store, request).await),
+                    Err(error) => Err(error),
+                };
+                device_response(read, &request_id)
+            }
             Ok(current) => match collaboration.peek_for(&current, &request_id).await {
                 Ok(request) => {
                     Response::with_collaboration_request(observe_recipient(store, request).await)

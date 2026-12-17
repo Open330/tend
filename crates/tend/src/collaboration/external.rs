@@ -229,6 +229,9 @@ CREATE TABLE IF NOT EXISTS collaboration_external_closed_endpoints (
     endpoint_key TEXT PRIMARY KEY,
     reason TEXT NOT NULL,
     at_ns INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collaboration_external_tombstones (
+    id TEXT PRIMARY KEY
 );";
 
 /// What a feed read returns: the events after the cursor, plus whether the
@@ -709,6 +712,31 @@ pub(super) fn record_closed_endpoint(
         params![endpoint_key(endpoint), reason, at_ns],
     )?;
     Ok(())
+}
+
+/// Keep the ids of external rows being deleted, for good: readers other
+/// than the operator keep not learning them from text stored elsewhere.
+pub(super) fn record_tombstones(
+    transaction: &rusqlite::Transaction<'_>,
+    ids: &[String],
+) -> rusqlite::Result<()> {
+    let mut statement = transaction
+        .prepare("INSERT OR IGNORE INTO collaboration_external_tombstones (id) VALUES (?1)")?;
+    for id in ids {
+        statement.execute([id])?;
+    }
+    Ok(())
+}
+
+/// The ids [`record_tombstones`] kept.
+pub(super) fn load_tombstones(
+    connection: &Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut statement = connection.prepare("SELECT id FROM collaboration_external_tombstones")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 /// Whether `endpoint` has a durable closed marker — a revoked/expired

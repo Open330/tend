@@ -384,6 +384,10 @@ pub(crate) fn truncate(mut s: String, max: usize) -> String {
         while !s.is_char_boundary(end) {
             end -= 1;
         }
+        // Never inside an external id: a reader other than the operator
+        // reads the stored text redacted, and a few hex digits left at the
+        // cut are no shape the redactor knows.
+        let end = crate::collaboration::redact::shape_safe_end(&s, end);
         s.truncate(end);
         s.push('…');
     }
@@ -411,6 +415,9 @@ pub(crate) fn truncate_response(s: String) -> String {
     while !s.is_char_boundary(tail_start) {
         tail_start += 1;
     }
+    // Neither cut inside an external id ([`truncate`]).
+    let head_end = crate::collaboration::redact::shape_safe_end(&s, head_end);
+    let tail_start = crate::collaboration::redact::shape_safe_start(&s, tail_start);
     // Keep Markdown code fences balanced across the cut: a head that ends
     // inside a code block is closed, and a tail that starts inside one is
     // reopened, so neither end's prose reads as code (or code as prose).
@@ -440,6 +447,26 @@ fn open_fence(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt or response bounded at ingestion is never cut inside an
+    /// external endpoint's generated id, at its end or at its tail's start.
+    #[test]
+    fn a_stored_cut_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let prompt = truncate(format!("{} {id} done", "w".repeat(99 - 12)), 100);
+        assert_eq!(prompt, format!("{} …", "w".repeat(99 - 12)));
+        let head = format!("{} {id} ", "w".repeat(RESPONSE_HEAD_BYTES - 13));
+        let tail = format!("{id} {}", "w".repeat(RESPONSE_TAIL_BYTES - id.len() + 11));
+        let bounded = truncate_response(format!("{head}{}{tail}", "m ".repeat(500)));
+        assert!(bounded.starts_with("www"));
+        let (kept_head, kept_tail) = bounded.split_once("\n\n…\n\n").unwrap();
+        assert!(!kept_head.contains("external_"), "{kept_head}");
+        assert!(
+            kept_tail.starts_with(' ') && !kept_tail.contains("a9c1e5b7"),
+            "{kept_tail}"
+        );
+    }
 
     #[test]
     fn a_long_response_keeps_both_ends() {

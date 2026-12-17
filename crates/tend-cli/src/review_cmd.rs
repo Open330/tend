@@ -2116,6 +2116,7 @@ mod tests {
             seen: None,
             waiting_on_you: None,
             source_wait_since: None,
+            card_keys: None,
             request_id: "rq_1".into(),
             action: None,
             body: "Merge #12?\nmore".into(),
@@ -2134,6 +2135,7 @@ mod tests {
             generation: None,
             updates: Vec::new(),
             system: false,
+            external: false,
             unanswerable: None,
         };
         let queue = PendingQueue {
