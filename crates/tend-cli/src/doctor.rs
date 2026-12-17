@@ -888,6 +888,7 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
                 worker.slow_claim_early_evidence, worker.slow_claim_late_evidence,
                 worker.slow_claim_no_evidence,
             )));
+            results.extend(slow_claim_causes_line(worker).map(CheckResult::Ok));
             let timings = &worker.timings;
             let stages: Vec<_> = [
                 ("send to recorded wake/offer", &timings.created_to_evidence),
@@ -918,6 +919,27 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
         results.extend(primary_delivery_line(week).map(CheckResult::Ok));
     }
     results
+}
+
+/// Slow Worker claims grouped by retained evidence (send-time recipient
+/// state and whether a wake/offer was recorded by 5m). Buckets are hints,
+/// not proven causes, so the line says so and names how to inspect one.
+/// `None` when there are no slow claims or the daemon predates the split.
+fn slow_claim_causes_line(worker: &tend::collaboration::WorkerDeliveryOutcome) -> Option<String> {
+    let causes = worker.slow_claim_causes.as_ref()?;
+    let total = causes.busy_at_send
+        + causes.transport_unacted
+        + causes.idle_without_transport
+        + causes.unknown;
+    (total > 0).then(|| {
+        format!(
+            "slow worker claims by retained evidence (hints, not proven causes; state is a send-time snapshot): {} recorded Working at send with no wake/offer by 5m (consistent with waiting for a turn boundary), {} wake/offer recorded by 5m but claimed later (not recorded whether the model saw it), {} recorded Idle at send with no wake/offer by 5m, {} send-time state not retained; to inspect one, `tend msg list --scope all --request-id REQUEST --full`",
+            causes.busy_at_send,
+            causes.transport_unacted,
+            causes.idle_without_transport,
+            causes.unknown,
+        )
+    })
 }
 
 /// Kept apart from Worker delivery: a primary is protected and only takes
@@ -2349,6 +2371,47 @@ mod tests {
         let mut absent = legacy;
         absent.primary_delivery = None;
         assert_eq!(primary_delivery_line(&absent), None);
+    }
+
+    #[test]
+    fn slow_worker_claims_report_evidence_buckets_not_causes() {
+        let worker = |causes: serde_json::Value| -> tend::collaboration::WorkerDeliveryOutcome {
+            let mut value = serde_json::json!({
+                "requests": 28, "still_queued_over_5m": 0, "slow_claim_early_evidence": 3,
+                "slow_claim_late_evidence": 18, "slow_claim_no_evidence": 1
+            });
+            if !causes.is_null() {
+                value["slow_claim_causes"] = causes;
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let line = slow_claim_causes_line(&worker(serde_json::json!({
+            "busy_at_send": 17, "transport_unacted": 3, "idle_without_transport": 1, "unknown": 1
+        })))
+        .unwrap();
+        assert!(line.contains("17 recorded Working at send"), "{line}");
+        assert!(line.contains("3 wake/offer recorded by 5m"), "{line}");
+        assert!(line.contains("1 recorded Idle at send"), "{line}");
+        assert!(line.contains("1 send-time state not retained"), "{line}");
+        assert!(line.contains("not proven causes"), "{line}");
+        assert!(
+            line.contains("tend msg list --scope all --request-id"),
+            "{line}"
+        );
+        // Retained markers cannot prove a cause or that a wait was expected.
+        for overclaim in ["expected", "transport loss", "delivery stall", "by cause"] {
+            assert!(!line.contains(overclaim), "{overclaim}: {line}");
+        }
+        // An older daemon has no split: nothing is fabricated as all-zero.
+        assert_eq!(
+            slow_claim_causes_line(&worker(serde_json::Value::Null)),
+            None
+        );
+        assert_eq!(
+            slow_claim_causes_line(&worker(serde_json::json!({}))),
+            None,
+            "no slow claims, no line"
+        );
     }
 
     #[cfg(unix)]

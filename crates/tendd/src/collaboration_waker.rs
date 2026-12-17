@@ -434,9 +434,11 @@ async fn wake_idle_collaboration_peers_with_inflight(
         if wake_inflight.contains(&wake_key) {
             continue;
         }
+        let bound = delivery_bound_recipient(&participants, &agents, &panes, &request, recipient);
         if Box::pin(deliver_collaboration_request(
             collaboration,
             recipient,
+            bound.as_ref(),
             &request,
             backends,
             store,
@@ -474,9 +476,15 @@ async fn wake_idle_collaboration_peers_with_inflight(
 }
 
 /// Deliver the configured payload for an ordinary worker or console request.
+///
+/// `bound` is the concrete session [`delivery_bound_recipient`] proved for a
+/// `pending-pane:` request at this scan. Only the direct (claiming) path uses
+/// it, and only after re-proving it under the pane input guard; the mailbox
+/// path and every failed proof keep the placeholder recipient.
 async fn deliver_collaboration_request(
     collaboration: &Arc<CollaborationStore>,
     recipient: &tend::collaboration::Participant,
+    bound: Option<&tend::collaboration::Participant>,
     request: &CollaborationRequest,
     backends: &[tend::SharedBackend],
     store: &tend::Store,
@@ -485,9 +493,10 @@ async fn deliver_collaboration_request(
     let quiet = collaboration.quiet_notices_waiting(recipient).await;
     let direct_wake = direct_collaboration_wake(wake_payload, request);
     if direct_wake && direct_wake_body_is_terminal_safe(&request.body) {
-        return deliver_full_collaboration_request(
+        return deliver_full_collaboration_request_bound(
             collaboration,
             recipient,
+            bound.map(|bound| (bound, store)),
             request,
             backends,
             quiet,
@@ -894,7 +903,9 @@ fn requested_ago(created_at: time::OffsetDateTime, now: time::OffsetDateTime) ->
     }
 }
 
-#[allow(clippy::too_many_lines)] // keep the launch check, reservation and writes under one guard
+/// Unbound delivery (placeholder recipient only); production always goes
+/// through [`deliver_full_collaboration_request_bound`].
+#[cfg(test)]
 pub(super) async fn deliver_full_collaboration_request(
     collaboration: &CollaborationStore,
     recipient: &tend::collaboration::Participant,
@@ -903,7 +914,51 @@ pub(super) async fn deliver_full_collaboration_request(
     quiet: usize,
     wake_payload: CollaborationWakePayload,
 ) -> bool {
+    deliver_full_collaboration_request_bound(
+        collaboration,
+        recipient,
+        None,
+        pending,
+        backends,
+        quiet,
+        wake_payload,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)] // keep the launch check, reservation and writes under one guard
+async fn deliver_full_collaboration_request_bound(
+    collaboration: &CollaborationStore,
+    recipient: &tend::collaboration::Participant,
+    bound: Option<(&tend::collaboration::Participant, &tend::Store)>,
+    pending: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    quiet: usize,
+    wake_payload: CollaborationWakePayload,
+) -> bool {
     let io_guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
+    // Pre-submit identity guard: the concrete session proved at scan time is
+    // used only if the registry, read after the pane guard, still names it
+    // as the pane's sole live idle CLI row on the same endpoint. If that
+    // proof no longer holds (another session took the pane, the row went
+    // busy/stopped, the endpoint moved), skip this delivery entirely before
+    // reserving or typing anything: never downgrade to the unverified
+    // placeholder once binding evidence existed. Returning drops `io_guard`
+    // (releasing the pane) and leaves no in-flight marker, so a later scan
+    // re-derives the recipient from scratch.
+    // `None` (no binding attempted) keeps the placeholder, the prior behaviour.
+    let recipient = match bound {
+        None => recipient,
+        Some((bound, store)) => {
+            if bound.pane != recipient.pane
+                || bound.socket != recipient.socket
+                || !bound_row_is_current(bound, &store.by_pane(&bound.pane).await)
+            {
+                return false;
+            }
+            bound
+        }
+    };
     if !collaboration
         .launch_address_is_current(
             &pending.to,
@@ -1485,6 +1540,149 @@ fn ready_collaboration_recipient(
                 ready
             })
         })
+}
+
+/// The concrete session a `pending-pane:` request may be pinned to by *this*
+/// delivery, or `None` to keep the placeholder `ready` (the prior behaviour).
+///
+/// [`ready_collaboration_recipient`] answers a launching pane with a
+/// placeholder even when the pane's live row is already a real session, so
+/// the direct-wake claim cannot pin it and the request stays pane-addressed.
+/// Binding here is deliberately narrow — every condition is proof taken from
+/// this scan, never from remembered state such as the ready-pending map:
+///
+/// - the request is pane-pending (never `pending-launch:`, whose launch
+///   fence is a separate authority) and `ready` is that pane's placeholder;
+/// - exactly one live pane listing on the request's endpoint, whose program
+///   classifies as the row's agent CLI;
+/// - exactly one real (non-synthetic) non-stopped row on that endpoint, idle,
+///   and an agent CLI rather than `Task`/`Unknown`;
+/// - that session is not also a participant or a live row anywhere else —
+///   participants know it better, and a duplicate is not proof;
+/// - the pane still carries the alias/roles the request was addressed by;
+/// - the bound identity still `addresses` the request.
+///
+/// A `Some` result is re-proved under the pane guard by
+/// [`bound_row_is_current`]; if that fails the delivery is skipped (fails
+/// closed) rather than falling back to the placeholder.
+fn delivery_bound_recipient(
+    participants: &[tend::collaboration::Participant],
+    agents: &[tend::state::Agent],
+    panes: &[tend::tmux::PaneInfo],
+    request: &CollaborationRequest,
+    ready: &tend::collaboration::Participant,
+) -> Option<tend::collaboration::Participant> {
+    let to = &request.to;
+    if !to
+        .agent_session_id
+        .starts_with(tend::collaboration::PENDING_SESSION_PREFIX)
+        || ready.agent_session_id != to.agent_session_id
+        || ready.pane != to.pane
+        || ready.socket != to.socket
+        || ready.room != to.room
+        || ready.console
+        || ready.is_external()
+    {
+        return None;
+    }
+    if to.alias.is_some() && ready.alias != to.alias {
+        return None;
+    }
+    if !to.roles.is_empty() && ready.roles != to.roles {
+        return None;
+    }
+    let mut listings = panes.iter().filter(|pane| {
+        pane.pane_id == ready.pane
+            && endpoint_matches(&ready.pane, pane.socket.as_deref(), ready.socket.as_deref())
+    });
+    let pane = listings.next()?;
+    // A grouped session lists one pane several times; anything else is
+    // ambiguity, not evidence.
+    if listings.any(|other| other.window_id != pane.window_id || other.socket != pane.socket) {
+        return None;
+    }
+    let row = sole_real_row(ready, agents)?;
+    if pane
+        .agent_program
+        .as_deref()
+        .and_then(tend::discovery::classify_command)
+        != Some(row.kind)
+    {
+        return None;
+    }
+    let session = row.session_id.as_str();
+    if participants
+        .iter()
+        .any(|participant| participant.agent_session_id == session)
+        || agents.iter().any(|agent| {
+            agent.session_id == session
+                && agent.state != tend::AgentState::Stopped
+                && agent.pane.as_deref() != Some(ready.pane.as_str())
+        })
+    {
+        return None;
+    }
+    let mut bound = ready.clone();
+    bound.agent_session_id.clone_from(&row.session_id);
+    bound.agent_kind = row.kind;
+    tend::collaboration::addresses(to, &bound).then_some(bound)
+}
+
+/// Re-prove [`delivery_bound_recipient`]'s row under the pane input guard,
+/// against registry rows read after it was taken.
+fn bound_row_is_current(
+    bound: &tend::collaboration::Participant,
+    agents: &[tend::state::Agent],
+) -> bool {
+    sole_real_row(bound, agents)
+        .is_some_and(|row| row.session_id == bound.agent_session_id && row.kind == bound.agent_kind)
+}
+
+/// The pane's one real, live, idle agent-CLI row on this endpoint. Any second
+/// real row, or a row without a socket where one is expected, is ambiguity.
+fn sole_real_row<'a>(
+    at: &tend::collaboration::Participant,
+    agents: &'a [tend::state::Agent],
+) -> Option<&'a tend::state::Agent> {
+    let mut real = agents.iter().filter(|agent| {
+        agent.pane.as_deref() == Some(at.pane.as_str())
+            && agent.state != tend::AgentState::Stopped
+            && !agent
+                .session_id
+                .starts_with(tend::state::SYNTHETIC_SESSION_PREFIX)
+            // Socket-less rows count toward ambiguity, as the registry's own
+            // pane lookup would accept them.
+            && agent.tmux_socket.as_deref().is_none_or(|socket| {
+                at.socket.as_deref().is_none_or(|expected| {
+                    tend::backend::pane_endpoints_match(Some(&at.pane), socket, expected)
+                })
+            })
+    });
+    let row = real.next()?;
+    if real.next().is_some()
+        || !endpoint_matches(&at.pane, row.tmux_socket.as_deref(), at.socket.as_deref())
+        || row.state != tend::AgentState::Idle
+        || matches!(
+            row.kind,
+            tend::event::AgentKind::Task | tend::event::AgentKind::Unknown
+        )
+        || tend::collaboration::is_pending_session(&row.session_id)
+    {
+        return None;
+    }
+    Some(row)
+}
+
+/// Exact endpoint agreement: both absent, or both present and naming the
+/// same control endpoint. A missing socket on one side is not evidence.
+fn endpoint_matches(pane: &str, actual: Option<&str>, expected: Option<&str>) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(actual), Some(expected)) => {
+            tend::backend::pane_endpoints_match(Some(pane), actual, expected)
+        }
+        _ => false,
+    }
 }
 
 /// The idle agent that may adopt a request still addressed to a launching
