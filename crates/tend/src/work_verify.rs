@@ -168,10 +168,11 @@ pub struct CheckOutcome {
     pub timed_out: bool,
     /// The last lines of its combined output, cleaned for display.
     pub tail: String,
-    /// Its whole output held one of tend's external wake prompts, read
-    /// before the tail was cut ([`crate::decision::Evidence::Test`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub external_output: bool,
+    /// Whether its whole output held one of tend's external wake prompts,
+    /// read before the tail was cut; absent on a record a released build
+    /// stored ([`crate::decision::Evidence::Test`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_output: Option<bool>,
 }
 
 impl CheckOutcome {
@@ -228,7 +229,7 @@ pub fn run_checks(checks: &[WorkCheck], dir: &std::path::Path) -> Vec<CheckOutco
                     exit_code: None,
                     timed_out: true,
                     tail: "not run: the verification time budget was used up".into(),
-                    external_output: false,
+                    external_output: Some(false),
                 };
             }
             run_check(check, dir, check.timeout().min(left))
@@ -346,7 +347,7 @@ fn run_check(check: &WorkCheck, dir: &std::path::Path, limit: std::time::Duratio
         exit_code,
         timed_out,
         tail,
-        external_output: false,
+        external_output: Some(false),
     };
     if !dir.is_dir() {
         return outcome(
@@ -442,7 +443,7 @@ fn run_check(check: &WorkCheck, dir: &std::path::Path, limit: std::time::Duratio
     let exit_code = status.and_then(|status| status.code());
     let passed = closed && status.is_some_and(|status| status.success());
     CheckOutcome {
-        external_output,
+        external_output: Some(external_output),
         ..outcome(passed, exit_code, timed_out, tail)
     }
 }
@@ -522,7 +523,7 @@ pub async fn verify(
             exit_code: None,
             timed_out: false,
             tail: "not run: the Work has no directory".into(),
-            external_output: false,
+            external_output: Some(false),
         }]);
     };
     let checks = plan.checks;
@@ -648,7 +649,7 @@ mod tests {
             ],
             dir.path(),
         );
-        assert!(outcomes[2].external_output, "{:?}", outcomes[2]);
+        assert_eq!(outcomes[2].external_output, Some(true), "{:?}", outcomes[2]);
         // Output past the read budget was never classified: flagged too,
         // a wake in it or not.
         let flood = WorkCheck::new(format!(
@@ -657,17 +658,17 @@ mod tests {
         ));
         let flooded = run_checks(&[flood], dir.path());
         assert!(flooded[0].passed, "{:?}", flooded[0]);
-        assert!(flooded[0].external_output, "{:?}", flooded[0]);
+        assert_eq!(flooded[0].external_output, Some(true), "{:?}", flooded[0]);
         let flagged = &outcomes[0];
         assert!(flagged.passed, "{flagged:?}");
-        assert!(flagged.external_output, "{flagged:?}");
+        assert_eq!(flagged.external_output, Some(true), "{flagged:?}");
         assert!(
             !flagged.tail.contains("muse") && !flagged.tail.contains("[tend"),
             "{}",
             flagged.tail
         );
         assert!(!crate::collaboration::holds_external_wake(&flagged.tail));
-        assert!(!outcomes[1].external_output);
+        assert_eq!(outcomes[1].external_output, Some(false));
         let mut value = serde_json::to_value(flagged.evidence()).unwrap();
         let owner = value.clone();
         assert_eq!(owner["external_output"], true, "{owner}");
@@ -680,9 +681,10 @@ mod tests {
         );
         assert!(value.get("external_output").is_none(), "{value}");
         let mut plain = serde_json::to_value(outcomes[1].evidence()).unwrap();
-        assert!(plain.get("external_output").is_none(), "{plain}");
+        assert_eq!(plain["external_output"], false, "{plain}");
         crate::collaboration::hide_external_wake_value(&mut plain);
         assert_eq!(plain["tail"], "fine");
+        assert!(plain.get("external_output").is_none(), "{plain}");
     }
 
     #[cfg(unix)]
@@ -755,14 +757,14 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             tail: "ok".into(),
-            external_output: false,
+            external_output: None,
         };
         let forged = crate::decision::Evidence::Test {
             command: "cargo test".into(),
             passed: Some(true),
             tail: None,
             verified: true,
-            external_output: false,
+            external_output: None,
         };
         let mut decision = Some(crate::decision::Decision {
             evidence: vec![forged],
@@ -788,7 +790,7 @@ mod tests {
                 passed: None,
                 tail: None,
                 verified: true,
-                external_output: false,
+                external_output: None,
             }],
             ..Default::default()
         });

@@ -105,8 +105,9 @@ fn evidence_entry(item: Value, repo: Option<&str>) -> Result<Evidence, String> {
                 // positive flag the caller set stays.
                 if let Some(raw) = tail.as_deref() {
                     let cleaned = tend::decision::clean_output(raw);
-                    *external_output |= tend::collaboration::holds_external_wake(raw)
+                    let found = tend::collaboration::holds_external_wake(raw)
                         || tend::collaboration::holds_external_wake(&cleaned);
+                    *external_output = Some(found || *external_output == Some(true));
                 }
                 *tail = tail
                     .take()
@@ -484,7 +485,7 @@ mod tests {
                 passed: Some(true),
                 tail: Some("ok".into()),
                 verified: false,
-                external_output: false,
+                external_output: Some(false),
             }
         );
         assert_eq!(args["body"], "Merge #12?");
@@ -502,7 +503,7 @@ mod tests {
             match evidence_entry(entry, None).unwrap() {
                 Evidence::Test {
                     external_output, ..
-                } => external_output,
+                } => external_output == Some(true),
                 other => panic!("{other:?}"),
             }
         };
@@ -516,6 +517,17 @@ mod tests {
         ));
         assert!(!flagged("ok 3 passed", false));
         assert!(flagged("ok 3 passed", true));
+        // A reported tail is always classified: ordinary reads `false`, not
+        // the absent flag a released build's record has (withheld on a
+        // device as never classified).
+        let entry = json!({"kind": "test", "command": "cargo test", "tail": "ok 3 passed"});
+        assert!(matches!(
+            evidence_entry(entry, None).unwrap(),
+            Evidence::Test {
+                external_output: Some(false),
+                ..
+            }
+        ));
     }
 
     #[test]

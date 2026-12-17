@@ -799,9 +799,11 @@ pub fn holds_external_wake(text: &str) -> bool {
 
 /// Every string of `value`, at any depth, that holds one of tend's external
 /// wake prompts anywhere ([`holds_external_wake`], read on the whole
-/// string) reads [`redact::PLACEHOLDER`]. A check's outcome (an object with
-/// `external_output: true`, its whole output classified before its tail
-/// was cut) reads its `tail` as the placeholder, without the flag. The one
+/// string) reads [`redact::PLACEHOLDER`]. A check's outcome or a test's
+/// evidence (an object with a `command` and a `tail`) keeps its `tail` only
+/// when `external_output` is `false` (its whole output classified ordinary
+/// before the tail was cut); flagged or absent (never classified), the tail
+/// reads as the placeholder. The flag itself is left out. The one
 /// rule for every free-text field a paired device or a public reader gets
 /// from a decision or collaboration entry: a question's body, title, `decision.needed`, `recommendation`,
 /// options, an answer, update and progress bodies, receipt excerpts (taken
@@ -817,11 +819,17 @@ pub fn hide_external_wake_value(value: &mut serde_json::Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(hide_external_wake_value),
         Value::Object(fields) => {
-            if fields
-                .remove("external_output")
-                .is_some_and(|flag| flag != false)
-                && fields.contains_key("tail")
-            {
+            // A check's outcome or a test's evidence (a `command` and a
+            // `tail`): its tail is kept only when its whole output was
+            // classified ordinary; flagged, or never classified (a record a
+            // released build stored), it goes.
+            let flag = fields.remove("external_output");
+            let check_tail = fields.contains_key("command")
+                && fields
+                    .get("tail")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tail| !tail.is_empty());
+            if check_tail && flag != Some(Value::Bool(false)) {
                 fields.insert("tail".into(), redact::PLACEHOLDER.into());
             }
             fields.values_mut().for_each(hide_external_wake_value);
@@ -9109,19 +9117,35 @@ mod tests {
         ] {
             assert!(!super::holds_external_wake(text), "{text}");
         }
-        // A check's outcome flagged `external_output`: its tail goes, the
-        // flag with it; unflagged, the tail stays.
-        let mut flagged =
-            serde_json::json!({"kind": "test", "tail": "line 9", "external_output": true});
-        super::hide_external_wake_value(&mut flagged);
-        assert_eq!(
-            flagged,
-            serde_json::json!({"kind": "test", "tail": super::redact::PLACEHOLDER})
-        );
-        let mut plain =
-            serde_json::json!({"kind": "test", "tail": "line 9", "external_output": false});
+        // A check's outcome flagged `external_output`, or never classified
+        // (no flag: a record a released build stored): its tail goes, the
+        // flag with it; classified ordinary, the tail stays.
+        for flag in [Some(true), None] {
+            let mut flagged =
+                serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9"});
+            if let Some(flag) = flag {
+                flagged["external_output"] = flag.into();
+            }
+            super::hide_external_wake_value(&mut flagged);
+            assert_eq!(
+                flagged,
+                serde_json::json!({"kind": "test", "command": "cargo test", "tail": super::redact::PLACEHOLDER}),
+                "{flag:?}"
+            );
+        }
+        let mut plain = serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9", "external_output": false});
         super::hide_external_wake_value(&mut plain);
-        assert_eq!(plain, serde_json::json!({"kind": "test", "tail": "line 9"}));
+        assert_eq!(
+            plain,
+            serde_json::json!({"kind": "test", "command": "cargo test", "tail": "line 9"})
+        );
+        // An empty tail, or a `tail` outside a check, is left as it is.
+        let mut empty = serde_json::json!({"command": "cargo test", "tail": ""});
+        super::hide_external_wake_value(&mut empty);
+        assert_eq!(empty["tail"], "");
+        let mut other = serde_json::json!({"tail": "line 9"});
+        super::hide_external_wake_value(&mut other);
+        assert_eq!(other["tail"], "line 9");
     }
 
     /// A list preview's 256-character body never ends inside an external

@@ -193,14 +193,16 @@ pub enum Evidence {
         /// is cleared on the way in.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         verified: bool,
-        /// The check's whole output, classified before its tail was cut,
-        /// held one of tend's external wake prompts
-        /// ([`crate::collaboration::holds_external_wake`]): a paired device
-        /// reads its `tail` as the placeholder
-        /// ([`crate::collaboration::hide_external_wake_value`]). A claim only
-        /// ever withholds more.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        external_output: bool,
+        /// Whether the check's whole output, classified before its tail was
+        /// cut, held one of tend's external wake prompts
+        /// ([`crate::collaboration::holds_external_wake`]). Absent (`None`):
+        /// never classified, as a record a released build stored, or one a
+        /// client sent without it. A paired device reads a `tail` as the
+        /// placeholder unless this is `Some(false)`
+        /// ([`crate::collaboration::hide_external_wake_value`]); a claim
+        /// only ever withholds more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_output: Option<bool>,
     },
     /// A file or directory.
     Path { path: String },
@@ -316,7 +318,7 @@ impl Evidence {
                     },
                     tail: None,
                     verified: false,
-                    external_output: false,
+                    external_output: None,
                 },
                 "path" => Self::Path { path: value },
                 other => return Err(format!("unknown evidence kind {other:?}")),

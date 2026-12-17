@@ -1485,7 +1485,8 @@ fn may_name_external(bytes: &[u8]) -> bool {
 /// parsing, never narrower than the classifier. Every wake it knows starts
 /// with `[tend`, names "external assignments have a new question" or holds
 /// the external notice mark ([`crate::collaboration::holds_external_wake`]);
-/// a check's outcome flagged `external_output` is one; a JSON `\u` escape is
+/// a check's outcome or a test's evidence (a `tail`: flagged, or never
+/// classified as a released build stored it) is one; a JSON `\u` escape is
 /// taken as a possible one (a letter may be written escaped).
 fn may_hold_external_wake(bytes: &[u8]) -> bool {
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
@@ -1493,6 +1494,7 @@ fn may_hold_external_wake(bytes: &[u8]) -> bool {
         || has(b"external assignments have a new question")
         || has(crate::collaboration::EXTERNAL_NOTICE_MARK.as_bytes())
         || has(b"\"external_output\"")
+        || has(b"\"tail\"")
         || has(b"\\u")
 }
 
@@ -4110,8 +4112,10 @@ mod tests {
             )
             .as_bytes()
         ));
+        assert!(may_hold_external_wake(br#"{"x":1,"external_output":true}"#));
+        // A check as a released build stored it: no flag, never classified.
         assert!(may_hold_external_wake(
-            br#"{"tail":"x","external_output":true}"#
+            br#"{"command":"cargo test","tail":"9 passed"}"#
         ));
         let state = public_read_state("tok");
         let app = Router::new()
@@ -4119,6 +4123,12 @@ mod tests {
                 "/echo",
                 axum::routing::get(move || async move {
                     axum::Json(json!({"review": {"note": wake}, "plain": "kept"}))
+                }),
+            )
+            .route(
+                "/legacy",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"check": {"command": "cargo test", "tail": "9 passed"}, "plain": "kept"}))
                 }),
             )
             .layer(axum::middleware::from_fn_with_state(
@@ -4143,6 +4153,20 @@ mod tests {
             } else {
                 assert_eq!(value["review"]["note"], wake, "{value}");
             }
+            let mut request = Request::get("/legacy");
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["plain"], "kept");
+            let tail = if hidden { "[external]" } else { "9 passed" };
+            assert_eq!(value["check"]["tail"], tail, "{value}");
         }
     }
 

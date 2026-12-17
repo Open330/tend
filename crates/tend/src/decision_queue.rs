@@ -2169,7 +2169,9 @@ mod tests {
         let text = serde_json::to_string(&value)
             .unwrap()
             .replace(r#","external_output":true"#, "")
-            .replace(r#""external_output":true,"#, "");
+            .replace(r#""external_output":true,"#, "")
+            .replace(r#","external_output":false"#, "")
+            .replace(r#""external_output":false,"#, "");
         assert!(!text.contains("external_output"), "{text}");
         text.len()
     }
@@ -2370,7 +2372,7 @@ mod tests {
                 exit_code: Some(0),
                 timed_out: false,
                 tail: "x".repeat(filler),
-                external_output: true,
+                external_output: Some(true),
             };
             let mut item = review("r", OffsetDateTime::now_utc(), None);
             item.decision = Some(crate::decision::Decision {
@@ -2398,6 +2400,53 @@ mod tests {
         assert!(main_total <= MAX_QUEUE_BYTES && delivered_total > MAX_QUEUE_BYTES);
         let (kept, cut) = bounded(page.into_iter(), MAX_QUEUE_LIMIT);
         assert_eq!((kept.len(), cut), (count, false));
+    }
+
+    /// A check's outcome and a test's evidence as a released build (main)
+    /// stored them, with no `external_output`: read back as never
+    /// classified, written back byte for byte as main wrote them (the
+    /// operator's page gains no bytes and is sized as main sizes it), and
+    /// on a paired device their tails withheld.
+    #[test]
+    fn a_released_builds_checks_read_as_unclassified() {
+        use crate::work_verify::{CheckOutcome, Verification};
+        let check_json =
+            r#"{"command":"cargo test","passed":true,"exit_code":0,"tail":"9 passed"}"#;
+        let evidence_json = r#"{"kind":"test","command":"cargo test","passed":true,"tail":"9 passed","verified":true}"#;
+        let check: CheckOutcome = serde_json::from_str(check_json).unwrap();
+        let evidence: crate::decision::Evidence = serde_json::from_str(evidence_json).unwrap();
+        assert_eq!(check.external_output, None);
+        assert!(
+            matches!(
+                evidence,
+                crate::decision::Evidence::Test {
+                    external_output: None,
+                    ..
+                }
+            ),
+            "{evidence:?}"
+        );
+        assert_eq!(serde_json::to_string(&check).unwrap(), check_json);
+        assert_eq!(serde_json::to_string(&evidence).unwrap(), evidence_json);
+        let mut item = review("r", OffsetDateTime::now_utc(), None);
+        item.decision = Some(crate::decision::Decision {
+            evidence: vec![evidence],
+            ..crate::decision::Decision::default()
+        });
+        item.verification = Some(Verification::new(vec![check]));
+        let item = PendingItem::Review(Box::new(item));
+        assert_eq!(encoded_len(&item), main_shape_len(&item));
+        assert_eq!(main_len(&item), main_shape_len(&item));
+        let mut device = serde_json::to_value(&item).unwrap();
+        crate::collaboration::hide_external_wake_value(&mut device);
+        let text = device.to_string();
+        assert!(!text.contains("9 passed"), "{text}");
+        assert_eq!(
+            text.matches(crate::collaboration::redact::PLACEHOLDER)
+                .count(),
+            2,
+            "{text}"
+        );
     }
 
     /// Questions and reviews (each review stored with its summary's

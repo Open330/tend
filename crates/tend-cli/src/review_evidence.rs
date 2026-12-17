@@ -117,7 +117,7 @@ mod tests {
                 passed: Some(false),
                 tail: Some("boom".into()),
                 verified: false,
-                external_output: false,
+                external_output: None,
             },
             Evidence::Commit {
                 sha: "abc123".into(),
