@@ -2766,6 +2766,16 @@
         }
       }
     },
+    "Some helper news may be missing.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도우미 소식이 일부 빠졌을 수 있어요."
+          }
+        }
+      }
+    },
     "Squircle": {
       "localizations": {
         "ko": {

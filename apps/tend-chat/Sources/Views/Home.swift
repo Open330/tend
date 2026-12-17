@@ -35,15 +35,29 @@ struct ChatHome: View {
     @State private var settling: Task<Void, Never>?
     @State private var showPairing = false
     @State private var showSettings = false
+    /// Tend's room picked for the person (a window turning regular): a
+    /// search going on in the list stays.
+    @State private var keepSearch = false
+    /// `--render-ipad`: starts with the search field in use.
+    private let startSearching: Bool
+    #if os(macOS)
+    /// This home's own window, to keep its width as the list comes back.
+    @State private var widthHold = WindowWidthHold()
+    #endif
 
     /// `selection`: the room to open with (nil on a phone: the list).
-    init(selection: String? = nil, inspecting: Inspect? = nil, query: String = "", listHidden: Bool = false) {
+    init(selection: String? = nil, inspecting: Inspect? = nil, query: String = "", listHidden: Bool = false, searching: Bool = false) {
         _selection = State(initialValue: selection)
         _columns = State(initialValue: listHidden ? .detailOnly : .all)
         _inspecting = State(initialValue: inspecting)
         _query = State(initialValue: query)
         if selection != nil { _compactColumn = State(initialValue: .detail) }
+        startSearching = searching
     }
+
+    /// A search going on: the field in use, or words still in it (the
+    /// field can lose focus as the window changes; the search has not ended).
+    private var searchIntent: Bool { ListFold.searching(focused: searching, query: query) }
 
     private var compact: Bool {
         #if os(iOS)
@@ -84,7 +98,7 @@ struct ChatHome: View {
                         open: { open($0) },
                         settle: { selection = $0 },
                         listHidden: !compact && columns == .detailOnly,
-                        showList: { withAnimation { columns = .all } },
+                        showList: { choose(.all) },
                         inspecting: inspectingBinding,
                         showSettings: { showSettings = true },
                         showPairing: { showPairing = true },
@@ -100,6 +114,7 @@ struct ChatHome: View {
         }
         .navigationSplitViewStyle(.balanced)
         #if os(macOS)
+        .background(WindowWidthHold.Reader(hold: widthHold))
         // `--render-resize` opens and closes the side panel this way.
         .onReceive(NotificationCenter.default.publisher(for: ResizeShots.togglePanel)) { _ in
             inspectingBinding.wrappedValue = inspecting == nil ? .computers : nil
@@ -118,16 +133,27 @@ struct ChatHome: View {
             #endif
             fold(narrowing: narrowing)
         }
-        .onChange(of: columns) { _, now in
-            // The person (or a fold) moved the list: a waiting fold is stale.
-            settling?.cancel()
-            settling = nil
+        .onChange(of: columns, initial: true) { _, now in
+            // Not a reason to drop a waiting fold: iPadOS sets the columns
+            // back itself as it lays out (what the wait is for). The
+            // person's own moves go through `choose`.
             if now != .detailOnly { listFolded = false }
+            #if os(iOS)
+            if IPadShots.asked { IPadShots.listShown = now != .detailOnly }
+            #endif
         }
         .onChange(of: searching) { _, now in
             // A search the person starts keeps the list in view.
             if now { settling?.cancel(); settling = nil }
+            #if os(iOS)
+            if IPadShots.asked { IPadShots.searchFocused = now }
+            #endif
         }
+        #if os(iOS)
+        .onChange(of: query, initial: true) { _, now in
+            if IPadShots.asked { IPadShots.query = now }
+        }
+        #endif
         #if os(iOS)
         .sheet(isPresented: $showSettings) { SettingsView(standalone: true) }
         #endif
@@ -136,10 +162,22 @@ struct ChatHome: View {
         .tendFeedback(.selection, trigger: selection)
         .onAppear {
             // Beside the list there is always a room: Tend's to start with.
-            if !compact, selection == nil { selection = Self.tend }
+            if !compact, selection == nil {
+                keepSearch = searchIntent
+                selection = Self.tend
+            }
+            if startSearching {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    searching = true
+                }
+            }
         }
         .onChange(of: compact) { _, now in
-            if !now, selection == nil { selection = Self.tend }
+            if !now, selection == nil {
+                keepSearch = searchIntent
+                selection = Self.tend
+            }
             #if os(iOS)
             // From a phone-like width to a regular one: the split view is
             // laid out anew, so this is a first look again.
@@ -176,7 +214,8 @@ struct ChatHome: View {
             if compact, column == .sidebar, selection != nil { selection = nil }
         }
         .onChange(of: selection) { _, now in
-            if now != nil { query = ""; searching = false }
+            if ListFold.endsSearch(opening: now, picked: keepSearch) { query = ""; searching = false }
+            keepSearch = false
             // A helper's screen belongs to its room.
             if case .screen(let helperID) = inspecting, store.helper(helperID)?.roomID != now { inspecting = nil }
         }
@@ -221,8 +260,18 @@ struct ChatHome: View {
     }
 
     private func find() {
-        if compact { close() } else if columns == .detailOnly { columns = .all }
+        if compact { close() } else if columns == .detailOnly { choose(.all, animated: false) }
         searching = true
+    }
+
+    /// The person shows or hides the list: their choice stands, so a fold
+    /// waiting for the split view to settle is dropped, and a list they
+    /// hide is not brought back by the window widening.
+    private func choose(_ now: NavigationSplitViewVisibility, animated: Bool = true) {
+        settling?.cancel()
+        settling = nil
+        listFolded = false
+        if animated { withAnimation { columns = now } } else { columns = now }
     }
 
     /// The least the room keeps: its own, and on a Mac the side panel's
@@ -253,12 +302,17 @@ struct ChatHome: View {
     private func fold(narrowing: Bool) {
         // On a phone (or a compact iPad window) the list is a page of its own.
         guard !compact else { return }
-        let both = listWidth + roomMin
-        if narrowing, columns != .detailOnly, windowWidth > 0, windowWidth < both + 40 {
+        switch ListFold.decide(
+            width: windowWidth, narrowing: narrowing, need: listWidth + roomMin,
+            hidden: columns == .detailOnly, foldedHere: listFolded, searching: searchIntent
+        ) {
+        case .fold:
             unanimated { columns = .detailOnly }
             listFolded = true
-        } else if !narrowing, listFolded, columns == .detailOnly, windowWidth >= both + 120 {
+        case .unfold:
             unanimated { columns = .all }
+        case .stay:
+            break
         }
     }
 
@@ -267,7 +321,8 @@ struct ChatHome: View {
     /// split view out (measured: a fold on the first look was undone at
     /// once), so a fold then waits for it to settle. A newer measurement
     /// starts the wait again; the person moving the list or starting a
-    /// search meanwhile cancels it. At the end the width alone decides:
+    /// search meanwhile cancels it, and a search still going on when it
+    /// ends keeps the list (`ListFold`). Otherwise the width decides:
     /// fold when too narrow, unfold a list folded here when wide enough.
     private func settle() {
         settling?.cancel()
@@ -303,8 +358,23 @@ struct ChatHome: View {
             unanimated { columns = .detailOnly }
             listFolded = true
         }
+        let closing = inspecting != nil && item == nil
         #endif
         inspecting = item
+        #if os(macOS)
+        // Closing it: a list that made way comes back if the window, at
+        // the same width, now holds the list and the room (only one folded
+        // here; one the person hid stays hidden). The split view would make
+        // room for the list by widening the window (measured: 900 → 1200
+        // pt), so this window keeps the width it had.
+        if closing, ListFold.decide(
+            width: windowWidth, narrowing: false, need: listWidth + roomMin,
+            hidden: columns == .detailOnly, foldedHere: listFolded, searching: searchIntent
+        ) == .unfold {
+            widthHold.hold()
+            fold(narrowing: false)
+        }
+        #endif
     }
 
     private var inspectingBinding: Binding<Inspect?> {
@@ -329,12 +399,40 @@ struct ChatHome: View {
             find: find,
             toggleRooms: {
                 if compact { if selection == nil { open(Self.tend) } else { close() } } else {
-                    withAnimation { columns = columns == .detailOnly ? .all : .detailOnly }
+                    choose(columns == .detailOnly ? .all : .detailOnly)
                 }
             },
             lookAgain: currentTarget.map { helper in { toggle(.screen(helper.id)) } },
             computers: { toggle(.computers) }
         )
+    }
+}
+
+/// What the list beside the room does as the window's width changes, apart
+/// from the view so it can be checked (ChatLayoutTests). `need`: the list's
+/// width and the room's least side by side.
+enum ListFold: Equatable {
+    case fold, unfold, stay
+
+    /// A search is going on while its field is in use or words are left in it.
+    static func searching(focused: Bool, query: String) -> Bool {
+        focused || !query.isEmpty
+    }
+
+    /// Whether opening a room ends the search: a room the person opens
+    /// does; Tend's room picked for them (a window turning regular, the
+    /// first look) leaves a search going on as it was.
+    static func endsSearch(opening room: String?, picked: Bool) -> Bool {
+        room != nil && !picked
+    }
+
+    static func decide(width: CGFloat, narrowing: Bool, need: CGFloat, hidden: Bool, foldedHere: Bool, searching: Bool) -> ListFold {
+        // Only a narrowing folds, a little before the room would squeeze,
+        // and never the list being searched.
+        if narrowing, !hidden, !searching, width > 0, width < need + 40 { return .fold }
+        // Only a list folded here comes back, with room to spare.
+        if !narrowing, foldedHere, hidden, width >= need + 120 { return .unfold }
+        return .stay
     }
 }
 
@@ -1107,3 +1205,81 @@ struct RoomCommands: Commands {
         }
     }
 }
+
+#if os(macOS)
+/// Keeps one window's width for a moment while the list comes back beside
+/// the room (the side panel closing): NavigationSplitView keeps the room's
+/// width and widens the window by the list's. Only the home's own window,
+/// only growth, and never while the person drags it.
+@MainActor
+final class WindowWidthHold {
+    private weak var window: NSWindow?
+    private var observer: NSObjectProtocol?
+    private var release: Task<Void, Never>?
+
+    /// From now until `seconds` pass (the panel's spring and the layout
+    /// after it), the window's first growth goes back to the width it had,
+    /// once. A drag or a shrink first ends the hold.
+    func hold(for seconds: Double = 1) {
+        guard let window else { return }
+        let kept = window.frame
+        stop()
+        observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restore(kept) }
+        }
+        // Holds self to the end, so the observer goes even if the home
+        // went first; `stop` cancels it and lets go.
+        release = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self.stop()
+        }
+    }
+
+    private func restore(_ kept: CGRect) {
+        guard let window, !window.inLiveResize, window.frame.width >= kept.width - 0.5 else {
+            // Gone, being dragged, or narrower: the person's (or nothing to keep).
+            stop()
+            return
+        }
+        guard window.frame.width > kept.width + 0.5 else { return }
+        // Once only: whatever widens it after this is not ours to undo.
+        stop()
+        // Never below what the window's content now needs.
+        let content = window.frameRect(forContentRect: CGRect(origin: .zero, size: window.contentMinSize)).width
+        var frame = window.frame
+        frame.size.width = max(kept.width, window.minSize.width, content)
+        frame.origin.x = kept.minX
+        guard frame.width < window.frame.width else { return }
+        window.setFrame(frame, display: true)
+    }
+
+    private func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        release?.cancel()
+        release = nil
+    }
+
+    /// Finds the window the home is in.
+    struct Reader: NSViewRepresentable {
+        let hold: WindowWidthHold
+        func makeNSView(context: Context) -> NSView {
+            let probe = Probe()
+            probe.hold = hold
+            return probe
+        }
+        func updateNSView(_ view: NSView, context: Context) {}
+
+        final class Probe: NSView {
+            weak var hold: WindowWidthHold?
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                hold?.window = window
+            }
+        }
+    }
+}
+#endif

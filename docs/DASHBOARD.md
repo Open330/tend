@@ -787,6 +787,52 @@ two scopes:
   `handoff` guidance and are never re-routed). States, limits and audit
   lines are in [REMOTE_MCP.md § Follow-ups](REMOTE_MCP.md#follow-ups).
 
+### Chat journal (`GET /api/device/fleet?chat_since=`)
+
+A snapshot shows each agent's latest answer and open question only, so an
+answer overwritten by the next one, a new agent's first answer, or a
+question asked and answered while the app slept never reach a chat
+client. `chat_since` asks `/api/device/fleet` for what changed in between,
+in the same answer as the snapshot:
+
+- **Opting in**: `?chat_since=start` answers the snapshot plus
+  `chat_cursor` (an opaque URL-safe string), `chat_events: []` and
+  `chat_gap: false`. The next request sends `?chat_since=<chat_cursor>`
+  and gets the events after it and a new cursor; every event up to that
+  cursor is reflected in the snapshot answered with it. Without the query
+  the answer is exactly as before. An older dashboard ignores the query
+  and answers no `chat_*` fields; the app then falls back to snapshots
+  only.
+- **Events**: `{"seq": <u64>, "host": "<alias>", "agent": {…}}`, the agent
+  cut and bounded exactly as in the snapshot (text at most 16 KiB), as it
+  was when recorded. `seq` only grows. An agent is recorded once when its
+  answer or its open question is new or changed (both at once: one
+  event). Clearing a question, a state change (such as going back to
+  working) or a moving clock records nothing.
+- **Kept**: in tendd's memory only, the last 256 events and at most 8 MiB
+  of text across them. Recording starts with the first `chat_since` request
+  after tendd starts and then continues while no client is connected.
+  Fleet only sees what host updates carry, so a change that came and went
+  inside one host update, or on a host that was unreachable, is not there.
+- **`chat_gap: true`**: some events may be missing; the client reconciles
+  from the snapshot in the same answer and keeps the new cursor. When the
+  cursor is of this tendd run but the events after it expired, the answer
+  also carries what is still kept. A cursor from before a restart, one
+  that is malformed, too long, edited, or another device's gets `chat_gap`,
+  no events, and a fresh cursor: what was missed then is not recoverable
+  beyond the snapshot (the latest answer and question of each agent).
+- **Cursor binding**: the cursor is sealed with HMAC-SHA256 over the
+  device id and the journal position, keyed by a random key held in
+  memory and replaced on every tendd start. A device cannot lower it to
+  read what was recorded before it paired, nor use another device's; a
+  re-paired device is a new device and starts over.
+- **Who**: the gate of `/api/device/fleet`: a device with `operate`
+  (decide-only 403, no token or the operator's token 401, no Fleet 503).
+  The events cover every host and agent the snapshot does, nothing more.
+- **Failure**: an event that cannot be serialized fails the request (500)
+  and no cursor is handed out, so the client retries from the cursor it
+  holds instead of skipping it.
+
 ### Live fleet signal (`GET /api/device/events`)
 
 An `operate` device may open `GET /api/device/events`, a

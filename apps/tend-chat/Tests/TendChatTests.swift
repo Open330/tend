@@ -1225,10 +1225,12 @@ private final class Marker {}
 @MainActor
 @Suite struct OnceDeliveredTests {
     /// `asking`: Tend's `awaiting_reply` is set (what makes a question).
-    private func fleet(state: String, response: String? = nil, notification: String? = nil, asking: Bool = false, generated: String) throws -> WireFleet {
+    /// `responseAt`: the dashboard's `last_response_at` (older ones send none).
+    private func fleet(state: String, response: String? = nil, responseAt: String? = nil, notification: String? = nil, asking: Bool = false, generated: String) throws -> WireFleet {
         var agent: [String: Any] = ["agent_session_id": "a", "kind": "claude_code", "pane": "%1", "state": state, "tmux_session": "w1",
                                     "state_entered_at": "2026-12-14T00:00:00Z", "last_activity_at": generated]
         if let response { agent["last_response"] = response }
+        if let responseAt { agent["last_response_at"] = responseAt }
         if let notification { agent["last_notification"] = notification }
         if asking { agent["awaiting_reply"] = ["question": notification ?? "", "since": "2026-12-14T00:00:00Z"] }
         let json: [String: Any] = ["generated_at": generated, "hosts": [["alias": "h", "state": "online", "last_seen_at": generated, "remote": ["agents": [agent]]]]]
@@ -1272,6 +1274,119 @@ private final class Marker {}
         #expect(count(store, "Shipped to staging.\n\nPromote to prod?") == 1, "the answer, once")
     }
 
+    @Test func anAnswerCaughtWhileTheNextTurnRunsStillShows() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        // The turn ended and the next one started between two looks: the
+        // answer is final although the helper is working again.
+        store.applyBenchmarkFleet(try fleet(state: "working", response: "Step one done.", responseAt: at(2), generated: at(3)))
+        #expect(count(store, "Step one done.") == 1)
+        // It goes idle with that same answer: not shown again.
+        for second in 4...6 {
+            store.applyBenchmarkFleet(try fleet(state: "idle", response: "Step one done.", responseAt: at(2), generated: at(second)))
+        }
+        #expect(count(store, "Step one done.") == 1)
+    }
+
+    @Test func theSameWordsFromALaterTurnShowAgain() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", responseAt: at(2), generated: at(3)))
+        store.applyBenchmarkFleet(try fleet(state: "working", response: "Done.", responseAt: at(2), generated: at(4)))
+        // Another turn, the same words.
+        for second in 6...8 {
+            store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", responseAt: at(5), generated: at(second)))
+        }
+        #expect(count(store, "Done.") == 2)
+        // Other words in between, then the first words again.
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Fixed the flake.", responseAt: at(10), generated: at(11)))
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", responseAt: at(12), generated: at(13)))
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", responseAt: at(12), generated: at(14)))
+        #expect(count(store, "Done.") == 3)
+        #expect(count(store, "Fixed the flake.") == 1)
+    }
+
+    @Test func withoutAStampTheSameWordsDoNotRepeat() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        // An older dashboard: no `last_response_at`, so the text alone counts.
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", generated: at(2)))
+        store.applyBenchmarkFleet(try fleet(state: "working", response: "Done.", generated: at(3)))
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", generated: at(4)))
+        // The dashboard is updated and starts stamping the answer already shown.
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Done.", responseAt: at(2), generated: at(5)))
+        #expect(count(store, "Done.") == 1)
+    }
+
+    @Test func anAnswerEndingInAQuestionKeepsBothOnce() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        // The answer and the question it ends with arrive in one look.
+        for second in 2...4 {
+            store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Tests pass on CI.\n\nShip it?", responseAt: at(2), asking: true, generated: at(second)))
+        }
+        let answers = store.messages.filter { $0.text == "Tests pass on CI.\n\nShip it?" }
+        #expect(answers.count == 1, "the whole answer is in the thread")
+        #expect(answers.first?.inMain == false, "the main chat has the question, not the answer twice")
+        #expect(store.messages.filter { $0.isQuestion && $0.text == "Ship it?" }.count == 1)
+    }
+
+    /// Review P1: an older dashboard (no stamp), looks 3 s apart. The answer
+    /// was written and the next turn started between two looks.
+    @Test func anAnswerOverTakenByTheNextTurnIsKept() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", response: "Earlier answer.", generated: at(0)))
+        // 0.2 s idle/A and 2 s working/A both fall between this look and the last.
+        store.applyBenchmarkFleet(try fleet(state: "working", response: "Answer A.", generated: at(3)))
+        #expect(count(store, "Answer A.") == 1, "kept although the helper works again")
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Answer A.", generated: at(6)))
+        store.applyBenchmarkFleet(try fleet(state: "idle", response: "Answer B.", generated: at(9)))
+        #expect(count(store, "Answer A.") == 1)
+        #expect(count(store, "Answer B.") == 1)
+    }
+
+    @Test func aOneLineQuestionShowsOnce() throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.applyBenchmarkFleet(try fleet(state: "working", generated: at(1)))
+        for second in 2...4 {
+            store.applyBenchmarkFleet(try fleet(state: "waiting_input", response: "Ship it?", responseAt: at(2), asking: true, generated: at(second)))
+        }
+        let shown = store.messages.filter { $0.text == "Ship it?" }
+        #expect(shown.count == 1, "the answer is the question: shown once")
+        #expect(shown.first?.isQuestion == true)
+    }
+
+    @Test func aQuestionAndItsAnswerNotifyOnceOthersStillFinish() {
+        let now = Date()
+        let answerA = ChatMessage(id: "re-a-1", author: .helper("a"), text: "Tests pass.\n\nShip it?", at: now, thread: "a")
+        let askA = ChatMessage(id: "ask-a-1", author: .helper("a"), text: "Ship it?", at: now, kind: .question(options: []), thread: "a")
+        let answerB = ChatMessage(id: "re-b-1", author: .helper("b"), text: "Done.", at: now, thread: "b")
+        let picked = ChatStore.notices([answerA, askA, answerB], needsYou: true, finished: true)
+        #expect(picked.map { $0.0.id } == ["ask-a-1", "re-b-1"])
+        #expect(picked.map { $0.1 } == [ChatStore.Notice.needsYou, .finished])
+        // With "needs you" notifications off, the finished one still tells.
+        let quiet = ChatStore.notices([answerA, askA, answerB], needsYou: false, finished: true)
+        #expect(quiet.map { $0.0.id } == ["re-a-1", "re-b-1"])
+        // Many results condensed into one card still notify each.
+        let many = (0..<4).map { ChatMessage(id: "re-h\($0)-x", author: .helper("h\($0)"), text: "done", at: now, thread: "h\($0)") }
+        let condensed = ChatStore.condense(many, now: now)
+        #expect(condensed.contains { $0.id.hasPrefix("finished-") })
+        #expect(ChatStore.notices(condensed, needsYou: true, finished: true).count == 4)
+    }
+
+    @Test func aKeptChatFromAnOlderAppDoesNotRepeatItsAnswer() throws {
+        // A helper kept by an older app: no `responseStamp` in the archive.
+        let current = Helper(host: "h", sessionID: "a", kind: "claude_code", title: "t", state: .finished, lastResponse: "Done.", responseStamp: Date(timeIntervalSince1970: 1), handle: "t")
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any])
+        #expect(object.removeValue(forKey: "responseStamp") != nil)
+        let kept = try JSONDecoder().decode(Helper.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(kept.responseStamp == nil)
+        var now = kept
+        now.responseStamp = Date()
+        #expect(!FleetFeed.isNewAnswer(now, before: kept))
+        now.lastResponse = "Done again."
+        #expect(FleetFeed.isNewAnswer(now, before: kept))
+    }
 }
 
 

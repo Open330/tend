@@ -717,6 +717,7 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
                     "kind": "claude_code", "agent_session_id": "s1", "pane": "%1",
                     "tmux_socket": "/tmp/x", "pid": 42, "cwd": "/w/tend", "state": "working",
                     "last_response": "x".repeat(40_000), "workload": {"cpu": 1},
+                    "last_response_at": "2026-11-16T00:00:01Z",
                     "awaiting_reply": {"question": "q".repeat(50_000), "since": "t", "extra": {"a": 1}},
                     "model": {"nested": "not a scalar"},
                 }],
@@ -741,6 +742,8 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
         assert!(agent.get(gone).is_none(), "{gone}");
     }
     assert!(agent["last_response"].as_str().unwrap().len() <= 16 * 1024 + 4);
+    // The app tells a repeated answer from the one it showed by this stamp.
+    assert_eq!(agent["last_response_at"], "2026-11-16T00:00:01Z");
     // Nested text is bounded too, and only listed nested fields pass.
     assert!(agent["awaiting_reply"]["question"].as_str().unwrap().len() <= 16 * 1024 + 4);
     assert_eq!(agent["awaiting_reply"]["since"], "t");
@@ -3562,4 +3565,113 @@ async fn dev_serve() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     server.abort();
+}
+
+/// `?chat_since=` opts into the chat journal: `start` is the snapshot and a
+/// cursor, a cursor is the snapshot and every answer or question since, cut
+/// as the snapshot's agents are. No query is the answer it always was.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one client walked from start to a gap
+async fn the_device_fleet_hands_out_missed_answers_after_a_cursor() {
+    let mini = |response: &str, at: &str| -> crate::fleet::FleetHostSnapshot {
+        serde_json::from_value(json!({
+            "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {},
+            "annotations": {}, "mode": "control", "state": "online",
+            "remote": {
+                "revision": 1, "observed_at": at, "sessions": [], "backends": [], "panes": [],
+                "agents": [{
+                    "kind": "claude_code", "agent_session_id": "s1", "pane": "%3",
+                    "tmux_socket": "/tmp/secret.sock", "pid": 42, "state": "idle",
+                    "started_at": at, "last_activity_at": at, "state_entered_at": at,
+                    "last_response": response, "last_response_at": at,
+                }]
+            }
+        }))
+        .unwrap()
+    };
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    store.upsert_host(mini("A", "2026-12-17T00:00:01Z")).await;
+    let (runtime, _commands) = crate::fleet::FleetRuntime::new(store.clone());
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (decide, _) = pair_with(&app, "decide", Some("decide"), Some("decide")).await;
+    let fleet = |since: String| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let uri = format!("/api/device/fleet?chat_since={since}");
+            call(&app, "GET", &uri, Some(&token), None).await
+        }
+    };
+
+    // An older client: no query, no chat fields.
+    let (status, plain) = call(&app, "GET", "/api/device/fleet", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plain.get("chat_cursor").is_none());
+    assert!(plain.get("chat_events").is_none());
+    // The device scope is the route's own.
+    let uri = "/api/device/fleet?chat_since=start";
+    let (status, _) = call(&app, "GET", uri, Some(&decide), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, start) = fleet("start".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(start["chat_events"], json!([]));
+    assert_eq!(start["chat_gap"], false);
+    assert_eq!(
+        start["hosts"][0]["remote"]["agents"][0]["last_response"],
+        "A"
+    );
+    let cursor = start["chat_cursor"].as_str().unwrap().to_owned();
+
+    // B overwritten by A again before the app looks, then a clock tick.
+    store.upsert_host(mini("B", "2026-12-17T00:00:02Z")).await;
+    store.upsert_host(mini("A", "2026-12-17T00:00:03Z")).await;
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_activity_at =
+                time::macros::datetime!(2026-12-17 01:00 UTC);
+        })
+        .await;
+    let (status, next) = fleet(cursor).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next["chat_gap"], false);
+    let events = next["chat_events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["host"], "mini");
+    assert_eq!(events[0]["agent"]["last_response"], "B");
+    assert_eq!(events[1]["agent"]["last_response"], "A");
+    assert_eq!(
+        events[1]["agent"]["last_response_at"],
+        "2026-12-17T00:00:03Z"
+    );
+    assert!(events[0]["seq"].as_u64().unwrap() < events[1]["seq"].as_u64().unwrap());
+    // Cut as the snapshot's agents: nothing the app does not read.
+    for gone in ["tmux_socket", "pid"] {
+        assert!(events[0]["agent"].get(gone).is_none(), "{gone}");
+    }
+    assert!(!next.to_string().contains("secret.sock"));
+    // The snapshot read with the cursor already shows the last event.
+    assert_eq!(
+        next["hosts"][0]["remote"]["agents"][0]["last_response"],
+        "A"
+    );
+    let cursor = next["chat_cursor"].as_str().unwrap().to_owned();
+    let (_, again) = fleet(cursor.clone()).await;
+    assert_eq!(again["chat_events"], json!([]));
+    assert_eq!(again["chat_gap"], false);
+    assert_eq!(again["chat_cursor"], cursor.as_str());
+
+    // A cursor from before a restart (another epoch) or made up: a gap and
+    // the current cursor, no history.
+    for stale in ["00000000000000000000000000000000.1", "nope"] {
+        let (status, gap) = fleet(stale.into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(gap["chat_gap"], true, "{stale}");
+        assert_eq!(gap["chat_events"], json!([]), "{stale}");
+        assert_eq!(gap["chat_cursor"], cursor.as_str());
+    }
+    // The plain answer is unchanged once the journal is on.
+    let (_, plain) = call(&app, "GET", "/api/device/fleet", Some(&token), None).await;
+    assert!(plain.get("chat_cursor").is_none());
 }

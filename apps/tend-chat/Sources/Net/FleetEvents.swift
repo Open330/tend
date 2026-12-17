@@ -136,7 +136,6 @@ enum FleetLink: Equatable, Sendable {
 
     /// Seconds between fallback polls while the signal is live.
     static let livePoll: Double = 30
-    /// Shortest time from one fetch's start to the next.
     /// The failure count after a stream ended without an error: a reset
     /// only when Tend had said `ready` and the stream stayed open a minute
     /// after it (`readyFor`: nil when it never said it).
@@ -145,12 +144,45 @@ enum FleetLink: Equatable, Sendable {
         return previous + 1
     }
 
+    /// Shortest time from one fetch's start to the next.
     static let minGap: Double = 1.5
 
     /// How often to poll: slowly while the signal is live (it tells us
-    /// sooner), else as set (see `ChatStore.pollEvery`).
-    func pollEvery(_ seconds: Double, seen: Bool) -> Double {
-        self == .live ? max(seconds, Self.livePoll) : ChatStore.pollEvery(seconds, seen: seen)
+    /// sooner), else as set (see `ChatStore.pollEvery`). A signal says the
+    /// fleet changed, not what changed: a fetch that failed while live is
+    /// tried again after 2, 4, 8, 16 then 30 s (`failedFetches` in a row),
+    /// not left until the next signal or the 30 s poll.
+    func pollEvery(_ seconds: Double, seen: Bool, failedFetches: Int = 0) -> Double {
+        guard self == .live else { return ChatStore.pollEvery(seconds, seen: seen) }
+        let every = max(seconds, Self.livePoll)
+        guard failedFetches > 0 else { return every }
+        return min(every, Self.fetchRetry(failures: failedFetches))
+    }
+
+    /// Seconds before fetching again after `failures` failed fetches in a
+    /// row while the signal is live: 2, 4, 8, 16, then the live poll.
+    static func fetchRetry(failures: Int) -> Double {
+        min(livePoll, pow(2, Double(min(max(failures, 1), 5))))
+    }
+
+    /// A failed fetch worth trying again soon while live: the network or a
+    /// passing server fault (transport, 408, 5xx). Rate limits (429),
+    /// permissions, other 4xx, a turned-off feature (501) and answers that
+    /// do not decode would only fail again faster: they keep the usual poll.
+    static func retriesSoon(_ error: any Error) -> Bool {
+        switch error as? ChatError {
+        case .transport?: return true
+        case .server(let status, _)?: return status == 408 || ((500...599).contains(status) && status != 501)
+        default: return false
+        }
+    }
+
+    /// The link once the app leaves the front (iOS) or no window is seen
+    /// (macOS) and the stream is closed: a live signal is down with no
+    /// failure (nothing went wrong, so coming back opens it at once);
+    /// a backoff under way, an older tend or no stream stay as they are.
+    var leavingScreen: FleetLink {
+        self == .live ? .down(failures: 0) : self
     }
 
     /// Seconds the poller still waits after a fetch that started at

@@ -163,10 +163,23 @@ struct ChatClient: Sendable {
         return Set(try decode(Device.self, data).features ?? [])
     }
 
-    func fleet() async throws -> WireFleet {
-        let (status, data) = try await send("GET", "/api/device/fleet")
+    /// The fleet; with `chatSince`, also the chat history since that cursor
+    /// (`start` asks for a first cursor). An older dashboard ignores the
+    /// query and answers without `chat_cursor`.
+    func fleet(chatSince: String? = nil) async throws -> WireFleet {
+        var path = "/api/device/fleet"
+        if let chatSince { path += "?chat_since=\(Self.queryValue(chatSince))" }
+        let (status, data) = try await send("GET", path)
         try check(status, data)
         return try decode(WireFleet.self, data)
+    }
+
+    /// The cursor is opaque (meant to be URL-safe already): encode anything
+    /// outside the unreserved set anyway, so a bad one cannot add a query key.
+    static func queryValue(_ text: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 
     func capture(host: String, sessionID: String) async throws -> String {
@@ -241,6 +254,71 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
 
 struct WireFleet: Decodable, Sendable {
     let hosts: [WireHost]
+    /// Where the chat history stands now; nil from a dashboard without it.
+    let chatCursor: String?
+    /// What happened since the cursor asked with, oldest first.
+    let chatEvents: [WireChatEvent]?
+    /// Some of that history is gone (restart, expiry, unknown cursor).
+    let chatGap: Bool?
+
+    private struct Key: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(_ string: String) { stringValue = string }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    /// An answer from before the history (`hosts` alone) reads as before.
+    /// One with any of it must have all three, every event whole: the
+    /// cursor covers the events, so skipping a broken one and taking the
+    /// cursor would lose it for good. Such an answer fails instead, and the
+    /// cursor stays where it was.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: Key.self)
+        hosts = try values.decode([WireHost].self, forKey: Key("hosts"))
+        func key(_ snake: String, _ camel: String) -> Key? {
+            [Key(snake), Key(camel)].first { values.contains($0) && !((try? values.decodeNil(forKey: $0)) ?? true) }
+        }
+        let keys = (key("chat_cursor", "chatCursor"), key("chat_events", "chatEvents"), key("chat_gap", "chatGap"))
+        guard keys.0 != nil || keys.1 != nil || keys.2 != nil else {
+            chatCursor = nil; chatEvents = nil; chatGap = nil
+            return
+        }
+        guard let cursorKey = keys.0, let eventsKey = keys.1, let gapKey = keys.2 else {
+            throw DecodingError.dataCorrupted(.init(codingPath: values.codingPath, debugDescription: "chat_cursor, chat_events and chat_gap come together"))
+        }
+        let cursor = try values.decode(String.self, forKey: cursorKey)
+        guard !cursor.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: cursorKey, in: values, debugDescription: "empty chat_cursor")
+        }
+        chatCursor = cursor
+        chatEvents = try values.decode([WireChatEvent].self, forKey: eventsKey)
+        chatGap = try values.decode(Bool.self, forKey: gapKey)
+    }
+}
+
+/// One entry of the chat history: the helper as it was when it answered
+/// or asked something new. Strict: a broken one fails the whole answer.
+struct WireChatEvent: Decodable, Sendable {
+    let seq: UInt64
+    let host: String
+    let agent: WireAgent
+
+    enum CodingKeys: String, CodingKey { case seq, host, agent }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try values.decode(UInt64.self, forKey: .seq)
+        host = try values.decode(String.self, forKey: .host)
+        agent = try values.decode(WireAgent.self, forKey: .agent)
+        guard !host.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .host, in: values, debugDescription: "empty host")
+        }
+        guard !agent.sessionID.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .agent, in: values, debugDescription: "no agent_session_id")
+        }
+    }
 }
 
 struct WireHost: Decodable, Sendable {
@@ -272,6 +350,10 @@ struct WireAgent: Decodable, Sendable {
     let cwd: String?
     let state: String
     let awaitingReply: Bool
+    /// `awaiting_reply.question`: what it asks, as Tend read it.
+    let awaitingQuestion: String?
+    /// `awaiting_reply.since`: when it started asking.
+    let awaitingSince: Date?
     let lastPrompt: String?
     let lastResponse: String?
     let lastNotification: String?
@@ -307,6 +389,10 @@ struct WireAgent: Decodable, Sendable {
         cwd = text(.cwd)
         state = try values.decode(String.self, forKey: .state)
         awaitingReply = values.contains(.awaitingReply) && !((try? values.decodeNil(forKey: .awaitingReply)) ?? true)
+        struct Awaiting: Decodable { let question: String?; let since: String? }
+        let awaiting = awaitingReply ? ((try? values.decodeIfPresent(Awaiting.self, forKey: .awaitingReply)) ?? nil) : nil
+        awaitingQuestion = awaiting?.question.flatMap { $0.isEmpty ? nil : $0 }
+        awaitingSince = awaiting?.since.flatMap { $0.isEmpty ? nil : Timestamp.parse($0) }
         lastPrompt = text(.lastPrompt)
         lastResponse = text(.lastResponse)
         lastNotification = text(.lastNotification)

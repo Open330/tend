@@ -9,8 +9,14 @@
 # The checkout must have the ignored `live_bench_serve` test (in
 # crates/tend/src/dashboard/devices/tests.rs; append it to an older one).
 # The binary is a macOS build of this app with `--bench-live`.
+# Exits with the report's status (1: an answer did not show, the app
+# stopped on a signal or never loaded, or nothing to measure), or the app's
+# when it failed and the report did not.
 set -eu
 src=${1:A}; app=$2; seconds=$3; out=${4:A}; port=${5:-18790}
+# The app runs this much past the window, so an answer at its very end has
+# time to show (the report's TAIL_MS).
+tail_seconds=5
 mkdir -p $out; rm -f $out/token $out/log $out/shown
 here=${0:A:h}
 (cd $src && BENCH_PORT=$port BENCH_SECONDS=$((seconds + 25)) BENCH_EVERY=15 BENCH_DIR=$out \
@@ -31,9 +37,17 @@ done
 [ -s $out/token ] || { echo "the server did not start: $out/server.txt"; exit 1; }
 sleep 1
 # In the background, so a signal reaches the traps at once.
-"$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $seconds $out/shown > $out/app.txt 2>&1 &
+"$app" --bench-live http://127.0.0.1:$port "$(cat $out/token)" $((seconds + tail_seconds)) $out/shown > $out/app.txt 2>&1 &
 client=$!
-wait $client
-wait $server
+app_status=0
+wait $client || app_status=$?
+client=
+# The server's log is written line by line: nothing is lost stopping it now.
+stop $server
+wait $server 2>/dev/null || true
 trap - EXIT
-python3 $here/live-bench-report.py $out
+report_status=0
+python3 $here/live-bench-report.py $out || report_status=$?
+(( app_status == 0 )) || echo "the app exited with $app_status: $out/app.txt" >&2
+(( report_status != 0 )) && exit $report_status
+exit $app_status

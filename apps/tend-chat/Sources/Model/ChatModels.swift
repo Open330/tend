@@ -61,9 +61,17 @@ struct Helper: Identifiable, Hashable, Sendable, Codable {
     var state: HelperState
     /// What it is asking, when it needs you.
     var question: String?
+    /// When that question was asked (`awaiting_reply.since`): the same
+    /// words asked again are another question. Nil from older dashboards.
+    var questionSince: Date? = nil
     var lastPrompt: String?
     var lastResponse: String?
     var lastResponseAt: Date?
+    /// The dashboard's own stamp of `lastResponse` (`last_response_at`),
+    /// without the idle-time guess in `lastResponseAt`: set only when the
+    /// dashboard sends it, so the same text answered again can be told
+    /// from the answer already shown. Nil from older dashboards.
+    var responseStamp: Date? = nil
     var since: Date?
     /// tend's running summary of the session (`recap`), when it has one.
     var recap: String?

@@ -520,9 +520,11 @@ struct FleetOverview: View {
                     HStack(spacing: 6) { counts(helpers) }
                     computers
                 }
-                // Large text: one chip a line.
+                // Large text: one chip a line, and a chip still too wide
+                // for the room (a long translation, big counts) wraps its
+                // words rather than being cut.
                 VStack(alignment: .leading, spacing: 6) {
-                    counts(helpers)
+                    counts(helpers, wraps: true)
                     computers
                 }
             }
@@ -548,10 +550,10 @@ struct FleetOverview: View {
 
     /// One colour, for who needs you; the rest in plain text.
     @ViewBuilder
-    private func counts(_ helpers: [Helper]) -> some View {
-        count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), alert: true)
-        count(helpers.filter { $0.state == .working }.count, String(localized: "working"))
-        count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"))
+    private func counts(_ helpers: [Helper], wraps: Bool = false) -> some View {
+        count(helpers.filter { $0.state == .needsYou }.count, String(localized: "need you"), alert: true, wraps: wraps)
+        count(helpers.filter { $0.state == .working }.count, String(localized: "working"), wraps: wraps)
+        count(helpers.filter { $0.state == .finished }.count, String(localized: "finished"), wraps: wraps)
     }
 
     private var computers: some View {
@@ -566,16 +568,21 @@ struct FleetOverview: View {
         .help("Computers online: see each one")
     }
 
-    private func count(_ value: Int, _ label: String, alert: Bool = false) -> some View {
+    /// `wraps`: the last layout, where the label may take more lines.
+    private func count(_ value: Int, _ label: String, alert: Bool = false, wraps: Bool = false) -> some View {
         let lit = alert && value > 0
         return HStack(spacing: 4) {
             Text("\(value)").font(.rounded(.subheadline, weight: .bold)).foregroundStyle(lit ? Color.orange : value > 0 ? Color.primary : Color.secondary)
+                .fixedSize()
             Text(label).font(.caption).foregroundStyle(.secondary)
         }
-        .lineLimit(1)
-        .fixedSize()
+        .lineLimit(wraps ? nil : 1)
+        .fixedSize(horizontal: !wraps, vertical: true)
         .padding(.horizontal, 9).padding(.vertical, 5)
-        .background(lit ? Color.orange.opacity(0.12) : Theme.hairline, in: Capsule())
+        .background(lit ? Color.orange.opacity(0.12) : Theme.hairline, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        // One element for VoiceOver: "3 need you", not "3", then "need you".
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "\(value) \(label)"))
     }
 
     /// The same in one line, for the header.

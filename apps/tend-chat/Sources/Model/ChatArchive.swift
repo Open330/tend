@@ -33,6 +33,14 @@ struct ChatArchive: Sendable {
         var reads: [String: Int]?
         /// Everything up to this was read when the chat was picked up.
         var readFloor: Int?
+        /// The dashboard's chat history cursor these messages reach: kept
+        /// in the same file, so the next launch asks for what came after
+        /// exactly them (none saved without the messages it covers).
+        var chatCursor: String?
+        /// How many times the history started over under this chat (a gap,
+        /// or a first cursor with messages already here): seq-keyed ids
+        /// from a later count are told apart from earlier ones.
+        var chatEpoch: Int?
     }
 
     func load(_ key: String) -> Saved? {

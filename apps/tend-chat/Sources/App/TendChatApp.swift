@@ -42,9 +42,18 @@ extension TendChatApp {
             .environment(store)
             .tendPreferences(store.prefs)
             .task {
+                // Hosting unit tests: no notifications, no keychain (the
+                // real pairing's read can block the run), no chat at all.
+                if Self.hostingUnitTests { return }
                 Notifier.start { [store] helper in store.openRequest = helper }
                 if let pairing = Pairing.load() { store.connect(pairing) } else { store.startDemo(intro: true) }
             }
+    }
+
+    /// Launched by `xcodebuild test` as the tests' host app.
+    static var hostingUnitTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
     }
 }
 

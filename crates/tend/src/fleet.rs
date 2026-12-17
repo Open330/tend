@@ -29,6 +29,9 @@ use crate::tmux::{PaneInfo, SessionInfo};
 use crate::topology::{PaneKey, WindowKey};
 use crate::work_control::WorkCommandOutput;
 
+mod chat;
+pub use chat::{ChatEvent, ChatRead};
+
 /// This machine's name: `/etc/hostname`, then `$HOSTNAME`, then Windows'
 /// `%COMPUTERNAME%`, then the operating system's own (`/proc/sys/kernel/hostname`, or
 /// `gethostname` through sysinfo). A
@@ -1874,6 +1877,12 @@ pub struct FleetStore {
     /// every listener, outside the hosts lock.
     device_digest: std::sync::OnceLock<DeviceDigest>,
     device_listeners: std::sync::atomic::AtomicUsize,
+    /// Answers and questions a chat client would miss between snapshots
+    /// ([`chat`]), written only while `hosts` is write-locked and read while
+    /// it is read-locked, so a snapshot and its cursor agree. Off (and free)
+    /// until the first [`Self::snapshot_with_chat`].
+    chat: std::sync::Mutex<chat::ChatJournal>,
+    chat_on: std::sync::atomic::AtomicBool,
 }
 
 struct ContentStamps {
@@ -1890,6 +1899,21 @@ impl ContentStamps {
 
     fn get(&self, alias: &str) -> Option<u64> {
         self.hosts.get(alias).copied()
+    }
+}
+
+/// The controller is the operator's anchor and should not disappear below
+/// alphabetically-earlier SSH aliases.
+fn sorted_snapshot(mut hosts: Vec<FleetHostSnapshot>) -> FleetSnapshot {
+    hosts.sort_by(|left, right| {
+        right
+            .local
+            .cmp(&left.local)
+            .then(left.alias.cmp(&right.alias))
+    });
+    FleetSnapshot {
+        generated_at: OffsetDateTime::now_utc(),
+        hosts,
     }
 }
 
@@ -1914,7 +1938,42 @@ impl FleetStore {
             updates,
             device_digest: std::sync::OnceLock::new(),
             device_listeners: std::sync::atomic::AtomicUsize::new(0),
+            chat: std::sync::Mutex::new(chat::ChatJournal::new()),
+            chat_on: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn chat(&self) -> std::sync::MutexGuard<'_, chat::ChatJournal> {
+        self.chat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Called with `hosts` write-locked, after `host` changed.
+    fn chat_observe(&self, alias: &str, host: &FleetHostSnapshot) {
+        if self.chat_on.load(std::sync::atomic::Ordering::Acquire) {
+            self.chat().observe(alias, host);
+        }
+    }
+
+    /// The whole snapshot with the chat journal read under the same lock:
+    /// every event up to the returned cursor is reflected in the snapshot.
+    /// The first call turns the journal on (what agents say now is its
+    /// baseline); `since` is the cursor a client holds, `None` to start.
+    pub async fn snapshot_with_chat(&self, since: Option<&str>) -> (FleetSnapshot, ChatRead) {
+        let guard = self.hosts.read().await;
+        let read = {
+            let mut chat = self.chat();
+            if !chat.enabled() {
+                chat.enable(&guard);
+                self.chat_on
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            chat.read(since)
+        };
+        let hosts = guard.values().cloned().collect::<Vec<_>>();
+        drop(guard);
+        (sorted_snapshot(hosts), read)
     }
 
     /// A device stream opens: until [`Self::stop_listening_for_devices`],
@@ -1973,7 +2032,7 @@ impl FleetStore {
         aliases: Option<&[String]>,
     ) -> (FleetSnapshot, BTreeMap<String, u64>) {
         let guard = self.hosts.read().await;
-        let mut hosts = guard
+        let hosts = guard
             .values()
             .filter(|host| selector.is_none_or(|selector| selector.matches(&host.labels)))
             .filter(|host| aliases.is_none_or(|aliases| aliases.contains(&host.alias)))
@@ -1991,21 +2050,7 @@ impl FleetStore {
                 .collect::<BTreeMap<_, _>>()
         };
         drop(guard);
-        // The controller is the operator's anchor and should not disappear
-        // below alphabetically-earlier SSH aliases.
-        hosts.sort_by(|left, right| {
-            right
-                .local
-                .cmp(&left.local)
-                .then(left.alias.cmp(&right.alias))
-        });
-        (
-            FleetSnapshot {
-                generated_at: OffsetDateTime::now_utc(),
-                hosts,
-            },
-            revisions,
-        )
+        (sorted_snapshot(hosts), revisions)
     }
 
     fn stamps(&self) -> std::sync::MutexGuard<'_, ContentStamps> {
@@ -2060,6 +2105,9 @@ impl FleetStore {
         let revision = host.remote.as_ref().map(|remote| remote.revision);
         let mut hosts = self.hosts.write().await;
         hosts.insert(alias.clone(), host);
+        if let Some(host) = hosts.get(&alias) {
+            self.chat_observe(&alias, host);
+        }
         // Under the lock: a stream that opens after it sees this host in
         // its first look; one open before it gets the digest.
         let view = hosts
@@ -2085,6 +2133,7 @@ impl FleetStore {
             return;
         };
         mutate(host);
+        self.chat_observe(alias, host);
         let update = FleetUpdate {
             host: alias.to_string(),
             state: host.state,
@@ -2114,6 +2163,7 @@ impl FleetStore {
         };
         let before = (host.state, host.mode, host.error.clone());
         mutate(host);
+        self.chat_observe(alias, host);
         // Bookkeeping only: a state or error flip (a same-payload snapshot
         // bringing a degraded host back online) is visible and published.
         if before == (host.state, host.mode, host.error.clone()) {

@@ -262,6 +262,10 @@ final class ChatStore {
     @ObservationIgnored private var hasFleetEvents: Bool?
     /// When the last fetch started (written by the poller).
     @ObservationIgnored private var lastFetch: ContinuousClock.Instant?
+    /// Fetches of the fleet that failed in a row with a passing fault
+    /// (`FleetLink.retriesSoon`): while the signal is live the poll comes
+    /// back soon after one (`FleetLink.pollEvery`).
+    @ObservationIgnored private var fetchFailures = 0
     /// When the stream now open said `ready` (it reached Tend, not a
     /// proxy); nil before.
     @ObservationIgnored private var streamReadyAt: ContinuousClock.Instant?
@@ -547,6 +551,21 @@ final class ChatStore {
         drafts[crewID, default: Draft()].replyTo = helperID
     }
     private var arrivals: Task<Void, Never>?
+    /// Messages `arrivals` has yet to let in, in order: saved with the
+    /// others (and let in at once when news comes on top), so a cursor
+    /// saved past them never loses them.
+    @ObservationIgnored private var pendingArrivals: [ChatMessage] = []
+    /// The dashboard's chat history cursor the messages reach; nil before
+    /// the first answer that had one (or from a dashboard without it).
+    @ObservationIgnored private(set) var chatCursor: String? {
+        didSet { if chatCursor != oldValue { scheduleSave() } }
+    }
+    /// Asks a dashboard for a first cursor (and no history).
+    static let chatStart = "start"
+    /// Moves on each time the history starts over with messages already
+    /// here (a gap, a first cursor): the dashboard's seq may start over
+    /// too, so ids keyed by it get this count (ChatArchive.Saved.chatEpoch).
+    @ObservationIgnored private(set) var chatEpoch = 0
 
     /// Where the conversation is kept between launches; nil keeps nothing
     /// (tests, snapshots).
@@ -587,7 +606,8 @@ final class ChatStore {
         guard let archive, loaded else { return }
         let saved = ChatArchive.Saved(
             savedAt: Date(),
-            messages: Array(messages.suffix(ChatArchive.limit)),
+            // Those still arriving too: the cursor below already covers them.
+            messages: Array((messages + pendingArrivals.filter { !messageIDs.contains($0.id) }).suffix(ChatArchive.limit)),
             helpers: rawHelpers,
             computers: allComputers,
             sentTexts: sentTexts.mapValues { Array($0) },
@@ -595,7 +615,9 @@ final class ChatStore {
             language: Self.language,
             rooms: roomOf,
             reads: readMarks,
-            readFloor: readFloor
+            readFloor: readFloor,
+            chatCursor: chatCursor,
+            chatEpoch: chatEpoch
         )
         await archive.save(saved, archiveKey)
     }
@@ -629,6 +651,8 @@ final class ChatStore {
             }
         }
         if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
+        chatCursor = saved.chatCursor
+        chatEpoch = saved.chatEpoch ?? 0
         resumed = true
         loaded = true
         refreshList()
@@ -796,6 +820,7 @@ final class ChatStore {
         hasFleetEvents = nil
         link = .off
         lastFetch = nil
+        fetchFailures = 0
         streamFailures = 0
         streamRetryAt = nil
     }
@@ -871,7 +896,7 @@ final class ChatStore {
             let visible = seen
             if onScreen != visible { onScreen = visible }
             #endif
-            let every = link.pollEvery(prefs.pollSeconds, seen: seen)
+            let every = link.pollEvery(prefs.pollSeconds, seen: seen, failedFetches: fetchFailures)
             if FleetLink.pollDue(lastFetch: lastFetch, now: ContinuousClock.now, every: every) { wake.yield() }
         }
     }
@@ -948,6 +973,9 @@ final class ChatStore {
     private func reset() {
         arrivals?.cancel()
         arrivals = nil
+        pendingArrivals = []
+        chatCursor = nil
+        chatEpoch = 0
         tendTyping = false
         allComputers = []
         rawHelpers = []
@@ -984,23 +1012,25 @@ final class ChatStore {
         guard let client else { return true }
         let asked = generation
         var changed = true
+        let since = chatCursor ?? Self.chatStart
         do {
-            let fleet = try await client.fleet()
-            // Another dashboard, the demo or signed out meanwhile.
-            guard asked == generation else { return true }
-            if resumed {
-                changed = apply(fleet, first: false, stagger: true, resumedNow: true)
-            } else {
-                changed = apply(fleet, first: first || !loaded, stagger: !loaded)
-            }
+            let fleet = try await client.fleet(chatSince: since)
+            // Another dashboard, the demo or signed out meanwhile; or the
+            // cursor moved under this fetch (its history is not after it).
+            guard asked == generation, since == chatCursor ?? Self.chatStart else { return true }
+            changed = receive(fleet, asked: since, first: first)
             if problem != nil, problem == lastPollProblem { problem = nil }
             lastPollProblem = nil
+            fetchFailures = 0
         } catch is CancellationError {
         } catch where asked != generation {
         } catch ChatError.signedOut {
             problem = ChatError.signedOut.errorDescription
             stop()
         } catch {
+            // Only a passing fault is tried again sooner; any other keeps
+            // the usual poll (and ends a run of passing ones).
+            fetchFailures = FleetLink.retriesSoon(error) ? fetchFailures + 1 : 0
             lastPollProblem = error.localizedDescription
             problem = lastPollProblem
         }
@@ -1011,6 +1041,49 @@ final class ChatStore {
     /// more than every 15 s while none does.
     nonisolated static func pollEvery(_ seconds: Double, seen: Bool) -> Double {
         seen ? seconds : max(seconds, 15)
+    }
+
+    /// Takes one answer of GET /api/device/fleet asked with `chat_since =
+    /// since` (nil: asked without it): the history in it first, then the
+    /// snapshot against where that history left each helper; the cursor
+    /// moves only once all of it is in the chat (or queued to arrive).
+    /// A dashboard without the history (no `chat_cursor`) works as before.
+    @discardableResult
+    func receive(_ fleet: WireFleet, asked since: String?, first: Bool = false) -> Bool {
+        let replays = since != nil && since != Self.chatStart && fleet.chatCursor != nil
+        let gap = replays && fleet.chatGap == true
+        // A new baseline under messages already here: its seq may start
+        // over, so what it numbers is told apart from what came before.
+        let startsOver = gap || (since == Self.chatStart && fleet.chatCursor != nil && loaded)
+        if startsOver { chatEpoch += 1 }
+        let history = ChatHistory(events: replays ? fleet.chatEvents ?? [] : [], gap: gap, epoch: chatEpoch)
+        let changed: Bool
+        if resumed {
+            changed = apply(fleet, first: false, stagger: true, resumedNow: true, history: history)
+        } else {
+            changed = apply(fleet, first: first || !loaded, stagger: !loaded, history: history)
+        }
+        chatCursor = fleet.chatCursor
+        return changed
+    }
+
+    /// The chat history one fleet answer brought.
+    struct ChatHistory {
+        var events: [WireChatEvent] = []
+        /// Some of it is gone: say so, the snapshot has only the latest.
+        var gap = false
+        /// ChatStore.chatEpoch the events belong to.
+        var epoch = 0
+    }
+
+    /// `id` for a message replayed from the history: one keyed by the
+    /// event's seq ("…-s12") gets the epoch from the first restart on, so
+    /// seq 12 after a restart is not taken for seq 12 before it. Ids keyed
+    /// by text and stamp stay as they are: a kept message is not repeated.
+    nonisolated static func epochID(_ id: String, seqs: Set<UInt64>, epoch: Int) -> String {
+        guard epoch > 0, let mark = id.range(of: "-s", options: .backwards),
+              let seq = UInt64(id[mark.upperBound...]), seqs.contains(seq) else { return id }
+        return "\(id)-e\(epoch)"
     }
 
     #if os(macOS)
@@ -1034,7 +1107,7 @@ final class ChatStore {
             } else {
                 stream?.cancel()
                 stream = nil
-                if link == .live { link = .down(failures: 0) }
+                link = link.leavingScreen
             }
         }
     }
@@ -1056,15 +1129,49 @@ final class ChatStore {
     /// Whether anything shown changed (helpers or computers): the pacer
     /// waits longer only after fetches that found nothing.
     @discardableResult
-    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false, resumedNow: Bool = false) -> Bool {
+    private func apply(_ fleet: WireFleet, first: Bool, stagger: Bool = false, intro: Bool = false, resumedNow: Bool = false, history: ChatHistory = ChatHistory()) -> Bool {
         let now = Date()
         let newComputers = FleetFeed.computers(fleet)
-        let newHelpers = FleetFeed.helpers(fleet, previous: byID, now: now)
+        // The history first: each answer and question since the last look,
+        // and the helpers as it left them (those gone since included), so
+        // the snapshot adds only what came after it.
+        var baseline = byID
+        var replayed: [ChatMessage] = []
+        if !first, !history.events.isEmpty {
+            var seqs = Set<UInt64>()
+            let events = history.events.sorted { $0.seq < $1.seq }.filter { seqs.insert($0.seq).inserted }
+            let result = FleetFeed.replay(events, previous: byID, now: now)
+            baseline.merge(result.helpers) { $1 }
+            // Each helper's room as the history last saw it: one that came
+            // and went between two looks (stopped ones are not in the
+            // baseline) still has a room for its lines.
+            var eventRooms: [String: String] = [:]
+            for event in events where !event.agent.sessionID.isEmpty {
+                let id = "\(event.host)/\(event.agent.sessionID)"
+                eventRooms[id] = event.agent.tmuxSession.map { "\(event.host)#\($0)" } ?? id
+            }
+            for (id, room) in eventRooms where roomOf[id] == nil { roomOf[id] = room }
+            for helper in result.helpers.values where formerHandles[helper.id] == nil {
+                formerHandles[helper.id] = helper.handle
+            }
+            replayed = result.messages.map { message in
+                var message = Self.renamed(message, Self.epochID(message.id, seqs: seqs, epoch: history.epoch))
+                let helperID = message.thread ?? (message.recipients.count == 1 ? message.recipients[0] : nil)
+                if message.room == nil, let helperID, let room = eventRooms[helperID] ?? baseline[helperID]?.roomID { message.room = room }
+                return message
+            }
+        }
+        let newHelpers = FleetFeed.helpers(fleet, previous: baseline, now: now)
         let helpersChanged = newHelpers != rawHelpers
-        let changed = first || helpersChanged || newComputers != allComputers
-        let incoming = first || helpersChanged
-            ? FleetFeed.messages(old: byID, new: newHelpers, computers: newComputers, first: first, now: now)
+        let changed = first || helpersChanged || newComputers != allComputers || !replayed.isEmpty || history.gap
+        var incoming = first || helpersChanged || baseline != byID
+            ? FleetFeed.messages(old: baseline, new: newHelpers, computers: newComputers, first: first, now: now)
             : []
+        incoming = replayed + incoming
+        if history.gap {
+            // Visible, so a missing answer is not mistaken for none.
+            incoming.insert(ChatMessage(id: "gap-\(now.timeIntervalSince1970)", author: .tend, text: String(localized: "Some helper news may be missing."), at: now), at: 0)
+        }
         // Only touch what changed: every view reading helpers redraws otherwise.
         if newComputers != allComputers { allComputers = newComputers }
         if helpersChanged {
@@ -1083,7 +1190,9 @@ final class ChatStore {
         }
         resumed = false
         var fresh: [ChatMessage] = []
-        for message in incoming where !messageIDs.contains(message.id) {
+        // Not again what is in, still arriving, or earlier in this batch.
+        var known = messageIDs.union(pendingArrivals.map(\.id))
+        for message in incoming where known.insert(message.id).inserted {
             if message.id.hasPrefix("prompt-"), let helperID = message.thread, sentByMe(helperID, prompt: byID[helperID]?.lastPrompt) {
                 continue
             }
@@ -1102,6 +1211,8 @@ final class ChatStore {
         if stagger {
             arrive(one: fresh, intro: intro ? Self.intro(now) : [])
         } else {
+            // Not ahead of an earlier batch still arriving.
+            if !pendingArrivals.isEmpty { flushArrivals() }
             messages.append(contentsOf: fresh)
             notify(fresh)
             if fresh.contains(where: { if case .helper = $0.author { true } else { false } }) { arrivalPulse += 1 }
@@ -1109,6 +1220,15 @@ final class ChatStore {
         if isDemo { settleDeliveries() }
         if !loaded { loaded = true }
         return changed
+    }
+
+    /// The same message under another id (ChatMessage.id is fixed).
+    private static func renamed(_ message: ChatMessage, _ id: String) -> ChatMessage {
+        guard id != message.id else { return message }
+        return ChatMessage(id: id, author: message.author, text: message.text, at: message.at, kind: message.kind, attachments: message.attachments,
+                           thread: message.thread, recipients: message.recipients, replyTo: message.replyTo, inMain: message.inMain,
+                           delivery: message.delivery, answered: message.answered, line: message.line, settled: message.settled,
+                           payload: message.payload, room: message.room, seq: message.seq)
     }
 
     /// New sessions' rooms go on the right; rooms whose helpers all left go.
@@ -1155,13 +1275,59 @@ final class ChatStore {
     /// Tells the person, when Tend Chat is in the background, that a helper
     /// asks something or finished (Settings → Notifications).
     private func notify(_ fresh: [ChatMessage]) {
-        for message in fresh {
-            guard case .helper(let id) = message.author, let helper = helper(id), !prefs.hiddenComputers.contains(helper.host) else { continue }
-            if case .question = message.kind, prefs.notifyNeedsYou {
+        let shown = Self.current(fresh, helpers: byID).filter { message in
+            guard case .helper(let id) = message.author, let helper = helper(id) else { return false }
+            return !prefs.hiddenComputers.contains(helper.host)
+        }
+        for (message, notice) in Self.notices(shown, needsYou: prefs.notifyNeedsYou, finished: prefs.notifyFinished) {
+            guard case .helper(let id) = message.author, let helper = helper(id) else { continue }
+            switch notice {
+            case .needsYou:
                 Notifier.post(id: message.id, helperID: id, title: String(localized: "@\(helper.handle) needs you"), body: message.text)
-            } else if message.id.hasPrefix("re-"), prefs.notifyFinished {
+            case .finished:
                 Notifier.post(id: message.id, helperID: id, title: String(localized: "@\(helper.handle) finished"), body: message.text)
             }
+        }
+    }
+
+    enum Notice: Equatable { case needsYou, finished }
+
+    /// What of a batch is still news now (replayed history brings earlier
+    /// turns too): per helper, a question only while it still asks exactly
+    /// that, and only its newest answer. The rest goes in the chat quietly.
+    nonisolated static func current(_ fresh: [ChatMessage], helpers: [String: Helper]) -> [ChatMessage] {
+        var lastAsk: [String: String] = [:]
+        var lastAnswer: [String: String] = [:]
+        for message in fresh {
+            guard case .helper(let id) = message.author else { continue }
+            if message.isQuestion { lastAsk[id] = message.id }
+            if message.id.hasPrefix("re-") { lastAnswer[id] = message.id }
+        }
+        return fresh.filter { message in
+            guard case .helper(let id) = message.author else { return true }
+            if message.isQuestion {
+                guard lastAsk[id] == message.id, let helper = helpers[id], helper.state == .needsYou else { return false }
+                return message.text == (helper.question ?? TendLine.needYou.text)
+            }
+            if message.id.hasPrefix("re-") { return lastAnswer[id] == message.id }
+            return true
+        }
+    }
+
+    /// Which fresh messages are worth a notification. A helper whose answer
+    /// ends in a question it asks in the same look gets the "needs you"
+    /// alone, not a "finished" for the same turn as well; other helpers'
+    /// answers in that look still tell they finished.
+    nonisolated static func notices(_ fresh: [ChatMessage], needsYou: Bool, finished: Bool) -> [(ChatMessage, Notice)] {
+        let asking: Set<String> = needsYou ? Set(fresh.compactMap { message in
+            guard case .helper(let id) = message.author, case .question = message.kind else { return nil }
+            return id
+        }) : []
+        return fresh.compactMap { message in
+            guard case .helper(let id) = message.author else { return nil }
+            if case .question = message.kind { return needsYou ? (message, .needsYou) : nil }
+            if message.id.hasPrefix("re-"), finished, !asking.contains(id) { return (message, .finished) }
+            return nil
         }
     }
 
@@ -1169,22 +1335,36 @@ final class ChatStore {
     /// full screen of news reads like a conversation, not a dump. Messages
     /// only in a thread go in at once.
     private func arrive(one fresh: [ChatMessage], intro: [ChatMessage]) {
+        // What an earlier batch has yet to let in goes in now, ahead.
+        flushArrivals()
         let quiet = fresh.filter { !$0.inMain }
         messages.append(contentsOf: quiet)
-        let queue = intro + fresh.filter(\.inMain)
-        arrivals?.cancel()
+        pendingArrivals = intro + fresh.filter(\.inMain)
         arrivals = Task { [weak self] in
-            for (index, message) in queue.enumerated() {
-                guard let self, !Task.isCancelled else { return }
-                let isTend = message.author == .tend && message.kind != .divider
-                if isTend { self.tendTyping = true }
-                try? await Task.sleep(for: .milliseconds(isTend ? 600 : (index < 6 ? 280 : 100)))
+            var index = 0
+            while let message = self?.pendingArrivals.first {
                 guard !Task.isCancelled else { return }
+                let isTend = message.author == .tend && message.kind != .divider
+                if isTend { self?.tendTyping = true }
+                try? await Task.sleep(for: .milliseconds(isTend ? 600 : (index < 6 ? 280 : 100)))
+                guard let self, !Task.isCancelled, self.pendingArrivals.first?.id == message.id else { return }
                 self.tendTyping = false
-                self.messages.append(message)
+                self.pendingArrivals.removeFirst()
+                if !self.messageIDs.contains(message.id) { self.messages.append(message) }
                 self.arrivalPulse += 1
+                index += 1
             }
         }
+    }
+
+    /// Lets in at once whatever is still arriving.
+    private func flushArrivals() {
+        arrivals?.cancel()
+        arrivals = nil
+        tendTyping = false
+        let rest = pendingArrivals.filter { !messageIDs.contains($0.id) }
+        pendingArrivals = []
+        if !rest.isEmpty { messages.append(contentsOf: rest) }
     }
 
     static func intro(_ now: Date) -> [ChatMessage] {
