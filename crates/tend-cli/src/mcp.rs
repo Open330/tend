@@ -3112,8 +3112,11 @@ async fn send_peer_call(
             Ok(sent) => return Ok(sent),
             // Only an explicit refusal proves nothing was stored. After a
             // lost or garbled response the request may exist, and a second
-            // send would duplicate the work.
-            Err(tend::ipc::RuntimeError::Daemon(_)) if pane_selector.is_some() => {}
+            // send would duplicate the work. A parent/thread refusal is not
+            // about the slot: it would repeat word for word on the pane, so
+            // it goes back to the caller after one send.
+            Err(tend::ipc::RuntimeError::Daemon(message))
+                if pane_selector.is_some() && !refuses_parent(&message) => {}
             Err(error) => return Err(error),
         }
     }
@@ -3121,6 +3124,62 @@ async fn send_peer_call(
     client
         .collaboration_send_view(origin, selector, request, view)
         .await
+}
+
+/// A daemon refusal of a peer send that comes from the caller's stale view
+/// of its room, not from a transient fault: resending the same call fails
+/// the same way, so the caller should re-read the room once instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerSendRefusal {
+    /// The target names no peer, or several, in the caller's room.
+    StaleTarget,
+    /// `parent_request_id`/`thread_id` do not fit this pair and room.
+    StaleParent,
+}
+
+/// Classify a daemon refusal by `CollaborationError`'s stable wording.
+/// Anything else (transport, launch, policy) stays unclassified.
+fn classify_peer_send_refusal(message: &str) -> Option<PeerSendRefusal> {
+    if message.contains("parent collaboration request")
+        || (message.contains("conflicts with parent") && message.contains("thread"))
+    {
+        return Some(PeerSendRefusal::StaleParent);
+    }
+    let target_refusal = message.contains("target ")
+        && (message.contains("is not a peer") || message.contains("is ambiguous"));
+    (target_refusal || message.contains("no peer is available"))
+        .then_some(PeerSendRefusal::StaleTarget)
+}
+
+fn refuses_parent(message: &str) -> bool {
+    classify_peer_send_refusal(message) == Some(PeerSendRefusal::StaleParent)
+}
+
+/// The single next step for a refusal a stale room view caused. It names
+/// only the caller's own room listing, never another room's peers.
+const REFRESH_ROOM_FOR_TARGET: &str = "No request was created. Refresh this room once \
+(tend_guide topic=room, or `tend peers` from a shell) and call again with a target from that \
+listing. Do not resend the same target; if the refreshed room still lacks it, report that \
+instead of retrying.";
+const REFRESH_ROOM_FOR_PARENT: &str = "No request was created. parent_request_id must be a \
+request between you and this recipient in this room. Refresh this room once (tend_guide \
+topic=room, or `tend peers` from a shell), then pass a parent you sent or received from that \
+recipient, or omit parent_request_id (and thread_id) for a new thread. Do not resend unchanged.";
+
+fn peer_send_error_result(error: &tend::ipc::RuntimeError) -> Value {
+    let hint = match error {
+        tend::ipc::RuntimeError::Daemon(message) => classify_peer_send_refusal(message),
+        _ => None,
+    };
+    match hint {
+        Some(PeerSendRefusal::StaleTarget) => error_result(&format!(
+            "call_peer send failed: {error}. {REFRESH_ROOM_FOR_TARGET}"
+        )),
+        Some(PeerSendRefusal::StaleParent) => error_result(&format!(
+            "call_peer send failed: {error}. {REFRESH_ROOM_FOR_PARENT}"
+        )),
+        None => error_result(&format!("call_peer send failed: {error}")),
+    }
 }
 
 async fn queue_for_worker_launch(
@@ -3689,7 +3748,7 @@ pub(crate) async fn call_peer(
         .await
         {
             Ok(request) => request,
-            Err(error) => return error_result(&format!("call_peer send failed: {error}")),
+            Err(error) => return peer_send_error_result(&error),
         }
     };
     let peer_pending = tend::collaboration::is_pending_session(&sent.to.agent_session_id);
@@ -4673,8 +4732,11 @@ fn select_peer(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
+        // Decided from the room context this call already read; nothing is
+        // sent and no other recipient is substituted.
         [] => Err(format!(
-            "no eligible peer matches {target:?}; use auto, a provider, @alias, role:<name>, or pane id"
+            "no eligible peer matches {target:?} in this room; use auto, a provider, @alias, \
+             role:<name>, or pane id. {REFRESH_ROOM_FOR_TARGET}"
         )),
         [peer] => Ok(Some(PeerSelection::registered(
             (*peer).clone(),
@@ -8145,6 +8207,136 @@ mod tests {
         )
         .await;
         assert_eq!(*seen.lock().unwrap(), ["role:reviewer", "pane:%2"]);
+    }
+
+    /// The classifier reads the daemon's own error wording, so a reworded
+    /// `CollaborationError` fails here instead of silently losing the hint.
+    #[test]
+    fn stale_room_refusals_are_classified_from_the_daemon_wording() {
+        use tend::collaboration::CollaborationError as E;
+        for error in [
+            E::UnknownTarget("@gone".into()),
+            E::AmbiguousTarget("role:reviewer".into()),
+            E::NoPeer,
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                Some(PeerSendRefusal::StaleTarget),
+                "{error}"
+            );
+        }
+        for error in [
+            E::ParentNotFound("req-1".into()),
+            E::InvalidParentScope("req-1".into()),
+            E::ThreadMismatch {
+                thread_id: "t-1".into(),
+                parent_request_id: "req-1".into(),
+                parent_thread_id: "t-2".into(),
+            },
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                Some(PeerSendRefusal::StaleParent),
+                "{error}"
+            );
+        }
+        for error in [
+            E::Disabled,
+            E::NotFound("req-1".into()),
+            E::WorkerLaunch("refused".into()),
+            E::DispatchConflict("d-1".into()),
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                None,
+                "{error}"
+            );
+        }
+    }
+
+    /// A stale target or parent tells the caller to refresh its room once;
+    /// a transport fault keeps its plain error (the request may exist).
+    #[test]
+    fn a_stale_room_refusal_says_refresh_once_instead_of_retry() {
+        use tend::collaboration::CollaborationError as E;
+        use tend::ipc::RuntimeError;
+        let text = |error: RuntimeError| {
+            let result = peer_send_error_result(&error);
+            assert_eq!(result["isError"], true);
+            result["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let target = text(RuntimeError::Daemon(
+            E::UnknownTarget("@gone".into()).to_string(),
+        ));
+        assert!(target.contains("topic=room") && target.contains("tend peers"));
+        assert!(target.contains("Do not resend the same target"));
+        let parent = text(RuntimeError::Daemon(
+            E::InvalidParentScope("req-1".into()).to_string(),
+        ));
+        assert!(parent.contains("topic=room") && parent.contains("omit parent_request_id"));
+        let lost = text(RuntimeError::Disconnected);
+        assert!(!lost.contains("topic=room"), "{lost}");
+    }
+
+    /// A parent/thread refusal is about the request, not the slot: sending
+    /// it again by pane would fail the same way, so it is sent exactly once.
+    #[tokio::test]
+    async fn a_parent_refusal_is_not_resent_by_pane() {
+        let origin = CollaborationOrigin {
+            exact_session: false,
+            pane: "%1".into(),
+            socket: None,
+            console: false,
+            agent_session_id: None,
+        };
+        let request = NewRequest {
+            body: "follow-up".into(),
+            parent_request_id: Some("req-other-room".into()),
+            ..NewRequest::default()
+        };
+        let (_dir, socket, seen) = scripted_send_daemon(&[
+            (
+                "@reviewer",
+                Some(
+                    r#"{"ok":false,"error":"parent collaboration request req-other-room does not involve this participant pair and room"}"#,
+                ),
+            ),
+            (
+                "pane:%2",
+                Some(r#"{"ok":false,"error":"must not be reached"}"#),
+            ),
+        ]);
+        let error = send_peer_call(
+            &Client::new(socket),
+            &origin,
+            "@reviewer",
+            true,
+            Some("pane:%2"),
+            &request,
+            tend::collaboration::CollaborationReadView::Full,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(*seen.lock().unwrap(), ["@reviewer"]);
+        assert!(peer_send_error_result(&error)["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("omit parent_request_id"));
+    }
+
+    /// An unknown explicit alias is refused before any send, with the
+    /// refresh-once hint, and never names this room's other peers or
+    /// substitutes one of them.
+    #[test]
+    fn an_unknown_alias_is_refused_locally_with_a_refresh_hint() {
+        let current = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
+        let mut other = peer_participant(AgentKind::Codex, "%2", AgentState::Idle);
+        other.alias = Some("alice".into());
+        let room = peer_room(current, vec![other]);
+        let error = select_peer(&room, "@bob").unwrap_err();
+        assert!(error.contains("Refresh this room once"), "{error}");
+        assert!(!error.contains("alice") && !error.contains("%2"), "{error}");
+        assert_eq!(select_peer(&room, "@alice").unwrap().unwrap().pane, "%2");
     }
 
     #[tokio::test]

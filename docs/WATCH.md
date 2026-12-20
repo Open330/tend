@@ -513,6 +513,7 @@ tend review backlog                    # older than 24h, 20 rows per section
 tend review backlog --older-than 3d --limit 50
 tend review backlog --summaries        # add each result's first summary line
 tend review backlog --queued           # also requests nobody claimed
+tend review backlog --queued --plan    # counts plus disjoint triage batches
 tend review backlog --json
 ```
 
@@ -528,6 +529,7 @@ requested, the request was claimed, or a queued request was created), and
 | claim/queued | `interrupted` | `tend msg retire` preview (`--execute` retires) |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
+| queued | `worker_launch_closed` | `tend workers`, then `tend review queue` for its recovery item; never expire or resend |
 
 A queued request for a live recipient with no signal gets only the inspect
 step: it is delivered at that agent's next turn boundary. The command itself
@@ -539,7 +541,14 @@ the daemon's agent table no longer lists; `recipient_unregistered` means the
 request still names a pane whose agent never registered; `interrupted` means
 tend recorded this request's own attempt as interrupted (recovery records that
 mirror it are not flagged); `quiet_notice` is a one-way notice still waiting
-for the recipient's next user turn; `session_not_tracked` and
+for the recipient's next user turn; `worker_launch_closed` is a P0 recovery
+tend holds on a queued request whose worker launch closed after a wake was
+typed (or part-way) but before anyone claimed it. It replaces `interrupted`
+and `recipient_unregistered` on that row: the request is not still awaiting
+registration, and delivery is uncertain, since the worker may have read the
+wake. Expiring would wrongly call it undelivered and resending could run the
+work twice, so its steps only inspect (`tend workers`, the pane) and point to
+the recovery decision in `tend review queue`; `session_not_tracked` and
 `deadline_passed` apply to review results. Fleet-relayed and external
 recipients are never judged, and when the daemon lists no agents at all the
 output says liveness was not checked instead of flagging everyone. Confirm with
@@ -548,6 +557,23 @@ output says liveness was not checked instead of flagging everyone. Confirm with
 Each section opens with a `by signal:` line counting its rows per signal
 (`signal_counts` in JSON, omitted when empty); a row can carry more than one.
 Counts cover the rows read, so with `+` the true numbers may be higher.
+
+`--plan` is opt-in. With it, the text output keeps each section's heading and
+`by signal:` counts but replaces the per-row lines with `Batch preview`, so no
+id is printed twice; JSON keeps every row and adds a `plan` array. Without
+`--plan` neither appears and the JSON is unchanged. The batches are disjoint,
+each with its exact ids, one `inspect:` command for all of them, and a `then:`
+line naming the per-item step. A row with several signals sits in its first
+batch: results `deadline_passed`, `session_not_tracked`, `waiting`; claims
+`interrupted`, `recipient_unregistered`, `recipient_not_tracked`, `waiting`;
+with `--queued`, queued `worker_launch_closed` (P0, first), `interrupted`,
+`recipient_unregistered`, `quiet_notice`, `recipient_not_tracked`, `waiting`.
+Only `interrupted` batches carry a `preview:`, a loop of `tend msg retire`
+previews that change nothing without `--execute`. No batch accepts, returns,
+withdraws, declines, expires, resends or deletes anything; queued expiry stays a
+per-row `--dry-run` preview, and the `worker_launch_closed` batch offers only
+inspection. A not-tracked session is shown as something to confirm, not as
+proof it ended. With `+`, the batches cover only the rows read.
 
 Reads are bounded: one oldest-first page of open review items and one
 metadata-only page per request section (claimed, and queued with `--queued`)

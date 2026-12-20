@@ -1,6 +1,7 @@
 //! `tend review backlog` — a read-only triage list of what has sat too long:
 //! open review results, requests a recipient claimed but never answered and,
-//! with `--queued`, requests nobody claimed.
+//! with `--queued`, requests nobody claimed. `--plan` adds disjoint triage
+//! batches; without it the output and JSON keep their old shape.
 //!
 //! Each row carries its stable id, its age and the commands that act on it;
 //! nothing here changes the store. Reads are bounded: one oldest-first page
@@ -38,8 +39,14 @@ pub(super) const DEADLINE_PASSED: &str = "deadline_passed";
 /// A one-way notice that waits for the recipient's next user turn and was
 /// never delivered.
 pub(super) const QUIET_NOTICE: &str = "quiet_notice";
+/// A queued request whose worker launch closed after delivery began: tend
+/// holds it as a P0 recovery. A wake may have reached the worker, so
+/// delivery is uncertain; it is neither awaiting registration nor safe to
+/// expire or resend.
+pub(super) const WORKER_LAUNCH_CLOSED: &str = "worker_launch_closed";
 
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent CLI flags
 pub(crate) struct BacklogArgs {
     /// Only what has waited longer than this (24h, 3d, 90m).
     #[arg(
@@ -60,6 +67,11 @@ pub(crate) struct BacklogArgs {
     /// including quiet notices and ones for unregistered panes.
     #[arg(long)]
     queued: bool,
+    /// Group the rows into disjoint triage batches with exact ids and
+    /// read-only inspect / preview commands. Text output then lists section
+    /// counts and the batches instead of every row; JSON adds `plan`.
+    #[arg(long)]
+    plan: bool,
     #[arg(long)]
     json: bool,
 }
@@ -174,6 +186,215 @@ pub(super) struct Backlog {
     /// Present only with `--queued`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued: Option<Section<QueuedRow>>,
+    /// Present only with `--plan`: the rows read, grouped into disjoint
+    /// triage batches per section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Vec<Batch>>,
+}
+
+/// One triage group: exact ids, a command to inspect them, and a guarded
+/// preview only where one exists. Nothing here acts in bulk.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub section: &'static str,
+    pub category: &'static str,
+    pub reason: &'static str,
+    pub ids: Vec<String>,
+    pub inspect: String,
+    /// A previewing command; it changes nothing as printed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// What is deliberately not offered in bulk, and the per-item step.
+    pub manual: &'static str,
+}
+
+/// Review batches, most actionable first.
+const REVIEW_BATCHES: &[(&str, &str, &str)] = &[
+    (
+        DEADLINE_PASSED,
+        "the decision deadline passed",
+        "decide each one: tend review accept|return|withdraw ID --note TEXT (never in bulk)",
+    ),
+    (
+        SESSION_NOT_TRACKED,
+        "this host does not track the reviewed session; that is not proof it ended",
+        "confirm with tend status --all, then decide each one; withdrawal is per item",
+    ),
+    (
+        "waiting",
+        "open past the age with no other signal",
+        "decide each one after reading it",
+    ),
+];
+
+/// Claim batches, most actionable first.
+const CLAIM_BATCHES: &[(&str, &str, &str)] = &[
+    (
+        INTERRUPTED,
+        "tend recorded the attempt as interrupted",
+        "retire runs one id at a time and only with --execute, reason and evidence",
+    ),
+    (
+        RECIPIENT_UNREGISTERED,
+        "the recipient pane never registered an agent",
+        "confirm the pane with tend status --all; no bulk action exists for a claim",
+    ),
+    (
+        RECIPIENT_NOT_TRACKED,
+        "this host does not track the recipient; that is not proof it is gone",
+        "confirm with tend status --all; an active claim is never closed from here",
+    ),
+    (
+        "waiting",
+        "claimed past the age with no other signal; the recipient may still answer",
+        "ask the recipient, or wait; nothing here closes it",
+    ),
+];
+
+/// Queued batches, most actionable first. A closed worker launch comes
+/// before everything: it is a P0 recovery whose delivery is uncertain.
+const QUEUED_BATCHES: &[(&str, &str, &str)] = &[
+    (
+        WORKER_LAUNCH_CLOSED,
+        "P0 recovery: the worker launch closed after delivery began; delivery is uncertain",
+        "do not expire or resend; check tend workers and the pane, then answer the \
+         recovery item in tend review queue, one id at a time",
+    ),
+    (
+        INTERRUPTED,
+        "tend recorded the attempt as interrupted",
+        "retire runs one id at a time and only with --execute, reason and evidence",
+    ),
+    (
+        RECIPIENT_UNREGISTERED,
+        "still awaiting its recipient's registration",
+        "confirm the pane with tend status --all, then follow each row's own preview",
+    ),
+    (
+        QUIET_NOTICE,
+        "a quiet notice that waits for the recipient's next user turn",
+        "follow each row's own expiry preview; no bulk expiry is offered",
+    ),
+    (
+        RECIPIENT_NOT_TRACKED,
+        "this host does not track the recipient; that is not proof it is gone",
+        "confirm with tend status --all, then follow each row's own preview",
+    ),
+    (
+        "waiting",
+        "unclaimed past the age; a live recipient drains it at its next turn",
+        "wait; nothing here closes it",
+    ),
+];
+
+/// The first batch whose signal a row carries, or the catch-all last one.
+fn batch_of(table: &[(&'static str, &str, &str)], signals: &[&str]) -> usize {
+    table
+        .iter()
+        .position(|(signal, _, _)| signals.contains(signal))
+        .unwrap_or(table.len() - 1)
+}
+
+/// A word the shell passes through unchanged.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.:@%+/".contains(c));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// `command` with `$id` for every id, as one line.
+fn each(ids: &[String], command: &str) -> String {
+    if let [id] = ids {
+        return command.replace("\"$id\"", &shell_word(id));
+    }
+    let words: Vec<String> = ids.iter().map(|id| shell_word(id)).collect();
+    format!("for id in {}; do {command}; done", words.join(" "))
+}
+
+fn batches(
+    section: &'static str,
+    table: &[(&'static str, &'static str, &'static str)],
+    rows: &[(&str, &[&'static str])],
+    inspect: &str,
+    preview: impl Fn(&str) -> Option<&'static str>,
+) -> Vec<Batch> {
+    let mut grouped: Vec<Vec<String>> = vec![Vec::new(); table.len()];
+    for (id, signals) in rows {
+        grouped[batch_of(table, signals)].push((*id).to_owned());
+    }
+    table
+        .iter()
+        .zip(grouped)
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(&(category, reason, manual), ids)| Batch {
+            section,
+            category,
+            reason,
+            inspect: each(&ids, inspect),
+            preview: preview(category).map(|command| each(&ids, command)),
+            manual,
+            ids,
+        })
+        .collect()
+}
+
+const MSG_INSPECT: &str = "tend msg list --scope all --request-id \"$id\"";
+const RETIRE_PREVIEW: &str = "tend msg retire \"$id\" --reason TEXT --evidence TEXT";
+
+/// Disjoint batches over the review, claim and (with `--queued`) queued
+/// rows read. Only a request tend itself recorded as interrupted gets a
+/// preview: `tend msg retire` previews unless given `--execute`. A closed
+/// worker launch gets none: its delivery is uncertain.
+pub(super) fn plan(
+    reviews: &Section<ReviewRow>,
+    claims: &Section<ClaimRow>,
+    queued: Option<&Section<QueuedRow>>,
+) -> Vec<Batch> {
+    let review_rows: Vec<(&str, &[&'static str])> = reviews
+        .items
+        .iter()
+        .map(|row| (row.id.as_str(), row.signals.as_slice()))
+        .collect();
+    let claim_rows: Vec<(&str, &[&'static str])> = claims
+        .items
+        .iter()
+        .map(|row| (row.id.as_str(), row.signals.as_slice()))
+        .collect();
+    let mut plan = batches(
+        "reviews",
+        REVIEW_BATCHES,
+        &review_rows,
+        "tend review show \"$id\"",
+        |_| None,
+    );
+    plan.extend(batches(
+        "claims",
+        CLAIM_BATCHES,
+        &claim_rows,
+        MSG_INSPECT,
+        |category| (category == INTERRUPTED).then_some(RETIRE_PREVIEW),
+    ));
+    if let Some(queued) = queued {
+        let rows: Vec<(&str, &[&'static str])> = queued
+            .items
+            .iter()
+            .map(|row| (row.id.as_str(), row.signals.as_slice()))
+            .collect();
+        plan.extend(batches(
+            "queued",
+            QUEUED_BATCHES,
+            &rows,
+            MSG_INSPECT,
+            |category| (category == INTERRUPTED).then_some(RETIRE_PREVIEW),
+        ));
+    }
+    plan
 }
 
 pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
@@ -227,6 +448,7 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
         older_than_secs,
         cutoff,
         liveness_checked: live.is_some(),
+        plan: args.plan.then(|| plan(&reviews, &claims, queued.as_ref())),
         reviews,
         claims,
         queued,
@@ -357,6 +579,12 @@ fn request_signals(
     live: Option<&HashSet<String>>,
 ) -> Vec<&'static str> {
     let mut signals = Vec::new();
+    if launch_closed(request) {
+        // Its placeholder recipient is a closed launch, not one still
+        // registering, so no recipient signal joins it.
+        signals.push(WORKER_LAUNCH_CLOSED);
+        return signals;
+    }
     if request.peer_interrupted() {
         signals.push(INTERRUPTED);
     }
@@ -364,6 +592,17 @@ fn request_signals(
         signals.push(signal);
     }
     signals
+}
+
+/// A queued original that tend holds because its worker launch closed after
+/// delivery began. Recovery records mirroring it do not qualify.
+fn launch_closed(request: &CollaborationRequest) -> bool {
+    request.status == RequestStatus::Queued
+        && request.peer_interrupted()
+        && request
+            .interruption
+            .as_ref()
+            .is_some_and(|info| info.reason == WORKER_LAUNCH_CLOSED)
 }
 
 /// The read-only next step for a recipient signal, if any.
@@ -465,7 +704,16 @@ fn queued_row(
     }
     let id = &request.id;
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
-    if signals.contains(&INTERRUPTED) {
+    if signals.contains(&WORKER_LAUNCH_CLOSED) {
+        // A wake may have reached the worker: expiring would call it
+        // undelivered and resending could run the work twice.
+        next.push("tend workers   (inspect the closed launch and its pane)".into());
+        next.push(
+            "tend review queue   (answer its recovery item once it appears; delivery \
+             is uncertain: do not expire or resend)"
+                .into(),
+        );
+    } else if signals.contains(&INTERRUPTED) {
         next.push(retire_preview(id));
     } else {
         let hint = recipient_hint(&signals, &request.to.pane);
@@ -552,16 +800,19 @@ fn header<T>(out: &mut String, title: &str, section: &Section<T>) {
     }
 }
 
+/// The text view. With a plan, each section shows only its heading and
+/// counts and the batches carry the ids, so no row is printed twice.
 pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
     let mut out = String::new();
     let age = crate::attend::humanize_since(backlog.cutoff, now);
+    let rows = backlog.plan.is_none();
     let reviews = &backlog.reviews;
     header(
         &mut out,
         &format!("Open review results older than {age}"),
         reviews,
     );
-    for row in &reviews.items {
+    for row in reviews.items.iter().filter(|_| rows) {
         let _ = write!(
             out,
             "  {}  {:>4}  {}",
@@ -587,7 +838,7 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
         &format!("Claimed requests unanswered for over {age}"),
         claims,
     );
-    for row in &claims.items {
+    for row in claims.items.iter().filter(|_| rows) {
         request_line(
             &mut out,
             row.claimed_at,
@@ -608,7 +859,7 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
             &format!("Queued requests unclaimed for over {age}"),
             queued,
         );
-        for row in &queued.items {
+        for row in queued.items.iter().filter(|_| rows) {
             request_line(
                 &mut out,
                 row.created_at,
@@ -624,11 +875,52 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
             out.push_str("  … more: --limit N\n");
         }
     }
+    render_plan(&mut out, backlog);
     if !backlog.liveness_checked {
         out.push_str("recipient liveness not checked: tendd listed no agents\n");
     }
     out.push_str("read-only: nothing was changed\n");
     out
+}
+
+/// The batches, each with its exact ids and the commands that only read or
+/// preview. A partial read says so: the batches cover only rows shown.
+fn render_plan(out: &mut String, backlog: &Backlog) {
+    let Some(plan) = &backlog.plan else {
+        return;
+    };
+    if plan.is_empty() {
+        out.push_str("Batch preview: nothing to triage\n");
+        return;
+    }
+    out.push_str("Batch preview (groups are disjoint; commands only read or preview)\n");
+    let more = backlog.reviews.more
+        || backlog.claims.more
+        || backlog.queued.as_ref().is_some_and(|queued| queued.more);
+    if more {
+        out.push_str("  covers only the rows read; more qualify: --limit N\n");
+    }
+    for batch in plan {
+        let _ = writeln!(
+            out,
+            "  {} · {} ({}): {}",
+            batch.section,
+            batch.category,
+            batch.ids.len(),
+            batch.reason
+        );
+        let ids: Vec<String> = batch.ids.iter().map(|id| clean(id)).collect();
+        let _ = writeln!(out, "    ids:     {}", ids.join(" "));
+        let _ = writeln!(out, "    inspect: {}", clean(&batch.inspect));
+        if let Some(preview) = &batch.preview {
+            let _ = writeln!(
+                out,
+                "    preview: {}   (previews only; --execute would act)",
+                clean(preview)
+            );
+        }
+        let _ = writeln!(out, "    then:    {}", batch.manual);
+    }
 }
 
 fn request_line(
@@ -858,6 +1150,7 @@ mod tests {
             ),
             claims: Section::unavailable("this tendd cannot page requests".into()),
             queued: None,
+            plan: None,
         };
         let out = render(&backlog, now);
         assert!(
@@ -887,6 +1180,9 @@ mod tests {
         assert!(json.get("queued").is_none(), "{json}");
         assert!(json["claims"].get("signal_counts").is_none(), "{json}");
         assert_eq!(json["reviews"]["signal_counts"]["deadline_passed"], 1);
+        // Without --plan the old shape stands: no plan key, no batch text.
+        assert!(json.get("plan").is_none(), "{json}");
+        assert!(!out.contains("Batch preview"), "{out}");
     }
 
     fn interrupted(mut request: CollaborationRequest) -> CollaborationRequest {
@@ -957,6 +1253,169 @@ mod tests {
                 (RECIPIENT_NOT_TRACKED, 1),
                 (RECIPIENT_UNREGISTERED, 1)
             ]
+        );
+    }
+
+    /// Three reviews (two past deadline, one waiting) and four claims (two
+    /// interrupted, one for an untracked recipient, one live), all older
+    /// than a one-day cutoff at `now`.
+    fn plan_fixture(
+        now: OffsetDateTime,
+        cutoff: OffsetDateTime,
+    ) -> (Section<ReviewRow>, Section<ClaimRow>) {
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let mut waiting = review("rv_plain", "2026-12-13T12:00:00Z", Some("s-live"));
+        waiting.decision = None;
+        let reviews = review_rows(
+            &[
+                review("rv_due_gone", "2026-12-12T12:00:00Z", Some("s-dead")),
+                review("rv_due", "2026-12-12T13:00:00Z", None),
+                waiting,
+            ],
+            true,
+            now,
+            cutoff,
+            Some(&live),
+            false,
+        );
+        let old = Some("2026-12-12T00:00:00Z");
+        let claims = claim_rows(
+            &[
+                interrupted(claim(
+                    "req_int1",
+                    "2026-12-12T00:00:00Z",
+                    old,
+                    participant("s-dead", None, false),
+                )),
+                interrupted(claim(
+                    "req_int2",
+                    "2026-12-12T00:00:00Z",
+                    old,
+                    participant("s-live", None, false),
+                )),
+                claim(
+                    "req_gone",
+                    "2026-12-12T00:00:00Z",
+                    old,
+                    participant("s-dead", None, false),
+                ),
+                claim(
+                    "req_live",
+                    "2026-12-12T00:00:00Z",
+                    old,
+                    participant("s-live", None, false),
+                ),
+            ],
+            false,
+            now,
+            cutoff,
+            Some(&live),
+        );
+        (reviews, claims)
+    }
+
+    #[test]
+    fn plan_groups_rows_disjointly_and_never_offers_a_bulk_disposition() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let cutoff = now - time::Duration::days(1);
+        let (reviews, claims) = plan_fixture(now, cutoff);
+        let batches = plan(&reviews, &claims, None);
+        let groups: Vec<_> = batches
+            .iter()
+            .map(|b| (b.section, b.category, b.ids.join(" ")))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                // A row with two signals sits only in its first batch.
+                ("reviews", DEADLINE_PASSED, "rv_due_gone rv_due".into()),
+                ("reviews", "waiting", "rv_plain".into()),
+                ("claims", INTERRUPTED, "req_int1 req_int2".into()),
+                ("claims", RECIPIENT_NOT_TRACKED, "req_gone".into()),
+                ("claims", "waiting", "req_live".into()),
+            ]
+        );
+        assert_eq!(
+            batches[0].inspect,
+            "for id in rv_due_gone rv_due; do tend review show \"$id\"; done"
+        );
+        assert_eq!(batches[1].inspect, "tend review show rv_plain");
+        assert_eq!(
+            batches[2].preview.as_deref(),
+            Some(
+                "for id in req_int1 req_int2; do tend msg retire \"$id\" \
+                 --reason TEXT --evidence TEXT; done"
+            )
+        );
+        // Only the interrupted batch previews anything; none executes,
+        // accepts, declines or deletes.
+        for batch in &batches {
+            assert_eq!(batch.preview.is_some(), batch.category == INTERRUPTED);
+            let commands = format!("{} {:?}", batch.inspect, batch.preview);
+            for verb in [
+                "--execute",
+                "accept",
+                "decline",
+                "withdraw",
+                "expire",
+                "--yes",
+            ] {
+                assert!(!commands.contains(verb), "{verb} in {commands}");
+            }
+        }
+        assert!(batches[3].reason.contains("not proof"));
+    }
+
+    #[test]
+    fn plan_output_lists_batches_instead_of_rows() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let cutoff = now - time::Duration::days(1);
+        let (reviews, claims) = plan_fixture(now, cutoff);
+        let batches = plan(&reviews, &claims, None);
+        let backlog = Backlog {
+            older_than_secs: 86_400,
+            cutoff,
+            liveness_checked: true,
+            plan: Some(batches),
+            reviews,
+            claims,
+            queued: None,
+        };
+        let out = render(&backlog, now);
+        assert!(
+            out.contains("Batch preview (groups are disjoint; commands only read or preview)\n"),
+            "{out}"
+        );
+        assert!(out.contains("covers only the rows read"), "{out}");
+        // Compact: sections keep their counts, rows are not listed twice.
+        assert!(
+            out.contains("Open review results older than 1d (3+)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("next:"), "{out}");
+        assert_eq!(
+            out.matches("req_int1").count(),
+            3,
+            "ids, inspect, preview: {out}"
+        );
+        assert!(
+            out.contains("  claims · interrupted (2): tend recorded the attempt as interrupted\n    ids:     req_int1 req_int2\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("read-only: nothing was changed\n"), "{out}");
+        let json = serde_json::to_value(&backlog).unwrap();
+        assert_eq!(json["plan"][2]["ids"][1], "req_int2");
+        assert!(json["plan"][0].get("preview").is_none(), "{json}");
+    }
+
+    #[test]
+    fn batch_commands_quote_ids_the_shell_would_split() {
+        assert_eq!(shell_word("req_a-1"), "req_a-1");
+        assert_eq!(shell_word("a b;rm"), "'a b;rm'");
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+        assert_eq!(
+            each(&["x y".into()], "tend review show \"$id\""),
+            "tend review show 'x y'"
         );
     }
 
@@ -1034,6 +1493,7 @@ mod tests {
             reviews: Section::default(),
             claims: Section::default(),
             queued: Some(section),
+            plan: None,
         };
         let out = render(&backlog, now);
         assert!(
@@ -1045,5 +1505,118 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("secret task body"), "{out}");
+    }
+
+    fn launch_closed_row(mut request: CollaborationRequest) -> CollaborationRequest {
+        request = interrupted(request);
+        request.interruption.as_mut().unwrap().reason = WORKER_LAUNCH_CLOSED.into();
+        request
+    }
+
+    #[test]
+    fn a_closed_worker_launch_is_p0_and_never_offered_expiry_or_resend() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let cutoff = now - time::Duration::days(1);
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let launch = participant("pending-launch:L1", None, false);
+        let mut mirror = launch_closed_row(queued(
+            "req_mirror",
+            "2026-12-12T00:00:00Z",
+            participant("s-live", None, false),
+            false,
+        ));
+        mirror.interruption.as_mut().unwrap().request_id = "req_closed".into();
+        let requests = vec![
+            launch_closed_row(queued(
+                "req_closed",
+                "2026-12-11T00:00:00Z",
+                launch.clone(),
+                false,
+            )),
+            // Same placeholder recipient, but merely awaiting registration.
+            queued("req_waiting_reg", "2026-12-10T00:00:00Z", launch, false),
+            mirror,
+        ];
+        let section = queued_rows(&requests, false, now, 86_400, Some(&live));
+        let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
+
+        let closed = by_id("req_closed");
+        assert_eq!(closed.signals, [WORKER_LAUNCH_CLOSED]);
+        assert_eq!(
+            closed.next[0],
+            "tend msg list --scope all --request-id req_closed"
+        );
+        assert!(
+            closed.next[1].starts_with("tend workers"),
+            "{:?}",
+            closed.next
+        );
+        assert!(
+            closed.next[2].starts_with("tend review queue"),
+            "{:?}",
+            closed.next
+        );
+        let steps = closed.next.join(" ");
+        for verb in [
+            "tend msg expire",
+            "tend msg retire",
+            "tend msg send",
+            "--execute",
+        ] {
+            assert!(!steps.contains(verb), "{verb} in {steps}");
+        }
+        assert!(steps.contains("do not expire or resend"), "{steps}");
+
+        let waiting = by_id("req_waiting_reg");
+        assert_eq!(waiting.signals, [RECIPIENT_UNREGISTERED]);
+        assert!(waiting.next[2].contains("--dry-run"), "{:?}", waiting.next);
+        // A recovery record mirroring the parent is not itself held.
+        assert!(by_id("req_mirror").signals.is_empty());
+        assert_eq!(section.signal_counts[WORKER_LAUNCH_CLOSED], 1);
+        assert!(!section.signal_counts.contains_key(INTERRUPTED));
+
+        let plan = plan(&Section::default(), &Section::default(), Some(&section));
+        let groups: Vec<_> = plan
+            .iter()
+            .map(|b| (b.section, b.category, b.ids.join(" ")))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("queued", WORKER_LAUNCH_CLOSED, "req_closed".into()),
+                ("queued", RECIPIENT_UNREGISTERED, "req_waiting_reg".into()),
+                ("queued", "waiting", "req_mirror".into()),
+            ]
+        );
+        assert!(plan[0].reason.starts_with("P0 recovery"));
+        assert!(plan[0].preview.is_none());
+        assert!(plan[0].manual.starts_with("do not expire or resend"));
+        for batch in &plan {
+            assert!(batch.preview.is_none(), "{batch:?}");
+            assert!(!batch.inspect.contains("expire"), "{batch:?}");
+        }
+
+        let backlog = Backlog {
+            older_than_secs: 86_400,
+            cutoff,
+            liveness_checked: true,
+            reviews: Section::default(),
+            claims: Section::default(),
+            queued: Some(section),
+            plan: Some(plan),
+        };
+        let out = render(&backlog, now);
+        assert!(
+            out.contains(
+                "  queued · worker_launch_closed (1): P0 recovery: the worker launch closed \
+                 after delivery began; delivery is uncertain\n    ids:     req_closed\n    \
+                 inspect: tend msg list --scope all --request-id req_closed\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("next:"), "{out}");
+        let json = serde_json::to_value(&backlog).unwrap();
+        assert_eq!(json["plan"][0]["category"], WORKER_LAUNCH_CLOSED);
+        assert_eq!(json["queued"]["signal_counts"][WORKER_LAUNCH_CLOSED], 1);
     }
 }
