@@ -445,7 +445,7 @@ tend review backlog --json
 | claim/queued | `interrupted` | `tend msg retire` 미리보기(`--execute`로 retire) |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all`로 pane 확인 |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` 미리보기 |
-| queued | `worker_launch_closed` | `tend workers`, 그다음 `tend review queue`의 recovery 항목; expire·재전송 금지 |
+| queued | `worker_launch_closed` | `tend workers`, 그다음 `tend review queue --filter questions --limit 500`의 recovery 항목; expire·재전송 금지 |
 
 신호 없는 살아 있는 수신자의 queued 요청에는 조회 단계만 붙습니다. 그 agent의 다음
 턴 경계에서 전달되기 때문입니다. 이 명령 자체는 아무것도 바꾸지 않습니다.
@@ -461,7 +461,9 @@ launch에 wake가 입력된(또는 입력 중이던) 뒤 아무도 claim하기 �
 `recipient_unregistered`를 대신합니다. 아직 등록을 기다리는 요청이 아니고, worker가
 wake를 읽었을 수도 있어 전달 여부가 불확실하기 때문입니다. expire하면 전달되지 않은
 것으로 잘못 기록되고 재전송하면 작업이 두 번 돌 수 있으므로, 다음 단계는 조회
-(`tend workers`, 해당 pane)와 `tend review queue`의 recovery 결정뿐입니다.
+(`tend workers`, 해당 pane)와 `tend review queue --filter questions --limit 500`의
+recovery 결정뿐입니다(기본 페이지는 항목이 많으면 이를 빠뜨릴 수 있고, tend가 그
+recovery 항목을 이미 열었다면 줄의 안내에 그 id가 함께 나옵니다).
 `session_not_tracked`와
 `deadline_passed`는 review 결과에 붙습니다. Fleet으로 중계된 수신자와 external
 수신자는 판단하지 않고, daemon이 agent를 하나도 보여 주지 않으면 모두를 표시하는

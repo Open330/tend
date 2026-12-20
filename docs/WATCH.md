@@ -529,7 +529,7 @@ requested, the request was claimed, or a queued request was created), and
 | claim/queued | `interrupted` | `tend msg retire` preview (`--execute` retires) |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
-| queued | `worker_launch_closed` | `tend workers`, then `tend review queue` for its recovery item; never expire or resend |
+| queued | `worker_launch_closed` | `tend workers`, then `tend review queue --filter questions --limit 500` for its recovery item; never expire or resend |
 
 A queued request for a live recipient with no signal gets only the inspect
 step: it is delivered at that agent's next turn boundary. The command itself
@@ -548,7 +548,9 @@ and `recipient_unregistered` on that row: the request is not still awaiting
 registration, and delivery is uncertain, since the worker may have read the
 wake. Expiring would wrongly call it undelivered and resending could run the
 work twice, so its steps only inspect (`tend workers`, the pane) and point to
-the recovery decision in `tend review queue`; `session_not_tracked` and
+the recovery decision in `tend review queue --filter questions --limit 500`
+(the default page can omit it on a busy host; once tend has opened that
+recovery item, the row's hint names its id); `session_not_tracked` and
 `deadline_passed` apply to review results. Fleet-relayed and external
 recipients are never judged, and when the daemon lists no agents at all the
 output says liveness was not checked instead of flagging everyone. Confirm with

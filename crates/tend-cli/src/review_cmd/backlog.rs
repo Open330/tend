@@ -44,6 +44,9 @@ pub(super) const QUIET_NOTICE: &str = "quiet_notice";
 /// delivery is uncertain; it is neither awaiting registration nor safe to
 /// expire or resend.
 pub(super) const WORKER_LAUNCH_CLOSED: &str = "worker_launch_closed";
+/// Where a closed launch's recovery item is answered; the default page is
+/// too short to be sure it is listed.
+const RECOVERY_QUEUE: &str = "tend review queue --filter questions --limit 500";
 
 #[derive(Debug, clap::Args)]
 #[allow(clippy::struct_excessive_bools)] // independent CLI flags
@@ -258,7 +261,7 @@ const QUEUED_BATCHES: &[(&str, &str, &str)] = &[
         WORKER_LAUNCH_CLOSED,
         "P0 recovery: the worker launch closed after delivery began; delivery is uncertain",
         "do not expire or resend; check tend workers and the pane, then answer the \
-         recovery item in tend review queue, one id at a time",
+         recovery item in tend review queue --filter questions --limit 500, one id at a time",
     ),
     (
         INTERRUPTED,
@@ -708,11 +711,19 @@ fn queued_row(
         // A wake may have reached the worker: expiring would call it
         // undelivered and resending could run the work twice.
         next.push("tend workers   (inspect the closed launch and its pane)".into());
-        next.push(
-            "tend review queue   (answer its recovery item once it appears; delivery \
+        // The default queue page can omit the recovery item on a busy host.
+        let recovery = request
+            .interruption
+            .as_ref()
+            .filter(|info| info.active)
+            .and_then(|info| info.action_request_id.as_deref())
+            .filter(|action| !action.is_empty())
+            .map(|action| format!("recovery {}; ", shell_word(&clean(action))))
+            .unwrap_or_default();
+        next.push(format!(
+            "{RECOVERY_QUEUE}   ({recovery}answer its recovery item once it appears; delivery \
              is uncertain: do not expire or resend)"
-                .into(),
-        );
+        ));
     } else if signals.contains(&INTERRUPTED) {
         next.push(retire_preview(id));
     } else {
@@ -1552,7 +1563,7 @@ mod tests {
             closed.next
         );
         assert!(
-            closed.next[2].starts_with("tend review queue"),
+            closed.next[2].starts_with("tend review queue --filter questions --limit 500   ("),
             "{:?}",
             closed.next
         );
@@ -1591,6 +1602,7 @@ mod tests {
         assert!(plan[0].reason.starts_with("P0 recovery"));
         assert!(plan[0].preview.is_none());
         assert!(plan[0].manual.starts_with("do not expire or resend"));
+        assert!(plan[0].manual.contains(RECOVERY_QUEUE));
         for batch in &plan {
             assert!(batch.preview.is_none(), "{batch:?}");
             assert!(!batch.inspect.contains("expire"), "{batch:?}");
@@ -1618,5 +1630,45 @@ mod tests {
         let json = serde_json::to_value(&backlog).unwrap();
         assert_eq!(json["plan"][0]["category"], WORKER_LAUNCH_CLOSED);
         assert_eq!(json["queued"]["signal_counts"][WORKER_LAUNCH_CLOSED], 1);
+    }
+
+    #[test]
+    fn a_closed_launch_names_its_recovery_id_once_it_exists() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let row = |action: Option<&str>| {
+            let mut request = launch_closed_row(queued(
+                "req_closed",
+                "2026-12-11T00:00:00Z",
+                participant("pending-launch:L1", None, false),
+                false,
+            ));
+            let info = request.interruption.as_mut().unwrap();
+            info.action_request_id = action.map(str::to_owned);
+            queued_row(&request, now, 86_400, None)
+        };
+
+        let named = row(Some("req_recovery-1"));
+        assert!(
+            named.next[2].starts_with(
+                "tend review queue --filter questions --limit 500   (recovery req_recovery-1; "
+            ),
+            "{:?}",
+            named.next
+        );
+        let hostile = row(Some("x\u{1b}]0;t\u{7}; rm\n-rf"));
+        assert!(!hostile.next[2].contains('\u{1b}'), "{:?}", hostile.next);
+        assert!(!hostile.next[2].contains('\n'), "{:?}", hostile.next);
+        assert!(
+            hostile.next[2].contains("(recovery '"),
+            "{:?}",
+            hostile.next
+        );
+        for unnamed in [row(None), row(Some(""))] {
+            assert!(
+                unnamed.next[2].contains("(answer its recovery item"),
+                "{:?}",
+                unnamed.next
+            );
+        }
     }
 }
