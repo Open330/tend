@@ -154,6 +154,24 @@ and Tend never resends it. Repeating the call with the same `dispatch_id`
 returns the closed request rather than a second one; after fixing the cause,
 send one new request with a new `dispatch_id`. A `worker_spawn_failed` result
 without a saved request also reports `close_reason` and `close_detail`.
+
+A saved request whose delivery had already begun (a wake was typed, so
+`notified_at` is set, or a direct wake was part-way) but that nobody claimed
+is not expired when its launch closes: the wake may have reached the worker,
+so "never delivered" would be false. The peer recovery pass instead holds it
+as an interrupted request with reason `worker_launch_closed`, through the same
+path as any other interruption: the sending agent's wait returns first, and
+without an acknowledgment for two minutes (or at once when the sender cannot
+act) the person gets one recovery item per launch. The row stays queued,
+addressed to the same launch, and is never resent or rebound automatically
+(rebinding refuses a delivered row). The item asks the person to inspect the
+launch (`tend workers`) and choose: wait, retry by retiring the request
+(`tend msg retire`) and sending one new request with a new `dispatch_id`, hand
+the work to a checked worker, or stop. Detection reads the in-memory launch
+records only while such a row is not yet held, so it covers rows from before a
+restart; once held, the episode lasts while the row still waits on that
+launch, even after the closed launch record is pruned. It ends when the row is
+claimed, rebound, retired or otherwise finished.
 Pane marks alone never establish worker purpose. A consumed grant
 cannot bootstrap another conversation in the same CLI (including `/new`).
 

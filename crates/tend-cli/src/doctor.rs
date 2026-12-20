@@ -997,12 +997,18 @@ fn synthetic_verdicts(
 ) -> Vec<CheckResult> {
     let mut results = Vec::new();
     for (bucket, explanation) in [
-        (&diagnostics.unbound_hooks,"pane observed but hook session not correlated; trigger an agent event and review hook configuration"),
+        (&diagnostics.unbound_hooks,"pane(s) observed running an agent whose hook session is not correlated. In each pane, submit any prompt so a hook fires; if it stays uncorrelated, check the Hooks lines in this report (a missing hook: `tend init`; Codex hooks awaiting review: open Codex there and trust them), then restart that agent so it loads the current hooks. Only that pane's tracking is affected"),
         (&diagnostics.unobserved_backend,"record(s) from a backend this daemon does not observe; review backend scope and orphan retention, not agent hooks"),
         (&diagnostics.unseen_panes,"record(s) absent from a recent complete pane inventory; verify topology and allow reconciliation, not an agent restart"),
         (&diagnostics.unknown,"record(s) with unavailable, stale or incomplete topology evidence; hook correlation is unknown"),
     ] {
-        if bucket.count > 0 { results.push(CheckResult::Warn(format!("{} {explanation} ({})",bucket.count,bucket.examples.join(", ")))); }
+        if bucket.count > 0 {
+            results.push(CheckResult::Warn(format!(
+                "{} {explanation} ({})",
+                bucket.count,
+                bounded_examples(&bucket.examples, bucket.count)
+            )));
+        }
     }
     if diagnostics.unknown.count > 0 {
         results.push(CheckResult::Warn(format!("cached topology age: {:?} ms; freshness budget: {} ms; invalidated: {}. Recheck with an explicit agent lookup refresh when fresh evidence is needed",diagnostics.inventory_age_ms,diagnostics.max_inventory_age_ms,diagnostics.inventory_invalidated)));
@@ -1014,6 +1020,24 @@ fn synthetic_verdicts(
     }
     results
 }
+
+/// Examples joined, capped at [`MAX_EXAMPLES`], with how many more there
+/// are when `total` exceeds what is shown.
+fn bounded_examples<S: AsRef<str>>(examples: &[S], total: usize) -> String {
+    let shown: Vec<&str> = examples
+        .iter()
+        .take(MAX_EXAMPLES)
+        .map(AsRef::as_ref)
+        .collect();
+    let rest = total.saturating_sub(shown.len());
+    if rest == 0 {
+        shown.join(", ")
+    } else {
+        format!("{}, +{rest} more", shown.join(", "))
+    }
+}
+
+const MAX_EXAMPLES: usize = 5;
 
 /// Workers tend launched that are in error or long idle. `None` when the
 /// daemon does not answer or predates the inventory.
@@ -1049,7 +1073,7 @@ fn workers_verdict(inventory: &tend::collaboration::WorkerInventory) -> CheckRes
         format!(
             "; {} possibly overlapping ({}), which can be deliberate",
             overlap.len(),
-            overlap.join(", ")
+            bounded_examples(&overlap, overlap.len())
         )
     };
     if error.is_empty() && idle.is_empty() {
@@ -1063,19 +1087,36 @@ fn workers_verdict(inventory: &tend::collaboration::WorkerInventory) -> CheckRes
         parts.push(format!(
             "{} in error ({}) — never reused, so a new worker may be spawned beside it",
             error.len(),
-            error.join(", ")
+            bounded_examples(&error, error.len())
         ));
     }
     if !idle.is_empty() {
+        // Idle is not the same as retirable: a worker holding a request is
+        // kept by tendd however long it has been idle.
+        let quiet = inventory
+            .workers
+            .iter()
+            .filter(|w| {
+                w.flags.contains(&WorkerFlag::LongIdle)
+                    && w.queued_requests == 0
+                    && w.claimed_requests == 0
+            })
+            .count();
         parts.push(format!(
-            "{} observed idle over {}h ({})",
+            "{} observed idle over {}h ({}), {quiet} of them holding no open request",
             idle.len(),
             inventory.idle_threshold_secs / 3600,
-            idle.join(", ")
+            bounded_examples(&idle, idle.len())
         ));
     }
+    let next = if idle.is_empty() && !error.is_empty() {
+        "Review with `tend workers`; `tend workers prune --error` previews retiring errored ones"
+    } else {
+        "Review with `tend workers`; `tend workers prune` previews which tendd would actually \
+         retire (a dry run; nothing quits without --execute, and --limit N bounds a run)"
+    };
     CheckResult::Warn(format!(
-        "{total} live worker(s): {}{overlap_note}. Review with `tend workers`",
+        "{total} live worker(s): {}{overlap_note}. {next}",
         parts.join("; ")
     ))
 }
@@ -2188,6 +2229,81 @@ mod tests {
             panic!("overlap alone is informational");
         };
         assert!(message.contains("can be deliberate"), "{message}");
+    }
+
+    #[test]
+    fn many_idle_workers_stay_one_bounded_line_that_separates_idle_from_retirable() {
+        use tend::collaboration::{WorkerFlag, WorkerInventory};
+        let mut workers: Vec<_> = (0..14)
+            .map(|i| worker(&format!("rmux:%{i}"), vec![WorkerFlag::LongIdle]))
+            .collect();
+        workers[0].queued_requests = 1;
+        workers[1].claimed_requests = 1;
+        workers.push(worker("rmux:%99", vec![]));
+        let CheckResult::Warn(message) = workers_verdict(&WorkerInventory {
+            workers,
+            idle_threshold_secs: 24 * 3600,
+            recorded_grants: 0,
+        }) else {
+            panic!("long idle warns");
+        };
+        assert!(
+            message.contains(
+                "14 observed idle over 24h (rmux:%0, rmux:%1, rmux:%2, rmux:%3, rmux:%4, +9 more), \
+                 12 of them holding no open request"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("rmux:%13"), "{message}");
+        assert!(
+            message.contains("`tend workers prune` previews"),
+            "{message}"
+        );
+        assert!(
+            message.contains("nothing quits without --execute"),
+            "{message}"
+        );
+        // Errors alone point at the errored preview, not the idle one.
+        let CheckResult::Warn(message) = workers_verdict(&WorkerInventory {
+            workers: vec![worker("rmux:%7", vec![WorkerFlag::Error])],
+            idle_threshold_secs: 24 * 3600,
+            recorded_grants: 0,
+        }) else {
+            panic!("errors warn");
+        };
+        assert!(message.contains("tend workers prune --error"), "{message}");
+    }
+
+    #[test]
+    fn uncorrelated_hook_panes_get_steps_and_bounded_examples() {
+        use tend::agent_directory::{SyntheticBucket, SyntheticDiagnostics};
+        let diagnostics = SyntheticDiagnostics {
+            unbound_hooks: SyntheticBucket {
+                count: 3,
+                examples: vec!["sock:%1".into(), "sock:%2".into(), "sock:%3".into()],
+            },
+            unseen_panes: SyntheticBucket {
+                count: 9,
+                examples: vec!["?:%4".into(), "?:%5".into(), "?:%6".into()],
+            },
+            ..SyntheticDiagnostics::default()
+        };
+        let results = synthetic_verdicts(&diagnostics);
+        let [CheckResult::Warn(hooks), CheckResult::Warn(unseen)] = results.as_slice() else {
+            panic!("expected two warnings, got {}", results.len());
+        };
+        assert!(hooks.starts_with("3 pane(s) observed"), "{hooks}");
+        assert!(hooks.contains("submit any prompt"), "{hooks}");
+        assert!(hooks.contains("`tend init`"), "{hooks}");
+        assert!(hooks.contains("restart that agent"), "{hooks}");
+        assert!(hooks.ends_with("(sock:%1, sock:%2, sock:%3)"), "{hooks}");
+        // The daemon sends at most three examples; the rest are counted.
+        assert!(unseen.ends_with("(?:%4, ?:%5, ?:%6, +6 more)"), "{unseen}");
+        assert!(matches!(
+            synthetic_verdicts(&SyntheticDiagnostics::default()).as_slice(),
+            [CheckResult::Ok(_)]
+        ));
+        assert_eq!(bounded_examples(&["a"; 7], 7), "a, a, a, a, a, +2 more");
     }
 
     /// A shell rc autostart is the supported setup without systemd.

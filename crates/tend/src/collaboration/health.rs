@@ -1,7 +1,7 @@
 //! Operator diagnostics over the existing memory projection; never copies bodies.
 use super::{
-    CollaborationError, CollaborationRequest, CollaborationStore, LaunchPurpose, RequestKind,
-    RequestStatus,
+    CollaborationError, CollaborationRequest, CollaborationStore, LaunchPurpose, Participant,
+    RequestKind, RequestStatus,
 };
 use crate::event::AgentState;
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,75 @@ pub struct ExpireSample {
     pub to: String,
     /// Calendar date, without the time of day.
     pub created_at: String,
+    /// Opaque digest of an undelivered quiet notice's exact recipient
+    /// binding, set by the daemon only. Fences quiet-group cleanup to the
+    /// binding that was previewed. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key: Option<String>,
+}
+
+const RECIPIENT_KEY_PREFIX: &str = "rcpt-";
+/// Hex digits after the prefix: 128 bits of SHA-256.
+const RECIPIENT_KEY_HEX: usize = 32;
+const QUIET_GROUP_MAX_IDS: usize = 100;
+
+/// Stable, opaque digest of the exact recipient binding. Every field is
+/// length-prefixed (and `None` distinct from `Some("")`), so no two
+/// bindings share an encoding; display-only state is left out.
+fn quiet_recipient_key(to: &Participant) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut hash = Sha256::new();
+    hash.update(b"tend.quiet-recipient.v1\0");
+    let external = to.external.as_ref();
+    for field in [
+        Some(to.room.host.as_str()),
+        to.room.socket.as_deref(),
+        Some(to.room.window_id.as_str()),
+        Some(to.pane.as_str()),
+        to.socket.as_deref(),
+        Some(to.agent_session_id.as_str()),
+        Some(if to.console { "console" } else { "pane" }),
+        external.map(|e| e.participant_id.as_str()),
+        external.map(|e| e.engagement_id.as_str()),
+    ] {
+        match field {
+            None => hash.update([0u8]),
+            Some(value) => {
+                hash.update([1u8]);
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+        }
+    }
+    let digest = hash.finalize();
+    let mut key = String::from(RECIPIENT_KEY_PREFIX);
+    for byte in &digest[..RECIPIENT_KEY_HEX / 2] {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+fn valid_recipient_key(key: &str) -> bool {
+    key.strip_prefix(RECIPIENT_KEY_PREFIX).is_some_and(|hex| {
+        hex.len() == RECIPIENT_KEY_HEX
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 impl ExpireSummary {
     pub fn from_requests(requests: &[CollaborationRequest]) -> Self {
+        Self::build(requests, false)
+    }
+
+    /// Daemon side: also key each undelivered quiet notice's recipient.
+    pub fn from_requests_keyed(requests: &[CollaborationRequest]) -> Self {
+        Self::build(requests, true)
+    }
+
+    fn build(requests: &[CollaborationRequest], keyed: bool) -> Self {
         let samples: Vec<_> = requests
             .iter()
             .filter(|request| request.id.len() <= 128)
@@ -44,6 +109,8 @@ impl ExpireSummary {
                 from: request.from.label().chars().take(64).collect(),
                 to: request.to.label().chars().take(64).collect(),
                 created_at: request.created_at.date().to_string(),
+                recipient_key: (keyed && request.is_undelivered_quiet_notice())
+                    .then(|| quiet_recipient_key(&request.to)),
             })
             .collect();
         Self {
@@ -487,9 +554,12 @@ impl CollaborationRequest {
 
     /// Queued for a placeholder recipient (a pane whose agent never
     /// registered) since before `cutoff`. Human items are excluded: they go
-    /// to the console, never to a pending pane.
+    /// to the console, never to a pending pane. An actively interrupted
+    /// original (for example `worker_launch_closed`: delivery began, then the
+    /// launch closed) is counted with interruptions instead.
     fn is_awaiting_registration(&self, cutoff: OffsetDateTime) -> bool {
         self.status == RequestStatus::Queued
+            && !self.peer_interrupted()
             && !self.to.console
             && !self.to.is_external()
             && super::is_pending_session(&self.to.agent_session_id)
@@ -547,9 +617,12 @@ impl CollaborationStore {
                 health.binding_unavailable += usize::from(info.reason == "binding_unavailable");
                 sample(&mut interrupted_examples, request);
             }
+            // Interrupted originals are reported above, not as ordinary
+            // queued cleanup.
             if request.status == RequestStatus::Queued
                 && request.created_at < cutoff
                 && !request.needs_human_response()
+                && !request.peer_interrupted()
             {
                 health.stale_queued += 1;
                 if request.is_undelivered_quiet_notice() {
@@ -574,6 +647,84 @@ impl CollaborationStore {
             .map(|(_, id)| id)
             .collect();
         Ok(health)
+    }
+
+    /// Operator cleanup of one previewed quiet group: expire exactly
+    /// `request_ids`, all or nothing, and only while every one is still a
+    /// queued, non-human, undelivered quiet notice older than
+    /// `older_than_secs` whose current recipient binding has
+    /// `recipient_key`. A rebind after the preview refuses the whole group;
+    /// no row outside `request_ids` is touched.
+    pub async fn expire_quiet_group(
+        &self,
+        older_than_secs: u64,
+        recipient_key: &str,
+        request_ids: &[String],
+    ) -> Result<Vec<CollaborationRequest>, CollaborationError> {
+        self.ensure_enabled()?;
+        let refuse = |why: String| {
+            CollaborationError::SubjectCheck(format!("quiet group cleanup refused: {why}"))
+        };
+        if older_than_secs == 0 {
+            return Err(refuse("age must be positive".into()));
+        }
+        if !valid_recipient_key(recipient_key) {
+            return Err(refuse("invalid recipient key".into()));
+        }
+        if request_ids.is_empty() || request_ids.len() > QUIET_GROUP_MAX_IDS {
+            return Err(refuse(format!(
+                "name 1-{QUIET_GROUP_MAX_IDS} request ids, got {}",
+                request_ids.len()
+            )));
+        }
+        let mut ids: Vec<&str> = Vec::with_capacity(request_ids.len());
+        for id in request_ids {
+            if id.trim().is_empty() || id.len() > 128 {
+                return Err(refuse("invalid request id".into()));
+            }
+            if ids.contains(&id.as_str()) {
+                return Err(refuse(format!("duplicate request id {id}")));
+            }
+            ids.push(id);
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        let age = time::Duration::seconds(i64::try_from(older_than_secs).unwrap_or(i64::MAX));
+        let cutoff = OffsetDateTime::now_utc()
+            .checked_sub(age)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let mut staged = self.stage_request_rows(&ids).await;
+        let mut expired = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut request = staged
+                .remove(id)
+                .ok_or_else(|| CollaborationError::NotFound(id.to_string()))?;
+            match request.status {
+                RequestStatus::Queued => {}
+                RequestStatus::Claimed => {
+                    return Err(CollaborationError::AlreadyClaimed(id.to_string()));
+                }
+                _ => return Err(CollaborationError::AlreadyTerminal(id.to_string())),
+            }
+            if request.needs_human_response() || !request.is_undelivered_quiet_notice() {
+                return Err(refuse(format!(
+                    "request {id} is not an undelivered quiet notice"
+                )));
+            }
+            if request.created_at >= cutoff {
+                return Err(refuse(format!("request {id} is not old enough")));
+            }
+            if quiet_recipient_key(&request.to) != recipient_key {
+                return Err(refuse(format!(
+                    "request {id} recipient changed since the preview"
+                )));
+            }
+            request.status = RequestStatus::Expired;
+            expired.push(request);
+        }
+        expired.sort_by_key(|request| request.created_at);
+        self.commit_request_rows(&expired).await?;
+        self.publish_change();
+        Ok(expired)
     }
 }
 
@@ -849,6 +1000,150 @@ mod tests {
         assert!(serde_json::to_vec(&summary).unwrap().len() < 150_000);
     }
 
+    /// Three two-day-old quiet notices to one recipient binding.
+    async fn seed_quiet_rows(store: &CollaborationStore) -> Vec<CollaborationRequest> {
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            let mut row = store
+                .create(
+                    participant("sender"),
+                    participant("secret-session"),
+                    NewRequest {
+                        kind: RequestKind::Notice,
+                        expects_reply: false,
+                        body: "quiet".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            row.created_at -= time::Duration::days(2);
+            rows.push(row);
+        }
+        store.put_rows_for_test(&rows).await;
+        rows
+    }
+
+    #[tokio::test]
+    async fn quiet_recipient_key_is_opaque_and_follows_the_binding_only() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let rows = seed_quiet_rows(&store).await;
+
+        assert!(ExpireSummary::from_requests(&rows).requests[0]
+            .recipient_key
+            .is_none());
+        let summary = ExpireSummary::from_requests_keyed(&rows);
+        let key = summary.requests[0].recipient_key.clone().unwrap();
+        assert!(valid_recipient_key(&key));
+        assert!(summary
+            .requests
+            .iter()
+            .all(|s| s.recipient_key.as_deref() == Some(key.as_str())));
+        assert!(!serde_json::to_string(&summary.requests[0].recipient_key)
+            .unwrap()
+            .contains("secret-session"));
+        // Display-only state does not move the key; the binding does.
+        let mut moved = rows[0].to.clone();
+        moved.state = AgentState::Working;
+        moved.alias = Some("renamed".into());
+        assert_eq!(quiet_recipient_key(&moved), key);
+        moved.room.window_id = "@2".into();
+        assert_ne!(quiet_recipient_key(&moved), key);
+        let legacy: ExpireSample = serde_json::from_value(serde_json::json!({
+            "id": "x", "kind": "notice", "from": "a", "to": "b", "created_at": "2026-12-01"
+        }))
+        .unwrap();
+        assert!(legacy.recipient_key.is_none());
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("recipient_key"));
+    }
+
+    #[tokio::test]
+    async fn quiet_group_expiry_is_exact_all_or_nothing_and_fenced_by_recipient_key() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let rows = seed_quiet_rows(&store).await;
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let status = |id: &str| {
+            let store = &store;
+            let id = id.to_string();
+            async move { store.row_for_test(&id).await.unwrap().status }
+        };
+        let key = ExpireSummary::from_requests_keyed(&rows).requests[0]
+            .recipient_key
+            .clone()
+            .unwrap();
+
+        let day = 86_400;
+        let too_many: Vec<String> = (0..101).map(|i| format!("id-{i}")).collect();
+        let upper = key.to_uppercase();
+        for (age, bad_key, bad_ids) in [
+            (0, key.as_str(), &ids[..1]),
+            (day, "", &ids[..1]),
+            (day, " ", &ids[..1]),
+            (day, &key[..20], &ids[..1]),
+            (day, upper.as_str(), &ids[..1]),
+            (day, key.as_str(), &[][..]),
+            (day, key.as_str(), &too_many[..]),
+            (day, key.as_str(), &[ids[0].clone(), ids[0].clone()][..]),
+            (day, key.as_str(), &[ids[0].clone(), " ".into()][..]),
+            (day, key.as_str(), &[ids[0].clone(), "missing".into()][..]),
+            // Strict age: rows are two days old.
+            (3 * day, key.as_str(), &ids[..1]),
+        ] {
+            assert!(store
+                .expire_quiet_group(age, bad_key, bad_ids)
+                .await
+                .is_err());
+        }
+        assert_eq!(status(&ids[0]).await, RequestStatus::Queued);
+
+        // Rebind after the preview refuses the whole group.
+        let mut rebound = store.row_for_test(&ids[1]).await.unwrap();
+        rebound.to.agent_session_id = "successor".into();
+        store.put_rows_for_test(&[rebound]).await;
+        assert!(store
+            .expire_quiet_group(day, &key, &ids[..2])
+            .await
+            .is_err());
+        assert_eq!(status(&ids[0]).await, RequestStatus::Queued);
+
+        let expired = store
+            .expire_quiet_group(day, &key, &[ids[0].clone(), ids[2].clone()])
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 2);
+        assert_eq!(status(&ids[0]).await, RequestStatus::Expired);
+        assert_eq!(status(&ids[2]).await, RequestStatus::Expired);
+        assert_eq!(status(&ids[1]).await, RequestStatus::Queued, "rebound row");
+        assert!(matches!(
+            store.expire_quiet_group(day, &key, &ids[..1]).await,
+            Err(CollaborationError::AlreadyTerminal(_))
+        ));
+
+        // A non-quiet request to the same binding is never eligible.
+        let mut question = store
+            .create(
+                participant("sender"),
+                participant("secret-session"),
+                NewRequest {
+                    body: "loud".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        question.created_at -= time::Duration::days(2);
+        store
+            .put_rows_for_test(std::slice::from_ref(&question))
+            .await;
+        assert!(store
+            .expire_quiet_group(day, &key, std::slice::from_ref(&question.id))
+            .await
+            .is_err());
+        assert_eq!(status(&question.id).await, RequestStatus::Queued);
+    }
+
     #[tokio::test]
     async fn health_counts_originals_not_recovery_copies_without_reading_or_mutating_bodies() {
         let store = CollaborationStore::in_memory(CollaborationOptions {
@@ -1014,7 +1309,7 @@ mod tests {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
         let now = OffsetDateTime::now_utc();
         let mut expected = Vec::new();
-        for index in 0..6 {
+        for index in 0..7 {
             let mut request = store
                 .create(
                     participant("a"),
@@ -1042,6 +1337,23 @@ mod tests {
                     request.created_at = now - time::Duration::days(2);
                     expected.push((request.created_at, request.id.clone()));
                 }
+                // Delivery began, then the launch closed: an interruption,
+                // neither awaiting registration nor ordinary queued cleanup.
+                6 => {
+                    request.to.agent_session_id = "pending-launch:l2".into();
+                    request.created_at = now - time::Duration::days(2);
+                    request.interruption = Some(PeerInterruption {
+                        request_id: request.id.clone(),
+                        reason: "worker_launch_closed".into(),
+                        active: true,
+                        observed_at: now,
+                        reset_at: None,
+                        action_request_id: None,
+                        decision: None,
+                        healthy_since: None,
+                        reason_since: None,
+                    });
+                }
                 _ => expected.push((request.created_at, request.id.clone())),
             }
             store
@@ -1058,6 +1370,8 @@ mod tests {
         assert_eq!(health.example_awaiting_registration_ids, expected);
         // Separate from the 24h backlog, which sees only the 2-day-old one.
         assert_eq!(health.stale_queued, 1);
+        assert_eq!(health.interrupted_requests, 1);
+        assert_eq!(health.binding_unavailable, 0);
         let serialized = serde_json::to_string(&health).unwrap();
         assert!(!serialized.contains("PRIVATE"));
         assert_eq!(*store.requests.read().await, before);

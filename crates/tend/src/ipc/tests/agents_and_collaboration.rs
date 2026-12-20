@@ -2833,6 +2833,89 @@ async fn expiry_summary_falls_back_to_filtered_operation_and_preserves_errors() 
 }
 
 #[tokio::test]
+async fn quiet_group_expiry_round_trips_the_previewed_recipient_key_over_ipc() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("quiet-group.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "peer", AgentKind::ClaudeCode).await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let client = Client::new(socket);
+    let context = client
+        .collaboration_context(&pane_origin("%1"))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        let mut row = mailbox
+            .create(
+                context.current.clone(),
+                context.peers[0].clone(),
+                collaboration::NewRequest {
+                    kind: collaboration::RequestKind::Notice,
+                    expects_reply: false,
+                    body: "quiet".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        row.created_at -= time::Duration::days(2);
+        rows.push(row);
+    }
+    mailbox.put_rows_for_test(&rows).await;
+    let preview = client
+        .collaboration_expire_summary(86_400, true, true, None)
+        .await
+        .unwrap();
+    let key = preview.requests[0].recipient_key.clone().unwrap();
+    assert!(!key.contains("peer"));
+    let ids = vec![rows[0].id.clone(), rows[1].id.clone()];
+    assert!(client
+        .collaboration_expire_quiet_group(86_400, "rcpt-bogus", &ids)
+        .await
+        .is_err());
+    let done = client
+        .collaboration_expire_quiet_group(86_400, &key, &ids)
+        .await
+        .unwrap();
+    assert_eq!(done.total, 2);
+    assert!(done.requests.iter().all(|s| s.recipient_key.is_none()));
+    let untouched = mailbox.row_for_test(&rows[2].id).await.unwrap();
+    assert_eq!(untouched.status, collaboration::RequestStatus::Queued);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn quiet_group_expiry_fails_closed_on_a_daemon_without_the_operation() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("quiet-group-old.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 {
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                request["kind"], "hello",
+                "no mutation may reach an old daemon"
+            );
+            reader.get_mut().write_all(b"{\"ok\":true,\"protocol\":6,\"capabilities\":[\"collaboration_expire_filtered_v2\",\"collaboration_expire_summary_v1\"]}\n").await.unwrap();
+            line.clear();
+        }
+    });
+    let error = Client::new(socket)
+        .collaboration_expire_quiet_group(86_400, "rcpt-0", &["quiet-notice".to_string()])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("quiet group expiry"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_session_pin_reaches_that_session_or_nothing() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("session-pin.sock");

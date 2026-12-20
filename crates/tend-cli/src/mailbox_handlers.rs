@@ -322,8 +322,22 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         json,
         quiet_only,
         request_id,
+        by_recipient,
+        recipient,
+        yes,
     } = action
     {
+        if by_recipient || recipient.is_some() {
+            return cmd_msg_expire_by_recipient(
+                client,
+                &older_than,
+                dry_run,
+                json,
+                recipient.as_deref(),
+                yes,
+            )
+            .await;
+        }
         return cmd_msg_expire(
             client,
             &older_than,
@@ -768,6 +782,199 @@ pub(super) async fn cmd_msg_expire(
         println!("(showing a bounded sample of requests)");
     }
     println!("{} request(s) {verb}", summary.total);
+    Ok(())
+}
+
+/// One exact recipient's stale quiet notices, from a bounded sample.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct RecipientGroup {
+    /// Opaque `rcpt-` digest computed by the daemon; never derived here.
+    pub recipient: String,
+    pub label: String,
+    pub request_ids: Vec<String>,
+}
+
+/// Group the daemon's quiet-only sample by the daemon-supplied recipient key.
+/// Fails closed when any sample lacks a key: an older daemon cannot fence a
+/// group cleanup, so nothing is offered rather than guessing a binding.
+pub(super) fn group_samples_by_recipient(
+    samples: &[tend::collaboration::ExpireSample],
+) -> Result<Vec<RecipientGroup>> {
+    let mut groups: std::collections::BTreeMap<&str, RecipientGroup> =
+        std::collections::BTreeMap::new();
+    for sample in samples {
+        let Some(key) = sample.recipient_key.as_deref().filter(|k| !k.is_empty()) else {
+            anyhow::bail!(
+                "the running daemon does not report recipient keys; upgrade and restart the \
+                 tend daemon to use --by-recipient/--recipient"
+            );
+        };
+        groups
+            .entry(key)
+            .or_insert_with(|| RecipientGroup {
+                recipient: key.to_owned(),
+                label: sample.to.clone(),
+                request_ids: Vec::new(),
+            })
+            .request_ids
+            .push(sample.id.clone());
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    // Largest first, so the noisiest recipient is reviewed first.
+    groups.sort_by(|a, b| {
+        b.request_ids
+            .len()
+            .cmp(&a.request_ids.len())
+            .then_with(|| a.recipient.cmp(&b.recipient))
+    });
+    Ok(groups)
+}
+
+/// Selected ids the daemon did not report as expired. Only exact when the
+/// result sample is complete; a truncated result yields `None`.
+pub(super) fn skipped_ids(
+    selected: &[String],
+    result: &tend::collaboration::ExpireSummary,
+) -> Option<Vec<String>> {
+    if result.truncated {
+        return None;
+    }
+    let expired: std::collections::HashSet<&str> =
+        result.requests.iter().map(|r| r.id.as_str()).collect();
+    Some(
+        selected
+            .iter()
+            .filter(|id| !expired.contains(id.as_str()))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// `msg expire --quiet-only --by-recipient`: list every recipient group in the
+/// sampled stale quiet notices, without expiring anything.
+fn print_recipient_groups(
+    summary: &tend::collaboration::ExpireSummary,
+    groups: &[RecipientGroup],
+    older_than: &str,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let value = serde_json::json!({
+            "total": summary.total,
+            "sampled": summary.requests.len(),
+            "truncated": summary.truncated,
+            "groups": groups,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    if groups.is_empty() {
+        println!("no stale quiet notices older than {older_than}");
+        return Ok(());
+    }
+    for group in groups {
+        println!(
+            "{}  {} notice(s)  {}",
+            group.recipient,
+            group.request_ids.len(),
+            group.label
+        );
+    }
+    if summary.truncated {
+        println!(
+            "(grouped a bounded sample of {} of {} notices; rerun after cleanup)",
+            summary.requests.len(),
+            summary.total
+        );
+    }
+    println!("preview one: tend msg expire --older-than {older_than} --quiet-only --recipient KEY");
+    Ok(())
+}
+
+/// `msg expire --quiet-only --by-recipient | --recipient KEY [--yes]`.
+///
+/// Candidates and keys come from one daemon quiet-only dry-run sample.
+/// Confirmed cleanup is a single quiet-group call carrying the previewed key
+/// and ids; the daemon rechecks every id against that key, the age, the
+/// quiet-notice and human-decision filters in one transaction.
+pub(super) async fn cmd_msg_expire_by_recipient(
+    client: &Client,
+    older_than: &str,
+    dry_run: bool,
+    json: bool,
+    recipient: Option<&str>,
+    yes: bool,
+) -> Result<()> {
+    let secs = parse_duration_secs(older_than)?;
+    anyhow::ensure!(secs > 0, "--older-than must be greater than zero");
+    anyhow::ensure!(
+        recipient.is_none_or(|key| !key.trim().is_empty()),
+        "--recipient must not be blank"
+    );
+    let summary = client
+        .collaboration_expire_summary(secs, true, true, None)
+        .await?;
+    let groups = group_samples_by_recipient(&summary.requests)?;
+    let Some(key) = recipient else {
+        return print_recipient_groups(&summary, &groups, older_than, json);
+    };
+    let Some(group) = groups.iter().find(|group| group.recipient == key) else {
+        anyhow::bail!("no stale quiet notices older than {older_than} for recipient {key}");
+    };
+    if !yes || dry_run {
+        if json {
+            let value = serde_json::json!({
+                "dry_run": true,
+                "truncated": summary.truncated,
+                "group": group,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            for id in &group.request_ids {
+                println!("would expire  {id}  -> {}", group.label);
+            }
+            if summary.truncated {
+                println!("(from a bounded sample; rerun after cleanup for the rest)");
+            }
+            println!(
+                "{} notice(s) would expire; add --yes to expire them",
+                group.request_ids.len()
+            );
+        }
+        return Ok(());
+    }
+    let result = client
+        .collaboration_expire_quiet_group(secs, &group.recipient, &group.request_ids)
+        .await?;
+    let skipped = skipped_ids(&group.request_ids, &result);
+    if json {
+        let value = serde_json::json!({
+            "dry_run": false,
+            "recipient": group.recipient,
+            "expired": result.total,
+            "expired_ids": result.requests.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            "truncated": result.truncated,
+            "skipped": skipped,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        for request in &result.requests {
+            println!("expired  {}  -> {}", request.id, group.label);
+        }
+        match &skipped {
+            Some(ids) => {
+                for id in ids {
+                    println!("skipped  {id}  (no longer eligible)");
+                }
+            }
+            None => println!("(showing a bounded sample of expired notices)"),
+        }
+        println!(
+            "{} of {} notice(s) expired",
+            result.total,
+            group.request_ids.len()
+        );
+    }
     Ok(())
 }
 
@@ -1346,6 +1553,110 @@ pub(super) fn print_collaboration_messages(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod expire_by_recipient_tests {
+    use super::{group_samples_by_recipient, skipped_ids};
+    use crate::{Args, Cmd, MsgCmd};
+    use clap::Parser;
+    use tend::collaboration::{ExpireSample, ExpireSummary, RequestKind};
+
+    fn sample(id: &str, to: &str, key: Option<&str>) -> ExpireSample {
+        ExpireSample {
+            id: id.into(),
+            kind: RequestKind::Notice,
+            from: "%1".into(),
+            to: to.into(),
+            created_at: "2026-12-01".into(),
+            recipient_key: key.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn groups_by_daemon_key_not_by_label() {
+        // A reused pane with a new session: same label, distinct daemon keys.
+        let rows = [
+            sample("req-old", "rmux:%7", Some("rcpt-old")),
+            sample("req-new", "rmux:%7", Some("rcpt-new")),
+            sample("req-old-2", "rmux:%7", Some("rcpt-old")),
+        ];
+        let groups = group_samples_by_recipient(&rows).unwrap();
+        assert_eq!(groups.len(), 2);
+        // Largest group first, keyed and labelled from the sample.
+        assert_eq!(groups[0].recipient, "rcpt-old");
+        assert_eq!(groups[0].label, "rmux:%7");
+        assert_eq!(groups[0].request_ids, vec!["req-old", "req-old-2"]);
+        assert_eq!(groups[1].request_ids, vec!["req-new"]);
+    }
+
+    #[test]
+    fn a_sample_without_a_daemon_key_fails_closed() {
+        for missing in [None, Some("")] {
+            let rows = [
+                sample("a", "%1", Some("rcpt-a")),
+                sample("b", "%2", missing),
+            ];
+            let error = group_samples_by_recipient(&rows).unwrap_err().to_string();
+            assert!(error.contains("upgrade"), "{error}");
+        }
+        assert!(group_samples_by_recipient(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn skipped_ids_are_exact_only_for_a_complete_result() {
+        let selected = vec!["a".to_string(), "b".to_string()];
+        let result = ExpireSummary {
+            total: 1,
+            requests: vec![sample("a", "%1", None)],
+            truncated: false,
+        };
+        assert_eq!(skipped_ids(&selected, &result), Some(vec!["b".to_string()]));
+        let truncated = ExpireSummary {
+            truncated: true,
+            ..result
+        };
+        assert_eq!(skipped_ids(&selected, &truncated), None);
+    }
+
+    #[test]
+    fn recipient_cleanup_flags_are_opt_in_and_guarded() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["tend", "msg", "expire", "--older-than", "24h"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv)
+        };
+        // Grouping and selection are only for quiet notices.
+        assert!(parse(&["--by-recipient"]).is_err());
+        assert!(parse(&["--recipient", "rcpt-x"]).is_err());
+        // Confirmation needs a selected recipient and cannot be a dry run.
+        assert!(parse(&["--quiet-only", "--yes"]).is_err());
+        assert!(parse(&[
+            "--quiet-only",
+            "--recipient",
+            "rcpt-x",
+            "--yes",
+            "--dry-run"
+        ])
+        .is_err());
+        // Exact-id and recipient selection do not combine.
+        assert!(parse(&["--quiet-only", "--recipient", "k", "--request-id", "r"]).is_err());
+        assert!(parse(&["--quiet-only", "--by-recipient", "--recipient", "k"]).is_err());
+
+        let args = parse(&["--quiet-only", "--recipient", "rcpt-x"]).unwrap();
+        let Some(Cmd::Msg {
+            action: MsgCmd::Expire { recipient, yes, .. },
+        }) = args.cmd
+        else {
+            panic!("expected msg expire");
+        };
+        assert_eq!(recipient.as_deref(), Some("rcpt-x"));
+        assert!(!yes, "selection alone only previews");
+        assert!(parse(&["--quiet-only", "--recipient", "rcpt-x", "--yes"]).is_ok());
+        assert!(parse(&["--quiet-only", "--by-recipient", "--json"]).is_ok());
+        // The existing exact-id flow is unchanged.
+        assert!(parse(&["--quiet-only", "--request-id", "r", "--dry-run"]).is_ok());
+    }
 }
 
 #[cfg(test)]

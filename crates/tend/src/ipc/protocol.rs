@@ -1338,6 +1338,14 @@ pub(super) enum RequestBody {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Expire exactly these queued quiet notices, all or nothing, while
+    /// their recipient still has `recipient_key`. A distinct operation so an
+    /// older daemon refuses it instead of expiring anything broader.
+    CollaborationExpireQuietGroup {
+        older_than_secs: u64,
+        recipient_key: String,
+        request_ids: Vec<String>,
+    },
 
     /// Wholesale pane-metadata snapshot pushed by an out-of-process
     /// backend source. Designed for a zellij WASM plugin that never shipped
@@ -1489,6 +1497,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "collaboration_expire_filtered_v1",
     collaboration::FILTERED_EXPIRE_CAPABILITY,
     collaboration::EXPIRE_SUMMARY_CAPABILITY,
+    QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
@@ -1612,6 +1621,10 @@ pub(super) const CAPABILITIES: &[&str] = &[
 /// changed `boot_id` as proof of a different daemon process; without it, the
 /// client must fall back to weaker evidence.
 pub const DAEMON_BOOT_ID_CAPABILITY: &str = "daemon_boot_id_v1";
+
+/// The daemon serves `collaboration_expire_quiet_group` and keys quiet
+/// notices in expiry summaries (`ExpireSample::recipient_key`).
+pub const QUIET_GROUP_EXPIRE_CAPABILITY: &str = "collaboration_expire_quiet_group_v1";
 
 /// A random identity drawn once per daemon process image.
 ///

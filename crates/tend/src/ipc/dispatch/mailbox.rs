@@ -82,6 +82,9 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationExpireSummary { .. } => {
             collaboration_expire_summary(ctx, conn, turn, body).await
         }
+        body @ RequestBody::CollaborationExpireQuietGroup { .. } => {
+            collaboration_expire_quiet_group(ctx, conn, turn, body).await
+        }
         body @ RequestBody::CollaborationRetire { .. } => {
             collaboration_retire(ctx, conn, turn, body).await
         }
@@ -1530,11 +1533,42 @@ async fn collaboration_expire_summary(
             Ok(requests) => {
                 let mut response = Response::ok();
                 response.collaboration_expire_summary =
-                    Some(collaboration::ExpireSummary::from_requests(&requests));
+                    Some(collaboration::ExpireSummary::from_requests_keyed(&requests));
                 response
             }
             Err(error) => Response::err(error.to_string()),
         }
+    };
+    Ok(Flow::Respond(response))
+}
+
+async fn collaboration_expire_quiet_group(
+    ctx: &ServerCtx,
+    _conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let RequestBody::CollaborationExpireQuietGroup {
+        older_than_secs,
+        recipient_key,
+        request_ids,
+    } = body
+    else {
+        unreachable!("dispatch routed another request to collaboration_expire_quiet_group")
+    };
+    turn.kind = "collaboration_expire_quiet_group";
+    let response = match ctx
+        .collaboration
+        .expire_quiet_group(older_than_secs, &recipient_key, &request_ids)
+        .await
+    {
+        Ok(requests) => {
+            let mut response = Response::ok();
+            response.collaboration_expire_summary =
+                Some(collaboration::ExpireSummary::from_requests(&requests));
+            response
+        }
+        Err(error) => Response::err(error.to_string()),
     };
     Ok(Flow::Respond(response))
 }

@@ -3453,7 +3453,9 @@ mod tests {
 
     /// The caller mix seen live, over five quiet minutes: Home rebuilds
     /// (2s reuse) and `/api/decisions` polls from a few clients, about one
-    /// limit-100 read every 2.3s, plus push's limit-500 read every 15s.
+    /// limit-100 read every 2.3s, plus push's limit-500 read every 15s
+    /// (its busiest pace; an idle push sender reads up to 60s apart, see
+    /// `tend::dashboard::push::pace`).
     /// `queue(limit)` is the host's answer to a read of that page. Returns
     /// (asks, host reads by page).
     fn observed_caller_mix(

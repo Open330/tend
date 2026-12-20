@@ -11,6 +11,7 @@ use crate::{
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use time::OffsetDateTime;
 
 pub const WORKER_SPAWN_CAPABILITY: &str = "collaboration_worker_spawn_v1";
@@ -406,7 +407,65 @@ pub(super) fn load_spawns(
     Ok(records)
 }
 
+/// Recovery reason for a request saved on a worker launch whose delivery
+/// began (a wake was typed, or is part-way) but which nobody claimed before
+/// the launch closed (for example, the observed worker process exited).
+pub(super) const LAUNCH_CLOSED_AFTER_WAKE: &str = "worker_launch_closed";
+
+/// The launch id a request saved for a worker launch still waits on, once
+/// delivery to it began but nobody claimed it. These are exactly the queued
+/// rows `expire_closed_worker_requests` must leave alone: a wake may have
+/// reached the worker, so expiring them as "never delivered" would be false.
+pub(super) fn delivered_unclaimed_launch(request: &super::CollaborationRequest) -> Option<&str> {
+    if request.status != super::RequestStatus::Queued
+        || request.claimed_at.is_some()
+        || (request.notified_at.is_none() && request.wake_delivery.is_none())
+    {
+        return None;
+    }
+    request
+        .to
+        .agent_session_id
+        .strip_prefix(super::PENDING_LAUNCH_PREFIX)
+}
+
 impl CollaborationStore {
+    /// Closed launches that a delivered, unclaimed request still waits on,
+    /// for the peer recovery pass. In-memory only (the launch records are
+    /// loaded once and written through), and the launch lock is taken only
+    /// while such a request is not yet held as interrupted: the steady state
+    /// takes no lock beyond a read of the requests. Called before the
+    /// mailbox transaction lock, which is taken after the launch lock
+    /// elsewhere.
+    pub(super) async fn closed_launches_after_delivery(&self) -> HashSet<String> {
+        let candidates: HashSet<String> = self
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|request| {
+                !request.interruption.as_ref().is_some_and(|info| {
+                    info.active
+                        && info.request_id == request.id
+                        && info.reason == LAUNCH_CLOSED_AFTER_WAKE
+                })
+            })
+            .filter_map(|request| delivered_unclaimed_launch(request).map(str::to_owned))
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        self.worker_spawns
+            .lock()
+            .await
+            .iter()
+            .filter(|record| {
+                record.phase == WorkerSpawnPhase::Failed && candidates.contains(&record.launch_id)
+            })
+            .map(|record| record.launch_id.clone())
+            .collect()
+    }
+
     async fn expire_closed_worker_requests(
         &self,
         record: &WorkerSpawnRecord,
@@ -1276,6 +1335,148 @@ mod tests {
         assert_eq!(closure.reason, WorkerLaunchCloseReason::ReservationExpired);
         let next = ticket(acquire(&store, None).await);
         assert_ne!(first.launch_id, next.launch_id);
+    }
+
+    /// A wake was typed for a request saved on a launch, nobody claimed it,
+    /// and the launch then closed with "observed worker process exited".
+    /// Delivery is uncertain, so the row is neither expired as undelivered
+    /// nor left silently queued: it enters the ordinary peer recovery path,
+    /// survives a restart (including a row from before any recovery pass)
+    /// and a pruned launch record, opens exactly one decision, and ends when
+    /// the operator retires it. A sibling request that never got a wake keeps
+    /// its pre-delivery expiry.
+    #[allow(clippy::too_many_lines)] // one episode across restart and prune
+    #[tokio::test]
+    async fn a_closed_launch_after_a_wake_is_an_uncertain_interruption_not_an_expiry() {
+        use super::super::{NewRequest, RequestStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let options = CollaborationOptions {
+            path: Some(dir.path().join("closed-wake.sqlite3")),
+            ..Default::default()
+        };
+        let store = CollaborationStore::load(options.clone()).await.unwrap();
+        let owner = caller();
+        let launch = ticket(acquire(&store, None).await);
+        let target = store
+            .reserved_worker_recipient(&owner, &launch.launch_id)
+            .await
+            .unwrap();
+        let new = |body: &str| NewRequest {
+            body: body.into(),
+            dispatch_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        let woken = store
+            .create(owner.clone(), target.clone(), new("woken"))
+            .await
+            .unwrap();
+        let unwoken = store
+            .create(owner.clone(), target, new("never woken"))
+            .await
+            .unwrap();
+        store.mark_notified(&woken.id).await.unwrap();
+        {
+            let mut records = store.worker_spawns.lock().await;
+            records[0].close("observed worker process exited".into());
+            store.persist_spawn(&records[0]).unwrap();
+        }
+        // Historical row: the daemon restarts before any recovery pass.
+        drop(store);
+        let store = CollaborationStore::load(options.clone()).await.unwrap();
+        store.reconcile_saved_worker_requests().await.unwrap();
+        let expired = store.peek_for(&owner, &unwoken.id).await.unwrap();
+        assert_eq!(
+            expired.status,
+            RequestStatus::Expired,
+            "pre-delivery expiry"
+        );
+        assert_eq!(
+            expired.worker_launch_closure().unwrap().reason,
+            WorkerLaunchCloseReason::ProcessExited
+        );
+        let held = store.peek_for(&owner, &woken.id).await.unwrap();
+        assert_eq!(
+            held.status,
+            RequestStatus::Queued,
+            "a woken row is not expired"
+        );
+        assert!(!held.peer_interrupted());
+
+        store.reconcile_peer_interruptions(&[]).await.unwrap();
+        let held = store.peek_for(&owner, &woken.id).await.unwrap();
+        assert!(held.peer_interrupted());
+        let info = held.interruption.clone().unwrap();
+        assert_eq!(info.reason, LAUNCH_CLOSED_AFTER_WAKE);
+        assert_eq!(held.status, RequestStatus::Queued);
+        assert_eq!(held.to, woken.to, "never rebound");
+        assert!(held.claimed_at.is_none() && held.reply.is_none());
+        assert!(
+            store.pending_human_notifications().await.is_empty(),
+            "the healthy coordinator gets the first recovery opportunity"
+        );
+
+        // Unacknowledged past the grace: one human decision.
+        store
+            .requests
+            .write()
+            .await
+            .get_mut(&woken.id)
+            .unwrap()
+            .interruption
+            .as_mut()
+            .unwrap()
+            .observed_at -= time::Duration::minutes(3);
+        store.reconcile_peer_interruptions(&[]).await.unwrap();
+        let items = store.pending_human_notifications().await;
+        assert_eq!(items.len(), 1);
+        let action = items[0].clone();
+        assert_eq!(action.parent_request_id.as_deref(), Some(woken.id.as_str()));
+        assert!(
+            action.body.contains("Delivery is uncertain"),
+            "{}",
+            action.body
+        );
+        assert!(action.body.contains(&launch.launch_id));
+        assert!(action.body.contains("did not expire, resend, or rebind"));
+        let changes = store.subscribe();
+        store.reconcile_peer_interruptions(&[]).await.unwrap();
+        assert!(
+            !changes.has_changed().unwrap(),
+            "a steady pass writes nothing"
+        );
+
+        // Restart, then the closed launch record is pruned: same episode,
+        // same single item.
+        drop(changes);
+        drop(store);
+        let store = CollaborationStore::load(options).await.unwrap();
+        store.worker_spawns.lock().await.clear();
+        store.reconcile_peer_interruptions(&[]).await.unwrap();
+        store.reconcile_saved_worker_requests().await.unwrap();
+        let held = store.peek_for(&owner, &woken.id).await.unwrap();
+        assert!(held.peer_interrupted());
+        assert_eq!(held.status, RequestStatus::Queued);
+        assert_eq!(
+            held.interruption
+                .as_ref()
+                .unwrap()
+                .action_request_id
+                .as_deref(),
+            Some(action.id.as_str())
+        );
+        let (open, _) = store.open_human_requests(10).await.unwrap();
+        assert_eq!(open.len(), 1, "no duplicate decision");
+
+        // The operator's retry path: retire, then the item closes.
+        store
+            .retire_request(&woken.id, "launch exited after wake", "tend workers", false)
+            .await
+            .unwrap();
+        store.reconcile_peer_interruptions(&[]).await.unwrap();
+        let retired = store.peek_for(&owner, &woken.id).await.unwrap();
+        assert_eq!(retired.status, RequestStatus::Cancelled);
+        assert!(!retired.peer_interrupted());
+        assert!(store.pending_human_notifications().await.is_empty());
     }
 
     #[test]
