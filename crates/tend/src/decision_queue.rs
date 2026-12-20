@@ -2364,6 +2364,11 @@ mod tests {
     #[test]
     fn a_page_of_flagged_checks_is_sized_as_on_main() {
         use crate::work_verify::{CheckOutcome, Verification};
+        // One fixed moment for every item: RFC 3339 trims trailing zeros
+        // from the fraction, so `now_utc()` (here and in
+        // `Verification::new`) would make the probe and the page differ by
+        // a few bytes per item, and the exact sizing below would flake.
+        let at = time::macros::datetime!(2026-12-14 00:00:00.123456789 UTC);
         let flagged = |filler: usize| {
             let check = CheckOutcome {
                 command: "cargo test".into(),
@@ -2374,12 +2379,14 @@ mod tests {
                 tail: "x".repeat(filler),
                 external_output: Some(true),
             };
-            let mut item = review("r", OffsetDateTime::now_utc(), None);
+            let mut item = review("r", at, None);
             item.decision = Some(crate::decision::Decision {
                 evidence: vec![check.evidence()],
                 ..crate::decision::Decision::default()
             });
-            item.verification = Some(Verification::new(vec![check]));
+            let mut verification = Verification::new(vec![check]);
+            verification.ran_at = at;
+            item.verification = Some(verification);
             PendingItem::Review(Box::new(item))
         };
         let probe = flagged(1);
