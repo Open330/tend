@@ -462,6 +462,7 @@ async fn fleet_fixture(checks: bool) -> (AppState, Arc<CollaborationStore>, Stri
                     body,
                     generation,
                     submission,
+                    ..
                 } => {
                     seen.lock().unwrap().push("decision_answer");
                     host_store

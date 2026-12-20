@@ -752,6 +752,171 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
     assert!(cut.to_string().len() < 64 * 1024);
 }
 
+/// A generated external id glued to the letters before it, crossing the
+/// 16 KiB cap, in a local agent's field and a host's: the cap would keep
+/// only its head, which neither the whole-id rule nor the cut-off rule
+/// reads (it starts mid-word); the device fleet reads every field whole
+/// first, so no part of the id reaches `/api/device/fleet` or its digest.
+#[test]
+fn the_device_fleet_reads_an_id_whole_before_the_cap() {
+    let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+    let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+    // Twenty bytes of the id before the cut: `external_` and 11 hex digits.
+    let glued = format!("{}{id} done", "a".repeat(16 * 1024 - 20));
+    let head = &glued[..16 * 1024];
+    assert!(head.ends_with(&id[..20]));
+    assert_eq!(crate::collaboration::redact::redact_text(head), None);
+    let full = json!({
+        "generated_at": "2026-11-16T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "local": true, "state": "online", "error": glued.clone(),
+            "remote": {"agents": [{
+                "agent_session_id": "s1", "state": "idle", "last_response": glued.clone(),
+                "recap": glued.clone(), "awaiting_reply": {"question": glued.clone(), "since": "t"},
+            }]},
+        }],
+    });
+    for answer in [
+        super::operate::cut(&full),
+        super::operate::device_fleet(full.clone()),
+    ] {
+        let text = answer.to_string();
+        assert!(
+            !text.contains(&id[9..17]),
+            "{}",
+            &text[..200.min(text.len())]
+        );
+        let agent = &answer["hosts"][0]["remote"]["agents"][0];
+        assert_eq!(agent["agent_session_id"], "s1");
+        for gone in ["last_response", "recap", "awaiting_reply"] {
+            assert!(agent.get(gone).is_none(), "{gone}");
+        }
+        assert!(answer["hosts"][0].get("error").is_none());
+    }
+}
+
+/// A wake prompt longer than the 16 KiB cap, whose marker sits past it: the
+/// device fleet classifies every field whole before capping it, so neither
+/// the prompt nor its capped head (which alone would no longer read as a
+/// wake) reaches a device, and a waiting question cut from a wake response
+/// goes with it.
+#[test]
+fn the_device_fleet_classifies_a_wake_before_capping_it() {
+    let wake = format!(
+        "[tend] Update on your delegated work\n{}\n@muse{}1 new update(s) on your assignment.",
+        "x".repeat(20_000),
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    assert!(crate::collaboration::external_wake_prompt(&wake));
+    assert!(!crate::collaboration::external_wake_prompt(
+        &wake[..16 * 1024]
+    ));
+    let full = json!({
+        "generated_at": "2026-11-16T00:00:00Z",
+        "hosts": [{
+            "alias": "mini", "state": "online",
+            "remote": {
+                "agents": [
+                    {"agent_session_id": "prompt", "state": "idle", "last_prompt": wake.clone(),
+                     "ai_title": wake.clone()},
+                    {"agent_session_id": "response", "state": "idle", "last_response": wake.clone(),
+                     "awaiting_reply": {"question": "Should I go on?", "since": "t"}},
+                ],
+            },
+        }],
+    });
+    let cut = super::operate::cut(&full);
+    let text = cut.to_string();
+    assert!(
+        !text.contains("delegated work") && !text.contains("muse"),
+        "{text}"
+    );
+    let agents = &cut["hosts"][0]["remote"]["agents"];
+    assert_eq!(agents[0]["agent_session_id"], "prompt");
+    assert!(agents[0].get("last_prompt").is_none() && agents[0].get("ai_title").is_none());
+    assert_eq!(agents[1]["agent_session_id"], "response");
+    assert!(agents[1].get("last_response").is_none());
+    assert!(agents[1].get("awaiting_reply").is_none(), "{text}");
+}
+
+/// An agent an external participant woke (its last prompt is a wake) on
+/// this host and another, and one waiting on a question that names an
+/// external row: a new wake moves the first's state and activity moments
+/// and the question's time, and the device's Fleet answer stays the same
+/// (no such moment, no empty question), as Home shows no moment of such an
+/// agent. An ordinary agent's moments still show.
+#[test]
+fn the_device_fleet_shows_no_moment_of_an_external_wake() {
+    let wake = format!(
+        "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let snapshot = |moment: &str| {
+        let agents = json!([
+            {"agent_session_id": "woken", "state": "waiting_input", "last_prompt": wake.clone(),
+             "started_at": "2026-11-16T00:00:00Z", "state_entered_at": moment,
+             "last_activity_at": moment,
+             "awaiting_reply": {"question": "Which branch?", "since": moment}},
+            {"agent_session_id": "ordinary", "state": "idle", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z", "state_entered_at": "2026-11-16T00:05:00Z",
+             "last_activity_at": "2026-11-16T00:06:00Z"},
+            {"agent_session_id": "asks", "state": "waiting_input", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z",
+             "awaiting_reply": {"question": "Merge xreq_0123456789abcdef_9_x now?", "since": moment}},
+            {"agent_session_id": "endpoint", "state": "waiting_input", "last_prompt": "fix toast",
+             "started_at": "2026-11-16T00:00:00Z",
+             "last_notification": format!("Reply to {}?", crate::collaboration::redact::SAMPLE_IDENTITY),
+             "awaiting_reply": {"question": format!("Tell {} the branch?", crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase()), "since": moment}},
+        ]);
+        json!({
+            "generated_at": "2026-11-16T01:00:00Z",
+            "hosts": [
+                {"alias": "this", "local": true, "state": "online", "remote": {"agents": agents.clone()}},
+                {"alias": "mini", "state": "online", "remote": {"agents": agents}},
+            ],
+        })
+    };
+    let before = super::operate::device_fleet(snapshot("2026-11-16T00:10:00Z"));
+    let after = super::operate::device_fleet(snapshot("2026-11-16T00:50:00Z"));
+    assert_eq!(before, after);
+    let ordinary = &before["hosts"][0]["remote"]["agents"][1];
+    assert_eq!(
+        ordinary["state_entered_at"], "2026-11-16T00:05:00Z",
+        "{before}"
+    );
+    assert_eq!(
+        ordinary["last_activity_at"], "2026-11-16T00:06:00Z",
+        "{before}"
+    );
+    // A waiting question naming an external row goes, and when it was
+    // asked with it.
+    let woken = &before["hosts"][0]["remote"]["agents"][0];
+    assert_eq!(
+        woken["awaiting_reply"],
+        json!({"question": "Which branch?"}),
+        "{before}"
+    );
+    let asks = &before["hosts"][0]["remote"]["agents"][2];
+    assert_eq!(asks["agent_session_id"], "asks", "{before}");
+    assert!(asks.get("awaiting_reply").is_none(), "{before}");
+    // An external endpoint's identity, in any case, goes the same way, on
+    // this host and on the Fleet host alike.
+    for host in 0..2 {
+        let endpoint = &before["hosts"][host]["remote"]["agents"][3];
+        assert_eq!(endpoint["agent_session_id"], "endpoint", "{before}");
+        assert!(endpoint.get("awaiting_reply").is_none(), "{before}");
+        assert!(endpoint.get("last_notification").is_none(), "{before}");
+    }
+    assert!(!before.to_string().contains("engagement_9b8a"), "{before}");
+    assert!(
+        !before
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("external_3f2a"),
+        "{before}"
+    );
+}
+
 #[tokio::test]
 async fn removal_and_sign_out_end_a_device_at_once() {
     let app = router(state(Some(TOKEN)));
@@ -1080,7 +1245,7 @@ async fn fleet_with_an_agent() -> (
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let result = match command.operation {
-                FleetOperation::Capture { pane } => {
+                FleetOperation::Capture { pane, .. } => {
                     seen.lock().unwrap().push(pane);
                     let text = (0..1000)
                         .map(|i| format!("line {i}"))
@@ -2039,6 +2204,7 @@ async fn mailbox_with_a_closure() -> Arc<crate::collaboration::CollaborationStor
         subject_session: "a".into(),
         covers: Vec::new(),
         start: None,
+        external: false,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),
@@ -2836,7 +3002,10 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     let burst_at = std::time::Instant::now();
     for i in 0..50 {
         store
-            .mutate_host("mini", |host| host.latency_ms = Some(i))
+            .mutate_host("mini", |host| {
+                let agent = &mut host.remote.as_mut().unwrap().agents[0];
+                agent.last_activity_at += time::Duration::seconds(i + 1);
+            })
             .await;
     }
     let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
@@ -2852,6 +3021,29 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     // A mailbox notice alone, after a quiet window, still sends nothing.
     store.notify_mailbox("mini", 8).await;
     assert!(frames.next(Duration::from_millis(400)).await.is_err());
+
+    // Nor does a change the device's Fleet answer does not show: the
+    // agent's row turns into an external participant's wake (a signal),
+    // then only its moments move, which that answer hides.
+    store
+        .mutate_host("mini", |host| {
+            let agent = &mut host.remote.as_mut().unwrap().agents[0];
+            agent.last_prompt = Some(format!(
+                "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+                crate::collaboration::EXTERNAL_NOTICE_MARK
+            ));
+        })
+        .await;
+    let third = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(third, "event: changed\ndata: 3");
+    store
+        .mutate_host("mini", |host| {
+            let agent = &mut host.remote.as_mut().unwrap().agents[0];
+            agent.last_activity_at += time::Duration::minutes(5);
+            agent.state_entered_at += time::Duration::minutes(5);
+        })
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
 }
 
 #[tokio::test]

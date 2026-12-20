@@ -797,6 +797,54 @@ tend's own client (used by `tend watch` and `tend mcp`) sends
 `lagged_markers: true`, because its `TransitionStream` reader understands the
 frame.
 
+`public_omissions` (optional, default `false`; daemons advertising
+`agent_public_view_v1`) writes each transition's `agent` with its own
+`public_omit`: the fields of that exact record a reader other than the
+operator never gets (an external wake prompt, any field naming an id of the
+external shape, `device_redaction_v3` below), computed as the record is
+written from the record alone. `snapshot` takes
+the same flag and writes each agent the same way. A Fleet relay uses both;
+the field is never stored on a row.
+
+`device_redaction_v3` (hello capability): a `decision_queue` with
+`external: "hide"`, a `decision_history` with `hide_external`, and Bulk Older
+for the `ios` surface are answered with every string redacted by shape:
+rows an external participant is part of have ids `xreq_<nanos>_<n>_x` or
+`xdispatch-<uuid>-x` (all others `req_…` / `dispatch-…`), and each word
+starting `xreq_` or `xdispatch-`, or a line's first word that is the cut-off
+end of one (6+ characters ending `_x`/`-x`, with a digit or only lowercase
+hex, `_` and `-` before it), reads `[external]`. The redaction reads the
+text alone, never which rows exist, and no id list crosses the socket; ids
+of rows created before this shape (`req_…`) are not rewritten in text. A
+waiting agent's message, a provider approval card and a stored title or
+summary are classified for a device by the same shape (a generic message, a
+card left out), never by which rows exist.
+A Fleet relay advertises `fleet_device_redaction_v3`
+only over such a daemon. Such a daemon also takes `device: true` on
+`review_submission_check` (the receipt comes back redacted the same way) and
+on `collaboration_peek` (an external row, a pruned one's id, or any id of
+the external shape reads exactly as an unknown id, `request not found:
+<id>`; any other row comes back redacted), and answers
+`{ "kind": "device_capture", "pane": <PaneKey> }` by capturing that exact pane
+itself (it must be listed by the backend now) and returning `capture`, its
+sanitized text redacted (refused to a known agent caller; no request takes
+text from the caller and answers it redacted). A Fleet
+relay sends each device read (`device: true` on the relay's `capture`,
+`review_submission_check`, `collaboration_get`; hidden queue and history;
+Bulk Older for `ios`) only over a connection whose `hello` lists the
+capability, as one of those flagged requests: the daemon answers it already
+redacted from its own store, and its external row ids never leave it. A
+device's capture carries the text only, never `capture_raw_base64`. The
+`_v3` names are the first released ones: unreleased intermediate builds
+advertised `device_redaction_v1` / `fleet_device_redaction_v1` (receipts not
+yet redacted at the source) and `device_redaction_v2` /
+`fleet_device_redaction_v2` (before stored text was classified on its whole
+source), and are treated as without the capability. Likewise
+`device_decisions_v2` / `fleet_device_decisions_v2` are the first released
+device-decision names: an intermediate build advertised `device_decisions_v1`
+before every reply variant carried the device flag, and a daemon or relay
+listing only it gets no device write.
+
 Two non-`Transition` control frames are interleaved on the stream and MUST be
 tolerated by readers:
 

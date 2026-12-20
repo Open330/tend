@@ -21,19 +21,31 @@ pub(super) async fn handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match set(&state, &actor, decide_only, request).await {
+    match set(&state, &actor, decide_only, device.is_some(), request).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
     }
 }
 
+/// `device`: a paired device's change, resolved on the board that device is
+/// shown (without external cards), like [`batch`].
 pub(crate) async fn set(
     state: &AppState,
     profile: &str,
     decide_only: bool,
+    device: bool,
     request: Change,
 ) -> Result<(), String> {
-    let board = home::scoped_board(state, 100, profile, decide_only, None).await;
+    let board = if device {
+        home::evaluate_snoozes(state, home::DEFAULT_LIMIT, profile).await;
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
+        state
+            .home_sources
+            .device_view(raw, profile, decide_only, None)
+            .await
+    } else {
+        home::scoped_board(state, 100, profile, decide_only, None).await
+    };
     let card = ["needs_you", "waiting_on_you"]
         .into_iter()
         .flat_map(|lane| crate::home_board::cards(&board, lane))
@@ -44,7 +56,7 @@ pub(crate) async fn set(
         })
         .ok_or("question changed or cannot be updated here; refresh Your turn")?;
     set_card(state, &board, card, request).await?;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(())
 }
 
@@ -113,16 +125,19 @@ pub(super) async fn batch_handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match batch(&state, &actor, decide_only, request).await {
+    match batch(&state, &actor, decide_only, device.is_some(), request).await {
         Ok(receipts) => Json(receipts).into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
     }
 }
 
+/// `device`: a paired device's batch, checked against the board it was shown
+/// (without external cards, so its project revisions are that board's).
 pub(crate) async fn batch(
     state: &AppState,
     actor: &str,
     decide_only: bool,
+    device: bool,
     request: Batch,
 ) -> Result<Vec<Receipt>, String> {
     use std::collections::{HashMap, HashSet};
@@ -133,15 +148,34 @@ pub(crate) async fn batch(
     {
         return Err("select from 1 to 200 distinct cards".into());
     }
-    let raw = home::board(state, home::DEFAULT_LIMIT).await;
-    let board = state
-        .home_sources
-        .operator_board(raw.clone(), actor, decide_only, None)
-        .await;
+    let (raw, board) = if device {
+        home::evaluate_snoozes(state, home::DEFAULT_LIMIT, actor).await;
+        let (raw, _) = home::device_raw_board(state, home::DEFAULT_LIMIT, false).await;
+        let board = state
+            .home_sources
+            .device_view(raw.clone(), actor, decide_only, None)
+            .await;
+        (raw, board)
+    } else {
+        let raw = home::board(state, home::DEFAULT_LIMIT).await;
+        let board = state
+            .home_sources
+            .operator_board(raw.clone(), actor, decide_only, None)
+            .await;
+        (raw, board)
+    };
     let Action::Waiting(plan) = request.action else {
+        // A snooze's baseline is the operator's board, whoever sets it:
+        // every snooze is evaluated on that board, so a device's page, cut
+        // or wording never seeds one.
+        let baseline = if device {
+            home::board(state, home::DEFAULT_LIMIT).await
+        } else {
+            raw
+        };
         return state
             .home_sources
-            .snooze(&board, actor, request.cards, &raw)
+            .snooze(&board, actor, request.cards, &baseline, device)
             .await;
     };
     let eligible: HashMap<_, _> = crate::home_board::cards(&board, "needs_you")
@@ -177,6 +211,6 @@ pub(crate) async fn batch(
         .buffered(8)
         .collect()
         .await;
-    *state.home_sources.last_board.lock().await = None;
+    state.home_sources.forget_boards().await;
     Ok(receipts)
 }

@@ -440,6 +440,10 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     /// The questions its asker declared FYI (`attention: "fyi"`), read
     /// from the raw entries: absent (an older tendd) is a decision.
     var fyiRequests: Set<String> = []
+    /// How many external participants' items (and outbound approvals) wait
+    /// on this host: a count only. tendd never sends a device those cards,
+    /// so they are decided on the web or Mac. 0 from an older tendd.
+    var externalWaiting = 0
 
     var id: String { alias }
 
@@ -450,6 +454,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         case recoversStarts = "recovers_starts"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
+        case externalWaiting = "external_waiting"
     }
 
     init(from decoder: Decoder) throws {
@@ -467,6 +472,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         queue = try values.decode(TendPendingQueue.self, forKey: .queue)
         subjectCheck = (try? values.decodeIfPresent(Bool.self, forKey: .subjectCheck)) ?? nil ?? false
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
+        externalWaiting = max(0, (try? values.decodeIfPresent(Int.self, forKey: .externalWaiting)) ?? nil ?? 0)
         let raw = (try? values.decodeIfPresent(AttentionList.self, forKey: .queue)) ?? nil
         fyiRequests = Set(raw?.items.compactMap { $0.value?.fyiRequest } ?? [])
     }

@@ -400,6 +400,7 @@ async fn over_fleet_the_hosts_own_record_is_read() {
                     body,
                     generation,
                     submission,
+                    ..
                 } => host_store
                     .reply_as_operator(
                         &console,
@@ -444,7 +445,7 @@ fn run_review_check_relay(
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let result = match (command.host.as_str(), command.operation) {
-                ("legacy", FleetOperation::DecisionQueue { limit }) => {
+                ("legacy", FleetOperation::DecisionQueue { limit, .. }) => {
                     FleetCommandResult::decision_queue(
                         read_pending(&reviews, &mailbox, &[], limit, true).await,
                     )
@@ -454,11 +455,12 @@ fn run_review_check_relay(
                     FleetOperation::DecisionHistory {
                         limit,
                         include_closures: false,
+                        ..
                     },
                 ) => FleetCommandResult::decision_history(
                     read_history(&reviews, &mailbox, limit, true, false).await,
                 ),
-                ("upgraded", FleetOperation::ReviewSubmissionCheck { check }) => {
+                ("upgraded", FleetOperation::ReviewSubmissionCheck { check, .. }) => {
                     FleetCommandResult::review_submission_check(check.read(&reviews).await.unwrap())
                 }
                 other => panic!("unexpected Fleet operation {other:?}"),
@@ -508,7 +510,7 @@ async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
             actor: actor.into(),
             by: None,
         };
-        let (status, body) = super::check_submission(&state, &check, &mine).await;
+        let (status, body) = super::check_submission(&state, &check, &mine, false).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["receipt"].clone()
     };
@@ -548,6 +550,388 @@ async fn fleet_review_check_uses_legacy_lists_or_the_exact_receipt() {
             expected
         );
     }
+    drop(state);
+    relay.await.unwrap();
+}
+
+/// A paired device's receipt check never learns about an external
+/// participant's card: one reads as gone, here and on a Fleet host, and its
+/// answer is never returned. The operator's check, and a device's check of an
+/// ordinary question, are unchanged.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one matrix: here, a filtering host, an older host
+async fn a_device_receipt_check_reads_an_external_card_as_gone() {
+    let f = fixture().await;
+    let mut outside = agent();
+    outside.agent_session_id = "external:p1:e1".into();
+    let external = f
+        .mailbox
+        .create(
+            outside.clone(),
+            Participant::console(outside.room.clone()),
+            NewRequest {
+                body: "Which repo?".into(),
+                human_action: Some(HumanAction::Choice),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    for id in [&external, &f.question] {
+        f.mailbox
+            .reply_as_operator(
+                &console(),
+                id,
+                RequestStatus::Completed,
+                "SECRET ANSWER".into(),
+                None,
+                None,
+                Some(Submission {
+                    key: K2.into(),
+                    actor: "web:token".into(),
+                    by: None,
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    // An assignment the operator sent TO an external participant, with its
+    // reply unread: a device's check must neither show it nor mark it read.
+    let assignment = f
+        .mailbox
+        .external_dispatch(
+            console(),
+            Participant::external("dots", "eng-1"),
+            NewRequest {
+                kind: crate::collaboration::RequestKind::Task,
+                body: "outside work".into(),
+                expects_reply: true,
+                task_contract: Some(crate::collaboration::TaskContract {
+                    version: 1,
+                    task_id: "T-1".into(),
+                    objective: "do it".into(),
+                    acceptance_criteria: vec!["done".into()],
+                    basis_revision: None,
+                    inputs: Vec::new(),
+                }),
+                ..NewRequest::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut rows = std::collections::HashMap::new();
+    for id in [&external, &assignment] {
+        rows.insert(
+            id.clone(),
+            f.mailbox.peek_for(&console(), id).await.unwrap(),
+        );
+    }
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let mut capable = fleet_host("mini");
+    capable
+        .capabilities
+        .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
+    // Its snapshot says it takes a device's reads; the relay connected now
+    // does not, so the Fleet manager refuses a device's read at dispatch.
+    let mut refusing = capable.clone();
+    refusing.alias = "stale".into();
+    refusing.ssh_target = "stale".into();
+    // Hosts answering a device's read of the row in other shapes than the
+    // source daemon's not-found: with its id redacted, or refused as not
+    // addressed. Each must read exactly as an unknown id.
+    for alias in ["redacted", "foreign"] {
+        let mut host = capable.clone();
+        host.alias = alias.into();
+        host.ssh_target = alias.into();
+        store.upsert_host(host).await;
+    }
+    store.upsert_host(capable).await;
+    store.upsert_host(refusing).await;
+    store.upsert_host(fleet_host("old")).await;
+    let (runtime, mut commands) = FleetRuntime::new(store);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool)>::new()));
+    let log = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let FleetOperation::CollaborationGet {
+                request_id,
+                peek,
+                device,
+                ..
+            } = command.operation
+            else {
+                let _ = command.reply.send(Err("unexpected".into()));
+                continue;
+            };
+            log.lock()
+                .unwrap()
+                .push((command.host.clone(), peek, device));
+            if command.host == "stale" && (peek || device) {
+                let _ = command.reply.send(Err(format!(
+                    "{}: host 'stale' does not take a paired device's decisions",
+                    crate::fleet::DEVICE_DECISION_REFUSED
+                )));
+                continue;
+            }
+            if device && rows.contains_key(&request_id) {
+                if command.host == "redacted" {
+                    let mut row = rows[&request_id].clone();
+                    row.id = "[external]".into();
+                    let _ = command
+                        .reply
+                        .send(Ok(FleetCommandResult::collaboration_request(row)));
+                    continue;
+                }
+                if command.host == "foreign" {
+                    let _ = command.reply.send(Err(format!(
+                        "reading collaboration request: request {request_id} does not belong to the calling participant"
+                    )));
+                    continue;
+                }
+            }
+            // The relay passes the host's own words on as an error.
+            let result = rows
+                .get(&request_id)
+                .cloned()
+                .map(FleetCommandResult::collaboration_request)
+                .ok_or_else(|| {
+                    format!("reading collaboration request: request not found: {request_id}")
+                });
+            let _ = command.reply.send(result);
+        }
+    });
+    let state = f.state.with_fleet(Some(runtime));
+    let mine = Submission {
+        key: K1.into(),
+        actor: "device:dev_phone".into(),
+        by: None,
+    };
+    let check = |id: &str, host: Option<&str>| super::SubmissionCheck {
+        kind: super::CheckKind::Request,
+        id: id.into(),
+        host: host.map(str::to_owned),
+        host_node: None,
+        submission: K1.into(),
+        generation: None,
+    };
+    let unknown = "req_0123456789abcdef_9";
+    for host in [
+        None,
+        Some("mini"),
+        Some("old"),
+        Some("stale"),
+        Some("redacted"),
+        Some("foreign"),
+    ] {
+        let (unknown_status, unknown_body) =
+            super::check_submission(&state, &check(unknown, host), &mine, true).await;
+        assert_eq!(unknown_status, StatusCode::OK, "{host:?} {unknown_body}");
+        for id in [&external, &assignment] {
+            let (status, body) =
+                super::check_submission(&state, &check(id, host), &mine, true).await;
+            assert_eq!(status, unknown_status, "{host:?} {body}");
+            assert_eq!(body, unknown_body, "{host:?}");
+        }
+        let expected = if matches!(host, Some("old" | "stale")) {
+            "unknown"
+        } else {
+            "gone"
+        };
+        assert_eq!(
+            unknown_body["receipt"]["state"], expected,
+            "{host:?} {unknown_body}"
+        );
+    }
+    let device_reads: Vec<(String, bool, bool)> = asked.lock().unwrap().clone();
+    // The owner reads as before (an acknowledging read, not a device's),
+    // so a stale snapshot never refuses the owner.
+    for host in [None, Some("mini"), Some("stale")] {
+        let (_, owner) =
+            super::check_submission(&state, &check(&external, host), &mine, false).await;
+        assert!(owner.to_string().contains("SECRET"), "{host:?} {owner}");
+    }
+    let owner_reads: Vec<_> = asked.lock().unwrap()[device_reads.len()..].to_vec();
+    assert!(
+        !owner_reads.is_empty() && owner_reads.iter().all(|(_, peek, device)| !peek && !device),
+        "{owner_reads:?}"
+    );
+    // A device's checks went only to hosts whose snapshot takes them, and
+    // always as a device's non-acknowledging read.
+    assert!(
+        device_reads
+            .iter()
+            .all(|(host, _, _)| ["mini", "stale", "redacted", "foreign"].contains(&host.as_str())),
+        "{device_reads:?}"
+    );
+    assert!(
+        device_reads
+            .iter()
+            .all(|(_, peek, device)| *peek && *device),
+        "{device_reads:?}"
+    );
+    let row = f.mailbox.peek_for(&console(), &assignment).await.unwrap();
+    assert!(row.reply_read_at.is_none());
+    let (_, ordinary) =
+        super::check_submission(&state, &check(&f.question, None), &mine, true).await;
+    assert!(ordinary.to_string().contains("SECRET"), "{ordinary}");
+}
+
+/// A paired device's review receipt check over Fleet goes only to a host
+/// whose decision reads leave external cards out at the source, as every
+/// other device read: an older host, or one that checks receipts but does not
+/// filter, reads as unknown and is not asked. On a filtering host without
+/// the exact check, the fallback lists are read without external cards. The
+/// owner's check reads an older host's whole lists, as before.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one matrix: three hosts, device and owner
+async fn a_device_review_check_reads_only_filtering_hosts_and_filtered_lists() {
+    use crate::collaboration::ExternalCards;
+    use crate::decision::SUBMISSION_CHECK_CAPABILITY;
+    use crate::decision_queue::{read_history_for, read_pending_for};
+    use crate::fleet::{
+        FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY, FLEET_DECISION_HISTORY_CAPABILITY,
+        FLEET_DECISION_QUEUE_CAPABILITY,
+    };
+
+    let remote = fixture().await;
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    let mut old = fleet_host("old");
+    old.capabilities.extend([
+        FLEET_DECISION_QUEUE_CAPABILITY.into(),
+        FLEET_DECISION_HISTORY_CAPABILITY.into(),
+    ]);
+    let mut filtering = old.clone();
+    filtering.alias = "filtering".into();
+    filtering.capabilities.extend([
+        FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+        crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+    ]);
+    let mut exact = old.clone();
+    exact.alias = "exact".into();
+    exact.capabilities.push(SUBMISSION_CHECK_CAPABILITY.into());
+    let mut current = filtering.clone();
+    current.alias = "current".into();
+    current
+        .capabilities
+        .push(SUBMISSION_CHECK_CAPABILITY.into());
+    for host in [old, filtering, exact, current] {
+        store.upsert_host(host).await;
+    }
+    let (runtime, mut commands) = FleetRuntime::new(store);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&asked);
+    let reviews = remote.state.reviews.clone();
+    let mailbox = Arc::clone(&remote.mailbox);
+    let relay = tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            let host = command.host.clone();
+            let result = match command.operation {
+                FleetOperation::DecisionQueue { limit, external } => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{host}:queue:{external:?}"));
+                    FleetCommandResult::decision_queue(
+                        read_pending_for(&reviews, &mailbox, &[], limit, true, external).await,
+                    )
+                }
+                FleetOperation::DecisionHistory {
+                    limit,
+                    hide_external,
+                    ..
+                } => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{host}:history:{hide_external}"));
+                    FleetCommandResult::decision_history(
+                        read_history_for(&reviews, &mailbox, limit, true, false, hide_external)
+                            .await,
+                    )
+                }
+                // The device flag rides the exact check, so the Fleet
+                // manager can hold it to the relay connected now.
+                FleetOperation::ReviewSubmissionCheck { check, device } => {
+                    log.lock().unwrap().push(format!("{host}:exact:{device}"));
+                    FleetCommandResult::review_submission_check(check.read(&reviews).await.unwrap())
+                }
+                other => panic!("unexpected Fleet operation {other:?}"),
+            };
+            command.reply.send(Ok(result)).unwrap();
+        }
+    });
+    let state = dashboard().with_fleet(Some(runtime));
+    let receipt = async |host: &str, device: bool| {
+        let check = super::SubmissionCheck {
+            kind: super::CheckKind::Review,
+            id: remote.review.clone(),
+            host: Some(host.into()),
+            host_node: None,
+            submission: K1.into(),
+            generation: Some(1),
+        };
+        let mine = Submission {
+            key: K1.into(),
+            actor: if device { "device:phone" } else { "web:token" }.into(),
+            by: None,
+        };
+        let (status, body) = super::check_submission(&state, &check, &mine, device).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["receipt"].clone()
+    };
+    for host in ["old", "exact"] {
+        assert_eq!(
+            receipt(host, true).await,
+            json!({"state": "unknown"}),
+            "{host}"
+        );
+    }
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    assert_eq!(
+        receipt("current", true).await,
+        json!({"state": "pending", "generation": 1})
+    );
+    assert_eq!(asked.lock().unwrap().clone(), ["current:exact:true"]);
+    asked.lock().unwrap().clear();
+    receipt("current", false).await;
+    assert_eq!(asked.lock().unwrap().clone(), ["current:exact:false"]);
+    asked.lock().unwrap().clear();
+    assert_eq!(
+        receipt("filtering", true).await,
+        json!({"state": "pending", "generation": 1})
+    );
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [format!("filtering:queue:{:?}", ExternalCards::Hide)]
+    );
+    // Past the queue (decided), the fallback reads the history, filtered.
+    asked.lock().unwrap().clear();
+    let (status, _) = post(
+        &remote.state,
+        &format!("/api/decisions/reviews/{}", remote.review),
+        &json!({"disposition": "accepted", "generation": 1, "submission": K2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    receipt("filtering", true).await;
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [
+            format!("filtering:queue:{:?}", ExternalCards::Hide),
+            "filtering:history:true".to_owned()
+        ]
+    );
+    // The owner reads an older host's whole lists.
+    asked.lock().unwrap().clear();
+    receipt("old", false).await;
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        [
+            format!("old:queue:{:?}", ExternalCards::Include),
+            "old:history:false".to_owned()
+        ]
+    );
     drop(state);
     relay.await.unwrap();
 }

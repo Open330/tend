@@ -38,7 +38,9 @@ const SCHEMA: &str = "PRAGMA application_id=0x4D58454F; \
     CREATE TABLE IF NOT EXISTS notified (request_id TEXT PRIMARY KEY, \
       sequence INTEGER NOT NULL); \
     CREATE TABLE IF NOT EXISTS relayed (row_id TEXT PRIMARY KEY, \
-      request_id TEXT NOT NULL, sequence INTEGER, body TEXT);";
+      request_id TEXT NOT NULL, sequence INTEGER, body TEXT); \
+    CREATE TABLE IF NOT EXISTS fixed_inputs_set (engagement_id TEXT PRIMARY KEY, \
+      created_at INTEGER NOT NULL);";
 /// Drop every table this store owns, so a version reset starts from a clean
 /// shape (old indexes and columns go with the tables). Run inside the reset
 /// transaction, before [`SCHEMA`].
@@ -46,7 +48,18 @@ const DROP_ALL: &str = "DROP TABLE IF EXISTS outbound; \
     DROP TABLE IF EXISTS fixed_inputs; \
     DROP TABLE IF EXISTS approved_payloads; \
     DROP TABLE IF EXISTS notified; \
-    DROP TABLE IF EXISTS relayed;";
+    DROP TABLE IF EXISTS relayed; \
+    DROP TABLE IF EXISTS fixed_inputs_set;";
+
+/// The note on an approved assignment marked `Sent` before its mailbox
+/// dispatch is confirmed. The mark comes first so that no build, this one or
+/// an earlier one that knows dispatch ids only as `dispatch-<uuid>`, ever
+/// dispatches the same approved row twice after a stop between the two
+/// writes: a row in this state is `Sent` to every build, and this build
+/// dispatches it again at its next sweep (the mailbox dedupes it by its
+/// dispatch id), then clears the note. This build reads such a row as
+/// [`State::Sending`], never as `Sent`.
+pub(in crate::dashboard) const DISPATCHING_NOTE: &str = "dispatching";
 
 /// Where a proposal is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -56,6 +69,12 @@ pub(in crate::dashboard) enum State {
     AwaitingApproval,
     /// Sent to the participant (directly, or after approval).
     Sent,
+    /// Approved and on its way, not yet confirmed in the mailbox: stored as
+    /// `sent` with [`DISPATCHING_NOTE`] (so no build sends it twice), read
+    /// by this one as not sent. It takes a slot of the engagement's
+    /// concurrency budget, is no prior send for the first-send rules, and
+    /// its receipt says it has not been delivered yet.
+    Sending,
     /// The owner declined (or the card closed unanswered).
     Declined,
     /// The approval card became terminal with no owner decision (it was
@@ -72,7 +91,7 @@ impl State {
     fn as_str(self) -> &'static str {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
-            Self::Sent => "sent",
+            Self::Sent | Self::Sending => "sent",
             Self::Declined => "declined",
             Self::Expired => "expired",
             Self::Refused => "refused",
@@ -80,9 +99,10 @@ impl State {
         }
     }
 
-    fn parse(value: &str) -> Self {
+    fn parse(value: &str, note: Option<&str>) -> Self {
         match value {
             "awaiting_approval" => Self::AwaitingApproval,
+            "sent" if note == Some(DISPATCHING_NOTE) => Self::Sending,
             "sent" => Self::Sent,
             "declined" => Self::Declined,
             "expired" => Self::Expired,
@@ -96,6 +116,7 @@ impl State {
         match self {
             Self::AwaitingApproval => "awaiting_approval",
             Self::Sent => "sent",
+            Self::Sending => "sending",
             Self::Declined => "declined",
             Self::Expired => "expired",
             Self::Refused => "refused",
@@ -149,6 +170,15 @@ pub(in crate::dashboard) struct Row {
 pub(in crate::dashboard) struct Store {
     connection: Mutex<Connection>,
     _lock: Option<File>,
+    /// Makes [`Self::recent`] fail, for a test of a store read error.
+    #[cfg(test)]
+    fail_recent: std::sync::atomic::AtomicBool,
+    /// How many next budget reads ([`Self::sending_assignment_ids`]) fail.
+    #[cfg(test)]
+    fail_budget_reads: std::sync::atomic::AtomicUsize,
+    /// Makes the next [`Self::set_approval`] fail.
+    #[cfg(test)]
+    fail_set_approval: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -158,12 +188,19 @@ impl Store {
         connection
             .execute_batch(SCHEMA)
             .expect("the outbound schema applies");
+        add_relayed_identity(&connection).expect("the relay identity applies");
         connection
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .expect("stamp the schema version");
         Self {
             connection: Mutex::new(connection),
             _lock: None,
+            #[cfg(test)]
+            fail_recent: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -219,12 +256,19 @@ impl Store {
             format!("BEGIN; {DROP_ALL} {SCHEMA} COMMIT;")
         };
         connection.execute_batch(&batch).map_err(io::Error::other)?;
+        add_relayed_identity(&connection)?;
         connection
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(io::Error::other)?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lock: Some(lock),
+            #[cfg(test)]
+            fail_recent: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_budget_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_set_approval: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -345,8 +389,23 @@ impl Store {
         self.connection()
             .execute(
                 "UPDATE outbound SET state = ?3, request_id = COALESCE(?4, request_id), \
-                 note = COALESCE(?5, note), updated_at = ?6 WHERE id = ?1 AND state = ?2",
-                params![id, from.as_str(), to.as_str(), request_id, note, at],
+                 note = CASE WHEN ?8 THEN ?7 WHEN ?9 THEN ?5 ELSE COALESCE(?5, note) END, \
+                 updated_at = ?6 WHERE id = ?1 AND state = ?2 AND \
+                 (CASE WHEN ?10 THEN note IS ?7 ELSE note IS NOT ?7 END)",
+                params![
+                    id,
+                    from.as_str(),
+                    to.as_str(),
+                    request_id,
+                    note,
+                    at,
+                    DISPATCHING_NOTE,
+                    // Into `Sending`: the note is the mark itself.
+                    to == State::Sending,
+                    // Out of `Sending`: the mark goes (the given note or none).
+                    from == State::Sending,
+                    from == State::Sending,
+                ],
             )
             .map(|changed| changed == 1)
             .map_err(io::Error::other)
@@ -362,6 +421,13 @@ impl Store {
         approval_request_id: &str,
         at: i64,
     ) -> io::Result<bool> {
+        #[cfg(test)]
+        if self
+            .fail_set_approval
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected write failure"));
+        }
         self.connection()
             .execute(
                 "UPDATE outbound SET approval_request_id = ?2, updated_at = ?3 \
@@ -392,6 +458,272 @@ impl Store {
             .map_err(io::Error::other)
     }
 
+    /// The approved assignments marked `Sent` before their dispatch was
+    /// confirmed ([`DISPATCHING_NOTE`]): the mailbox write may not have
+    /// happened yet, so they are dispatched again (the mailbox dedupes by
+    /// dispatch id). The sweep reads them with [`Self::dispatching_checked`].
+    #[cfg(test)]
+    pub(in crate::dashboard) fn dispatching(&self) -> io::Result<Vec<Row>> {
+        self.rows("state = 'sent' AND note = ?1", &DISPATCHING_NOTE)
+    }
+
+    /// The ids of an engagement's assignment rows on their way, read by id
+    /// alone (no payload decoding, so a row whose payload no longer decodes
+    /// is still one): the budget's rows the mailbox may not hold yet.
+    pub(in crate::dashboard) fn sending_assignment_ids(
+        &self,
+        engagement_id: &str,
+    ) -> io::Result<Vec<String>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) || self.take_budget_failure()
+        {
+            return Err(io::Error::other("injected read failure"));
+        }
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT id FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
+                 AND note = ?2 AND kind = 'assignment' ORDER BY created_at, id",
+            )
+            .map_err(io::Error::other)?;
+        let ids = statement
+            .query_map(params![engagement_id, DISPATCHING_NOTE], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        ids
+    }
+
+    /// The dispatch of a row marked `Sent` ahead of it is confirmed, in one
+    /// transaction: the engagement's inputs fixed (`fix_keys`, given for its
+    /// first send; nothing changes when a set is already fixed), the payload
+    /// remembered as approved, and last the row's [`DISPATCHING_NOTE`]
+    /// cleared with `request_id` recorded (a retry may have found it under
+    /// the other id shape). A stop before the commit leaves all of it
+    /// undone and the row pending. `false` when the row was not pending.
+    pub(in crate::dashboard) fn confirm_dispatch(
+        &self,
+        id: &str,
+        request_id: &str,
+        engagement_id: &str,
+        fix_keys: Option<&[String]>,
+        payload_hash: &str,
+        at: i64,
+    ) -> io::Result<bool> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        if let Some(keys) = fix_keys {
+            fix_set_once(&transaction, engagement_id, keys, at)?;
+        }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, payload_hash, at],
+            )
+            .map_err(io::Error::other)?;
+        let cleared = transaction
+            .execute(
+                "UPDATE outbound SET note = NULL, request_id = ?3, updated_at = ?4 \
+                 WHERE id = ?1 AND state = 'sent' AND note = ?2",
+                params![id, DISPATCHING_NOTE, request_id, at],
+            )
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        Ok(cleared == 1)
+    }
+
+    /// Finish the approval bookkeeping of an engagement's confirmed sends,
+    /// idempotently and in one transaction (the rule `confirm_dispatch`
+    /// keeps): every sent assignment's payload hash remembered as approved,
+    /// and, when the engagement has no fixed input set yet, the first send's
+    /// inputs fixed. A released build wrote `Sent` before that bookkeeping,
+    /// so a stop in between left it undone.
+    pub(in crate::dashboard) fn repair_sent_bookkeeping(
+        &self,
+        engagement_id: &str,
+        common_keys: &[String],
+        payload_hashes: &[String],
+        at: i64,
+    ) -> io::Result<()> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        fix_set_once(&transaction, engagement_id, common_keys, at)?;
+        for hash in payload_hashes {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO approved_payloads (engagement_id, payload_hash, created_at) \
+                     VALUES (?1, ?2, ?3)",
+                    params![engagement_id, hash, at],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    /// Move a row's creation time, for a sweep-order test.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn set_created_at_for_test(&self, id: &str, at: i64) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET created_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(in crate::dashboard) fn set_updated_at_for_test(&self, id: &str, at: i64) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET updated_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )
+            .unwrap();
+    }
+
+    /// Whether this budget read is one made to fail (and counts it).
+    #[cfg(test)]
+    fn take_budget_failure(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let left = self.fail_budget_reads.load(SeqCst);
+        left > 0
+            && self
+                .fail_budget_reads
+                .compare_exchange(left, left - 1, SeqCst, SeqCst)
+                .is_ok()
+    }
+
+    /// Make the next approval-card link fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_set_approval_for_test(&self) {
+        self.fail_set_approval
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next `count` budget reads fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_budget_reads_for_test(&self, count: usize) {
+        self.fail_budget_reads
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Give the relay table the shape a released build created.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn downgrade_relayed_for_test(&self) {
+        self.connection()
+            .execute_batch(
+                "DROP INDEX relayed_answer; ALTER TABLE relayed DROP COLUMN answers_seq;",
+            )
+            .unwrap();
+    }
+
+    /// A relay record's stored answer identity column.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn stored_answers_seq_for_test(&self, row_id: &str) -> Option<i64> {
+        self.connection()
+            .query_row(
+                "SELECT answers_seq FROM relayed WHERE row_id = ?1",
+                params![row_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A relay record as a released build writes it: no answer identity.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn insert_released_relayed_for_test(
+        &self,
+        row_id: &str,
+        request_id: &str,
+        sequence: Option<u64>,
+        body: &str,
+    ) {
+        self.connection()
+            .execute(
+                "INSERT INTO relayed (row_id, request_id, sequence, body) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    row_id,
+                    request_id,
+                    sequence.map(|s| i64::try_from(s).unwrap()),
+                    body
+                ],
+            )
+            .unwrap();
+    }
+
+    /// Clear the body of `request_id`'s relay records, as a damaged store.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn null_relayed_body_for_test(&self, request_id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE relayed SET body = NULL WHERE request_id = ?1",
+                params![request_id],
+            )
+            .unwrap();
+    }
+
+    /// Store a proposer record no build can decode for a row.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn corrupt_proposer_for_test(&self, id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET proposer = '{not json' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+    }
+
+    /// Store a payload no build can decode for a row.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn corrupt_payload_for_test(&self, id: &str) {
+        self.connection()
+            .execute(
+                "UPDATE outbound SET payload = '{not json' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+    }
+
+    /// Make every later read and write of the outbound rows fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn break_outbound_for_test(&self) {
+        self.connection()
+            .execute_batch("DROP TABLE outbound")
+            .unwrap();
+    }
+
+    /// Make every later [`Self::recent`], [`Self::in_state`],
+    /// [`Self::live`] and [`Self::sending_assignment_ids`] read fail.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn fail_recent_for_test(&self) {
+        self.fail_recent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The state column as stored, as any build reads it.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn stored_state_for_test(&self, id: &str) -> String {
+        self.connection()
+            .query_row(
+                "SELECT state FROM outbound WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Make every later write of an approved payload fail, for a test of
+    /// what a failure inside [`Self::confirm_dispatch`] leaves behind.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn break_approved_payloads_for_test(&self) {
+        self.connection()
+            .execute_batch("DROP TABLE approved_payloads")
+            .unwrap();
+    }
+
     fn rows(&self, filter: &str, value: &dyn rusqlite::ToSql) -> io::Result<Vec<Row>> {
         Self::rows_in(&self.connection(), filter, [value])
     }
@@ -404,6 +736,22 @@ impl Store {
         filter: &str,
         params: P,
     ) -> io::Result<Vec<Row>> {
+        let (rows, undecodable) = Self::rows_checked_in(connection, filter, params)?;
+        for row in &undecodable {
+            tracing::warn!(row = %row.id, engagement = %row.engagement_id, "an outbound row's payload does not decode; it is left out of this read");
+        }
+        Ok(rows)
+    }
+
+    /// [`Self::rows_in`], with every row whose payload does not decode
+    /// reported (its id and engagement, read from their own columns) instead
+    /// of only left out: what the approval sweep reads, so such a row holds
+    /// its engagement rather than vanishing from the read.
+    fn rows_checked_in<P: rusqlite::Params>(
+        connection: &Connection,
+        filter: &str,
+        params: P,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
         let mut statement = connection
             .prepare(&format!(
                 "SELECT id, engagement_id, participant_id, participant_name, proposer, \
@@ -428,7 +776,10 @@ impl Store {
                             body: String::new(),
                             answers_seq: 0,
                         },
-                        state: State::parse(&row.get::<_, String>(8)?),
+                        state: State::parse(
+                            &row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(11)?.as_deref(),
+                        ),
                         approval_request_id: row.get(9)?,
                         request_id: row.get(10)?,
                         note: row.get(11)?,
@@ -443,15 +794,52 @@ impl Store {
             })
             .map_err(io::Error::other)?;
         let mut out = Vec::new();
+        let mut undecodable = Vec::new();
         for row in rows {
             let (mut row, payload) = row.map_err(io::Error::other)?;
             let Ok(payload) = serde_json::from_str(&payload) else {
+                undecodable.push(Undecodable {
+                    id: row.id,
+                    engagement_id: row.engagement_id,
+                });
                 continue;
             };
             row.payload = payload;
             out.push(row);
         }
-        Ok(out)
+        Ok((out, undecodable))
+    }
+
+    /// [`Self::in_state`] for the approval sweep: the rows whose payload
+    /// does not decode are reported, not dropped.
+    pub(in crate::dashboard) fn in_state_checked(
+        &self,
+        state: State,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        let (rows, undecodable) =
+            Self::rows_checked_in(&self.connection(), "state = ?1", [&state.as_str()])?;
+        // `Sent` and `Sending` share their stored value: an undecodable row
+        // of either is reported for both, which only holds more.
+        Ok((
+            rows.into_iter().filter(|row| row.state == state).collect(),
+            undecodable,
+        ))
+    }
+
+    /// [`Self::dispatching`] for the approval sweep: the rows whose payload
+    /// does not decode are reported, not dropped.
+    pub(in crate::dashboard) fn dispatching_checked(
+        &self,
+    ) -> io::Result<(Vec<Row>, Vec<Undecodable>)> {
+        Self::rows_checked_in(
+            &self.connection(),
+            "state = 'sent' AND note = ?1",
+            [&DISPATCHING_NOTE],
+        )
     }
 
     pub(in crate::dashboard) fn get(&self, id: &str) -> io::Result<Option<Row>> {
@@ -469,8 +857,18 @@ impl Store {
             .pop())
     }
 
+    /// The rows in `state` as this build reads it (`Sent` and `Sending`
+    /// share their stored value; the note tells them apart).
     pub(in crate::dashboard) fn in_state(&self, state: State) -> io::Result<Vec<Row>> {
-        self.rows("state = ?1", &state.as_str())
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        Ok(self
+            .rows("state = ?1", &state.as_str())?
+            .into_iter()
+            .filter(|row| row.state == state)
+            .collect())
     }
 
     /// The existing proposal for `(participant_id, dispatch_id)`, if any — the
@@ -492,17 +890,37 @@ impl Store {
 
     /// Every row newer than `since` (unix seconds), for the owner's view.
     pub(in crate::dashboard) fn recent(&self, since: i64) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
         self.rows("updated_at >= ?1", &since)
+    }
+
+    /// Every row newer than `since`, and every older row that may still be
+    /// open: awaiting the owner, an inbound message, or sent (an engagement
+    /// can outlive any window, so what is open never drops out of a view or
+    /// a count by age). The caller tells an old sent row's request closed.
+    pub(in crate::dashboard) fn live(&self, since: i64) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if self.fail_recent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected read failure"));
+        }
+        self.rows(
+            "updated_at >= ?1 OR state IN ('awaiting_approval', 'inbound', 'sent')",
+            &since,
+        )
     }
 
     /// Whether this engagement has sent anything yet: its first send always
     /// needs the owner.
+    /// Only a confirmed send counts: a row still [`State::Sending`] is not one.
     pub(in crate::dashboard) fn has_sent(&self, engagement_id: &str) -> io::Result<bool> {
         self.connection()
             .query_row(
                 "SELECT COUNT(*) FROM outbound WHERE engagement_id = ?1 AND state = 'sent' \
-                 AND kind IN ('assignment', 'answer')",
-                params![engagement_id],
+                 AND note IS NOT ?2 AND kind IN ('assignment', 'answer')",
+                params![engagement_id, DISPATCHING_NOTE],
                 |row| row.get::<_, i64>(0),
             )
             .map(|count| count > 0)
@@ -535,24 +953,7 @@ impl Store {
     ) -> io::Result<()> {
         let mut connection = self.connection();
         let transaction = connection.transaction().map_err(io::Error::other)?;
-        let existing: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM fixed_inputs WHERE engagement_id = ?1",
-                params![engagement_id],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if existing == 0 {
-            for key in keys {
-                transaction
-                    .execute(
-                        "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
-                         VALUES (?1, ?2, ?3)",
-                        params![engagement_id, key, at],
-                    )
-                    .map_err(io::Error::other)?;
-            }
-        }
+        fix_set_once(&transaction, engagement_id, keys, at)?;
         transaction.commit().map_err(io::Error::other)
     }
 
@@ -621,46 +1022,128 @@ impl Store {
             .map_err(io::Error::other)
     }
 
-    /// Whether an approved answer row was already relayed (so a crash-retry does
-    /// not relay it twice). `Some` once recorded, regardless of whether a mailbox
-    /// sequence could be named.
+    /// The relay record row `row_id` wrote, if it was the row that recorded
+    /// its answer (the send paths look a record up by its mailbox answer
+    /// identity instead, [`Self::relayed_answer_to`]).
+    #[cfg(test)]
     pub(in crate::dashboard) fn relayed(&self, row_id: &str) -> io::Result<Option<RelayedAnswer>> {
         self.connection()
             .query_row(
-                "SELECT sequence, body FROM relayed WHERE row_id = ?1",
+                "SELECT sequence, body, answers_seq FROM relayed WHERE row_id = ?1",
                 params![row_id],
-                |row| {
-                    Ok(RelayedAnswer {
-                        sequence: row
-                            .get::<_, Option<i64>>(0)?
-                            .and_then(|s| u64::try_from(s).ok()),
-                        body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    })
-                },
+                relayed_answer,
             )
             .optional()
             .map_err(io::Error::other)
     }
 
-    /// Record that an approved answer `row_id` was relayed onto `request_id`. C
-    /// stores the approved body itself (so the external projection serves the
-    /// exact approved text without searching mailbox history) and the answer's
-    /// own update `sequence` when the mailbox could name it — `None` when it
-    /// could not (e.g. the answer aged out of history before this recorded): the
-    /// answer still counts as delivered, never re-sent.
+    /// The relay record of the answer to question `answers_seq` on
+    /// `request_id` (the mailbox answer identity), whichever row recorded it.
+    pub(in crate::dashboard) fn relayed_answer_to(
+        &self,
+        request_id: &str,
+        answers_seq: u64,
+    ) -> io::Result<Option<RelayedAnswer>> {
+        let answers_seq = i64::try_from(answers_seq).unwrap_or(i64::MAX);
+        self.connection()
+            .query_row(
+                &format!(
+                    "SELECT r.sequence, r.body, {EFFECTIVE_ANSWERS_SEQ} FROM relayed r \
+                     LEFT JOIN outbound o ON o.id = r.row_id \
+                     WHERE r.request_id = ?1 AND {EFFECTIVE_ANSWERS_SEQ} = ?2 \
+                     ORDER BY r.rowid LIMIT 1"
+                ),
+                params![request_id, answers_seq],
+                relayed_answer,
+            )
+            .optional()
+            .map_err(io::Error::other)
+    }
+
+    /// Record that an approved answer `row_id` was relayed onto `request_id`,
+    /// answering question `answers_seq`. C stores the approved body itself
+    /// (so the external projection serves the exact approved text without
+    /// searching mailbox history) and the answer's own update `sequence`
+    /// when the mailbox could name it — `None` when it could not (e.g. the
+    /// answer aged out of history before this recorded): the answer still
+    /// counts as delivered, never re-sent. One record per mailbox answer
+    /// identity `(request_id, answers_seq)`: another row's identical answer
+    /// (proposals carry no dedupe key) adds none, checked in the same
+    /// transaction and held by a unique index.
     pub(in crate::dashboard) fn set_relayed(
         &self,
         row_id: &str,
         request_id: &str,
+        answers_seq: u64,
         sequence: Option<u64>,
         body: &str,
+        announce: bool,
     ) -> io::Result<()> {
         let sequence = sequence.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let answers_seq = i64::try_from(answers_seq).unwrap_or(i64::MAX);
+        let mut connection = self.connection();
+        let transaction = connection.transaction().map_err(io::Error::other)?;
+        let known = transaction
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM relayed r LEFT JOIN outbound o ON o.id = r.row_id \
+                     WHERE r.request_id = ?1 AND {EFFECTIVE_ANSWERS_SEQ} = ?2 LIMIT 1"
+                ),
+                params![request_id, answers_seq],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(io::Error::other)?
+            .is_some();
+        if !known {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO relayed \
+                     (row_id, request_id, sequence, body, answers_seq, announce_pending) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![row_id, request_id, sequence, body, answers_seq, announce],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    /// Restored answers whose announcement is still owed: each record's row
+    /// id, request and the row's engagement and participant (the endpoint
+    /// the announcement goes to).
+    pub(in crate::dashboard) fn pending_announcements(
+        &self,
+    ) -> io::Result<Vec<PendingAnnouncement>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT r.row_id, r.request_id, o.engagement_id, o.participant_id \
+                 FROM relayed r JOIN outbound o ON o.id = r.row_id \
+                 WHERE r.announce_pending != 0 ORDER BY r.rowid",
+            )
+            .map_err(io::Error::other)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(PendingAnnouncement {
+                    row: row.get(0)?,
+                    request: row.get(1)?,
+                    engagement: row.get(2)?,
+                    participant: row.get(3)?,
+                })
+            })
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other);
+        rows
+    }
+
+    /// The announcement of `row_id`'s record was published (or is no longer
+    /// owed to anyone).
+    pub(in crate::dashboard) fn clear_announcement(&self, row_id: &str) -> io::Result<()> {
         self.connection()
             .execute(
-                "INSERT OR IGNORE INTO relayed (row_id, request_id, sequence, body) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![row_id, request_id, sequence, body],
+                "UPDATE relayed SET announce_pending = 0 WHERE row_id = ?1",
+                params![row_id],
             )
             .map(|_| ())
             .map_err(io::Error::other)
@@ -676,22 +1159,157 @@ impl Store {
     ) -> io::Result<Vec<RelayedAnswer>> {
         let connection = self.connection();
         let mut statement = connection
-            .prepare("SELECT sequence, body FROM relayed WHERE request_id = ?1 ORDER BY sequence")
+            .prepare(&format!(
+                "SELECT r.sequence, r.body, {EFFECTIVE_ANSWERS_SEQ} FROM relayed r \
+                 LEFT JOIN outbound o ON o.id = r.row_id \
+                 WHERE r.request_id = ?1 ORDER BY r.sequence IS NULL, r.sequence, r.rowid"
+            ))
             .map_err(io::Error::other)?;
-        let answers = statement
-            .query_map(params![request_id], |row| {
-                Ok(RelayedAnswer {
-                    sequence: row
-                        .get::<_, Option<i64>>(0)?
-                        .and_then(|s| u64::try_from(s).ok()),
-                    body: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                })
-            })
+        let rows: Vec<RelayedAnswer> = statement
+            .query_map(params![request_id], relayed_answer)
             .map_err(io::Error::other)?
             .filter_map(Result::ok)
             .collect();
-        Ok(answers)
+        // One answer per mailbox answer identity, even for duplicates
+        // recorded before the identity was kept (the first, preferring one
+        // with a mailbox sequence, stands for it).
+        let mut seen = std::collections::HashSet::new();
+        Ok(rows
+            .into_iter()
+            .filter(|answer| answer.answers_seq.is_none_or(|seq| seen.insert(seq)))
+            .collect())
     }
+}
+
+/// Whether an engagement's fixed input set exists: marked as set (even
+/// empty), or, for one a released build fixed (it keeps no mark), holding
+/// any key. An empty set a released build fixed reads as not set yet.
+fn fixed_set_exists(connection: &Connection, engagement_id: &str) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM fixed_inputs_set WHERE engagement_id = ?1) \
+             OR EXISTS(SELECT 1 FROM fixed_inputs WHERE engagement_id = ?1)",
+            params![engagement_id],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)
+}
+
+/// Fix an engagement's input set to `keys` (possibly none) and mark it set,
+/// unless one exists: a set is never widened.
+fn fix_set_once(
+    connection: &Connection,
+    engagement_id: &str,
+    keys: &[String],
+    at: i64,
+) -> io::Result<()> {
+    if fixed_set_exists(connection, engagement_id)? {
+        return Ok(());
+    }
+    for key in keys {
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO fixed_inputs (engagement_id, input_key, created_at) \
+                 VALUES (?1, ?2, ?3)",
+                params![engagement_id, key, at],
+            )
+            .map_err(io::Error::other)?;
+    }
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO fixed_inputs_set (engagement_id, created_at) VALUES (?1, ?2)",
+            params![engagement_id, at],
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+/// An outbound row whose payload does not decode: its id and engagement
+/// (empty for an unbound row), read from their own columns.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct Undecodable {
+    pub id: String,
+    pub engagement_id: String,
+}
+
+/// One relay record from `sequence, body, answers_seq` columns.
+fn relayed_answer(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayedAnswer> {
+    Ok(RelayedAnswer {
+        sequence: row
+            .get::<_, Option<i64>>(0)?
+            .and_then(|s| u64::try_from(s).ok()),
+        // A record without its body is a damaged record, not an empty
+        // answer: reading it as "" would take any answer for a conflict.
+        body: row.get::<_, Option<String>>(1)?.ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Null,
+                "a relay record without its body".into(),
+            )
+        })?,
+        answers_seq: row
+            .get::<_, Option<i64>>(2)?
+            .and_then(|s| u64::try_from(s).ok()),
+    })
+}
+
+/// Give the relay records the mailbox answer identity, `answers_seq` (with
+/// `request_id`, the key the mailbox dedupes an owner answer on), as an
+/// additive change within this schema version: a released build reads and
+/// writes the table by named columns, so it keeps working beside the new
+/// column (its records leave it empty), and the rows it wrote are kept. Each
+/// record without one takes its row's `answers_seq`; a record that would
+/// repeat an identity another already has keeps it empty and is matched by
+/// its row's payload ([`EFFECTIVE_ANSWERS_SEQ`]), so a duplicate written
+/// before is still recognised.
+fn add_relayed_identity(connection: &Connection) -> io::Result<()> {
+    let has_column = connection
+        .prepare("SELECT 1 FROM pragma_table_info('relayed') WHERE name = 'answers_seq'")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(io::Error::other)?;
+    let alter = if has_column {
+        ""
+    } else {
+        "ALTER TABLE relayed ADD COLUMN answers_seq INTEGER;"
+    };
+    // A restored answer's announcement still owed to its participant
+    // (written with the record, cleared once published), additive too.
+    let has_announce = connection
+        .prepare("SELECT 1 FROM pragma_table_info('relayed') WHERE name = 'announce_pending'")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(io::Error::other)?;
+    let announce = if has_announce {
+        ""
+    } else {
+        "ALTER TABLE relayed ADD COLUMN announce_pending INTEGER NOT NULL DEFAULT 0;"
+    };
+    connection
+        .execute_batch(&format!(
+            "BEGIN; {alter} {announce} \
+             CREATE UNIQUE INDEX IF NOT EXISTS relayed_answer \
+               ON relayed(request_id, answers_seq) WHERE answers_seq IS NOT NULL; \
+             UPDATE OR IGNORE relayed SET answers_seq = (SELECT \
+               CASE WHEN json_valid(o.payload) THEN json_extract(o.payload, '$.answers_seq') END \
+               FROM outbound o WHERE o.id = relayed.row_id) WHERE answers_seq IS NULL; \
+             COMMIT;"
+        ))
+        .map_err(io::Error::other)
+}
+
+/// A relay record's answer identity: its own `answers_seq`, or for one
+/// written without it (a released build's, or a duplicate kept empty) its
+/// row's payload. Over `relayed r LEFT JOIN outbound o ON o.id = r.row_id`.
+const EFFECTIVE_ANSWERS_SEQ: &str = "COALESCE(r.answers_seq, CASE WHEN json_valid(o.payload) \
+     THEN json_extract(o.payload, '$.answers_seq') END)";
+
+/// A restored answer's announcement still owed to its participant: the
+/// record's row id, its request, and the row's engagement and participant.
+#[derive(Debug, Clone)]
+pub(in crate::dashboard) struct PendingAnnouncement {
+    pub row: String,
+    pub request: String,
+    pub engagement: String,
+    pub participant: String,
 }
 
 /// One approved answer C relayed onto an external request: its mailbox update
@@ -701,4 +1319,7 @@ impl Store {
 pub(in crate::dashboard) struct RelayedAnswer {
     pub sequence: Option<u64>,
     pub body: String,
+    /// The question it answers (the mailbox answer identity with the
+    /// request), when known.
+    pub answers_seq: Option<u64>,
 }

@@ -38,6 +38,16 @@ impl ReviewSubmissionCheck {
         &self,
         reviews: &crate::review::ReviewStore,
     ) -> Result<serde_json::Value, String> {
+        self.read_for(reviews, false).await
+    }
+
+    /// [`Self::read`] as a paired device (`device`) reads it: its note is
+    /// classified whole ([`receipt_excerpt_for`]).
+    pub async fn read_for(
+        &self,
+        reviews: &crate::review::ReviewStore,
+        device: bool,
+    ) -> Result<serde_json::Value, String> {
         use serde_json::json;
         if !self.submission.valid() {
             return Err("invalid submission".into());
@@ -65,17 +75,29 @@ impl ReviewSubmissionCheck {
         Ok(json!({
             "state": state,
             "outcome": disposition.kind,
-            "note": disposition.note.as_deref().map(receipt_excerpt),
+            "note": disposition.note.as_deref().map(|note| receipt_excerpt_for(note, device)),
             "at": disposition.at.format(&time::format_description::well_known::Rfc3339).ok(),
             "by": disposition.by.label,
         }))
     }
 }
 
+/// A receipt's excerpt of `text` as a paired device (`device`) reads it:
+/// one of tend's external wake prompts, classified on the whole text before
+/// it is cut, reads [`crate::collaboration::redact::PLACEHOLDER`]; anything
+/// else, and everything the operator reads, is [`receipt_excerpt`].
+pub(crate) fn receipt_excerpt_for(text: &str, device: bool) -> String {
+    if device && crate::collaboration::holds_external_wake(text) {
+        crate::collaboration::redact::PLACEHOLDER.to_owned()
+    } else {
+        receipt_excerpt(text)
+    }
+}
+
 pub(crate) fn receipt_excerpt(text: &str) -> String {
-    match text.char_indices().nth(280) {
+    match crate::collaboration::redact::cut_chars(text, 280) {
         None => text.to_owned(),
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        Some(kept) => format!("{}…", kept.trim_end()),
     }
 }
 
@@ -171,6 +193,16 @@ pub enum Evidence {
         /// is cleared on the way in.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         verified: bool,
+        /// Whether the check's whole output, classified before its tail was
+        /// cut, held one of tend's external wake prompts
+        /// ([`crate::collaboration::holds_external_wake`]). Absent (`None`):
+        /// never classified, as a record a released build stored, or one a
+        /// client sent without it. A paired device reads a `tail` as the
+        /// placeholder unless this is `Some(false)`
+        /// ([`crate::collaboration::hide_external_wake_value`]); a claim
+        /// only ever withholds more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_output: Option<bool>,
     },
     /// A file or directory.
     Path { path: String },
@@ -286,6 +318,7 @@ impl Evidence {
                     },
                     tail: None,
                     verified: false,
+                    external_output: None,
                 },
                 "path" => Self::Path { path: value },
                 other => return Err(format!("unknown evidence kind {other:?}")),
@@ -350,7 +383,32 @@ fn check_repo(repo: &str) -> Result<(), String> {
 /// keep the last [`MAX_TAIL_BYTES`] bytes on a line boundary when possible.
 #[must_use]
 pub fn clean_tail(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_TAIL_BYTES * 2));
+    let out = clean_output(raw);
+    let trimmed = out.trim();
+    if trimmed.len() <= MAX_TAIL_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut start = trimmed.len() - MAX_TAIL_BYTES;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    // Never inside an external id: a reader other than the operator reads
+    // the stored tail redacted, and an id's last hex digits left at the cut
+    // are no shape the redactor knows.
+    let start = crate::collaboration::redact::shape_safe_start(trimmed, start);
+    let tail = &trimmed[start..];
+    // Prefer starting on a whole line.
+    match tail.find('\n') {
+        Some(newline) if newline + 1 < tail.len() => tail[newline + 1..].to_owned(),
+        _ => tail.to_owned(),
+    }
+}
+
+/// `raw` without ANSI escape sequences and without any control character
+/// but newline and tab, whole ([`clean_tail`] then keeps its end).
+#[must_use]
+pub fn clean_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
@@ -382,20 +440,7 @@ pub fn clean_tail(raw: &str) -> String {
             out.push(c);
         }
     }
-    let trimmed = out.trim();
-    if trimmed.len() <= MAX_TAIL_BYTES {
-        return trimmed.to_owned();
-    }
-    let mut start = trimmed.len() - MAX_TAIL_BYTES;
-    while !trimmed.is_char_boundary(start) {
-        start += 1;
-    }
-    let tail = &trimmed[start..];
-    // Prefer starting on a whole line.
-    match tail.find('\n') {
-        Some(newline) if newline + 1 < tail.len() => tail[newline + 1..].to_owned(),
-        _ => tail.to_owned(),
-    }
+    out
 }
 
 /// What a text field may contain besides printable characters.
@@ -425,7 +470,32 @@ pub(crate) fn check(name: &str, value: &str, max: usize, text: Text) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    /// The stored tail's front cut never starts inside an external id: the
+    /// plain cut would keep only its last hex digits, which a reader other
+    /// than the operator could not have redacted.
+    #[test]
+    fn a_stored_tail_never_starts_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let raw = format!("my{id} {}", "w".repeat(super::MAX_TAIL_BYTES - 21));
+        let tail = super::clean_tail(&raw);
+        assert!(tail.len() <= super::MAX_TAIL_BYTES);
+        assert!(!tail.contains(&id[id.len() - 12..]), "{}", &tail[..40]);
+        assert!(tail.ends_with("www"));
+    }
+
     use super::*;
+
+    /// A receipt's 280-character excerpt never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn a_receipt_excerpt_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let excerpt = receipt_excerpt(&format!("{} {participant} done", "w".repeat(280 - 13)));
+        assert!(!excerpt.contains("external_"), "{excerpt}");
+        assert!(excerpt.ends_with("w…"), "{excerpt}");
+    }
 
     #[test]
     fn shorthand_parses_each_kind() {
@@ -511,5 +581,31 @@ mod tests {
             "starts on a whole line: {tail:.20}"
         );
         assert!(check("tail", &tail, MAX_TAIL_BYTES, Text::Prose).is_ok());
+    }
+
+    /// A review decision's recorded note puts the chosen option first: a
+    /// wake in the option or in the person's words is classified on that
+    /// part's whole text, so a device's receipt and history read it
+    /// generic; an ordinary note reads as it is.
+    #[test]
+    fn a_wake_in_either_part_of_a_decision_note_reads_generic_on_a_device() {
+        let wake = "[tend] a question from an external participant: which repo?";
+        let placeholder = crate::collaboration::redact::PLACEHOLDER;
+        for note in [
+            crate::review::decision_note(Some(wake), Some("fine")),
+            crate::review::decision_note(Some(wake), None),
+            crate::review::decision_note(Some("Approve"), Some(wake)),
+        ] {
+            let note = note.unwrap();
+            assert!(crate::collaboration::external_wake_prompt(&note), "{note}");
+            assert_eq!(receipt_excerpt_for(&note, true), placeholder, "{note}");
+            let mut value = serde_json::json!({ "note": note });
+            crate::collaboration::hide_external_wake_value(&mut value);
+            assert_eq!(value["note"], placeholder);
+            assert_eq!(receipt_excerpt_for(&note, false), receipt_excerpt(&note));
+        }
+        let ordinary = crate::review::decision_note(Some("Approve"), Some("looks right")).unwrap();
+        assert!(!crate::collaboration::external_wake_prompt(&ordinary));
+        assert_eq!(receipt_excerpt_for(&ordinary, true), ordinary);
     }
 }

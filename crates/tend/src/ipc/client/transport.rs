@@ -10,7 +10,21 @@ impl Client {
             socket_path,
             collaboration_client_kind: CollaborationClientKind::Unknown,
             mailbox_cache: None,
+            required_capabilities: Vec::new(),
         }
+    }
+
+    /// A client whose every connection sends its request only after that
+    /// connection's own `hello` lists `capability` (and every capability
+    /// required before, when chained); otherwise the call fails
+    /// with [`RuntimeError::Daemon`] and nothing is sent. For a read that
+    /// must be served by a daemon with it (a Fleet relay's device reads),
+    /// whatever daemon answered earlier.
+    #[must_use]
+    pub fn requiring(&self, capability: &'static str) -> Self {
+        let mut client = self.clone();
+        client.required_capabilities.push(capability);
+        client
     }
 
     /// The daemon this client talks to.
@@ -210,7 +224,20 @@ impl Client {
     pub async fn subscribe(&self) -> Result<TransitionStream, RuntimeError> {
         // Only the handshake is bounded — the returned stream is long-lived by
         // design. A wedged daemon must not block watch's background setup here.
-        tokio::time::timeout(CLIENT_CALL_TIMEOUT, self.subscribe_inner("subscribe"))
+        tokio::time::timeout(
+            CLIENT_CALL_TIMEOUT,
+            self.subscribe_inner("subscribe", false),
+        )
+        .await
+        .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
+    }
+
+    /// [`Self::subscribe`] with each transition's agent carrying its own list
+    /// of the fields a reader other than the operator never gets
+    /// ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]), for a Fleet
+    /// relay over a daemon that has it.
+    pub async fn subscribe_with_public_omissions(&self) -> Result<TransitionStream, RuntimeError> {
+        tokio::time::timeout(CLIENT_CALL_TIMEOUT, self.subscribe_inner("subscribe", true))
             .await
             .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
     }
@@ -219,7 +246,7 @@ impl Client {
     pub async fn subscribe_agent_changes(&self) -> Result<TransitionStream, RuntimeError> {
         tokio::time::timeout(
             CLIENT_CALL_TIMEOUT,
-            self.subscribe_inner("subscribe_agent_changes"),
+            self.subscribe_inner("subscribe_agent_changes", false),
         )
         .await
         .map_err(|_| RuntimeError::Timeout(CLIENT_CALL_TIMEOUT))?
@@ -228,6 +255,7 @@ impl Client {
     pub(super) async fn subscribe_inner(
         &self,
         kind: &str,
+        public_omissions: bool,
     ) -> Result<TransitionStream, RuntimeError> {
         let stream = Stream::connect(&self.socket_path)
             .await
@@ -250,6 +278,7 @@ impl Client {
             // `tend_wait_for_change` both consume the stream through this
             // client and want the explicit overflow signal.
             "lagged_markers": true,
+            "public_omissions": public_omissions,
         }))?;
         req.push(b'\n');
         if req.len() > MAX_IPC_LINE_BYTES {
@@ -311,8 +340,21 @@ impl Client {
         }
         // Parse but don't fail on a non-ok response — legacy daemons
         // will reject the unknown `kind`, which is fine; the caller's
-        // request still goes through.
-        let _ = serde_json::from_str::<serde_json::Value>(ack.trim());
+        // request still goes through. Unless this client requires a
+        // capability: then this connection's daemon must list it.
+        let ack = serde_json::from_str::<serde_json::Value>(ack.trim());
+        for &required in &self.required_capabilities {
+            let listed = ack.as_ref().is_ok_and(|ack| {
+                ack["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(required)))
+            });
+            if !listed {
+                return Err(RuntimeError::Daemon(format!(
+                    "the daemon on this connection does not have {required}"
+                )));
+            }
+        }
         Ok(())
     }
 

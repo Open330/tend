@@ -106,6 +106,53 @@ pub struct BoardInput {
     pub now: Option<OffsetDateTime>,
 }
 
+/// A paired device's board input with every text a line of the board is
+/// derived from classified whole, before any first line or cut is taken: an
+/// agent field that is one of tend's external wake prompts (`recap`,
+/// `last_response`, `last_notification`, `last_prompt`...) is left out, so
+/// the line falls back as for an agent without it; any other string that
+/// is one (a pane, a run, a queue entry, a saved task) reads
+/// [`crate::collaboration::redact::PLACEHOLDER`].
+pub fn hide_external_wakes(input: &mut BoardInput) {
+    for host in &mut input.hosts {
+        for agent in &mut host.agents {
+            device_row(agent);
+        }
+        host.panes
+            .iter_mut()
+            .for_each(crate::collaboration::hide_external_wake_value);
+    }
+    for value in input
+        .runs
+        .iter_mut()
+        .chain(&mut input.decisions)
+        .chain(&mut input.backlog)
+        .chain(&mut input.scheduled)
+        .chain(input.automation.as_mut())
+    {
+        crate::collaboration::hide_external_wake_value(value);
+    }
+}
+
+/// An agent row as a paired device reads it: no external wake prompt (a
+/// wake `last_response` takes the question cut from it along), no string
+/// field that is one, no field naming an external row, and no text derived
+/// from one. Whatever this removes is the agent's external part
+/// ([`BoardDraft::external_parts`]); a device's input is projected by it
+/// alone, so the two never disagree.
+pub fn device_row(agent: &mut Value) {
+    crate::collaboration::omit_external_wake(agent);
+    crate::collaboration::omit_external_mentions(agent);
+    if let Some(fields) = agent.as_object_mut() {
+        fields.retain(|_, value| {
+            !value
+                .as_str()
+                .is_some_and(crate::collaboration::holds_external_wake)
+        });
+    }
+    crate::collaboration::hide_external_wake_value(agent);
+}
+
 // ---------------------------------------------------------------- text --
 
 /// Text a client shows: an agent's own words, or a key for words the
@@ -154,17 +201,53 @@ fn non_empty<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// (`FleetBoard.firstLine`).
 pub fn first_line(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let count = line.chars().count();
-    if count > 160 {
-        let cut: String = line.chars().take(159).collect();
-        Some(format!("{cut}…"))
-    } else {
-        Some(line.to_owned())
+    // Never cut inside an external id.
+    match line.chars().nth(160) {
+        Some(_) => Some(format!(
+            "{}…",
+            crate::collaboration::redact::cut_chars(line, 159).unwrap_or(line)
+        )),
+        None => Some(line.to_owned()),
     }
 }
 
 fn line_of(value: &Value, key: &str) -> Option<String> {
     str_of(value, key).and_then(first_line)
+}
+
+/// A line derived from a source text (its first line, cut), carrying the
+/// classification of the WHOLE source: whether it was one of tend's
+/// external wake prompts. A derived line alone cannot be classified (a
+/// full-format wake has its marker below the first line), so whatever is
+/// derived for a reader other than the operator, or stored where one may
+/// read it later, takes the flag with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Derived {
+    pub text: String,
+    pub external_wake: bool,
+}
+
+impl Derived {
+    /// [`first_line`] of `source`, the whole source classified first.
+    pub fn first_line(source: &str) -> Option<Self> {
+        let external_wake = crate::collaboration::holds_external_wake(source);
+        first_line(source).map(|text| Self {
+            text,
+            external_wake,
+        })
+    }
+}
+
+fn derived_of(value: &Value, key: &str) -> Option<Derived> {
+    str_of(value, key).and_then(Derived::first_line)
+}
+
+/// Whether an agent's waiting question came from an external wake prompt:
+/// the question itself is one, or the response it was taken from is (the
+/// question is derived from that response's end).
+fn asked_from_wake(agent: &Value, question: &str) -> bool {
+    crate::collaboration::holds_external_wake(question)
+        || str_of(agent, "last_response").is_some_and(crate::collaboration::holds_external_wake)
 }
 
 fn parse_time(text: Option<&str>) -> Option<OffsetDateTime> {
@@ -507,6 +590,10 @@ struct Hosted<'a> {
     agent: &'a Value,
     pane: Option<&'a Value>,
     status: Status,
+    /// A paired device's projection of its row removes something
+    /// ([`device_row`]): an external participant's part is in it, and a
+    /// device's copy shows none of its moments.
+    hidden: bool,
 }
 
 fn checkout_project<'a>(host: &'a BoardHost, path: &'a str) -> (&'a str, String) {
@@ -631,6 +718,11 @@ fn hosted_agents<'a>(
                 agent,
                 pane,
                 status: status_of(agent, coverage, now),
+                hidden: {
+                    let mut row = agent.clone();
+                    device_row(&mut row);
+                    row != *agent
+                },
             });
         }
     }
@@ -646,6 +738,43 @@ fn hosted_agents<'a>(
             .then(a.session().cmp(b.session()))
     });
     out
+}
+
+/// The board's agents as a view words them ([`View`]): each agent's row in
+/// `view` (by host alias and session), else a bare row; the same host, pane
+/// and status, except that an agent that was asked reads its question from
+/// the view's row (none there: a generic one, [`question`]).
+fn text_agents<'c>(agents: &[Hosted<'c>], view: &'c BoardInput) -> Vec<Hosted<'c>> {
+    static BARE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| json!({}));
+    agents
+        .iter()
+        .map(|hosted| {
+            let row = view
+                .hosts
+                .iter()
+                .filter(|host| host.alias == hosted.host.alias)
+                .flat_map(|host| &host.agents)
+                .find(|agent| str_of(agent, "agent_session_id") == Some(hosted.session()))
+                .unwrap_or(&BARE);
+            let status = match &hosted.status {
+                Status::Asked(_) => Status::Asked(
+                    row.get("awaiting_reply")
+                        .and_then(|marker| non_empty(marker, "question"))
+                        .unwrap_or("")
+                        .to_owned(),
+                ),
+                other => other.clone(),
+            };
+            Hosted {
+                id: hosted.id.clone(),
+                host: hosted.host,
+                agent: row,
+                pane: hosted.pane,
+                status,
+                hidden: hosted.hidden,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------- work groups --
@@ -805,30 +934,42 @@ const GENERIC_NOTICES: [&str; 5] = [
     "waiting on askuserquestion",
 ];
 
-/// What the agent asks of the person, in one line.
-fn question(hosted: &Hosted) -> Text {
+/// What the agent asks of the person, in one line, and whether it was
+/// derived from an external wake prompt ([`Derived`]).
+fn question(hosted: &Hosted) -> (Text, bool) {
     if let Status::Asked(question) = &hosted.status {
-        return Text::plain(question.clone());
+        if question.is_empty() {
+            return (Text::key("waits_for_answer"), false);
+        }
+        return (
+            Text::plain(question.clone()),
+            asked_from_wake(hosted.agent, question),
+        );
     }
-    if let Some(note) = line_of(hosted.agent, "last_notification") {
-        let lower = note.to_lowercase();
+    if let Some(note) = derived_of(hosted.agent, "last_notification") {
+        let lower = note.text.to_lowercase();
         if GENERIC_NOTICES.iter().any(|g| lower.contains(g)) {
-            return Text::key(if str_of(hosted.agent, "state") == Some("waiting_choice") {
+            let key = if str_of(hosted.agent, "state") == Some("waiting_choice") {
                 "asks_to_choose"
             } else {
                 "waits_for_answer"
-            });
+            };
+            return (Text::key(key), false);
         }
-        return Text::plain(note);
+        return (Text::plain(note.text), note.external_wake);
     }
-    hosted.status.label(hosted.agent)
+    (hosted.status.label(hosted.agent), false)
 }
 
-/// What the agent is doing or did last, in one line.
-fn status_line(hosted: &Hosted) -> Text {
-    line_of(hosted.agent, "recap")
-        .or_else(|| line_of(hosted.agent, "last_response"))
-        .map_or_else(|| hosted.status.label(hosted.agent), Text::Plain)
+/// What the agent is doing or did last, in one line, and whether it was
+/// derived from an external wake prompt ([`Derived`]).
+fn status_line(hosted: &Hosted) -> (Text, bool) {
+    derived_of(hosted.agent, "recap")
+        .or_else(|| derived_of(hosted.agent, "last_response"))
+        .map_or_else(
+            || (hosted.status.label(hosted.agent), false),
+            |line| (Text::Plain(line.text), line.external_wake),
+        )
 }
 
 // ---------------------------------------------------------------- units --
@@ -841,22 +982,141 @@ pub struct Stage {
     pub kind: Option<String>,
 }
 
+/// Where a unit's title comes from: decided once, from the agents as they
+/// are; worded from whichever agent rows a view reads ([`View`]), so a
+/// paired device's text never decides what the unit is.
+#[derive(Debug, Clone)]
+enum TitleSource {
+    Work(String),
+    Agent(usize),
+}
+
+/// Where a unit's headline comes from (see [`TitleSource`]); an index is
+/// into the board's agents.
+#[derive(Debug, Clone)]
+enum LineSource {
+    Question(usize),
+    Status(usize),
+    Blocked {
+        stage: String,
+        status: String,
+        error: Option<Derived>,
+    },
+    WaitingForAgents,
+    OwnerSays(usize),
+    WaitingOn(usize),
+}
+
+impl TitleSource {
+    /// The title, and whether it was derived from an external wake prompt.
+    fn text(&self, agents: &[Hosted]) -> (Text, bool) {
+        match self {
+            Self::Work(work) => (Text::plain(work.clone()), false),
+            Self::Agent(i) => {
+                let hosted = &agents[*i];
+                // The title's source, classified whole before a title is
+                // derived.
+                let external = non_empty(hosted.agent, "ai_title")
+                    .or_else(|| str_of(hosted.agent, "last_prompt"))
+                    .is_some_and(crate::collaboration::holds_external_wake);
+                let title = non_empty(hosted.agent, "ai_title")
+                    .map(Text::plain)
+                    .or_else(|| str_of(hosted.agent, "last_prompt").and_then(prompt_title))
+                    .unwrap_or_else(|| {
+                        Text::with(
+                            "kind_on_host",
+                            vec![
+                                ("kind", Text::plain(kind_name(hosted.kind()))),
+                                ("host", Text::plain(hosted.host.alias.clone())),
+                            ],
+                        )
+                    });
+                (title, external)
+            }
+        }
+    }
+}
+
+impl LineSource {
+    /// The headline, and whether it was derived from an external wake
+    /// prompt. `device`: a run's error that is one reads
+    /// [`crate::collaboration::redact::PLACEHOLDER`].
+    fn text(&self, agents: &[Hosted], device: bool) -> (Text, bool) {
+        match self {
+            Self::Question(i) => question(&agents[*i]),
+            Self::Status(i) => status_line(&agents[*i]),
+            Self::Blocked {
+                error: Some(line), ..
+            } if device && line.external_wake => (
+                Text::plain(crate::collaboration::redact::PLACEHOLDER),
+                false,
+            ),
+            Self::Blocked {
+                error: Some(line), ..
+            } => (Text::Plain(line.text.clone()), line.external_wake),
+            Self::Blocked { stage, status, .. } => (
+                Text::with(
+                    "stage_is",
+                    vec![
+                        ("stage", Text::plain(stage.clone())),
+                        ("status", Text::plain(status.clone())),
+                    ],
+                ),
+                false,
+            ),
+            Self::WaitingForAgents => (Text::key("waiting_for_agents"), false),
+            Self::OwnerSays(i) => {
+                let h = &agents[*i];
+                let (text, external) = question(h);
+                (
+                    Text::with(
+                        "owner_says",
+                        vec![("owner", Text::plain(h.owner())), ("text", text)],
+                    ),
+                    external,
+                )
+            }
+            Self::WaitingOn(i) => {
+                let h = &agents[*i];
+                let (text, external) = status_line(h);
+                (
+                    Text::with(
+                        "waiting_on",
+                        vec![("owner", Text::plain(h.owner())), ("text", text)],
+                    ),
+                    external,
+                )
+            }
+        }
+    }
+}
+
 #[allow(clippy::struct_excessive_bools)] // the Mac's FleetWork flags, one each
 #[derive(Debug, Clone)]
 struct Unit {
     id: String,
     source: Value,
     runs: Vec<RunContext>,
-    title: Text,
+    title: TitleSource,
     repo: Option<String>,
     checkout_project: Option<String>,
     lane: Lane,
     stages: Vec<Stage>,
-    headline: Text,
+    headline: LineSource,
+    /// The headline a helper's replaced ([`attach`]): its external flag
+    /// still counts.
+    replaced: Option<Box<LineSource>>,
     since: Option<OffsetDateTime>,
     agents: Vec<usize>,
     helpers: Vec<usize>,
     focus: Option<usize>,
+    /// The focus a view shows ([`device_headed`]): display only, never the
+    /// unit's authority.
+    shown_focus: ShownFocus,
+    /// A blocked or failed stage of its run, with the agent on it (if
+    /// any): an ordinary source the person is needed for, whatever its
+    /// agents ask ([`ordinary_ask`]).
+    blocked: Option<(LineSource, Option<usize>)>,
     handled_limit: bool,
     revision: String,
     last_change: Option<OffsetDateTime>,
@@ -865,6 +1125,27 @@ struct Unit {
     orphan_helper: bool,
     probable_helper: bool,
     empty_session: bool,
+}
+
+/// Which focus a view shows of a unit ([`Unit::shown_focus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShownFocus {
+    /// Its own focus.
+    Own,
+    /// Another of its agents.
+    Agent(usize),
+    /// No session at all.
+    Nobody,
+}
+
+impl ShownFocus {
+    fn of(self, own: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Own => own,
+            Self::Agent(i) => Some(i),
+            Self::Nobody => None,
+        }
+    }
 }
 
 impl Unit {
@@ -933,6 +1214,53 @@ fn latest_change(agents: &[&Hosted]) -> Option<OffsetDateTime> {
 
 fn latest_turn(agents: &[&Hosted]) -> Option<OffsetDateTime> {
     agents.iter().filter_map(|h| h.turn_time()).max()
+}
+
+/// The moments a view of `unit` shows: since (its focus's), last change
+/// and last turn. A paired device's copy (`device`) shows no moment of an
+/// agent its projection removed something from ([`Hosted::hidden`]): the
+/// unit's times are its other agents'. Everything a device reads that a
+/// moment decides (order, age group, recent, Finished counts) uses these.
+fn view_moments(
+    unit: &Unit,
+    agents: &[Hosted],
+    device: bool,
+) -> (
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+) {
+    let hidden = device
+        && unit
+            .agents
+            .iter()
+            .chain(&unit.helpers)
+            .any(|&i| agents[i].hidden);
+    if !hidden {
+        return (unit.since, unit.last_change, unit.last_turn);
+    }
+    let ordinary: Vec<&Hosted> = unit
+        .agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|&i| &agents[i])
+        .filter(|agent| !agent.hidden)
+        .collect();
+    (
+        unit.shown_focus
+            .of(unit.focus)
+            .map(|i| &agents[i])
+            .filter(|agent| !agent.hidden)
+            .and_then(Hosted::time),
+        latest_change(&ordinary),
+        latest_turn(&ordinary),
+    )
+}
+
+/// [`Unit::finished_time`] as a view shows it ([`view_moments`]).
+fn view_finished_time(unit: &Unit, agents: &[Hosted], device: bool) -> Option<OffsetDateTime> {
+    let (since, last_change, last_turn) = view_moments(unit, agents, device);
+    last_turn.or(last_change).or(since)
 }
 
 fn ad_hoc_stage(hosted: &Hosted) -> Stage {
@@ -1165,25 +1493,28 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
     } else {
         active.or((!participants.is_empty()).then_some(0))
     });
-    let headline = if let Some(i) = attention {
-        question(participants[i])
-    } else if let Some((key, state)) = &blocked {
-        str_of(state, "error").and_then(first_line).map_or_else(
-            || {
-                Text::with(
-                    "stage_is",
-                    vec![
-                        ("stage", Text::plain(key.clone())),
-                        ("status", Text::plain(str_of(state, "status").unwrap_or(""))),
-                    ],
-                )
+    let blocked_line = blocked.as_ref().map(|(key, state)| {
+        (
+            LineSource::Blocked {
+                stage: key.clone(),
+                status: str_of(state, "status").unwrap_or("").to_owned(),
+                error: str_of(state, "error").and_then(Derived::first_line),
             },
-            Text::Plain,
+            blocked_participant.map(|i| group.participants[i]),
         )
+    });
+    let headline = if let Some(i) = attention {
+        LineSource::Question(group.participants[i])
+    } else if let Some((key, state)) = &blocked {
+        LineSource::Blocked {
+            stage: key.clone(),
+            status: str_of(state, "status").unwrap_or("").to_owned(),
+            error: str_of(state, "error").and_then(Derived::first_line),
+        }
     } else if let Some(i) = focus {
-        status_line(participants[i])
+        LineSource::Status(group.participants[i])
     } else {
-        Text::key("waiting_for_agents")
+        LineSource::WaitingForAgents
     };
     let run_cwd = group.run.and_then(|run| non_empty(run, "cwd"));
     let checkout = run_cwd
@@ -1200,7 +1531,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         id: format!("work:{}/{}", group.workspace, group.work),
         source: json!({"kind": "work", "workspace": group.workspace, "work": group.work}),
         runs: run_contexts(group, &participants, input),
-        title: Text::plain(group.work.clone()),
+        title: TitleSource::Work(group.work.clone()),
         repo: run_cwd
             .or_else(|| checkout.as_ref().map(|(path, _)| *path))
             .and_then(repo_name),
@@ -1208,6 +1539,7 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         lane,
         stages,
         headline,
+        replaced: None,
         since: focus.and_then(|i| participants[i].time()),
         agents: group.participants.clone(),
         helpers: Vec::new(),
@@ -1221,6 +1553,8 @@ fn managed_unit(group: &Group, agents: &[Hosted], input: &BoardInput) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
+        shown_focus: ShownFocus::Own,
+        blocked: blocked_line,
     }
 }
 
@@ -1233,18 +1567,12 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         kind: Some(hosted.kind().to_owned()),
     };
     let lane = lane_for(std::slice::from_ref(&stage));
-    let title = non_empty(hosted.agent, "ai_title")
-        .map(Text::plain)
-        .or_else(|| str_of(hosted.agent, "last_prompt").and_then(prompt_title))
-        .unwrap_or_else(|| {
-            Text::with(
-                "kind_on_host",
-                vec![
-                    ("kind", Text::plain(kind_name(hosted.kind()))),
-                    ("host", Text::plain(hosted.host.alias.clone())),
-                ],
-            )
-        });
+    let headline = if hosted.status.needs_attention() {
+        LineSource::Question(index)
+    } else {
+        LineSource::Status(index)
+    };
+    let title = TitleSource::Agent(index);
     let checkout = hosted.checkout();
     Unit {
         id: format!("agent:{}:{}", hosted.host.alias, hosted.session()),
@@ -1255,11 +1583,8 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         checkout_project: checkout.map(|(_, key)| key),
         lane,
         stages: vec![stage],
-        headline: if hosted.status.needs_attention() {
-            question(hosted)
-        } else {
-            status_line(hosted)
-        },
+        headline,
+        replaced: None,
         since: hosted.time(),
         agents: vec![index],
         helpers: Vec::new(),
@@ -1271,6 +1596,8 @@ fn solo_unit(index: usize, agents: &[Hosted]) -> Unit {
         orphan_helper: false,
         probable_helper: false,
         empty_session: false,
+        shown_focus: ShownFocus::Own,
+        blocked: None,
     }
 }
 
@@ -1304,7 +1631,7 @@ pub fn helper_request(prompt: &str) -> Option<HelperRequest> {
         });
     }
     let line = text.lines().next().unwrap_or("");
-    if line.starts_with("[tend:req_") {
+    if line.starts_with("[tend:req_") || line.starts_with("[tend:xreq_") {
         if line.contains("Completed reply") || line.contains("replies are ready") {
             return None;
         }
@@ -1338,7 +1665,7 @@ pub fn helper_request(prompt: &str) -> Option<HelperRequest> {
     })
 }
 
-/// `(tend msg accept|tend_inbox(request_id="?)\s*req_<hex8+>_<hex+>` plus a
+/// `(tend msg accept|tend_inbox(request_id="?)\s*(x?req_<hex8+>_<hex+>|x?dispatch-<hex8+>)` plus a
 /// pane token `%N` not glued to letters or hex: the pane number.
 fn regex_lite_handover(line: &str) -> Option<String> {
     let accept = [
@@ -1348,11 +1675,26 @@ fn regex_lite_handover(line: &str) -> Option<String> {
     ]
     .iter()
     .find_map(|marker| line.find(marker).map(|at| &line[at + marker.len()..]))?;
-    let id = accept.trim_start().strip_prefix("req_")?;
-    let (first, rest) = id.split_once('_')?;
-    let second: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-    if first.len() < 8 || !first.chars().all(|c| c.is_ascii_hexdigit()) || second.is_empty() {
-        return None;
+    let accept = accept.trim_start();
+    if let Some(uuid) = accept
+        .strip_prefix("dispatch-")
+        .or_else(|| accept.strip_prefix("xdispatch-"))
+    {
+        // `dispatch-<uuid>` / `xdispatch-<uuid>-x`: at least the uuid's
+        // first group.
+        let first: String = uuid.chars().take_while(char::is_ascii_hexdigit).collect();
+        if first.len() < 8 {
+            return None;
+        }
+    } else {
+        let id = accept
+            .strip_prefix("req_")
+            .or_else(|| accept.strip_prefix("xreq_"))?;
+        let (first, rest) = id.split_once('_')?;
+        let second: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+        if first.len() < 8 || !first.chars().all(|c| c.is_ascii_hexdigit()) || second.is_empty() {
+            return None;
+        }
     }
     let bytes: Vec<char> = line.chars().collect();
     for (i, c) in bytes.iter().enumerate() {
@@ -1509,10 +1851,8 @@ fn attach(unit: &mut Unit, helpers: &[usize], agents: &[Hosted]) {
             let h = &agents[*i];
             unit.lane = Lane::NeedsYou;
             unit.focus = Some(*i);
-            unit.headline = Text::with(
-                "owner_says",
-                vec![("owner", Text::plain(h.owner())), ("text", question(h))],
-            );
+            let earlier = std::mem::replace(&mut unit.headline, LineSource::OwnerSays(*i));
+            unit.replaced = Some(Box::new(earlier));
             unit.since = h.time();
             return;
         }
@@ -1525,10 +1865,8 @@ fn attach(unit: &mut Unit, helpers: &[usize], agents: &[Hosted]) {
         if let Some(i) = running {
             let h = &agents[*i];
             unit.lane = Lane::Running;
-            unit.headline = Text::with(
-                "waiting_on",
-                vec![("owner", Text::plain(h.owner())), ("text", status_line(h))],
-            );
+            let earlier = std::mem::replace(&mut unit.headline, LineSource::WaitingOn(*i));
+            unit.replaced = Some(Box::new(earlier));
             unit.since = h.time();
         }
     }
@@ -1766,9 +2104,24 @@ fn decisions(input: &BoardInput, agents: &[Hosted]) -> Vec<Decision> {
 // ---------------------------------------------------------------- board --
 
 fn waiting_entries(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    waiting_entries_where(input, |_| true)
+}
+
+/// [`waiting_entries`] of the hosts whose queue a paired device's board
+/// reads: a section marked `device_unreadable` (an older Fleet host, whose
+/// queue only the operator's board reads) is left out.
+fn device_read_waiting(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
+    waiting_entries_where(input, |section| section["device_unreadable"] != true)
+}
+
+fn waiting_entries_where(
+    input: &BoardInput,
+    keep: impl Fn(&Value) -> bool,
+) -> HashMap<(&str, &str), &Value> {
     input
         .decisions
         .iter()
+        .filter(|section| keep(section))
         .filter_map(|section| {
             Some((
                 str_of(section, "alias")?,
@@ -1784,13 +2137,20 @@ fn waiting_entries(input: &BoardInput) -> HashMap<(&str, &str), &Value> {
         .collect()
 }
 
+/// A Your turn unit as `view` words it; `waiting` is the board's own (it
+/// decides `has_provider_approval`), `shown` the view's (it gives the
+/// `scoped_waiting` payload).
+#[allow(clippy::too_many_arguments)]
 fn turn_unit(
     unit: &Unit,
     agents: &[Hosted],
+    view: &View,
     reviewed: Option<&HashSet<String>>,
     now: OffsetDateTime,
     approvals: &HashMap<&str, &Vec<Value>>,
     waiting: &HashMap<(&str, &str), &Value>,
+    shown: &HashMap<(&str, &str), &Value>,
+    approvals_seen: &HashMap<(&str, &str), &Value>,
 ) -> Option<Value> {
     let live = |agent: &Hosted| {
         agent.host.local || matches!(agent.host.state.as_str(), "online" | "degraded")
@@ -1799,21 +2159,59 @@ fn turn_unit(
     if focus.is_some_and(|agent| !live(agent)) && !unit.agents.iter().any(|&i| live(&agents[i])) {
         return None;
     }
-    let mut item = unit_json(unit, agents, reviewed, now, approvals);
+    let mut item = unit_json(unit, agents, view, reviewed, now, approvals);
     // A remote approval still categorizes the unit. Actionable card
-    // details stay in the existing local-only provider_approvals field.
+    // details stay in the existing local-only provider_approvals field. A
+    // device's copy counts only the approvals a device gets: one naming an
+    // external row is never visible there, not even as being there.
     let has_approval = unit.agents.iter().chain(&unit.helpers).any(|&i| {
         let agent = &agents[i];
         waiting
             .get(&(agent.host.alias.as_str(), agent.session()))
             .and_then(|entry| entry["provider_approvals"].as_array())
-            .is_some_and(|cards| !cards.is_empty())
+            .is_some_and(|cards| {
+                cards
+                    .iter()
+                    .any(|card| !view.device || !approval_names_external(card))
+            })
     });
     if has_approval {
         item["has_provider_approval"] = json!(true);
     }
+    // Whether an approval a device gets is there, on a host whose queue a
+    // device's board reads (an older Fleet host's it never reads, so both
+    // boards leave those out): in the unit's revision, so a first approval
+    // wakes a mark.
+    let visible = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+        let agent = &agents[i];
+        approvals_seen
+            .get(&(agent.host.alias.as_str(), agent.session()))
+            .and_then(|entry| entry["provider_approvals"].as_array())
+            .is_some_and(|cards| cards.iter().any(|card| !approval_names_external(card)))
+    });
+    if let Some(sources) = item[REVISION_SOURCES].as_array_mut() {
+        sources.push(json!(["approval", visible]));
+    }
+    if !view.device {
+        let count: usize = unit
+            .agents
+            .iter()
+            .chain(&unit.helpers)
+            .filter_map(|&i| {
+                let agent = &agents[i];
+                approvals_seen.get(&(agent.host.alias.as_str(), agent.session()))
+            })
+            .filter_map(|entry| entry["provider_approvals"].as_array())
+            .map(Vec::len)
+            .sum();
+        item[OWNER_SOURCES] = json!(["approvals", count]);
+    }
+    if external_ask(unit, agents, waiting) {
+        item["external"] = Value::Bool(true);
+    }
+    let shown_focus = unit.shown_focus.of(unit.focus).map(|i| &agents[i]);
     if let Some(entry) =
-        focus.and_then(|agent| waiting.get(&(agent.host.alias.as_str(), agent.session())))
+        shown_focus.and_then(|agent| shown.get(&(agent.host.alias.as_str(), agent.session())))
     {
         item["scoped_waiting"] = (*entry).clone();
     }
@@ -1858,13 +2256,185 @@ fn matching_question<'a>(unit: &Value, questions: &'a [Decision]) -> Option<&'a 
     matches.next().is_none().then_some(question)
 }
 
+/// Whether a unit's headline in Your turn is a question cut from one of
+/// tend's external wake prompts (an agent asked by an external
+/// participant's update).
+fn asks_from_wake(unit: &Unit, agents: &[Hosted]) -> bool {
+    unit.lane == Lane::NeedsYou
+        && match &unit.headline {
+            LineSource::Question(i) | LineSource::OwnerSays(i) => wake_asked(&agents[*i]),
+            _ => false,
+        }
+}
+
+fn wake_asked(agent: &Hosted) -> bool {
+    matches!(&agent.status, Status::Asked(question) if asked_from_wake(agent.agent, question))
+}
+
+/// The unit's agent (its own or a folded helper) that independently needs
+/// the person for something not external, the most urgent first: a status
+/// that needs attention other than a question cut from an external wake
+/// prompt, or a provider approval whose tool and input name nothing
+/// external ([`crate::provider_approval::names_external`]).
+///
+/// `waiting`: the board's own waiting cards by host and session, whose
+/// provider approvals are read as they are (any host's).
+fn ordinary_ask(
+    unit: &Unit,
+    agents: &[Hosted],
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<usize> {
+    unit.agents
+        .iter()
+        .chain(&unit.helpers)
+        .copied()
+        .filter(|i| {
+            let agent = &agents[*i];
+            let asks = agent.status.needs_attention() && !wake_asked(agent);
+            let approves = waiting
+                .get(&(agent.host.alias.as_str(), agent.session()))
+                .and_then(|entry| entry["provider_approvals"].as_array())
+                .is_some_and(|cards| cards.iter().any(|card| !approval_names_external(card)));
+            asks || approves
+        })
+        .min_by_key(|i| agents[*i].status.priority())
+}
+
+/// Whether a provider approval card names an external row
+/// ([`crate::provider_approval::names_external`]): a paired device never
+/// gets it. A card that does not parse names nothing.
+fn approval_names_external(card: &Value) -> bool {
+    serde_json::from_value::<crate::provider_approval::Card>(card.clone())
+        .is_ok_and(|card| crate::provider_approval::names_external(&card))
+}
+
+/// Whether a unit is in Your turn only for external participants: its
+/// headline is a question cut from an external wake prompt
+/// ([`asks_from_wake`]) and nothing else in it needs the person
+/// ([`ordinary_ask`]). Such a unit is an external item
+/// ([`is_external_item`], `external` on the unit), which a paired device's
+/// board leaves out and a snooze never counts. A unit with an ordinary
+/// source too stays on a device, headed by that source
+/// ([`device_headed`]).
+fn external_ask(unit: &Unit, agents: &[Hosted], waiting: &HashMap<(&str, &str), &Value>) -> bool {
+    asks_from_wake(unit, agents)
+        && unit.blocked.is_none()
+        && ordinary_ask(unit, agents, waiting).is_none()
+}
+
+/// A unit as a paired device's Your turn shows it: when its headline is a
+/// question cut from an external wake prompt but something ordinary in it
+/// needs the person too, headed and shown focused on that ordinary source
+/// (its id, authority, lane, place and keys unchanged); `None` when only external
+/// participants need it; as it is otherwise.
+fn device_headed<'u>(
+    unit: &'u Unit,
+    agents: &[Hosted],
+    waiting: &HashMap<(&str, &str), &Value>,
+) -> Option<std::borrow::Cow<'u, Unit>> {
+    if !asks_from_wake(unit, agents) {
+        return Some(std::borrow::Cow::Borrowed(unit));
+    }
+    let mut shown = unit.clone();
+    if let Some(i) = ordinary_ask(unit, agents, waiting) {
+        shown.shown_focus = ShownFocus::Agent(i);
+        shown.headline = LineSource::OwnerSays(i);
+    } else {
+        // A blocked or failed stage, which needs the person whatever the
+        // agents ask.
+        let (line, on) = unit.blocked.clone()?;
+        // The stage's own agent, else no session at all: never the
+        // agent external participants asked.
+        shown.shown_focus = on.map_or(ShownFocus::Nobody, ShownFocus::Agent);
+        shown.headline = line;
+    }
+    shown.replaced = None;
+    Some(std::borrow::Cow::Owned(shown))
+}
+
+/// An agent reference's fields a client renders (and a paired device
+/// receives, `devices::operate`): a unit's revisions cover these of its
+/// focus, agents and helpers, never a pane or socket.
+#[cfg(feature = "dashboard")]
+pub(crate) const AGENT_REF_FIELDS: &[&str] = &[
+    "host",
+    "local",
+    "session_id",
+    "kind",
+    "name",
+    "owner",
+    "state",
+    "status",
+    "needs_attention",
+    "state_entered_at",
+];
+
+/// A rendered unit's field (server-side only, taken out with its keys:
+/// [`attach_unit_keys`]): each agent's and folded helper's ask as the
+/// view words it, which the unit's revision covers with the card.
+pub(crate) const REVISION_SOURCES: &str = "revision_sources";
+
+/// A rendered unit's field on the operator's copy only (server-side, taken
+/// out with [`REVISION_SOURCES`]): what the operator's revision covers
+/// beyond the card, the number of provider approvals on every host whose
+/// queue both boards read, external ones included.
+pub(crate) const OWNER_SOURCES: &str = "owner_sources";
+
+/// Who reads a rendering of the board: its queue sections and agent rows,
+/// for text only. Every unit, its lane, its focus and which cards it holds
+/// come from the board's own input and agents ([`BoardDraft`]), whatever
+/// the view; the view only words them. `device`: a paired device's, whose
+/// input is read without external cards and with agent rows as a device
+/// reads them ([`BoardDraft::finish_for_device`]).
+struct View<'v, 'a> {
+    input: &'v BoardInput,
+    agents: &'v [Hosted<'a>],
+    device: bool,
+}
+
+/// What each agent and folded helper of `unit` needs the person for, as
+/// `view` words it from its own rows, and a blocked or failed stage's
+/// line ([`REVISION_SOURCES`]).
+fn revision_sources(unit: &Unit, view: &View) -> Vec<Value> {
+    let words = view.agents;
+    // What each agent and folded helper needs the person for, as this view
+    // words it from its own rows (server-side, for the unit's revision:
+    // [`unit_keys`]): a device's rows never hold an external wake prompt.
+    unit.agents
+        .iter()
+        .chain(&unit.helpers)
+        .map(|&i| {
+            let shown = &words[i];
+            let ask = if shown.status.needs_attention() {
+                json!([format!("{:?}", shown.status), question(shown).0])
+            } else {
+                Value::Null
+            };
+            json!([shown.host.alias, shown.session(), ask])
+        })
+        .chain(unit.blocked.as_ref().map(|(line, _)| {
+            // A blocked or failed stage's line (its error) as this view
+            // reads it, whether or not it heads the card.
+            let text = line.text(words, view.device).0;
+            let place = match line {
+                LineSource::Blocked { stage, status, .. } => json!([stage, status]),
+                _ => Value::Null,
+            };
+            json!(["blocked", place, text])
+        }))
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)] // one card, field by field (FleetWork)
 fn unit_json(
     unit: &Unit,
     agents: &[Hosted],
+    view: &View,
     reviewed: Option<&HashSet<String>>,
     now: OffsetDateTime,
     approvals: &HashMap<&str, &Vec<Value>>,
 ) -> Value {
+    let words = view.agents;
     let provider_approvals: Vec<&Value> = unit
         .agents
         .iter()
@@ -1874,7 +2444,14 @@ fn unit_json(
         .filter_map(|agent| approvals.get(agent.session()))
         .flat_map(|cards| cards.iter())
         .collect();
-    let shown = unit.shown_time();
+    let (title, title_external) = unit.title.text(words);
+    let (headline, headline_external) = unit.headline.text(words, view.device);
+    let external_text = title_external
+        || headline_external
+        || unit
+            .replaced
+            .as_ref()
+            .is_some_and(|earlier| earlier.text(words, view.device).1);
     let key = review_key(&unit.id, &unit.revision);
     let mut host_aliases: Vec<String> = Vec::new();
     let mut kinds: Vec<String> = Vec::new();
@@ -1896,13 +2473,14 @@ fn unit_json(
     let is_reviewed = unit.lane == Lane::Finished && reviewed.is_some_and(|set| set.contains(&key));
     let requested = requested_by_person(unit, agents);
     let review = if unit.lane == Lane::Finished && requested && !is_reviewed {
-        review_detail(unit, agents)
+        review_detail(unit, words)
     } else {
         Value::Null
     };
+    // The focus a view shows; the unit's authority is always its own.
+    let shown_focus = unit.shown_focus.of(unit.focus);
     let needs_account = unit.lane == Lane::NeedsYou
-        && unit
-            .focus
+        && shown_focus
             .is_some_and(|i| matches!(agents[i].status, Status::Limited { covered: false }));
     let authority = unit.focus.map(|i| {
         let agent = &agents[i];
@@ -1913,27 +2491,49 @@ fn unit_json(
             format!("agent:{node}:{}", agent.session())
         }
     });
-    json!({
+    let reference = |i: usize| {
+        let mut row = words[i].reference();
+        if view.device && agents[i].hidden {
+            row["state_entered_at"] = Value::Null;
+        }
+        row
+    };
+    let (since, last_change, last_turn) = view_moments(unit, agents, view.device);
+    let finished = last_turn.or(last_change).or(since);
+    let shown = match unit.lane {
+        Lane::NeedsYou => since,
+        Lane::Running => last_change.or(since),
+        Lane::Finished => finished,
+    };
+    let sources = revision_sources(unit, view);
+    let mut out = json!({
         "type": "unit",
+        REVISION_SOURCES: sources,
         "needs_account": needs_account,
         "authority": authority,
         "provider_approvals": provider_approvals,
         "id": unit.id,
         "source": unit.source,
         "runs": unit.runs,
-        "title": unit.title,
+        "title": title,
         "repo": unit.repo,
         "project": unit.project(),
         "project_id": unit.project_id(),
         "lane": unit.lane,
         "stages": unit.stages,
-        "headline": unit.headline,
-        "since": format_time(unit.since),
-        "last_change": format_time(unit.last_change),
+        "headline": headline,
+        "since": format_time(since),
+        "last_change": format_time(last_change),
         "shown_time": format_time(shown),
-        "agents": unit.agents.iter().map(|i| agents[*i].reference()).collect::<Vec<_>>(),
-        "helpers": unit.helpers.iter().map(|i| agents[*i].reference()).collect::<Vec<_>>(),
-        "focus": unit.focus.map(|i| agents[i].reference()),
+        "agents": unit.agents.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
+        "helpers": unit.helpers.iter().map(|i| reference(*i)).collect::<Vec<_>>(),
+        "focus": shown_focus.map(reference),
+        // The unit's own host (its focus's, else its first), whatever focus
+        // a view shows: what a snooze groups its events by.
+        "host": unit
+            .focus
+            .map(|i| agents[i].host.alias.clone())
+            .or_else(|| host_aliases.first().cloned()),
         "host_aliases": host_aliases,
         "agent_kinds": kinds,
         "handled_limit": unit.handled_limit,
@@ -1941,15 +2541,22 @@ fn unit_json(
         "probable_helper": unit.probable_helper,
         "empty_session": unit.empty_session,
         // By the last turn, not the last state change.
-        "last_turn": format_time(unit.last_turn),
-        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(unit.finished_time(), now).as_str()),
-        "recent": unit.lane != Lane::Finished || AgeGroup::of(unit.finished_time(), now) == AgeGroup::Recent,
+        "last_turn": format_time(last_turn),
+        "age_group": (unit.lane == Lane::Finished).then(|| AgeGroup::of(finished, now).as_str()),
+        "recent": unit.lane != Lane::Finished || AgeGroup::of(finished, now) == AgeGroup::Recent,
         "revision": unit.revision,
         "review_key": key,
         "reviewed": is_reviewed,
         "requested_by_person": requested,
         "review": review,
-    })
+    });
+    // Present only when set: the title or headline was derived from an
+    // external wake prompt, a flag that travels with the derived text (a
+    // Looks Good record keeps it on its summary).
+    if external_text {
+        out["external_text"] = Value::Bool(true);
+    }
+    out
 }
 
 /// The "asked" digest's length (`FleetBoard.reviewAsked`).
@@ -2003,7 +2610,8 @@ pub fn digest(text: &str, limit: usize) -> Option<String> {
     if joined.chars().count() <= limit {
         return Some(joined);
     }
-    let head: String = joined.chars().take(limit).collect();
+    // Never cut inside an external id.
+    let head = crate::collaboration::redact::cut_chars(&joined, limit).unwrap_or(&joined);
     let chars: Vec<char> = head.chars().collect();
     if let Some(stop) = chars.iter().rposition(|c| ".!?\u{3002}".contains(*c)) {
         if stop > limit / 2 {
@@ -2021,9 +2629,9 @@ pub fn digest(text: &str, limit: usize) -> Option<String> {
 
 /// `text` cut to `max` characters, with an ellipsis when it was cut.
 fn cap_chars(text: &str, max: usize) -> (String, bool) {
-    match text.char_indices().nth(max) {
+    match crate::collaboration::redact::cut_chars(text, max) {
         None => (text.to_owned(), false),
-        Some((end, _)) => (format!("{}\u{2026}", text[..end].trim_end()), true),
+        Some(kept) => (format!("{}\u{2026}", kept.trim_end()), true),
     }
 }
 
@@ -2072,7 +2680,7 @@ fn decision_json(decision: &Decision) -> Value {
 /// All are totals before a client's own host or project filter.
 fn counts_json(
     turn: &[TurnEntry],
-    units: &[Unit],
+    (units, agents, device): (&[Unit], &[Hosted], bool),
     reviewed: Option<&HashSet<String>>,
     input: &BoardInput,
     now: OffsetDateTime,
@@ -2120,7 +2728,7 @@ fn counts_json(
         {
             continue;
         }
-        match AgeGroup::of(unit.finished_time(), now) {
+        match AgeGroup::of(view_finished_time(unit, agents, device), now) {
             AgeGroup::Recent => shown += 1,
             AgeGroup::Older => older += 1,
             AgeGroup::Stale => stale += 1,
@@ -2137,7 +2745,12 @@ fn counts_json(
     // whole, for every kind: a missing section, a missing queue, a kind not
     // covered, a cut list or any reason it could not be read is partial.
     let read_whole = |section: &Value| {
-        section.get("queue").is_some_and(Value::is_object)
+        section.get("external_truncated") != Some(&Value::Bool(true))
+            && section
+                .get("external_unavailable")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            && section.get("queue").is_some_and(Value::is_object)
             && section.pointer("/queue/truncated").and_then(Value::as_bool) != Some(true)
             && section
                 .get("unavailable")
@@ -2292,7 +2905,27 @@ type TurnEntry = (bool, Option<OffsetDateTime>, usize, Option<String>, Value);
 /// The whole board: lanes of units and decisions in the Mac's order,
 /// grouped by project, with each unit's fold flags and reviewed mark.
 pub fn build(input: &BoardInput) -> Value {
-    draft(input).finish(input.reviewed.as_ref())
+    let mut board = draft(input).finish(input.reviewed.as_ref());
+    strip_revision_sources(&mut board);
+    board
+}
+
+/// Takes [`REVISION_SOURCES`] off every unit of a rendered board.
+pub(crate) fn strip_revision_sources(board: &mut Value) {
+    for lane in board["lanes"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|l| l.values_mut())
+    {
+        for group in lane["groups"].as_array_mut().into_iter().flatten() {
+            for item in group["items"].as_array_mut().into_iter().flatten() {
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove(REVISION_SOURCES);
+                    fields.remove(OWNER_SOURCES);
+                }
+            }
+        }
+    }
 }
 
 /// The board's units, sorted into lanes, before the reviewed marks are
@@ -2388,50 +3021,173 @@ impl BoardDraft<'_> {
             .collect()
     }
 
+    /// Per unit id, whether a paired device's projection hides something
+    /// of it (its external part): an agent's or folded helper's row that
+    /// [`device_row`] changes, a waiting entry (any host's) that
+    /// [`crate::decision_queue::device_hides_waiting`] changes, or a
+    /// blocked stage's line a device reads redacted. Decided from what the
+    /// projection does, never from keys or from how either copy hashes. A
+    /// unit with an external part has two revisions, each from its own copy
+    /// as rendered ([`unit_keys`]), and a device's mark never hides it from
+    /// the operator.
+    #[must_use]
+    pub fn external_parts(&self) -> HashMap<String, bool> {
+        let waiting = waiting_entries(self.input);
+        let agents = &self.agents;
+        self.units
+            .iter()
+            .map(|unit| {
+                let hid = unit.agents.iter().chain(&unit.helpers).any(|&i| {
+                    let agent = &agents[i];
+                    agent.hidden
+                        || waiting
+                            .get(&(agent.host.alias.as_str(), agent.session()))
+                            .is_some_and(|entry| crate::decision_queue::device_hides_waiting(entry))
+                }) || unit.blocked.as_ref().is_some_and(|(line, _)| {
+                    line.text(agents, true).0 != line.text(agents, false).0
+                });
+                (unit.id.clone(), hid)
+            })
+            .collect()
+    }
+
     /// The whole board, with `reviewed` as the accepted review marks
     /// (`None` when the review store could not be read).
     #[must_use]
-    #[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
     pub fn finish(self, reviewed: Option<&HashSet<String>>) -> Value {
+        let view = View {
+            input: self.input,
+            agents: &self.agents,
+            device: false,
+        };
+        self.render(reviewed, &view)
+    }
+
+    /// The operator's board and a paired device's, both from this one
+    /// draft: the same units, lanes, focus and cards, in the same order.
+    /// `device` is the device's input, read for words only: its queue
+    /// sections (without external cards; a card it lacks, an external one
+    /// or one on a host it may not read, is left out) and its agent rows
+    /// (as a device reads them; an agent it lacks reads as a bare row).
+    #[must_use]
+    pub fn finish_for_device(
+        self,
+        reviewed: Option<&HashSet<String>>,
+        device: &BoardInput,
+    ) -> (Value, Value) {
+        (
+            self.owner_copy(reviewed),
+            self.device_copy(reviewed, device),
+        )
+    }
+
+    /// The operator's rendering, the draft kept (for a device's copy
+    /// after: [`Self::device_copy`]).
+    #[must_use]
+    pub fn owner_copy(&self, reviewed: Option<&HashSet<String>>) -> Value {
+        self.render(
+            reviewed,
+            &View {
+                input: self.input,
+                agents: &self.agents,
+                device: false,
+            },
+        )
+    }
+
+    /// A paired device's rendering ([`Self::finish_for_device`]).
+    #[must_use]
+    pub fn device_copy(&self, reviewed: Option<&HashSet<String>>, device: &BoardInput) -> Value {
+        let words = text_agents(&self.agents, device);
+        self.render(
+            reviewed,
+            &View {
+                input: device,
+                agents: &words,
+                device: true,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_lines)] // FleetBoard.works + yourTurn + lanes, in that order
+    fn render(&self, reviewed: Option<&HashSet<String>>, view: &View) -> Value {
         let BoardDraft {
             input,
             now,
             agents,
             units,
         } = self;
-        let approvals: HashMap<&str, &Vec<Value>> = input
-            .decisions
+        let (input, now) = (*input, *now);
+        let own = View {
+            input,
+            agents,
+            device: false,
+        };
+        let local_approvals = |input: &'_ BoardInput| -> HashMap<String, Vec<Value>> {
+            input
+                .decisions
+                .iter()
+                .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
+                .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
+                .flatten()
+                .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
+                .filter_map(|item| {
+                    Some((
+                        str_of(item, "session_id")?.to_owned(),
+                        item.get("provider_approvals")?.as_array()?.clone(),
+                    ))
+                })
+                .collect()
+        };
+        let (own_approvals, shown_approvals) =
+            (local_approvals(input), local_approvals(view.input));
+        let own_approvals: HashMap<&str, &Vec<Value>> =
+            own_approvals.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let approvals: HashMap<&str, &Vec<Value>> = shown_approvals
             .iter()
-            .filter(|section| section.get("local").and_then(Value::as_bool) == Some(true))
-            .filter_map(|section| section.pointer("/queue/items").and_then(Value::as_array))
-            .flatten()
-            .filter(|item| str_of(item, "kind") == Some("agent_waiting"))
-            .filter_map(|item| {
-                Some((
-                    str_of(item, "session_id")?,
-                    item.get("provider_approvals")?.as_array()?,
-                ))
-            })
+            .map(|(k, v)| (k.as_str(), v))
             .collect();
         let scoped_waiting = waiting_entries(input);
-        let decisions = decisions(input, &agents);
+        let readable_waiting = device_read_waiting(input);
+        let shown_waiting = waiting_entries(view.input);
+        let decisions = decisions(input, agents);
+        let shown_decisions = if view.device {
+            self::decisions(view.input, agents)
+        } else {
+            Vec::new()
+        };
+        let shown_by_id: HashMap<&str, &Decision> = if view.device {
+            shown_decisions.iter().map(|d| (d.id.as_str(), d)).collect()
+        } else {
+            decisions.iter().map(|d| (d.id.as_str(), d)).collect()
+        };
+        let shown_of = |d: &Decision| shown_by_id.get(d.id.as_str()).copied();
+        let mut shown_projects: Vec<&str> = Vec::new();
         // FYIs are not the person's turn: their own lane, oldest first, until
         // the person marks each seen (C1-A, apps/shared/Design/COUNTS.md).
         let fyi_items: Vec<(Option<String>, bool, Value)> = decisions
             .iter()
             .filter(|d| d.fyi)
-            .map(|d| (d.project.clone(), d.system, decision_json(d)))
+            .filter_map(|d| {
+                let shown = shown_of(d)?;
+                shown_projects.extend(shown.project.as_deref());
+                Some((d.project.clone(), d.system, decision_json(shown)))
+            })
             .collect();
         // Your turn: decisions and units, the longest wait first; tend's own
         // asks after everything an agent asked; a decision first on a tie.
         let mut turn: Vec<TurnEntry> = Vec::new();
         for (position, decision) in decisions.iter().enumerate().filter(|(_, d)| !d.fyi) {
+            let Some(shown) = shown_of(decision) else {
+                continue;
+            };
+            shown_projects.extend(shown.project.as_deref());
             turn.push((
                 decision.system,
                 decision.since,
                 position,
                 decision.project.clone(),
-                decision_json(decision),
+                decision_json(shown),
             ));
         }
         let offset = decisions.len();
@@ -2440,15 +3196,52 @@ impl BoardDraft<'_> {
             .filter(|u| u.lane == Lane::NeedsYou)
             .enumerate()
         {
-            let Some(item) = turn_unit(unit, &agents, reviewed, now, &approvals, &scoped_waiting)
-            else {
+            let shown_unit = if view.device {
+                let Some(shown) = device_headed(unit, agents, &scoped_waiting) else {
+                    continue;
+                };
+                shown
+            } else {
+                std::borrow::Cow::Borrowed(unit)
+            };
+            let Some(own_item) = turn_unit(
+                unit,
+                agents,
+                &own,
+                reviewed,
+                now,
+                &own_approvals,
+                &scoped_waiting,
+                &scoped_waiting,
+                &readable_waiting,
+            ) else {
                 continue;
             };
-            if let Some(question) = matching_question(&item, &decisions) {
+            let item = if view.device {
+                let Some(item) = turn_unit(
+                    &shown_unit,
+                    agents,
+                    view,
+                    reviewed,
+                    now,
+                    &approvals,
+                    &scoped_waiting,
+                    &shown_waiting,
+                    &readable_waiting,
+                ) else {
+                    continue;
+                };
+                item
+            } else {
+                own_item.clone()
+            };
+            // Folded into its own question, by the board's own reading: a
+            // view without the question shows neither.
+            if let Some(question) = matching_question(&own_item, &decisions) {
                 if let Some(row) = turn.iter_mut().find(|row| row.4["id"] == question.id) {
                     row.4["folded_wait"] = item["scoped_waiting"].clone();
-                    continue;
                 }
+                continue;
             }
             turn.push((
                 false,
@@ -2458,7 +3251,33 @@ impl BoardDraft<'_> {
                 item,
             ));
         }
-        turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        if view.device {
+            // A device's order reads only what its copy shows: a unit's
+            // rendered moment (an external participant's hidden one never
+            // counts; a question's or a review's moment is never hidden),
+            // then a decision before a unit, decisions in queue order and
+            // units by id; the project groups follow.
+            for entry in &mut turn {
+                if entry.4["type"] == "unit" {
+                    entry.1 = parse_time(str_of(&entry.4, "since"));
+                }
+            }
+            turn.sort_by(|a, b| {
+                let unit = |entry: &TurnEntry| entry.4["type"] == "unit";
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(unit(a).cmp(&unit(b)))
+                    .then_with(|| {
+                        if unit(a) {
+                            str_of(&a.4, "id").cmp(&str_of(&b.4, "id"))
+                        } else {
+                            a.2.cmp(&b.2)
+                        }
+                    })
+            });
+        } else {
+            turn.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        }
         // Questions nobody can answer (`subject_check_v1`) stay in the lane for
         // older clients, which list them as before, but are not the person's
         // turn: a client that knows them folds them into their own group.
@@ -2466,7 +3285,13 @@ impl BoardDraft<'_> {
             .iter()
             .filter(|entry| entry.4.pointer("/entry/unanswerable").is_none())
             .count();
-        let mut counts = counts_json(&turn, &units, reviewed, input, now);
+        let mut counts = counts_json(
+            &turn,
+            (units, agents, view.device),
+            reviewed,
+            view.input,
+            now,
+        );
         counts["fyi"] = json!(fyi_items.len());
         let fyi_lane = json!({"count": fyi_items.len(), "groups": grouped(fyi_items)});
         let needs_you = grouped(
@@ -2475,29 +3300,39 @@ impl BoardDraft<'_> {
                 .collect(),
         );
         let lane_of = |lane: Lane| {
-            let items: Vec<(Option<String>, bool, Value)> = units
+            let mut items: Vec<(Option<String>, bool, Value)> = units
                 .iter()
                 .filter(|u| u.lane == lane)
                 .map(|u| {
                     (
                         u.project().map(str::to_owned),
                         false,
-                        unit_json(u, &agents, reviewed, now, &approvals),
+                        unit_json(u, agents, view, reviewed, now, &approvals),
                     )
                 })
                 .collect();
+            if view.device {
+                // By the moment the device's copy shows, latest first, then
+                // id: a hidden moment never orders a device's cards.
+                items.sort_by(|a, b| {
+                    let at = |item: &Value| parse_time(str_of(item, "shown_time"));
+                    at(&b.2)
+                        .cmp(&at(&a.2))
+                        .then_with(|| str_of(&a.2, "id").cmp(&str_of(&b.2, "id")))
+                });
+            }
             let count = items.len();
             json!({"count": count, "groups": grouped(items)})
         };
-        let backlog = backlog_json(input, &units);
+        let backlog = backlog_json(view.input, units);
         let mut projects: Vec<String> = units
             .iter()
             .filter_map(Unit::project)
-            .chain(decisions.iter().filter_map(|d| d.project.as_deref()))
+            .chain(shown_projects)
             .chain(
                 backlog
                     .iter()
-                    .chain(&input.scheduled)
+                    .chain(&view.input.scheduled)
                     .filter_map(|item| non_empty(item, "project")),
             )
             .map(str::to_owned)
@@ -2506,7 +3341,7 @@ impl BoardDraft<'_> {
         projects.dedup();
         json!({
             "generated_at": format_time(Some(now)),
-            "hosts": input.hosts.iter().map(|h| json!({
+            "hosts": view.input.hosts.iter().map(|h| json!({
                 "alias": h.alias, "local": h.local, "state": h.state, "error": h.error,
                 "mode": h.mode, "tend_version": h.tend_version,
             })).collect::<Vec<_>>(),
@@ -2518,8 +3353,8 @@ impl BoardDraft<'_> {
                 "finished": lane_of(Lane::Finished),
             },
             "backlog": backlog,
-            "scheduled": input.scheduled,
-            "project_activity": input.hosts.iter().map(|host| project_activity(host, &agents)).collect::<Vec<_>>(),
+            "scheduled": view.input.scheduled,
+            "project_activity": input.hosts.iter().map(|host| project_activity(host, agents)).collect::<Vec<_>>(),
             "projects": projects,
             "reviewed_marks": reviewed.is_some(),
             // The numbers every client shows, one meaning each (PARITY P3,
@@ -2528,7 +3363,7 @@ impl BoardDraft<'_> {
             "counts": counts,
             // What each host's queue covers and could not read, so a client can
             // tell an empty Your turn from one it could not see.
-            "decision_hosts": input.decisions.iter().map(|section| json!({
+            "decision_hosts": view.input.decisions.iter().map(|section| decision_host(section, json!({
                 "alias": section.get("alias"),
                 "node_id": section.get("node_id"),
                 "local": section.get("local"),
@@ -2547,7 +3382,7 @@ impl BoardDraft<'_> {
                 // Another host's: why Keep or Close all cannot be sent there.
                 "unanswerable_note": section.get("unanswerable_note"),
                 "unanswerable_count": section.pointer("/queue/unanswerable_count"),
-            })).collect::<Vec<_>>(),
+            }))).collect::<Vec<_>>(),
             "agent_count": agents.len(),
         })
     }
@@ -2622,15 +3457,60 @@ pub mod dismiss;
 mod later;
 pub mod triage;
 #[cfg(feature = "dashboard")]
-pub(crate) use later::{cards, queue_counts, scope_queue};
+pub(crate) use later::{
+    attach_unit_keys, cards, needs_device_copy, owner_sample, queue_counts, scope_queue, unit_keys,
+};
+
+/// True when a queue item is one a paired device never receives: the items
+/// the dashboard strips from a device-readable queue, its External group and
+/// what a device's count counts, and the cards snooze samples leave out. The
+/// classification is the store's ([`crate::collaboration::hidden_from_devices`]),
+/// carried on the entry as `external` (so tendd's own item about an external
+/// participant's row is one too); the sender check stays for an entry
+/// written without the flag. The fields sit at the item's top level in the
+/// `/api/decisions` queue shape and under `entry` in a Home lane-group item,
+/// so both are checked.
+#[must_use]
+pub fn is_external_item(item: &Value) -> bool {
+    let is_external_session = |from: &str| {
+        from == crate::collaboration::EXTERNAL_OUTBOUND_SESSION
+            || from.starts_with(crate::collaboration::EXTERNAL_SESSION_PREFIX)
+    };
+    let flagged = |at: &str| item.pointer(at) == Some(&Value::Bool(true));
+    let top = item.get("from_session_id").and_then(Value::as_str);
+    let nested = item
+        .pointer("/entry/from_session_id")
+        .and_then(Value::as_str);
+    flagged("/external")
+        || flagged("/entry/external")
+        || top.is_some_and(is_external_session)
+        || nested.is_some_and(is_external_session)
+}
 #[cfg(feature = "dashboard")]
 pub use later::{turn_summary, LaterChoice, LaterRequest};
 mod observation;
 pub use observation::{backlog_events, checkout_roots, scheduled_events, ProjectObservation};
 mod sources;
-pub use sources::{accepted, HomeSources, BOARD_REUSE};
+pub use sources::{accepted, ExternalAudiences, HomeSources, BOARD_REUSE};
 
 #[cfg(test)]
 mod parity;
+/// A board's `decision_hosts` entry, with `needs_update` carried over only
+/// where a paired device's section has it (a Fleet host whose tend cannot
+/// leave external cards out; nothing of its queue is shown).
+fn decision_host(section: &Value, mut host: Value) -> Value {
+    if section.get("needs_update") == Some(&Value::Bool(true)) {
+        host["needs_update"] = Value::Bool(true);
+    }
+    // The operator's only, when set: its external cards were cut or could
+    // not be read, apart from what its ordinary cards' read covered.
+    for field in ["external_truncated", "external_unavailable"] {
+        if let Some(value) = section.get(field) {
+            host[field] = value.clone();
+        }
+    }
+    host
+}
+
 #[cfg(test)]
 mod tests;

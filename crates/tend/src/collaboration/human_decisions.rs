@@ -50,6 +50,16 @@ impl CollaborationStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<CollaborationRequest>, bool), CollaborationError> {
+        self.closed_system_asks_for(limit, false).await
+    }
+
+    /// [`Self::closed_system_asks`], with `hide_external` without what a
+    /// paired device never receives, left out before the page is cut.
+    pub async fn closed_system_asks_for(
+        &self,
+        limit: usize,
+        hide_external: bool,
+    ) -> Result<(Vec<CollaborationRequest>, bool), CollaborationError> {
         self.ensure_enabled()?;
         let requests = self.requests.read().await;
         let closed_at = |request: &CollaborationRequest| {
@@ -62,6 +72,7 @@ impl CollaborationStore {
         let mut closed: Vec<&CollaborationRequest> = requests
             .values()
             .filter(|request| request.reply.is_none() && closed_at(request).is_some())
+            .filter(|request| !(hide_external && super::hidden_from_devices(request)))
             .collect();
         closed.sort_by(|a, b| closed_at(b).cmp(&closed_at(a)).then(b.id.cmp(&a.id)));
         let more = closed.len() > limit;
@@ -74,11 +85,22 @@ impl CollaborationStore {
         &self,
         limit: usize,
     ) -> Result<(Vec<CollaborationRequest>, bool), CollaborationError> {
+        self.answered_human_requests_for(limit, false).await
+    }
+
+    /// [`Self::answered_human_requests`], with `hide_external` without what a
+    /// paired device never receives, left out before the page is cut.
+    pub async fn answered_human_requests_for(
+        &self,
+        limit: usize,
+        hide_external: bool,
+    ) -> Result<(Vec<CollaborationRequest>, bool), CollaborationError> {
         self.ensure_enabled()?;
         let requests = self.requests.read().await;
         let mut answered: Vec<&CollaborationRequest> = requests
             .values()
             .filter(|request| answered_by_person(request))
+            .filter(|request| !(hide_external && super::hidden_from_devices(request)))
             .collect();
         let at = |request: &CollaborationRequest| request.reply.as_ref().map(|reply| reply.at);
         answered.sort_by(|a, b| at(b).cmp(&at(a)).then(b.id.cmp(&a.id)));

@@ -43,10 +43,18 @@ pub(crate) async fn run(client: Client) -> Result<()> {
         .context("local tendd is unavailable")?;
     let backends = tend::active_backends();
     let backend_info = backend_info(&backends);
-    let mut transitions = client
-        .subscribe()
-        .await
-        .context("subscribing to local tendd")?;
+    // Its daemon classifies each agent's public fields: every transition's
+    // agent record comes with its own list, computed from that record.
+    let public_view = daemon
+        .capabilities
+        .iter()
+        .any(|c| c == tend::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY);
+    let mut transitions = if public_view {
+        client.subscribe_with_public_omissions().await
+    } else {
+        client.subscribe().await
+    }
+    .context("subscribing to local tendd")?;
     let mut mailbox_updates = if daemon
         .capabilities
         .iter()
@@ -108,7 +116,40 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                                 | tend::review_evidence::CAPABILITY
                         ) || daemon.capabilities.iter().any(|d| d == *c)
                     })
+                    // Its daemon must apply the filter, or a device's read
+                    // of this host would come back whole.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY
+                            || daemon.capabilities.iter().any(|d| {
+                                d == tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY
+                            })
+                    })
+                    // Its daemon must treat a relayed device decision as a
+                    // device's, or a device could decide or probe an
+                    // external card there.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY
+                            || daemon
+                                .capabilities
+                                .iter()
+                                .any(|d| d == tend::decision_queue::DEVICE_DECISIONS_CAPABILITY)
+                    })
                     .filter(|c| relays_over_daemon(c, &daemon.capabilities))
+                    // Its daemon must redact the device reads it answers.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_DEVICE_REDACTION_CAPABILITY
+                            || daemon.capabilities.iter().any(|d| {
+                                d == tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY
+                            })
+                    })
+                    // Its daemon must classify its agents' public fields.
+                    .filter(|c| {
+                        **c != tend::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY
+                            || daemon
+                                .capabilities
+                                .iter()
+                                .any(|d| d == tend::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY)
+                    })
                     .map(|capability| (*capability).to_string())
                     .collect(),
                 daemon_generation: daemon.generation,
@@ -280,8 +321,77 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
+/// A paired device's read: answered only over a daemon that redacts it.
+fn device_read(request: &RelayRequest) -> bool {
+    match request {
+        RelayRequest::Capture { device, .. }
+        | RelayRequest::ReviewSubmissionCheck { device, .. }
+        | RelayRequest::CollaborationGet { device, .. } => *device,
+        RelayRequest::DecisionQueue { external, .. } => {
+            *external == tend::collaboration::ExternalCards::Hide
+        }
+        RelayRequest::DecisionHistory { hide_external, .. } => *hide_external,
+        RelayRequest::DecisionOlder { action, .. } => {
+            action.surface == tend::collaboration_audit::DEVICE_SURFACE
+        }
+        _ => false,
+    }
+}
+
+/// A paired device's write (an answer, Keep, Seen, Close all): answered
+/// only over a daemon that treats the device flag as a device's
+/// ([`tend::decision_queue::DEVICE_DECISIONS_CAPABILITY`]) on the connection
+/// that carries it. A daemon rolled back under this relay would otherwise
+/// ignore the flag and act as the owner, deciding an external card.
+fn device_write(request: &RelayRequest) -> bool {
+    match request {
+        RelayRequest::DecisionKeep { keep, .. } => keep.device,
+        RelayRequest::DecisionSeen { seen, .. } => seen.device,
+        RelayRequest::DecisionCloseUnanswerable { close, .. } => close.device,
+        RelayRequest::DecisionAnswer { device, .. }
+        | RelayRequest::CollaborationReply { device, .. }
+        | RelayRequest::CollaborationReplyContract { device, .. } => *device,
+        _ => false,
+    }
+}
+
+/// The capabilities the daemon on each connection must list for `request`
+/// ([`device_read`], [`device_write`]); none for anything else.
+fn required_capabilities(request: &RelayRequest) -> Vec<&'static str> {
+    let mut required = Vec::new();
+    if device_read(request) {
+        required.push(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY);
+    }
+    if device_write(request) {
+        required.push(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY);
+    }
+    required
+}
+
+/// Answer `request`. A device read ([`device_read`]) goes only over
+/// connections whose own `hello` lists
+/// [`tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY`] (so a
+/// daemon replaced under this relay by one without it is never asked), and
+/// each of its daemon requests carries the device flag: the daemon answers
+/// it already redacted, from its own store, in that one request (its
+/// external row ids never leave it). A device write ([`device_write`])
+/// goes only over connections whose `hello` lists
+/// [`tend::decision_queue::DEVICE_DECISIONS_CAPABILITY`], whatever this
+/// relay announced earlier: refused otherwise, nothing sent.
 async fn handle_request(
+    request: RelayRequest,
+    client: Client,
+    backends: Vec<SharedBackend>,
+    revision: Arc<AtomicU64>,
+) -> Result<RelayFrame> {
+    let client = required_capabilities(&request)
+        .into_iter()
+        .fold(client, |client, capability| client.requiring(capability));
+    Box::pin(answer_request(request, client, backends, revision)).await
+}
+
+#[allow(clippy::too_many_lines)] // exhaustive relay request dispatch
+async fn answer_request(
     request: RelayRequest,
     client: Client,
     backends: Vec<SharedBackend>,
@@ -299,7 +409,23 @@ async fn handle_request(
             request_id,
             result: Box::new(FleetCommandResult::accepted("pong")),
         }),
-        RelayRequest::Capture { request_id, pane } => {
+        RelayRequest::Capture {
+            request_id,
+            pane,
+            device,
+        } => {
+            if device {
+                // This host's daemon captures the pane itself and redacts
+                // it; a device gets the text only, never the raw bytes.
+                let text = client
+                    .device_capture(&pane)
+                    .await
+                    .context("capturing the pane for a device")?;
+                return Ok(RelayFrame::Result {
+                    request_id,
+                    result: Box::new(FleetCommandResult::capture(text)),
+                });
+            }
             let backend = exact_backend(&backends, &pane).await?;
             let socket = pane.window.session.endpoint.socket.clone();
             let pane_id = pane.pane_id.clone();
@@ -501,9 +627,11 @@ async fn handle_request(
             request_id,
             limit,
             if_unchanged,
+            external,
         } => {
             // As this host's operator console: the controller asking holds
-            // the operator's Fleet control.
+            // the operator's Fleet control. `external` (a paired device's
+            // read) is applied by this host's daemon, to the token too.
             let origin = tend::decision_queue::operator_origin();
             // A controller polling an unchanged queue gets its token back,
             // not the whole queue again. The daemon checks the token against
@@ -511,7 +639,7 @@ async fn handle_request(
             // daemon that answers in full (an older one) is compared here.
             let result = match if_unchanged {
                 Some(token) => match client
-                    .decision_queue_if_changed(&origin, limit, &token)
+                    .decision_queue_if_changed(&origin, limit, external, &token)
                     .await
                     .context("reading the decision queue")?
                 {
@@ -522,7 +650,7 @@ async fn handle_request(
                 },
                 None => FleetCommandResult::decision_queue_since(
                     client
-                        .decision_queue(&origin, limit)
+                        .decision_queue_filtered(&origin, limit, external)
                         .await
                         .context("reading the decision queue")?,
                     None,
@@ -537,13 +665,15 @@ async fn handle_request(
             request_id,
             limit,
             include_closures,
+            hide_external,
         } => {
             // As this host's operator console, like the queue.
             let history = client
-                .decision_history_with(
+                .decision_history_filtered(
                     &tend::decision_queue::operator_origin(),
                     limit,
                     include_closures,
+                    hide_external,
                 )
                 .await
                 .context("reading the decision history")?;
@@ -565,8 +695,12 @@ async fn handle_request(
                 result: Box::new(FleetCommandResult::review_evidence_diff(evidence)),
             })
         }
-        RelayRequest::ReviewSubmissionCheck { request_id, check } => {
-            let receipt = client.review_submission_check(&check).await?;
+        RelayRequest::ReviewSubmissionCheck {
+            request_id,
+            check,
+            device,
+        } => {
+            let receipt = client.review_submission_check(&check, device).await?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::review_submission_check(receipt)),
@@ -622,6 +756,7 @@ async fn handle_request(
             body,
             generation,
             submission,
+            device,
         } => {
             let origin = tend::decision_queue::operator_origin();
             let stored = client
@@ -639,6 +774,7 @@ async fn handle_request(
                     &body,
                     generation,
                     &submission,
+                    device,
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -849,14 +985,28 @@ async fn handle_request(
             request_id,
             pane,
             collaboration_request_id,
+            peek,
+            device,
         } => {
             let origin = collaboration_origin(&pane, true);
             // The cause stays in the message: a dashboard tells "the host
-            // has no such request" from "no answer" by it.
-            let request = client
-                .collaboration_get(&origin, &collaboration_request_id)
-                .await
-                .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
+            // has no such request" from "no answer" by it. A device's read
+            // never acknowledges, and the daemon answers an external row as
+            // an unknown id.
+            let request = if device {
+                client
+                    .collaboration_peek_for_device(&origin, &collaboration_request_id)
+                    .await
+            } else if peek {
+                client
+                    .collaboration_peek(&origin, &collaboration_request_id)
+                    .await
+            } else {
+                client
+                    .collaboration_get(&origin, &collaboration_request_id)
+                    .await
+            }
+            .map_err(|error| anyhow::anyhow!("reading collaboration request: {error}"))?;
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
@@ -902,6 +1052,7 @@ async fn handle_request(
             status,
             body,
             report,
+            device,
         }
         | RelayRequest::CollaborationReplyContract {
             request_id,
@@ -910,6 +1061,7 @@ async fn handle_request(
             status,
             body,
             report,
+            device,
         } => {
             let agent = collaboration_origin(&pane, false);
             let stored = client
@@ -930,8 +1082,8 @@ async fn handle_request(
             } else {
                 agent
             };
-            let request = client
-                .collaboration_reply_report_view(
+            let reply = client
+                .collaboration_reply_report_view_as(
                     &agent,
                     &collaboration_request_id,
                     status,
@@ -939,9 +1091,16 @@ async fn handle_request(
                     &[],
                     report.as_ref(),
                     tend::collaboration::CollaborationReadView::Full,
+                    device,
                 )
-                .await
-                .context("replying to collaboration request")?;
+                .await;
+            // A device's refusal reaches the controller in the daemon's own
+            // words ("request not found: ..."), as for an unknown id.
+            let request = if device {
+                reply.map_err(|error| anyhow::anyhow!("{error}"))?
+            } else {
+                reply.context("replying to collaboration request")?
+            };
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
@@ -1009,8 +1168,11 @@ async fn collect_snapshot(
             tokio::task::spawn_blocking(move || sessions_for_backend(kind))
         })
         .collect();
+    // Each agent record with its own public fields when the daemon
+    // classifies them (an older daemon ignores the ask and its records
+    // carry no list: the controller reads them without free text).
     let agents = client
-        .snapshot()
+        .snapshot_with_public_omissions()
         .await
         .context("reading local agent snapshot")?;
     // The Runs this host owns; an older daemon without the read leaves
@@ -1340,7 +1502,9 @@ pub(crate) fn remote_attach(token: &str, fit: bool) -> Result<()> {
 /// and the controller), Keep `subject_check_v1`, Close all
 /// `close_unanswerable_v1` (on only while `[review] close_unanswerable`
 /// is). Keyed decisions (`fleet_decision_submission_v1`) need the
-/// daemon's `decision_submission_v1`. Every other capability passes.
+/// daemon's `decision_submission_v1`, the ordinary queue read
+/// (`fleet_decision_ordinary_v1`) its `decision_ordinary_v1`. Every other
+/// capability passes.
 fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     use tend::collaboration::subject_check::{
         CLOSE_UNANSWERABLE_CAPABILITY, DECISION_VIA_FLEET_CAPABILITY, SUBJECT_CHECK_CAPABILITY,
@@ -1358,6 +1522,13 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
             | tend::collaboration::start_failed::START_RECOVERY_CAPABILITY
     ) {
         return daemon.iter().any(|d| d == capability);
+    }
+    // The operator's ordinary read is passed to the daemon as is: an older
+    // daemon does not know it and would refuse the whole read.
+    if capability == tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::decision_queue::DECISION_ORDINARY_CAPABILITY);
     }
     let needs = match capability {
         tend::collaboration::outside::CAPABILITY => {
@@ -1408,8 +1579,10 @@ mod tests {
     use tend::{BackendEndpoint, SessionKey, WindowKey};
 
     /// The relay passes the controller's token on to the daemon: an unchanged
-    /// queue comes back as its token alone, a changed one in full.
+    /// queue comes back as its token alone, a changed one in full. A read
+    /// with only (or without) external cards is the daemon's filtered read.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one daemon: the operator's and a filtered read
     async fn conditional_decision_queue_reads_the_daemon_with_the_token() {
         use tend::collaboration::{
             CollaborationOptions, CollaborationStore, HumanAction, Participant, RequestStatus,
@@ -1443,7 +1616,7 @@ mod tests {
         let (shutdown, handle) = serve_mailbox(&socket, mailbox).await;
         let client = Client::new(socket);
         let revision = Arc::new(AtomicU64::new(0));
-        let read = |if_unchanged: Option<String>| {
+        let read_as = |if_unchanged: Option<String>, external| {
             let (client, revision) = (client.clone(), revision.clone());
             async move {
                 let RelayFrame::Result { result, .. } = handle_request(
@@ -1451,6 +1624,7 @@ mod tests {
                         request_id: "q".into(),
                         limit: 100,
                         if_unchanged,
+                        external,
                     },
                     client,
                     vec![],
@@ -1464,17 +1638,37 @@ mod tests {
             }
         };
 
+        let read =
+            |if_unchanged| read_as(if_unchanged, tend::collaboration::ExternalCards::Include);
         let full = read(None).await;
         let queue = full.decision_queue.as_deref().expect("the queue");
         assert!(!queue.items.is_empty() && !full.decision_queue_unchanged);
         let token = full.decision_queue_token.clone().expect("a token");
         // The daemon's own validator agrees with the relay's.
         let daemon = client
-            .decision_queue_if_changed(&tend::decision_queue::operator_origin(), 100, &token)
+            .decision_queue_if_changed(
+                &tend::decision_queue::operator_origin(),
+                100,
+                tend::collaboration::ExternalCards::Include,
+                &token,
+            )
             .await
             .unwrap();
         assert_eq!(daemon, None, "the daemon left the unchanged queue out");
 
+        // A read with only external cards (or without them) is the daemon's
+        // own filtered read, conditional or not: never the operator's queue
+        // nor its token.
+        let only = tend::collaboration::ExternalCards::Only;
+        for held in [None, Some(token.clone())] {
+            let filtered = read_as(held, only).await;
+            assert!(!filtered.decision_queue_unchanged, "{filtered:?}");
+            let got = filtered
+                .decision_queue
+                .as_deref()
+                .expect("the filtered queue");
+            assert!(got.items.is_empty(), "{got:?}");
+        }
         let same = read(Some(token.clone())).await;
         assert!(same.decision_queue_unchanged && same.decision_queue.is_none());
         assert_eq!(same.decision_queue_token.as_deref(), Some(token.as_str()));
@@ -1490,6 +1684,7 @@ mod tests {
                 status: RequestStatus::Completed,
                 body: "Yes".into(),
                 report: None,
+                device: false,
             },
             client.clone(),
             vec![],
@@ -1628,6 +1823,7 @@ mod tests {
                 status: RequestStatus::Completed,
                 body: "Use staging only".into(),
                 report: None,
+                device: false,
             },
             client.clone(),
             vec![],
@@ -1699,6 +1895,19 @@ mod tests {
         let token = encode_attach_token(&target).unwrap();
         assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(decode_attach_token(&token).unwrap(), target);
+    }
+
+    #[test]
+    fn the_ordinary_queue_read_is_relayed_only_over_a_daemon_that_reads_it() {
+        let capability = tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &[tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY.into()]
+        ));
+        assert!(super::relays_over_daemon(
+            capability,
+            &[tend::decision_queue::DECISION_ORDINARY_CAPABILITY.into()]
+        ));
     }
 
     #[test]
@@ -1804,6 +2013,7 @@ mod tests {
                     actor: "web:owner".into(),
                     surface: "web".into(),
                     controller: "controller".into(),
+                    device: false,
                 },
             },
             Client::new(socket),
@@ -1817,5 +2027,835 @@ mod tests {
         shutdown.send(()).unwrap();
         handle.await.unwrap();
         assert!(message.contains("turned off"), "{message}");
+    }
+
+    /// Every agent record the relay sends carries, inside the record, the
+    /// fields of that record a reader other than the operator never gets, as
+    /// its own daemon classifies them: here a `pending_command` naming one
+    /// of its external rows. A transition queued behind newer ones keeps the
+    /// list of its own record, not of the row as it is by the time it is
+    /// written.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // snapshot, then three queued transitions
+    async fn every_agent_record_carries_its_own_public_fields() {
+        use tend::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("public-view.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let store = tend::Store::shared();
+        let agent = |session: &str, command: String| -> tend::Agent {
+            serde_json::from_value(serde_json::json!({
+                "kind": "codex", "agent_session_id": session, "pane": "%1", "state": "working",
+                "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+                "state_entered_at": "2026-12-14T00:00:00Z", "pending_command": command,
+            }))
+            .unwrap()
+        };
+        store
+            .hydrate(vec![
+                agent("reading", format!("tend msg wait {external}")),
+                agent("plain", "cargo test".into()),
+            ])
+            .await;
+        let store_for_events = store.clone();
+        let server =
+            tend::ipc::Server::new(socket.clone(), store).with_collaboration(mailbox.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let client_for_stream = client.clone();
+        let frame = handle_request(
+            RelayRequest::Snapshot {
+                request_id: "s".into(),
+            },
+            client,
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap();
+        let RelayFrame::Snapshot { snapshot, .. } = frame else {
+            panic!("{frame:?}");
+        };
+        let listed = |session: &str| {
+            snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.session_id == session)
+                .and_then(|agent| agent.public_omit.clone())
+        };
+        assert_eq!(listed("reading"), Some(vec!["pending_command".to_owned()]));
+        assert_eq!(listed("plain"), Some(Vec::new()));
+
+        // Three transitions queue before any is read: the first record names
+        // the external row, the last no longer does.
+        let mut transitions = client_for_stream
+            .subscribe_with_public_omissions()
+            .await
+            .unwrap();
+        let event = |value: serde_json::Value| -> tend::AgentEvent {
+            serde_json::from_value(value).unwrap()
+        };
+        let id = serde_json::json!({"kind": "codex", "session_id": "queued", "pane": "%2"});
+        let at = "2026-12-14T00:00:01Z";
+        for value in [
+            serde_json::json!({"type": "tool_started", "id": id, "tool": "Bash",
+                "command": format!("tend msg wait {external}"), "at": at}),
+            serde_json::json!({"type": "turn_stopped", "id": id, "at": "2026-12-14T00:00:02Z"}),
+            serde_json::json!({"type": "prompt_submitted", "id": id, "prompt": "next",
+                "at": "2026-12-14T00:00:03Z"}),
+        ] {
+            store_for_events.apply(&event(value)).await;
+        }
+        let mut read = Vec::new();
+        while read.len() < 3 {
+            let transition = transitions.recv().await.unwrap().unwrap();
+            if transition.agent.session_id == "queued" {
+                read.push(transition);
+            }
+        }
+        assert_eq!(
+            read[0].agent.pending_command.as_deref(),
+            Some(format!("tend msg wait {external}").as_str())
+        );
+        assert!(
+            read[0]
+                .agent
+                .public_omit
+                .as_ref()
+                .is_some_and(|omit| omit.contains(&"pending_command".to_owned())),
+            "{:?}",
+            read[0].agent.public_omit
+        );
+        assert_eq!(read[2].agent.pending_command, None);
+        assert!(
+            read[2]
+                .agent
+                .public_omit
+                .as_ref()
+                .is_some_and(|omit| !omit.contains(&"pending_command".to_owned())),
+            "{:?}",
+            read[2].agent.public_omit
+        );
+        // A plain subscription's records carry no list.
+        let mut plain = client_for_stream.subscribe().await.unwrap();
+        store_for_events
+            .apply(&event(serde_json::json!({"type": "turn_stopped", "id": id,
+                "at": "2026-12-14T00:00:04Z"})))
+            .await;
+        let transition = plain.recv().await.unwrap().unwrap();
+        assert_eq!(transition.agent.public_omit, None);
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+    }
+
+    /// A device read is answered only over a connection whose own daemon
+    /// lists the redaction capability, already redacted by that daemon in
+    /// the one flagged request: a question receipt (a peeked request) whose
+    /// text names an external row reads `[external]` for a device and as
+    /// written for the owner; the external row itself reads as an unknown
+    /// id; a capture comes as redacted text without raw bytes; no request
+    /// lists the ids; a daemon on the connection without the capability gets
+    /// no device read at all (nothing past its `hello`).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the redacting daemon, then one without it
+    async fn a_device_read_is_redacted_by_a_daemon_that_says_it_can_on_that_connection() {
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, HumanAction, Participant, RoomId,
+        };
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("redacting.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room.clone()),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = tend::AgentKind::Codex;
+        sender.agent_session_id = "agent".into();
+        sender.pane = "%1".into();
+        let ordinary = mailbox
+            .create(
+                sender,
+                Participant::console(room),
+                tend::collaboration::NewRequest {
+                    body: format!("Can I proceed with {external}?"),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        // A review decided elsewhere with a note naming the external row.
+        let reviews = tend::review::ReviewStore::in_memory();
+        let actor = |kind| tend::review::ReviewActor {
+            kind,
+            label: Some("web".into()),
+        };
+        let review = reviews
+            .create(tend::review::NewReview {
+                target: tend::review::ReviewTarget::Session {
+                    provider: None,
+                    session_id: "s".into(),
+                },
+                summary: "check the migration".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: actor(tend::review::ActorKind::Agent),
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let theirs = tend::decision::Submission {
+            key: uuid::Uuid::new_v4().to_string(),
+            actor: "web:token".into(),
+            by: None,
+        };
+        reviews
+            .dispose_submitted(
+                review.id.clone(),
+                tend::review::DispositionKind::Accepted,
+                actor(tend::review::ActorKind::User),
+                Some(format!("fine once {external} lands")),
+                None,
+                theirs,
+                true,
+            )
+            .await
+            .unwrap();
+        // A pane showing the external row's id, whole and cut at a line's
+        // end, on both the daemon's and the relay's backend.
+        let info: tend::tmux::PaneInfo = serde_json::from_value(serde_json::json!({
+            "pane_id": "%7", "session_id": "$1", "session": "s", "window_id": "@1",
+            "window_index": "0", "pane_index": "0", "tty": "", "current_command": "codex",
+            "title": "", "pane_pid": 0,
+        }))
+        .unwrap();
+        let key = PaneKey::from_pane(HostKind::Tmux, &info);
+        let screen = format!("waiting on {external}\nnext line ends {}", &external[..12]);
+        let backend: SharedBackend = Arc::new(ScreenBackend {
+            pane: info,
+            screen: screen.clone(),
+        });
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(mailbox.clone())
+            .with_reviews(reviews)
+            .with_backends(vec![Arc::clone(&backend)]);
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let receipt = |device: bool| {
+            handle_request(
+                RelayRequest::ReviewSubmissionCheck {
+                    request_id: "receipt".into(),
+                    check: tend::decision::ReviewSubmissionCheck {
+                        id: review.id.clone(),
+                        submission: tend::decision::Submission {
+                            key: uuid::Uuid::new_v4().to_string(),
+                            actor: "device:dev_phone".into(),
+                            by: None,
+                        },
+                        generation: None,
+                    },
+                    device,
+                },
+                Client::new(socket.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        let text = serde_json::to_string(&receipt(true).await.unwrap()).unwrap();
+        assert!(text.contains("fine once [external] lands"), "{text}");
+        assert!(!text.contains(&external), "{text}");
+        let text = serde_json::to_string(&receipt(false).await.unwrap()).unwrap();
+        assert!(text.contains(&external), "{text}");
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let get = |device: bool| RelayRequest::CollaborationGet {
+            request_id: "get".into(),
+            pane: pane.clone(),
+            collaboration_request_id: ordinary.clone(),
+            peek: true,
+            device,
+        };
+        let read = |client: Client, request: RelayRequest| {
+            handle_request(request, client, Vec::new(), Arc::new(AtomicU64::new(0)))
+        };
+        let device = read(Client::new(socket.clone()), get(true)).await.unwrap();
+        let text = serde_json::to_string(&device).unwrap();
+        assert!(text.contains("Can I proceed with [external]?"), "{text}");
+        assert!(!text.contains(&external), "{text}");
+        let owner = read(Client::new(socket.clone()), get(false)).await.unwrap();
+        assert!(serde_json::to_string(&owner).unwrap().contains(&external));
+
+        // The external row itself: the source daemon refuses a device's
+        // read exactly as one of an id it never had, before anything is
+        // returned; the owner still reads it.
+        let refused = |id: &str| {
+            let id = id.to_owned();
+            let request = RelayRequest::CollaborationGet {
+                request_id: "get".into(),
+                pane: pane.clone(),
+                collaboration_request_id: id.clone(),
+                peek: true,
+                device: true,
+            };
+            let client = Client::new(socket.clone());
+            async move { format!("{:#}", read(client, request).await.unwrap_err()).replace(&id, "<id>") }
+        };
+        let unknown = "req_18e0000000000000_1";
+        assert_eq!(refused(&external).await, refused(unknown).await);
+        assert!(refused(unknown).await.contains("not found"));
+        let owner = read(
+            Client::new(socket.clone()),
+            RelayRequest::CollaborationGet {
+                request_id: "get".into(),
+                pane: pane.clone(),
+                collaboration_request_id: external.clone(),
+                peek: true,
+                device: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_string(&owner).unwrap().contains(&external));
+
+        // A device's capture: the text only (no raw bytes), redacted by
+        // this daemon on the same request; the owner's keeps both.
+        // The device's capture is taken by the daemon (the relay is given
+        // no backend for it); the owner's by the relay, as before.
+        let capture = |device: bool| {
+            handle_request(
+                RelayRequest::Capture {
+                    request_id: "capture".into(),
+                    pane: key.clone(),
+                    device,
+                },
+                Client::new(socket.clone()),
+                if device {
+                    Vec::new()
+                } else {
+                    vec![Arc::clone(&backend)]
+                },
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+        let RelayFrame::Result { result, .. } = capture(true).await.unwrap() else {
+            panic!("a capture answers with a result")
+        };
+        assert!(result.capture_raw_base64.is_none(), "{result:?}");
+        let text = result.capture.clone().unwrap();
+        assert!(text.contains("waiting on [external]"), "{text}");
+        assert!(!text.contains(&external[..12]), "{text}");
+        let RelayFrame::Result { result, .. } = capture(false).await.unwrap() else {
+            panic!("a capture answers with a result")
+        };
+        assert!(result.capture_raw_base64.is_some());
+        assert!(result.capture.unwrap().contains(&external));
+
+        // No IPC request takes text from the caller and answers it
+        // redacted, nor hands this daemon's external row ids out.
+        let probe = Client::new(socket.clone())
+            .call(&serde_json::json!({
+                "protocol": tend::event::PROTOCOL_VERSION, "kind": "device_capture",
+                "text": format!("is {external} one?"),
+            }))
+            .await;
+        assert!(
+            probe.as_ref().map_or(true, |answer| answer["ok"] != true
+                && answer.get("capture").is_none()),
+            "{probe:?}"
+        );
+        let listed = Client::new(socket.clone())
+            .call(&serde_json::json!({
+                "protocol": tend::event::PROTOCOL_VERSION, "kind": "external_request_ids",
+            }))
+            .await;
+        assert!(
+            listed.as_ref().map_or(true, |answer| answer["ok"] != true
+                && answer.get("external_request_ids").is_none()),
+            "{listed:?}"
+        );
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+
+        // A daemon that does not list the capability on its connection (one
+        // swapped in under a relay that advertised it earlier, here one that
+        // lists only the unreleased `device_redaction_v1`/`_v2`): the device read
+        // fails before its request is sent; the owner's still goes.
+        let old = dir.path().join("old.sock");
+        let listener = tend::transport::Listener::bind(&old).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(stream);
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let kind = request["kind"].as_str().unwrap_or_default().to_owned();
+                        let answer = if kind == "hello" {
+                            // An unreleased intermediate build's name.
+                            serde_json::json!({
+                                "ok": true,
+                                "capabilities": ["device_redaction_v1", "device_redaction_v2"],
+                                "protocol": tend::event::PROTOCOL_VERSION,
+                            })
+                        } else {
+                            log.lock().unwrap().push(kind);
+                            serde_json::json!({"ok": false, "error": "no such request"})
+                        };
+                        let mut bytes = serde_json::to_vec(&answer).unwrap();
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let error = read(Client::new(old.clone()), get(true)).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY),
+            "{error:#}"
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        let _ = read(Client::new(old), get(false)).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A device write (Keep, Seen, Close all, an answer or a reply) goes only
+    /// over a connection whose daemon lists `device_decisions_v2`, and a
+    /// device read only over one listing `device_redaction_v3`: a daemon
+    /// rolled back under a relay that announced them earlier, here one
+    /// listing only the names unreleased intermediate builds used
+    /// (`device_decisions_v1`, `device_redaction_v1`/`_v2`), gets nothing
+    /// past its `hello` (it would ignore the device flag and act as the
+    /// owner); the owner's writes still go.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every device write, then the owner's
+    async fn a_daemon_with_only_old_capability_names_gets_no_device_read_or_write() {
+        use tend::collaboration::RequestStatus;
+        use tend::fleet::{FleetCloseUnanswerable, FleetDecisionKeep, FleetDecisionSeen};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("rolled-back.sock");
+        let listener = tend::transport::Listener::bind(&old).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = tokio::io::split(stream);
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let kind = request["kind"].as_str().unwrap_or_default().to_owned();
+                        let answer = if kind == "hello" {
+                            // Only the names unreleased intermediate builds
+                            // of this change advertised before the
+                            // behaviour was complete.
+                            serde_json::json!({
+                                "ok": true,
+                                "capabilities": [
+                                    "device_redaction_v1",
+                                    "device_redaction_v2",
+                                    "device_decisions_v1",
+                                ],
+                                "protocol": tend::event::PROTOCOL_VERSION,
+                            })
+                        } else {
+                            log.lock().unwrap().push(kind);
+                            serde_json::json!({"ok": false, "error": "no such request"})
+                        };
+                        let mut bytes = serde_json::to_vec(&answer).unwrap();
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let writes = |device: bool| {
+            let who = || "device:dev_phone".to_owned();
+            vec![
+                RelayRequest::DecisionKeep {
+                    request_id: "k".into(),
+                    keep: FleetDecisionKeep {
+                        id: "req_1".into(),
+                        episode: "e".into(),
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionSeen {
+                    request_id: "s".into(),
+                    seen: FleetDecisionSeen {
+                        id: "req_1".into(),
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionCloseUnanswerable {
+                    request_id: "c".into(),
+                    close: FleetCloseUnanswerable {
+                        items: vec![tend::collaboration::subject_check::CloseItem {
+                            request_id: "req_1".into(),
+                            episode: "e".into(),
+                        }],
+                        actor: who(),
+                        surface: "ios".into(),
+                        controller: "local".into(),
+                        device,
+                    },
+                },
+                RelayRequest::DecisionAnswer {
+                    request_id: "a".into(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    generation: None,
+                    submission: tend::decision::Submission {
+                        key: uuid::Uuid::new_v4().to_string(),
+                        actor: who(),
+                        by: None,
+                    },
+                    device,
+                },
+                RelayRequest::CollaborationReply {
+                    request_id: "r".into(),
+                    pane: pane.clone(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    report: None,
+                    device,
+                },
+                RelayRequest::CollaborationReplyContract {
+                    request_id: "rc".into(),
+                    pane: pane.clone(),
+                    collaboration_request_id: "req_1".into(),
+                    status: RequestStatus::Completed,
+                    body: "yes".into(),
+                    report: None,
+                    device,
+                },
+            ]
+        };
+        for request in writes(true) {
+            let error = handle_request(
+                request,
+                Client::new(old.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY),
+                "{error:#}"
+            );
+        }
+        // A device read there is refused the same way (old redaction names).
+        let error = handle_request(
+            RelayRequest::CollaborationGet {
+                request_id: "g".into(),
+                pane: pane.clone(),
+                collaboration_request_id: "req_1".into(),
+                peek: true,
+                device: true,
+            },
+            Client::new(old.clone()),
+            Vec::new(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY),
+            "{error:#}"
+        );
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        for request in writes(false) {
+            let _ = handle_request(
+                request,
+                Client::new(old.clone()),
+                Vec::new(),
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await;
+        }
+        assert_eq!(
+            asked.lock().unwrap().len(),
+            6,
+            "{:?}",
+            asked.lock().unwrap()
+        );
+    }
+
+    /// A pane whose screen is fixed, for a relayed capture.
+    struct ScreenBackend {
+        pane: tend::tmux::PaneInfo,
+        screen: String,
+    }
+
+    impl tend::backend::PaneBackend for ScreenBackend {
+        fn kind(&self) -> HostKind {
+            HostKind::Tmux
+        }
+        fn list_panes(&self) -> Vec<tend::tmux::PaneInfo> {
+            vec![self.pane.clone()]
+        }
+        fn resolve_pane(&self, _: &str) -> Option<tend::tmux::PaneInfo> {
+            Some(self.pane.clone())
+        }
+        fn capture_pane(&self, _: &str) -> Option<String> {
+            Some(self.screen.clone())
+        }
+        fn capture_pane_on(&self, _: Option<&str>, _: &str) -> Option<String> {
+            Some(self.screen.clone())
+        }
+        fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
+            std::collections::HashMap::new()
+        }
+        fn current_pane(&self) -> Option<String> {
+            None
+        }
+        fn focus_pane(&self, _: &str) -> bool {
+            false
+        }
+    }
+
+    /// A paired device's answer, relayed, is refused by the holding daemon
+    /// under its lock on an external row, in the daemon's own words (as for
+    /// an unknown id), whichever reply variant carries it; an ordinary
+    /// question still takes it.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // both reply variants, both rows
+    async fn a_relayed_device_answer_on_an_external_row_reads_as_an_unknown_id() {
+        use tend::collaboration::{
+            CollaborationOptions, CollaborationStore, HumanAction, Participant, RequestStatus,
+            RoomId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("device-relay.sock");
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room.clone()),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = tend::AgentKind::Codex;
+        sender.agent_session_id = "agent".into();
+        sender.pane = "%1".into();
+        let ordinary = mailbox
+            .create(
+                sender,
+                Participant::console(room),
+                tend::collaboration::NewRequest {
+                    body: "Which deployment target?".into(),
+                    human_action: Some(HumanAction::Choice),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(mailbox.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let pane = PaneKey {
+            window: WindowKey {
+                session: SessionKey {
+                    endpoint: BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let revision = Arc::new(AtomicU64::new(0));
+        let reply = |id: &str, device: bool| RelayRequest::CollaborationReply {
+            request_id: "reply".into(),
+            pane: pane.clone(),
+            collaboration_request_id: id.into(),
+            status: RequestStatus::Completed,
+            body: "main".into(),
+            report: None,
+            device,
+        };
+        let error = handle_request(
+            reply(&external, true),
+            client.clone(),
+            vec![],
+            revision.clone(),
+        )
+        .await
+        .unwrap_err();
+        let message = super::relay_error_message(&error);
+        assert!(
+            message.contains(&format!("request not found: {external}")),
+            "{message}"
+        );
+        let unwritten = || async {
+            mailbox
+                .peek_for(
+                    &Participant::console(RoomId {
+                        host: "tmux".into(),
+                        socket: Some("default".into()),
+                        window_id: "@1".into(),
+                    }),
+                    &external,
+                )
+                .await
+                .unwrap()
+                .reply
+                .is_none()
+        };
+        assert!(unwritten().await, "the device's answer was not written");
+        handle_request(
+            reply(&ordinary, true),
+            client.clone(),
+            vec![],
+            revision.clone(),
+        )
+        .await
+        .unwrap();
+        let answer = RelayRequest::DecisionAnswer {
+            request_id: "answer".into(),
+            collaboration_request_id: external.clone(),
+            status: RequestStatus::Completed,
+            body: "main".into(),
+            generation: None,
+            submission: tend::decision::Submission {
+                key: uuid::Uuid::new_v4().to_string(),
+                actor: "device:phone".into(),
+                by: None,
+            },
+            device: true,
+        };
+        let error = handle_request(answer, client.clone(), vec![], revision)
+            .await
+            .unwrap_err();
+        let message = super::relay_error_message(&error);
+        // Refused as no such request, or (under an agent's environment) as
+        // not the person's: never written.
+        assert!(
+            message.contains(&format!("request not found: {external}"))
+                || message.contains("only the person"),
+            "{message}"
+        );
+        assert!(unwritten().await);
+        shutdown.send(()).unwrap();
+        handle.await.unwrap();
     }
 }

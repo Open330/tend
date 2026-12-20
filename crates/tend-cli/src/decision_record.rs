@@ -93,7 +93,22 @@ fn evidence_entry(item: Value, repo: Option<&str>) -> Result<Evidence, String> {
         Value::Object(_) => {
             let mut evidence: Evidence = serde_json::from_value(item)
                 .map_err(|error| format!("invalid evidence: {error}"))?;
-            if let Evidence::Test { tail, .. } = &mut evidence {
+            if let Evidence::Test {
+                tail,
+                external_output,
+                ..
+            } = &mut evidence
+            {
+                // The reported output, as sent and cleaned, classified
+                // before its tail is kept: a paired device reads the tail
+                // as the placeholder when it held an external wake. A
+                // positive flag the caller set stays.
+                if let Some(raw) = tail.as_deref() {
+                    let cleaned = tend::decision::clean_output(raw);
+                    let found = tend::collaboration::holds_external_wake(raw)
+                        || tend::collaboration::holds_external_wake(&cleaned);
+                    *external_output = Some(found || *external_output == Some(true));
+                }
                 *tail = tail
                     .take()
                     .map(|raw| clean_tail(&raw))
@@ -470,9 +485,49 @@ mod tests {
                 passed: Some(true),
                 tail: Some("ok".into()),
                 verified: false,
+                external_output: Some(false),
             }
         );
         assert_eq!(args["body"], "Merge #12?");
+    }
+
+    /// A reported test's output that prints a status line, then a recorded
+    /// external notice (its mark split by a terminal escape in one case):
+    /// classified as reported, before its tail is kept, and flagged; an
+    /// ordinary tail is not, and a flag the caller set stays.
+    #[test]
+    fn a_reported_tail_is_classified_before_it_is_kept() {
+        let mark = tend::collaboration::EXTERNAL_NOTICE_MARK;
+        let flagged = |tail: &str, claimed: bool| {
+            let entry = json!({"kind": "test", "command": "cargo test", "tail": tail, "external_output": claimed});
+            match evidence_entry(entry, None).unwrap() {
+                Evidence::Test {
+                    external_output, ..
+                } => external_output == Some(true),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(flagged(
+            &format!("ok\n[tend:dispatch-1] @muse{mark}an update: secret\ndone"),
+            false
+        ));
+        assert!(flagged(
+            "ok\n@muse (external\u{1b}[0m participant) posted secret",
+            false
+        ));
+        assert!(!flagged("ok 3 passed", false));
+        assert!(flagged("ok 3 passed", true));
+        // A reported tail is always classified: ordinary reads `false`, not
+        // the absent flag a released build's record has (withheld on a
+        // device as never classified).
+        let entry = json!({"kind": "test", "command": "cargo test", "tail": "ok 3 passed"});
+        assert!(matches!(
+            evidence_entry(entry, None).unwrap(),
+            Evidence::Test {
+                external_output: Some(false),
+                ..
+            }
+        ));
     }
 
     #[test]

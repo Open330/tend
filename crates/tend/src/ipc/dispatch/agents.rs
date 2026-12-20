@@ -266,7 +266,11 @@ async fn snapshot(
 ) -> Result<Flow, RuntimeError> {
     let store = &ctx.store;
     let kind = &mut turn.kind;
-    let RequestBody::Snapshot { launch_identity } = body else {
+    let RequestBody::Snapshot {
+        launch_identity,
+        public_omissions,
+    } = body
+    else {
         unreachable!("dispatch routed another request to snapshot")
     };
     let response = {
@@ -276,6 +280,15 @@ async fn snapshot(
             Some(Arc::new(store.launch_identity_snapshot(&agents).await))
         } else {
             None
+        };
+        // Each record carries its own list, computed from that record.
+        let agents = if public_omissions {
+            agents
+                .iter()
+                .map(crate::collaboration::with_public_omissions)
+                .collect()
+        } else {
+            agents
         };
         let mut response = Response::with_agents(agents);
         response.launch_identities = identities;

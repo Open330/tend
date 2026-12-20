@@ -31,6 +31,21 @@ fn conditional_queue(
 }
 
 impl Client {
+    /// A paired device's capture of the exact pane `pane`, taken by the
+    /// daemon and redacted there
+    /// ([`crate::ipc::RequestBody::DeviceCapture`]); `None` when the pane
+    /// shows nothing the backend can capture.
+    pub async fn device_capture(
+        &self,
+        pane: &crate::topology::PaneKey,
+    ) -> Result<Option<String>, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "device_capture", "pane": pane,
+        });
+        let resp = self.call_checked(&req).await?;
+        Ok(resp["capture"].as_str().map(str::to_owned))
+    }
+
     /// Fleet-wide Your turn for the local operator.
     pub async fn home_turn(&self) -> Result<serde_json::Value, RuntimeError> {
         self.read_home_turn(false).await
@@ -201,12 +216,16 @@ impl Client {
         field(&response, "review_evidence_diff")
     }
 
+    /// `device`: a paired device's read relayed over Fleet; the daemon
+    /// redacts its external row ids from the receipt.
     pub async fn review_submission_check(
         &self,
         check: &crate::decision::ReviewSubmissionCheck,
+        device: bool,
     ) -> Result<serde_json::Value, RuntimeError> {
         let request = serde_json::json!({
             "protocol": PROTOCOL_VERSION, "kind": "review_submission_check", "check": check,
+            "device": device,
         });
         field(
             &self.call_checked(&request).await?,
@@ -341,31 +360,53 @@ impl Client {
         origin: &crate::collaboration::CollaborationOrigin,
         limit: usize,
     ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
-        let req = serde_json::json!({
+        self.decision_queue_filtered(origin, limit, crate::collaboration::ExternalCards::Include)
+            .await
+    }
+
+    /// [`Self::decision_queue`] with external participants' cards left out
+    /// or alone. The default is not sent; an older tendd ignores the field
+    /// and answers the whole queue.
+    pub async fn decision_queue_filtered(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        external: crate::collaboration::ExternalCards,
+    ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "decision_queue",
             "limit": limit,
             "origin": origin,
         });
+        if !external.is_include() {
+            req["external"] = serde_json::json!(external);
+        }
         field(&self.call_checked(&req).await?, "decision_queue")
     }
 
     /// A conditional [`Self::decision_queue`]: `None` when the daemon's fresh
     /// read is still the queue `if_unchanged` names, the queue otherwise. A
-    /// daemon without the validator ignores it and answers in full.
+    /// daemon without the validator ignores it and answers in full. With
+    /// external participants' cards left out or alone
+    /// ([`Self::decision_queue_filtered`]): the token is of that read.
     pub async fn decision_queue_if_changed(
         &self,
         origin: &crate::collaboration::CollaborationOrigin,
         limit: usize,
+        external: crate::collaboration::ExternalCards,
         if_unchanged: &str,
     ) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "decision_queue",
             "limit": limit,
             "origin": origin,
             "if_unchanged": if_unchanged,
         });
+        if !external.is_include() {
+            req["external"] = serde_json::json!(external);
+        }
         conditional_queue(&self.call_checked(&req).await?, if_unchanged)
     }
 
@@ -388,13 +429,29 @@ impl Client {
         limit: usize,
         include_closures: bool,
     ) -> Result<crate::decision_queue::DecisionHistory, RuntimeError> {
-        let req = serde_json::json!({
+        self.decision_history_filtered(origin, limit, include_closures, false)
+            .await
+    }
+
+    /// [`Self::decision_history_with`], leaving external participants'
+    /// cards out when `hide_external` (sent only then).
+    pub async fn decision_history_filtered(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        include_closures: bool,
+        hide_external: bool,
+    ) -> Result<crate::decision_queue::DecisionHistory, RuntimeError> {
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "decision_history",
             "limit": limit,
             "origin": origin,
             "include_closures": include_closures,
         });
+        if hide_external {
+            req["hide_external"] = serde_json::json!(true);
+        }
         field(&self.call_checked(&req).await?, "decision_history")
     }
 }
@@ -558,6 +615,7 @@ impl Client {
                 controller: keep.controller.clone(),
                 actor: keep.actor.clone(),
                 surface: keep.surface.clone(),
+                device: keep.device,
             },
         });
         field(&self.call_checked(&req).await?, "decision_keep")
@@ -581,6 +639,7 @@ impl Client {
                 controller: close.controller.clone(),
                 actor: close.actor.clone(),
                 surface: close.surface.clone(),
+                device: close.device,
             },
         });
         field(
@@ -801,6 +860,7 @@ impl Client {
                 controller: seen.controller.clone(),
                 actor: seen.actor.clone(),
                 surface: seen.surface.clone(),
+                device: seen.device,
             },
         });
         field(&self.call_checked(&req).await?, "decision_seen")

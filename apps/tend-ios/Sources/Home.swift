@@ -382,6 +382,13 @@ struct LaneContent: View {
                 .accessibilityIdentifier("outcome")
         }
         if lane == .yourTurn { KeptNoticesView() }
+        if lane == .yourTurn, model.externalWaiting > 0 {
+            // A count only: external participants' cards never reach a phone.
+            Label(String(localized: "\(model.externalWaiting) external items waiting. Decide them on the web or Mac."), systemImage: "person.2")
+                .font(TendType.meta)
+                .foregroundStyle(TendInk.secondary)
+                .accessibilityIdentifier("externalWaiting")
+        }
         if let problem = model.problem {
             Label(problem, systemImage: "exclamationmark.triangle")
                 .font(TendType.meta)

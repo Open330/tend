@@ -85,6 +85,25 @@ pub(in crate::dashboard) async fn set_host(store: &FleetStore, state: &str, agen
     store.upsert_host(host).await;
 }
 
+/// Host `mini` as a current relay: it sends its own decision queue (its
+/// waiting agents) and leaves external cards out at the source, so a paired
+/// device reads it.
+pub(in crate::dashboard) async fn with_decision_queue(store: &FleetStore) {
+    let mut host = store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    host.capabilities.extend([
+        crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.to_owned(),
+        crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.to_owned(),
+        crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.to_owned(),
+    ]);
+    store.upsert_host(host).await;
+}
+
 pub(in crate::dashboard) fn mailbox_request_for(id: &str, session: &str) -> CollaborationRequest {
     mailbox_request(id, session, "late")
 }
@@ -117,12 +136,13 @@ fn mailbox_request(id: &str, session: &str, body: &str) -> CollaborationRequest 
 }
 
 /// A Fleet whose host `mini` answers collaboration sends and reads from a
-/// fake mailbox, and nothing else.
+/// fake mailbox, and (once given the capability) its decision queue.
+#[allow(clippy::too_many_lines)] // one fake host, every operation it answers
 pub(in crate::dashboard) async fn fleet(
     agents: Value,
 ) -> (crate::fleet::FleetRuntime, Arc<FleetStore>, Host) {
     let store = Arc::new(FleetStore::new());
-    set_host(&store, "online", agents).await;
+    set_host(&store, "online", agents.clone()).await;
     let (runtime, mut commands) = crate::fleet::FleetRuntime::new(Arc::clone(&store));
     let host: Host = Arc::new(Mutex::new(FakeHost {
         deliver: true,
@@ -130,8 +150,18 @@ pub(in crate::dashboard) async fn fleet(
         ..FakeHost::default()
     }));
     let seen = Arc::clone(&host);
+    let waiting: Vec<crate::Agent> = serde_json::from_value(agents).unwrap_or_default();
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
+            // Asked only of a host given `fleet_decision_queue_v1`
+            // ([`with_decision_queue`]): its waiting agents.
+            if let FleetOperation::DecisionQueue { limit, .. } = command.operation {
+                let queue = crate::decision_queue::assemble_queue(&[], &waiting, Vec::new(), limit);
+                let _ = command
+                    .reply
+                    .send(Ok(FleetCommandResult::decision_queue(queue)));
+                continue;
+            }
             let gate = seen.lock().unwrap().send_gate.clone();
             if let (Some(gate), FleetOperation::CollaborationSend { .. }) =
                 (gate, &command.operation)

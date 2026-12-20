@@ -1317,6 +1317,16 @@
         }
       }
     },
+    "%lld external items waiting. Decide them on the web or Mac.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "외부 항목 %lld개가 기다리고 있습니다. 웹이나 Mac에서 결정하세요."
+          }
+        }
+      }
+    },
     "%lld more not listed": {
       "localizations": {
         "ko": {

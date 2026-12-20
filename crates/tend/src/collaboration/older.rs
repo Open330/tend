@@ -192,7 +192,9 @@ pub(crate) fn is_old(at: OffsetDateTime, now: OffsetDateTime) -> bool {
 
 pub(super) fn preview_title(value: &str) -> String {
     let text = crate::fleet::sanitize_terminal_text(value);
-    text.chars().take(240).collect::<String>()
+    super::redact::cut_chars(&text, 240)
+        .unwrap_or(&text)
+        .to_owned()
 }
 
 /// Non-blocking results from standalone sessions. Work and delegated
@@ -212,6 +214,10 @@ pub(crate) fn non_blocking_result(item: &crate::review::ReviewItem) -> bool {
 }
 
 const REVIEWED_NOTE: &str = "Marked reviewed in Older.";
+
+/// The title a paired device's Older preview shows for a question whose own
+/// text is an external wake prompt or names an external row.
+pub(crate) const GENERIC_QUESTION_TITLE: &str = "Question";
 
 pub(crate) async fn on_host(
     collaboration: &super::CollaborationStore,
@@ -246,12 +252,34 @@ pub(crate) async fn on_host(
             .map_err(|error| error.to_string())?
     }
     .into_iter();
+    // A paired device's preview never shows a stored text that is an external
+    // wake prompt or names an external row (a result summary recorded from a
+    // wake before an upgrade): classified here, where the rows are.
+    let device = action.surface == crate::collaboration_audit::DEVICE_SURFACE;
     let mut receipts = Vec::with_capacity(action.items.len());
     for item in action.items {
         if item.kind == Kind::Result {
-            receipts.push(review_result(reviews, item, action.confirm, &action.actor).await);
-        } else if let Some(receipt) = answers.next() {
+            receipts
+                .push(review_result(reviews, item, action.confirm, &action.actor, device).await);
+        } else if let Some(mut receipt) = answers.next() {
+            if let (true, Some(title)) = (device, receipt.title.as_mut()) {
+                if super::stale_external_text(title) {
+                    title.clear();
+                    title.push_str(GENERIC_QUESTION_TITLE);
+                }
+            }
             receipts.push(receipt);
+        }
+    }
+    // Every title left loses any external row's id, whole or cut short by
+    // the title's length limit.
+    if device {
+        for receipt in &mut receipts {
+            for text in receipt.title.iter_mut().chain(receipt.reason.iter_mut()) {
+                if let Some(redacted) = super::redact::redact_text(text) {
+                    *text = redacted;
+                }
+            }
         }
     }
     Ok(receipts)
@@ -262,14 +290,19 @@ async fn review_result(
     item: Fence,
     confirm: bool,
     actor: &str,
+    device: bool,
 ) -> Receipt {
     use crate::review::{ActorKind, DispositionKind, ReviewActor};
-    let result = match reviews.get(item.id.clone()).await {
+    let mut result = match reviews.get(item.id.clone()).await {
         Ok(result) => result,
         Err(error) => return review_error(item, error, confirm),
     };
     if result.generation != item.generation {
         return Receipt::kept(item, "result changed after it was read");
+    }
+    // Only the title read: the disposition below is the stored item's.
+    if device {
+        result.hide_external_summary();
     }
     if !is_old(result.requested_at, OffsetDateTime::now_utc()) || !non_blocking_result(&result) {
         return Receipt::kept(
@@ -318,5 +351,19 @@ fn review_error(item: Fence, error: crate::review::ReviewError, confirm: bool) -
             Receipt::unavailable(item, error.to_string(), confirm)
         }
         _ => Receipt::kept(item, error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    /// An Older title's 240-character cut never ends inside an external
+    /// endpoint's generated id.
+    #[test]
+    fn an_older_title_never_splits_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let title = super::preview_title(&format!("{} {participant} done", "w".repeat(240 - 13)));
+        assert!(!title.contains("external_"), "{title}");
+        assert!(title.starts_with("www"), "{title}");
     }
 }

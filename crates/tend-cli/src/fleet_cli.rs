@@ -602,7 +602,13 @@ pub(crate) async fn run_fleet(
         FleetCommand::Capture { host, pane } => {
             let target = resolve_pane(client, &host, &pane).await?;
             let result = client
-                .fleet_execute(&host, &FleetOperation::Capture { pane: target })
+                .fleet_execute(
+                    &host,
+                    &FleetOperation::Capture {
+                        pane: target,
+                        device: false,
+                    },
+                )
                 .await?;
             if let Some(capture) = result.capture {
                 print!("{capture}");
@@ -1458,7 +1464,10 @@ async fn decide_counts(
             } else {
                 host.alias.as_str()
             };
-            let operation = tend::fleet::FleetOperation::DecisionQueue { limit: 200 };
+            let operation = tend::fleet::FleetOperation::DecisionQueue {
+                limit: 200,
+                external: tend::collaboration::ExternalCards::Include,
+            };
             match tokio::time::timeout(READ, client.fleet_execute(alias, &operation)).await {
                 Ok(Ok(result)) => result
                     .decision_queue

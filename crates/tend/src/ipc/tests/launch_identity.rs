@@ -8,7 +8,8 @@ fn legacy_launch_payloads_decode_without_provenance_or_receipt() {
     assert!(matches!(
         snapshot.body,
         RequestBody::Snapshot {
-            launch_identity: false
+            launch_identity: false,
+            public_omissions: false
         }
     ));
     let event = crate::event::AgentEvent::Started {

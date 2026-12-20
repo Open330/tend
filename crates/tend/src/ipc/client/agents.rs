@@ -81,6 +81,18 @@ impl Client {
         decode_agents(&resp)
     }
 
+    /// The agents, each carrying its own list of the fields a reader other
+    /// than the operator never gets
+    /// ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`],
+    /// [`Agent::public_omit`]).
+    pub async fn snapshot_with_public_omissions(&self) -> Result<Vec<Agent>, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "snapshot", "public_omissions": true,
+        });
+        let resp = self.call(&req).await?;
+        decode_agents(&resp)
+    }
+
     pub async fn refresh_pane_locations(&self, pane: &str) -> Result<(), RuntimeError> {
         let req = serde_json::json!({ "protocol": PROTOCOL_VERSION, "kind": "refresh_pane_locations", "pane": pane });
         self.call_checked(&req).await?;

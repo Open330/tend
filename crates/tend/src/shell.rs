@@ -186,7 +186,9 @@ pub fn powershell() -> &'static Path {
 pub fn program_name(argv0: &str) -> &str {
     let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
     for extension in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
-        if base.len() > extension.len() {
+        // A word ending in non-ASCII text (an argument in Korean) has no
+        // extension there, and must not be split inside a character.
+        if base.len() > extension.len() && base.is_char_boundary(base.len() - extension.len()) {
             let (stem, tail) = base.split_at(base.len() - extension.len());
             if tail.eq_ignore_ascii_case(extension) {
                 return stem;
@@ -306,6 +308,10 @@ mod tests {
         assert_eq!(program_name(r"C:\Users\j\.local\bin\claude.EXE"), "claude");
         assert_eq!(program_name("codex.cmd"), "codex");
         assert_eq!(program_name(".exe"), ".exe");
+        // An argument ending in non-ASCII text (seen in an agent's
+        // ancestry): no extension, and no split inside a character.
+        assert_eq!(program_name("검토해줘에"), "검토해줘에");
+        assert_eq!(program_name("abc에"), "abc에");
     }
 
     #[test]

@@ -175,7 +175,10 @@ pub(super) async fn takeover(
             .await
             .unwrap_or(Ok(()));
         }
-        RequestBody::Subscribe { lagged_markers } => {
+        RequestBody::Subscribe {
+            lagged_markers,
+            public_omissions,
+        } => {
             kind = "subscribe";
             let stream_proto = negotiated.unwrap_or(PROTOCOL_VERSION);
             // Arm the receiver before acknowledging the subscription.
@@ -198,7 +201,13 @@ pub(super) async fn takeover(
             );
             return until_server_shutdown(
                 &mut stopping,
-                stream_transitions(writer, transitions, stream_proto, lagged_markers),
+                stream_transitions(
+                    writer,
+                    transitions,
+                    stream_proto,
+                    lagged_markers,
+                    public_omissions.then(|| Arc::clone(collaboration)),
+                ),
             )
             .await
             .unwrap_or(Ok(()));

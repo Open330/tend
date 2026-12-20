@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS review_events (
 -- was written and the Work is being put back. `applied_at_ns` is set once
 -- the Work and the outcome agree, so a crash anywhere is finished at the
 -- next start, never lost, applied twice, or left contradicting itself.
+-- This install's own secrets, by name, made once and never sent anywhere:
+-- `card_key` keys the queue's card digests (`decision_queue::CardKeys`).
+CREATE TABLE IF NOT EXISTS install_keys (
+    name TEXT PRIMARY KEY,
+    value BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS work_closures (
     item_id TEXT PRIMARY KEY,
     at_ns INTEGER NOT NULL,
@@ -275,6 +281,111 @@ pub struct ReviewDisposition {
     pub accepted_patch: Option<crate::review_evidence::filed::AcceptedPatch>,
 }
 
+/// How a stored summary relates to tend's external wake prompts
+/// ([`ReviewStore::summary_external`]). Absent: stored by a build that did
+/// not classify it, read generic on a device like `external` and
+/// `unknown`; only `ordinary` reads as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryExternal {
+    /// Classified when it was stored: no external wake prompt behind it.
+    /// The only value a device reads the summary as stored under.
+    Ordinary,
+    /// Derived from an external wake prompt.
+    External,
+    /// A decided record's summary tendd could not trace to any agent text
+    /// it sees: possibly from a wake it no longer sees.
+    Unknown,
+}
+
+/// Whether `summary` was derived from the text `source`: a non-empty
+/// piece of it (a first line, a sentence, a prefix cut with or without an
+/// ellipsis), or a line that carries the first sentence of the source's
+/// first line (the whole line when that sentence is short).
+fn derived_from(summary: &str, source: &str) -> bool {
+    let core = summary.trim().trim_end_matches(['…', '.']).trim_end();
+    if core.is_empty() {
+        return false;
+    }
+    if source.contains(core) {
+        return true;
+    }
+    let Some(line) = source.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    // The line's first sentence (which the line itself contains), or the
+    // whole line when that sentence is too short to tell anything apart.
+    let sentence = line.split('.').next().unwrap_or(line).trim();
+    let piece = if sentence.chars().count() >= 8 {
+        sentence
+    } else {
+        line
+    };
+    summary.contains(piece)
+}
+
+/// The summary a paired device reads in place of one stored from an
+/// external wake prompt or naming an external row
+/// ([`ReviewItem::hide_external_summary`]).
+pub const GENERIC_HOME_SUMMARY: &str = "Reviewed in Home";
+/// The prefixes of the idempotency keys Home's actions record (Looks Good,
+/// Send back, Answer): a paired device or public reader gets the prefix
+/// alone ([`ReviewItem::hide_external_summary`]).
+pub const HOME_KEY_PREFIXES: &[&str] = &["home:", "home-sendback:", "home-answer:"];
+
+/// [`GENERIC_HOME_SUMMARY`] for a review not filed from Home.
+pub const GENERIC_SUMMARY: &str = "Result for review";
+
+impl ReviewItem {
+    /// For a paired device or a public reader: the summary as stored only
+    /// when tendd classified it `ordinary` when it was stored
+    /// ([`ReviewStore::summary_external`]) and it names no external row
+    /// ([`crate::collaboration::stale_external_text`]); every other summary
+    /// (external, unknown, or stored by a build that did not classify it,
+    /// returned by an idempotent retry included) reads as a generic one.
+    /// Over-redacting history stored before the upgrade is accepted.
+    pub fn hide_external_summary(&mut self) {
+        if self.summary_external != Some(SummaryExternal::Ordinary)
+            || crate::collaboration::stale_external_text(&self.summary)
+        {
+            let home = self
+                .idempotency_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("home:"));
+            self.summary.clear();
+            self.summary.push_str(if home {
+                GENERIC_HOME_SUMMARY
+            } else {
+                GENERIC_SUMMARY
+            });
+        }
+        // The flag itself is never shown: a device reads a generic summary
+        // the same whatever made it generic.
+        self.summary_external = None;
+        // What Accept bound: its digest is of the raw tree delta (every
+        // changed blob's id), which would confirm content a device's diff
+        // hides. The generation and checkout binding stay.
+        if let Some(patch) = self
+            .disposition
+            .as_mut()
+            .and_then(|disposition| disposition.accepted_patch.as_mut())
+        {
+            patch.digest = None;
+        }
+        // A Home action's key is a digest of the unit as the operator's
+        // board had it (moments a device never sees included): only which
+        // action it was, its prefix, is read.
+        if let Some(key) = &mut self.idempotency_key {
+            if let Some(prefix) = HOME_KEY_PREFIXES
+                .iter()
+                .find(|prefix| key.starts_with(**prefix))
+            {
+                (*prefix).clone_into(key);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewItem {
     pub id: String,
@@ -292,6 +403,16 @@ pub struct ReviewItem {
     pub patch_incomplete: Option<String>,
     /// What to inspect, in the claimer's words.
     pub summary: String,
+    /// Set when the summary was derived (a first line, cut) from one of
+    /// tend's external wake prompts, which the derived text alone no longer
+    /// shows: a device reads such a summary generic. Set only by tendd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_external: Option<SummaryExternal>,
+    /// Only on a queue card: its keyed digests
+    /// ([`crate::decision_queue::CardKeys`]), from the item as stored. Never
+    /// stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_keys: Option<crate::decision_queue::CardKeys>,
     /// Optional caller-supplied pointer to the evidence (a commit, a log
     /// path, a transcript locator). Recorded, never opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +633,13 @@ fn nanos(at: OffsetDateTime) -> i64 {
 pub struct ReviewStore {
     inner: Result<Arc<Mutex<Connection>>, String>,
     works: Option<crate::dashboard::work_store::SharedWorkStore>,
+    /// The daemon's agent rows, whose stored text a filed summary is
+    /// classified against ([`Self::summary_external`]).
+    agents: Option<crate::state::SharedStore>,
+    /// Remote Fleet hosts' agent rows ([`Self::attach_fleet`]).
+    fleet: Arc<std::sync::OnceLock<Arc<crate::fleet::FleetStore>>>,
+    /// [`Self::card_key`], once read.
+    card_key: Arc<std::sync::OnceLock<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for ReviewStore {
@@ -519,6 +647,9 @@ impl std::fmt::Debug for ReviewStore {
         f.debug_struct("ReviewStore")
             .field("available", &self.inner.is_ok())
             .field("captures_patches", &self.works.is_some())
+            .field("classifies_summaries", &self.agents.is_some())
+            .field("reads_fleet", &self.fleet.get().is_some())
+            .field("card_key_read", &self.card_key.get().is_some())
             .finish()
     }
 }
@@ -564,6 +695,9 @@ impl ReviewStore {
         Self {
             inner: Err(reason.into()),
             works: None,
+            agents: None,
+            fleet: Arc::default(),
+            card_key: Arc::default(),
         }
     }
 
@@ -587,7 +721,82 @@ impl ReviewStore {
         Ok(Self {
             inner: Ok(Arc::new(Mutex::new(connection))),
             works: None,
+            agents: None,
+            fleet: Arc::default(),
+            card_key: Arc::default(),
         })
+    }
+
+    /// This install's key for the queue's card digests
+    /// ([`crate::decision_queue::CardKeys`]): 32 random bytes made the first
+    /// time it is asked for and kept in this store, so every reader of this
+    /// host's queue (its dashboard, a Fleet controller, a restart) keys the
+    /// same card alike. `None` while the store cannot be read: cards then
+    /// carry no keys and Home compares them as an older host's.
+    pub async fn card_key(&self) -> Option<[u8; 32]> {
+        if let Some(key) = self.card_key.get() {
+            return Some(*key);
+        }
+        let fresh: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+            .iter()
+            .flat_map(|id| *id.as_bytes())
+            .collect();
+        let stored = self
+            .with(move |connection| {
+                connection.execute(
+                    "INSERT OR IGNORE INTO install_keys (name, value) VALUES ('card_key', ?1)",
+                    [&fresh],
+                )?;
+                Ok(connection.query_row(
+                    "SELECT value FROM install_keys WHERE name = 'card_key'",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?)
+            })
+            .await;
+        let key: [u8; 32] = match stored {
+            Ok(value) => value.try_into().ok()?,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the card digest key");
+                return None;
+            }
+        };
+        Some(*self.card_key.get_or_init(|| key))
+    }
+
+    /// This install's key can no longer be read (its table is gone), as
+    /// when the store fails under it ([`Self::card_key`] is `None`).
+    #[cfg(all(test, feature = "dashboard"))]
+    pub(crate) async fn break_card_key(&self) {
+        self.with(|connection| {
+            connection.execute_batch("DROP TABLE install_keys")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A review as a build before summaries were classified stored it:
+    /// without `summary_external`.
+    #[cfg(all(test, feature = "dashboard"))]
+    pub(crate) async fn forget_summary_class(&self, id: &str) {
+        let id = id.to_owned();
+        self.with(move |connection| {
+            let body: String = connection.query_row(
+                "SELECT body FROM review_items WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let mut item: ReviewItem = serde_json::from_str(&body)?;
+            item.summary_external = None;
+            connection.execute(
+                "UPDATE review_items SET body = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&item)?],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     async fn with<T: Send + 'static>(
@@ -609,6 +818,107 @@ impl ReviewStore {
     pub fn with_work_store(mut self, works: crate::dashboard::work_store::SharedWorkStore) -> Self {
         self.works = Some(works);
         self
+    }
+
+    /// Classify every filed summary against the daemon's agent rows
+    /// ([`Self::summary_external`]).
+    #[must_use]
+    pub fn with_agents(mut self, agents: crate::state::SharedStore) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// Remote Fleet hosts' agent rows, as this daemon's Fleet store last
+    /// saw them: a summary Tend for Mac derived from a remote agent is
+    /// classified against them too ([`Self::summary_external`]). Set once,
+    /// after the Fleet manager starts; every clone of this store shares it.
+    pub fn attach_fleet(&self, fleet: Arc<crate::fleet::FleetStore>) {
+        let _ = self.fleet.set(fleet);
+    }
+
+    /// Every stored text of every agent row this daemon can see, local and
+    /// remote ([`Self::attach_fleet`]).
+    async fn agent_texts(&self) -> Vec<String> {
+        let mut rows = match &self.agents {
+            Some(agents) => agents.snapshot().await,
+            None => Vec::new(),
+        };
+        if let Some(fleet) = self.fleet.get() {
+            let snapshot = fleet.snapshot_selected(None).await;
+            rows.extend(
+                snapshot
+                    .hosts
+                    .into_iter()
+                    .filter(|host| !host.local)
+                    .filter_map(|host| host.remote)
+                    .flat_map(|remote| remote.agents),
+            );
+        }
+        rows.into_iter()
+            .flat_map(|agent| {
+                [
+                    agent.last_prompt,
+                    agent.last_response,
+                    agent.recap,
+                    agent.ai_title,
+                    agent.last_notification,
+                    agent.awaiting_reply.map(|reply| reply.question),
+                ]
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// How a summary being filed reads to a device, decided here by tendd
+    /// from the whole stored text, whatever the client said:
+    /// [`SummaryExternal::External`] when the summary itself is one of
+    /// tend's external wake prompts (or names an external row), or was
+    /// derived from one an agent row holds, local or on a Fleet host (a
+    /// first line, a sentence, a cut prefix of a wake prompt, response,
+    /// recap, title or notice, or a line built around such a wake's first
+    /// sentence). With `traced` (a decided record: Home's Looks Good and
+    /// Send Back, from any client), a summary tendd cannot trace to any
+    /// agent text it can see is [`SummaryExternal::Unknown`], which a device
+    /// reads generic too: it may come from a wake tendd no longer sees.
+    /// Tend for Mac and any other client send a summary they derived
+    /// themselves without a flag; this is what keeps a device from reading
+    /// it. Over-matching only makes a device read the summary generic.
+    pub(crate) async fn summary_external(
+        &self,
+        new: &NewReview,
+        traced: bool,
+    ) -> Option<SummaryExternal> {
+        if crate::collaboration::stale_external_text(&new.summary)
+            || crate::collaboration::holds_external_wake(&new.summary)
+        {
+            return Some(SummaryExternal::External);
+        }
+        let texts = self.agent_texts().await;
+        // Any trace of a wake, however loose, makes it external: that only
+        // ever makes a device read it generic.
+        if texts.iter().any(|text| {
+            crate::collaboration::holds_external_wake(text) && derived_from(&new.summary, text)
+        }) {
+            return Some(SummaryExternal::External);
+        }
+        if !traced {
+            // An agent's own words for its result, not derived from a wake.
+            return Some(SummaryExternal::Ordinary);
+        }
+        // Ordinary only on strong evidence: the summary is exactly the line
+        // Home derives from one agent text ([`crate::home_board::first_line`])
+        // or that whole text. A piece of a text, or a text found inside the
+        // summary, is no evidence: anything weaker is unknown.
+        let summary = new.summary.trim();
+        let traced_exactly = texts.iter().any(|text| {
+            text.trim() == summary
+                || crate::home_board::first_line(text).is_some_and(|line| line == summary)
+        });
+        Some(if traced_exactly {
+            SummaryExternal::Ordinary
+        } else {
+            SummaryExternal::Unknown
+        })
     }
 
     pub(crate) async fn capture_patch(
@@ -694,6 +1004,7 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
+            summary_external: self.summary_external(&new, false).await,
             new,
         };
         self.with(move |connection| {
@@ -734,10 +1045,15 @@ impl ReviewStore {
         patch: Option<crate::review_evidence::filed::FiledPatch>,
     ) -> Result<Option<ReviewItem>, ReviewError> {
         new.validate()?;
+        let summary_external = self.summary_external(&new, false).await;
         self.with(move |connection| {
             create_turn_result(
                 connection,
-                Filing { new, patch },
+                Filing {
+                    new,
+                    patch,
+                    summary_external,
+                },
                 verification,
                 binding,
                 &claim,
@@ -785,6 +1101,7 @@ impl ReviewStore {
         new.validate()?;
         let filed = Filing {
             patch: self.capture_patch(&new).await,
+            summary_external: self.summary_external(&new, false).await,
             new,
         };
         self.with(move |connection| {
@@ -951,6 +1268,22 @@ impl ReviewStore {
         kind: DispositionKind,
         note: Option<String>,
     ) -> Result<ReviewItem, ReviewError> {
+        self.record_classified(new, kind, note, false).await
+    }
+
+    /// [`Self::record`] with the classification of the text its summary
+    /// was derived from: `summary_external` when that whole text was one of
+    /// tend's external wake prompts (Home's Looks Good on a unit whose line
+    /// came from one). The flag is stored with the record, so a device's
+    /// history and a replay read the summary generic
+    /// ([`ReviewItem::hide_external_summary`]).
+    pub async fn record_classified(
+        &self,
+        new: NewReview,
+        kind: DispositionKind,
+        note: Option<String>,
+        summary_external: bool,
+    ) -> Result<ReviewItem, ReviewError> {
         new.validate()?;
         if new.idempotency_key.is_none() {
             return Err(ReviewError::Invalid(
@@ -960,9 +1293,17 @@ impl ReviewStore {
         if let Some(note) = &note {
             bounded("note", note, MAX_NOTE_BYTES, Text::Prose)?;
         }
+        // The caller's classification only adds: tendd classifies every
+        // summary itself.
+        let summary_external = if summary_external {
+            Some(SummaryExternal::External)
+        } else {
+            self.summary_external(&new, true).await
+        };
         let filed = Filing {
             patch: self.capture_patch(&new).await,
             new,
+            summary_external,
         };
         self.with(move |connection| {
             record(connection, filed, kind, note, OffsetDateTime::now_utc())
@@ -1492,6 +1833,9 @@ fn load(connection: &Connection, id: &str) -> Result<Option<ReviewItem>, ReviewE
 struct Filing {
     new: NewReview,
     patch: Option<crate::review_evidence::filed::FiledPatch>,
+    /// The summary was derived from an external wake prompt
+    /// ([`ReviewItem::summary_external`]).
+    summary_external: Option<SummaryExternal>,
 }
 
 fn accepted_patch(
@@ -1571,7 +1915,11 @@ fn insert(
     binding: Option<crate::launch_identity::LaunchBinding>,
     now: OffsetDateTime,
 ) -> Result<ReviewItem, ReviewError> {
-    let Filing { new, patch } = filing;
+    let Filing {
+        new,
+        patch,
+        summary_external,
+    } = filing;
     let target_key = new.target.key();
     let previous: i64 = tx.query_row(
         "SELECT COALESCE(MAX(generation), 0) FROM review_items WHERE target_key = ?1",
@@ -1590,6 +1938,8 @@ fn insert(
             crate::review_evidence::DiffStatus::Available { .. } => None,
         }),
         summary: new.summary,
+        summary_external,
+        card_keys: None,
         anchor: new.anchor,
         idempotency_key: new.idempotency_key,
         requested_at: now,
@@ -1994,6 +2344,61 @@ fn dispose(
 
 #[cfg(test)]
 mod tests {
+    /// A device's copy of a decided review: what Accept bound keeps its
+    /// generation and checkout binding, never the raw tree delta's digest.
+    #[test]
+    fn a_devices_review_never_carries_the_accepted_patch_digest() {
+        use crate::review_evidence::filed::AcceptedPatch;
+        let mut item = ReviewItem {
+            id: "rv_1".into(),
+            target: ReviewTarget::Session {
+                provider: None,
+                session_id: "s".into(),
+            },
+            generation: 2,
+            verification: None,
+            patch_incomplete: None,
+            summary: "done".into(),
+            summary_external: Some(SummaryExternal::Ordinary),
+            card_keys: None,
+            anchor: None,
+            idempotency_key: None,
+            requested_at: OffsetDateTime::UNIX_EPOCH,
+            requested_by: ReviewActor {
+                kind: ActorKind::Agent,
+                label: None,
+            },
+            decision: None,
+            disposition: Some(ReviewDisposition {
+                kind: DispositionKind::Accepted,
+                by: ReviewActor {
+                    kind: ActorKind::User,
+                    label: None,
+                },
+                at: OffsetDateTime::UNIX_EPOCH,
+                note: None,
+                submission: None,
+                accepted_patch: Some(AcceptedPatch {
+                    digest: Some("d".repeat(64)),
+                    base_revision: None,
+                    incomplete: None,
+                    generation: 2,
+                    checkout_digest: "c".repeat(64),
+                }),
+            }),
+            work_close: None,
+            bound_by_launch: None,
+        };
+        let owner = serde_json::to_string(&item).unwrap();
+        assert!(owner.contains(&"d".repeat(64)));
+        item.hide_external_summary();
+        let device = serde_json::to_value(&item).unwrap();
+        let patch = &device["disposition"]["accepted_patch"];
+        assert!(patch.get("digest").is_none(), "{device}");
+        assert_eq!(patch["generation"], 2);
+        assert!(!device.to_string().contains(&"d".repeat(64)), "{device}");
+    }
+
     use super::*;
 
     fn session(id: &str) -> ReviewTarget {
@@ -2017,6 +2422,141 @@ mod tests {
         }
     }
 
+    /// A summary stored by a build that did not classify it (no
+    /// `summary_external`) reads generic for a device, also when an
+    /// idempotent retry returns it; the owner reads it as stored. A summary
+    /// classified ordinary reads as stored for both.
+    #[tokio::test]
+    async fn a_legacy_unclassified_summary_reads_generic_on_a_device() {
+        let reviews = ReviewStore::in_memory();
+        let legacy = reviews
+            .with(|connection| {
+                let mut new = claim(session("legacy"), Some("home:legacy"));
+                new.summary = "Built the parser".into();
+                create(
+                    connection,
+                    Filing {
+                        new,
+                        patch: None,
+                        summary_external: None,
+                    },
+                    None,
+                    None,
+                    OffsetDateTime::now_utc(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy.summary_external, None);
+        // An idempotent retry of the same key returns the stored item.
+        let mut retry = claim(session("legacy"), Some("home:legacy"));
+        retry.summary = "Built the parser".into();
+        let returned = reviews
+            .record(retry, DispositionKind::Accepted, None)
+            .await
+            .unwrap();
+        assert_eq!(returned.id, legacy.id);
+        assert_eq!(returned.summary, "Built the parser");
+        let mut device = returned.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, GENERIC_HOME_SUMMARY);
+        assert_eq!(device.summary_external, None);
+        // A summary classified when it was stored reads as stored.
+        let mut fresh = claim(session("fresh"), None);
+        fresh.summary = "Built the lexer".into();
+        let item = reviews.create(fresh).await.unwrap();
+        assert_eq!(item.summary_external, Some(SummaryExternal::Ordinary));
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, "Built the lexer");
+        assert_eq!(device.summary_external, None);
+    }
+
+    /// Two Looks Good records of the same unit whose keys differ only in
+    /// the digest (the operator's copy changed in a moment a device never
+    /// sees), a Send back and an agent's own key: a device reads each Home
+    /// key as its action's prefix alone, the same for both records, and an
+    /// agent's key as it is.
+    #[tokio::test]
+    async fn a_device_reads_a_home_key_as_its_prefix() {
+        let reviews = ReviewStore::in_memory();
+        let mut keys = Vec::new();
+        for key in [
+            "home:aa11",
+            "home:bb22",
+            "home-sendback:cc33",
+            "agent-key-1",
+        ] {
+            let item = reviews
+                .create(claim(session(key), Some(key)))
+                .await
+                .unwrap();
+            let mut device = item.clone();
+            device.hide_external_summary();
+            keys.push(device.idempotency_key);
+        }
+        assert_eq!(keys[0].as_deref(), Some("home:"));
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[2].as_deref(), Some("home-sendback:"));
+        assert_eq!(keys[3].as_deref(), Some("agent-key-1"));
+    }
+
+    /// A paired device's Older preview never shows a result summary stored
+    /// from an external wake (before an upgrade): the host that holds it
+    /// reads it as a generic one for the `ios` surface; anyone else reads it
+    /// as stored.
+    #[tokio::test]
+    async fn a_device_older_preview_never_shows_a_stored_wake_summary() {
+        use crate::collaboration::{
+            older::{self, Fence, Kind, OnHost, Status},
+            CollaborationOptions, CollaborationStore,
+        };
+        let wake = "[tend] reply from unknown@ about your external assignment";
+        let reviews = ReviewStore::in_memory();
+        let item = reviews
+            .with(|connection| {
+                let mut new = claim(session("standalone"), None);
+                new.summary = wake.into();
+                create(
+                    connection,
+                    Filing {
+                        new,
+                        patch: None,
+                        summary_external: None,
+                    },
+                    None,
+                    None,
+                    OffsetDateTime::now_utc() - time::Duration::days(4),
+                )
+            })
+            .await
+            .unwrap();
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let registry = crate::state::Store::default();
+        let preview = |surface: &str| OnHost {
+            node_id: None,
+            items: vec![Fence {
+                id: item.id.clone(),
+                kind: Kind::Result,
+                generation: item.generation,
+            }],
+            confirm: false,
+            actor: "operator".into(),
+            surface: surface.into(),
+        };
+        let device = older::on_host(&collaboration, &registry, &reviews, preview("ios"))
+            .await
+            .unwrap();
+        assert_eq!(device[0].status, Status::Eligible);
+        assert_eq!(device[0].title.as_deref(), Some(GENERIC_SUMMARY));
+        let web = older::on_host(&collaboration, &registry, &reviews, preview("web"))
+            .await
+            .unwrap();
+        assert_eq!(web[0].title.as_deref(), Some(wake));
+        // The stored item is unchanged.
+        assert_eq!(reviews.get(item.id.clone()).await.unwrap().summary, wake);
+    }
+
     #[tokio::test]
     async fn older_marks_only_standalone_non_blocking_results_reviewed() {
         use crate::collaboration::{
@@ -2032,6 +2572,7 @@ mod tests {
                     Filing {
                         new: claim(session("standalone"), None),
                         patch: None,
+                        summary_external: None,
                     },
                     None,
                     None,
@@ -2047,6 +2588,7 @@ mod tests {
                     Filing {
                         new: options,
                         patch: None,
+                        summary_external: None,
                     },
                     None,
                     None,

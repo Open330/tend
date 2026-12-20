@@ -99,6 +99,7 @@ fn request_state(
     request: &crate::collaboration::CollaborationRequest,
     mine: &Submission,
     seen: Option<u64>,
+    device: bool,
 ) -> Checked {
     match &request.reply {
         Some(reply) if is_mine(reply.submission.as_deref(), mine) => {
@@ -108,6 +109,7 @@ fn request_state(
             reply,
             Some(mine),
             format!("request {} is already answered", request.id),
+            device,
         )),
         None if request.status.is_terminal() => gone(),
         None => undecided(seen, request.generation()),
@@ -131,14 +133,18 @@ pub(in crate::dashboard) async fn check_handler(
         }
         Err(response) => return *response,
     };
-    let (code, body) = check_submission(&state, &check, &mine).await;
+    let (code, body) = check_submission(&state, &check, &mine, device.is_some()).await;
     (code, Json(body)).into_response()
 }
 
+/// `device`: a paired device asking, which never learns anything about an
+/// external participant's card ([`crate::collaboration::hidden_from_devices`]):
+/// one reads as gone, here or on a Fleet host, its answer never returned.
 pub(in crate::dashboard) async fn check_submission(
     state: &AppState,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
     let hosts = fleet_hosts(state).await;
     let remote = check
@@ -149,8 +155,8 @@ pub(in crate::dashboard) async fn check_submission(
         return ok(json!({ "state": "unknown" }));
     }
     match (check.kind, remote) {
-        (CheckKind::Request, None) => request_local(state, check, mine).await,
-        (CheckKind::Review, None) => review_local(state, check, mine).await,
+        (CheckKind::Request, None) => request_local(state, check, mine, device).await,
+        (CheckKind::Review, None) => review_local(state, check, mine, device).await,
         (kind, Some(alias)) => {
             let host = hosts.iter().find(|host| host.alias == alias && !host.local);
             if check.host_node.as_ref().is_some_and(|expected| {
@@ -165,25 +171,41 @@ pub(in crate::dashboard) async fn check_submission(
                 return refused(StatusCode::NOT_FOUND, format!("no Fleet host {alias}"));
             };
             match kind {
-                CheckKind::Request => request_remote(fleet, host, check, mine).await,
-                CheckKind::Review => review_remote(fleet, host, check, mine).await,
+                CheckKind::Request => request_remote(fleet, host, check, mine, device).await,
+                CheckKind::Review => review_remote(fleet, host, check, mine, device).await,
             }
         }
     }
 }
 
-async fn request_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
+async fn request_local(
+    state: &AppState,
+    check: &SubmissionCheck,
+    mine: &Submission,
+    device: bool,
+) -> Checked {
     use crate::collaboration::CollaborationError as E;
     match state.collaboration.peek_for(&console(), &check.id).await {
-        Ok(request) => request_state(&request, mine, check.generation),
+        // Sent by or to an external participant: no such request for a
+        // device (the read never acknowledges a reply).
+        Ok(request) if device && crate::collaboration::involves_external(&request) => gone(),
+        Ok(request) => request_state(&request, mine, check.generation, device),
         Err(E::NotFound(_)) => gone(),
         Err(e @ E::NotParticipant(_)) => refused(StatusCode::FORBIDDEN, e.to_string()),
         Err(other) => refused(StatusCode::SERVICE_UNAVAILABLE, other.to_string()),
     }
 }
 
-async fn review_local(state: &AppState, check: &SubmissionCheck, mine: &Submission) -> Checked {
-    match review_check(check, mine).read(&state.reviews).await {
+async fn review_local(
+    state: &AppState,
+    check: &SubmissionCheck,
+    mine: &Submission,
+    device: bool,
+) -> Checked {
+    match review_check(check, mine)
+        .read_for(&state.reviews, device)
+        .await
+    {
         Ok(receipt) => ok(receipt),
         Err(error) => refused(StatusCode::SERVICE_UNAVAILABLE, error),
     }
@@ -202,22 +224,41 @@ async fn request_remote(
     host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
     let alias = &host.alias;
+    // A paired device's check goes only to a host that reads without
+    // acknowledging a reply and treats it as a device's: elsewhere every id
+    // reads alike, as not known. The owner reads as before.
+    let unknown = || ok(json!({ "state": "unknown" }));
+    if device && !crate::dashboard::decisions::device_decisions(host) {
+        return unknown();
+    }
     let read = read_on_host(
         fleet,
         host,
         FleetOperation::CollaborationGet {
             pane: console_route(),
             request_id: check.id.clone(),
+            peek: device,
+            device,
         },
     )
     .await;
     match read {
         Ok(result) => match result.collaboration_request {
+            // Sent by or to an external participant: no such request for a
+            // device, whoever it was addressed to.
+            Some(request)
+                if request.id == check.id
+                    && device
+                    && crate::collaboration::involves_external(&request) =>
+            {
+                gone()
+            }
             Some(request) if request.id == check.id => {
                 if request.to.console {
-                    let (code, mut body) = request_state(&request, mine, check.generation);
+                    let (code, mut body) = request_state(&request, mine, check.generation, device);
                     if crate::collaboration::start_failed::is_start_item(&request) {
                         if let Some(receipt) = body.get_mut("receipt") {
                             receipt["host"] = json!(alias);
@@ -231,30 +272,51 @@ async fn request_remote(
                     )
                 }
             }
+            // A device's read never tells an id the host would not show it
+            // from one it does not have.
+            Some(_) if device => gone(),
             Some(_) => refused(
                 StatusCode::BAD_GATEWAY,
                 format!("{alias} answered for another request"),
             ),
             None => gone(),
         },
+        // The Fleet manager refused a device's read to a relay that does
+        // not take one (newer than the snapshot said): as on such a host.
+        Err(error) if device && error.contains(crate::fleet::DEVICE_DECISION_REFUSED) => unknown(),
+        // The source daemon refuses a device's read of an external row as
+        // an unknown id; a refusal for not being addressed reads the same.
         Err(error) if error.contains("not found") => gone(),
+        Err(error) if device && error.contains("does not belong to the calling participant") => {
+            gone()
+        }
         Err(error) => refused(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }
 }
 
+/// `device`: a paired device's check goes only to a host whose decision
+/// reads leave external cards out at the source
+/// ([`crate::dashboard::decisions::filters_external`]), as every other device
+/// read does; elsewhere every id reads alike, as not known. Its fallback
+/// lists are read without external cards, so they cannot push a review past
+/// a page. The owner reads as before.
 async fn review_remote(
     fleet: &FleetRuntime,
     host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
+    if device && !crate::dashboard::decisions::filters_external(host) {
+        return ok(json!({ "state": "unknown" }));
+    }
     if !host
         .capabilities
         .iter()
         .any(|capability| capability == crate::decision::SUBMISSION_CHECK_CAPABILITY)
     {
         if host.state == FleetHostState::Online && host.mode == HostAccessMode::Control {
-            return review_from_lists(fleet, host, check, mine).await;
+            return review_from_lists(fleet, host, check, mine, device).await;
         }
         return ok(json!({ "state": "unknown" }));
     }
@@ -263,6 +325,7 @@ async fn review_remote(
         host,
         FleetOperation::ReviewSubmissionCheck {
             check: review_check(check, mine),
+            device,
         },
     )
     .await;
@@ -300,6 +363,7 @@ async fn review_from_lists(
     host: &FleetHostSnapshot,
     check: &SubmissionCheck,
     mine: &Submission,
+    device: bool,
 ) -> Checked {
     use crate::decision_queue::{DecidedItem, PendingItem, MAX_QUEUE_LIMIT};
 
@@ -308,6 +372,11 @@ async fn review_from_lists(
         host,
         FleetOperation::DecisionQueue {
             limit: MAX_QUEUE_LIMIT,
+            external: if device {
+                crate::collaboration::ExternalCards::Hide
+            } else {
+                crate::collaboration::ExternalCards::Include
+            },
         },
     )
     .await;
@@ -335,6 +404,7 @@ async fn review_from_lists(
         FleetOperation::DecisionHistory {
             limit: MAX_QUEUE_LIMIT,
             include_closures: false,
+            hide_external: device,
         },
     )
     .await;
@@ -366,6 +436,7 @@ async fn review_from_lists(
                     recorded,
                     Some(mine),
                     format!("review {} is already decided", item.id),
+                    device,
                 ));
             }
         }

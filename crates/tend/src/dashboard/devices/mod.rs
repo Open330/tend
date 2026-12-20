@@ -53,6 +53,12 @@ mod followup;
 #[cfg(test)]
 pub(in crate::dashboard) mod followup_tests;
 mod operate;
+
+/// The device fleet cut, for the dashboard's tests.
+#[cfg(test)]
+pub(crate) fn operate_cut_for_test(snapshot: &serde_json::Value) -> serde_json::Value {
+    operate::cut(snapshot)
+}
 mod push;
 mod refresh;
 mod routes;
@@ -1101,6 +1107,11 @@ impl Devices {
     }
 }
 
-pub(in crate::dashboard) fn turn_board(board: &serde_json::Value) -> serde_json::Value {
-    operate::device_board(board, None)
+/// The Your turn board for `/api/decisions/turn`: the device projection for a
+/// paired device (`device: true`), the unchanged one for the operator.
+pub(in crate::dashboard) fn turn_board(
+    board: &serde_json::Value,
+    device: bool,
+) -> serde_json::Value {
+    operate::project_board(board, None, device)
 }

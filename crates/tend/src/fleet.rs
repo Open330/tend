@@ -125,6 +125,41 @@ pub const FLEET_DECISION_SUBMISSION_CAPABILITY: &str = "fleet_decision_submissio
 /// Relay capability: the relay answers [`RelayRequest::DecisionHistory`]
 /// with its host's past decisions, read as the operator console.
 pub const FLEET_DECISION_HISTORY_CAPABILITY: &str = "fleet_decision_history_v1";
+/// Relay capability: [`RelayRequest::DecisionQueue`] takes `external` and
+/// [`RelayRequest::DecisionHistory`] takes `hide_external`, and passes them
+/// to its host's daemon, so a paired device's read of that host leaves
+/// external participants' cards out at the source. The controller sends
+/// them only to a relay that advertises this; for any other it strips those
+/// cards after the read (they can then still take page slots there).
+pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_external_filter_v1";
+/// Relay capability: [`RelayRequest::DecisionQueue`] takes `external:
+/// "ordinary"` and passes it to its host's daemon
+/// ([`crate::decision_queue::DECISION_ORDINARY_CAPABILITY`]), so the
+/// operator's board reads that host's ordinary cards without external ones
+/// taking page slots. Advertised only over such a daemon; the controller
+/// sends `ordinary` only to a relay that advertises this, and reads any
+/// other host as before.
+pub const FLEET_DECISION_ORDINARY_CAPABILITY: &str = "fleet_decision_ordinary_v1";
+/// Relay capability: its daemon redacts the device reads it answers and
+/// classifies their text at the source
+/// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
+/// Advertised only over such a daemon. A paired device reads a host's
+/// decisions, history and Older titles only from a relay with this and
+/// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`] in its live hello; the
+/// Fleet manager refuses a device-flagged read to any other at dispatch.
+pub const FLEET_DEVICE_REDACTION_CAPABILITY: &str = "fleet_device_redaction_v3";
+/// Relay capability: a paired device's decisions are safe to send to this
+/// host. Its relay answers [`RelayRequest::CollaborationGet`] with `peek`
+/// without marking a reply read, and its daemon reads a relayed device
+/// decision (`via_fleet.surface: "ios"`) on an external participant's card
+/// as an unknown id ([`crate::decision_queue::DEVICE_DECISIONS_CAPABILITY`]).
+/// The controller sends a device's answer, Seen, Keep, Close all and
+/// receipt check only to a host that advertises it, and answers a device as
+/// for an unknown id otherwise.
+pub const FLEET_DEVICE_DECISIONS_CAPABILITY: &str = "fleet_device_decisions_v2";
+/// How a Fleet manager's refusal of a device decision to a relay without
+/// [`FLEET_DEVICE_DECISIONS_CAPABILITY`] begins.
+pub const DEVICE_DECISION_REFUSED: &str = "device decision refused";
 /// Relay capability: [`RelayRequest::DecisionHistory`] takes
 /// `include_closures` and passes it to its host's daemon.
 pub const FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY: &str = "fleet_decision_history_closures_v1";
@@ -184,6 +219,11 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     crate::review_evidence::CAPABILITY,
     FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
+    FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+    FLEET_DECISION_ORDINARY_CAPABILITY,
+    FLEET_DEVICE_REDACTION_CAPABILITY,
+    FLEET_DEVICE_DECISIONS_CAPABILITY,
+    FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
@@ -489,6 +529,110 @@ pub struct RemoteSnapshot {
     pub projects: crate::home_board::ProjectObservation,
 }
 
+/// `hello` capability: every agent record the relay sends (its snapshot's
+/// and each transition's) carries, inside the record, the fields of that
+/// record a reader other than the operator never gets
+/// ([`crate::state::Agent::public_omit`], classified by that host's own
+/// tendd from that record: its external wake prompts and any field naming
+/// one of its external rows). Advertised only over a daemon with
+/// [`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`].
+pub const FLEET_AGENT_PUBLIC_VIEW_CAPABILITY: &str = "fleet_agent_public_view_v1";
+
+/// The fields of a Fleet host's agent row that carry no text an agent or a
+/// participant wrote: what a reader other than the operator gets of an agent
+/// on a host that does not classify its own ([`public_remote_agents`]).
+const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
+    "kind",
+    "agent_session_id",
+    "surface",
+    "pane",
+    "tmux_socket",
+    "tmux_session",
+    "cwd",
+    "pid",
+    "state",
+    "model",
+    "context_used_pct",
+    "rate_limited_until",
+    "rate_limit_scope",
+    "started_at",
+    "last_activity_at",
+    "state_entered_at",
+    "last_event_at",
+    "last_prompt_at",
+    "last_response_at",
+    "working_unverified_since",
+];
+
+/// `agent` with only [`STRUCTURAL_AGENT_FIELDS`]: no text an agent or a
+/// participant wrote.
+#[must_use]
+pub fn structural_agent(agent: &serde_json::Value) -> serde_json::Value {
+    let mut row = agent.clone();
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
+    }
+    row
+}
+
+/// A serialized Fleet snapshot (its `hosts`), or one host, as a reader other
+/// than the operator gets its other hosts' agents: from a host that
+/// classifies its own ([`FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]), each agent
+/// without the fields its own record lists
+/// ([`crate::state::Agent::public_omit`]); a record that carries no list of
+/// its own, or any agent from another host, without any free text
+/// ([`STRUCTURAL_AGENT_FIELDS`] only). No list ever applies to a record but
+/// the one carrying it. This host's own row is left to its own scrub. The
+/// lists are taken out either way.
+pub fn public_remote_agents(value: &mut serde_json::Value) {
+    if let Some(hosts) = value
+        .get_mut("hosts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        hosts.iter_mut().for_each(public_remote_agents);
+        return;
+    }
+    let Some(host) = value.as_object_mut() else {
+        return;
+    };
+    let capable = host
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter()
+                .any(|c| c.as_str() == Some(FLEET_AGENT_PUBLIC_VIEW_CAPABILITY))
+        });
+    let local = host.get("local") == Some(&serde_json::Value::Bool(true));
+    let Some(remote) = host
+        .get_mut("remote")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for agent in remote
+        .get_mut("agents")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let Some(row) = agent.as_object_mut() else {
+            continue;
+        };
+        let listed = row.remove("public_omit");
+        if local {
+            continue;
+        }
+        match listed.as_ref().and_then(serde_json::Value::as_array) {
+            Some(fields) if capable => {
+                for field in fields.iter().filter_map(serde_json::Value::as_str) {
+                    row.remove(field);
+                }
+            }
+            _ => row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str())),
+        }
+    }
+}
+
 /// How long an accepted task stays in [`RemoteSnapshot::owned_tasks`]:
 /// Home's "Earlier" cut for finished units.
 pub const OWNED_TASK_WINDOW: time::Duration = time::Duration::days(7);
@@ -657,6 +801,12 @@ pub enum RelayRequest {
     Capture {
         request_id: String,
         pane: PaneKey,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CaptureWindow {
         request_id: String,
@@ -703,6 +853,14 @@ pub enum RelayRequest {
         /// without it. An older relay ignores this and sends the queue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_unchanged: Option<String>,
+        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`] (`ordinary`:
+        /// [`FLEET_DECISION_ORDINARY_CAPABILITY`]); never sent as
+        /// `include`, so an older relay sees the request it knows.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::collaboration::ExternalCards::is_include"
+        )]
+        external: crate::collaboration::ExternalCards,
     },
     /// Read the diff bound to one of the relay host's review items.
     ReviewEvidenceDiff {
@@ -712,6 +870,12 @@ pub enum RelayRequest {
     ReviewSubmissionCheck {
         request_id: String,
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         request_id: String,
@@ -760,6 +924,10 @@ pub enum RelayRequest {
         /// an older relay sees the request it knows.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_closures: bool,
+        /// [`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]; never sent as
+        /// `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_external: bool,
     },
     CollaborationSend {
         request_id: String,
@@ -791,6 +959,15 @@ pub enum RelayRequest {
         request_id: String,
         pane: PaneKey,
         collaboration_request_id: String,
+        /// As for [`FleetOperation::CollaborationGet`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peek: bool,
+        /// A paired device's read: the relay answers it only over a daemon
+        /// with [`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]
+        /// on that very connection, redacted with that host's external row
+        /// ids ([`FLEET_DEVICE_REDACTION_CAPABILITY`]). Never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationClaim {
         request_id: String,
@@ -811,6 +988,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationReplyContract {
         request_id: String,
@@ -821,6 +1003,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// A person's answer to a question addressed to this host's operator
     /// console, checked against `generation` and recorded under
@@ -834,6 +1021,11 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         submission: crate::decision::Submission,
+        /// A paired device's answer ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]
+        /// relays only): the daemon refuses it on an external row as on an
+        /// unknown id, decided under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// Run an allowlisted `tend work …` argv on the remote node with its own
     /// binary. Advertised by [`FLEET_WORK_COMMAND_CAPABILITY`].
@@ -979,6 +1171,10 @@ pub enum FleetOperation {
     Refresh,
     Capture {
         pane: PaneKey,
+        /// A paired device's capture: redacted at the source host
+        /// ([`FLEET_DEVICE_REDACTION_CAPABILITY`], checked at dispatch).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CaptureWindow {
         window: WindowKey,
@@ -1019,6 +1215,13 @@ pub enum FleetOperation {
     /// its operator, waiting agents, open review items). Read-only.
     DecisionQueue {
         limit: usize,
+        /// External participants' cards left out or alone, for a paired
+        /// device ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]).
+        #[serde(
+            default,
+            skip_serializing_if = "crate::collaboration::ExternalCards::is_include"
+        )]
+        external: crate::collaboration::ExternalCards,
     },
     /// Read one review’s stored result from its source host. Requires control scope.
     ReviewEvidenceDiff {
@@ -1026,6 +1229,13 @@ pub enum FleetOperation {
     },
     ReviewSubmissionCheck {
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device asks: sent only to a relay that leaves external
+        /// cards out of its decision reads at the source
+        /// ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]), checked by the
+        /// Fleet manager against the relay connected now; the relay
+        /// redacts the receipt ([`FLEET_DEVICE_REDACTION_CAPABILITY`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         recovery: crate::collaboration::start_failed::StartRecovery,
@@ -1071,6 +1281,10 @@ pub enum FleetOperation {
         /// Also tend's own closures (`fleet_decision_history_closures_v1`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_closures: bool,
+        /// Leave external participants' cards out, for a paired device
+        /// ([`FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hide_external: bool,
     },
     CollaborationSend {
         pane: PaneKey,
@@ -1091,6 +1305,15 @@ pub enum FleetOperation {
     CollaborationGet {
         pane: PaneKey,
         request_id: String,
+        /// Read without marking a reply read
+        /// ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]); never sent as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        peek: bool,
+        /// A paired device's read: dispatched only to a relay that
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`] and
+        /// [`FLEET_DEVICE_REDACTION_CAPABILITY`], which redacts it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationClaim {
         pane: PaneKey,
@@ -1108,6 +1331,12 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(deserialize_with = "crate::collaboration::deserialize_report_input")]
         report: Option<crate::collaboration::TaskReport>,
+        /// A paired device's answer (an older host's unkeyed one):
+        /// dispatched only to a relay that advertises
+        /// [`FLEET_DEVICE_DECISIONS_CAPABILITY`], and carried on to the
+        /// daemon, which decides it under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// `fleet_decision_submission_v1`: answer a question addressed to the
     /// host's operator console as the person, checked and recorded in the
@@ -1119,6 +1348,11 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<u64>,
         submission: crate::decision::Submission,
+        /// A paired device's answer: dispatched only to a relay that
+        /// advertises [`FLEET_DEVICE_DECISIONS_CAPABILITY`], and carried on
+        /// to the daemon, which decides it under its transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// Run an allowlisted `tend work …` argv on the host and return its exit
     /// code and streams in the `command_*` result fields. See
@@ -1171,6 +1405,11 @@ pub struct FleetDecisionKeep {
     /// The controller's machine name (its Fleet alias, always `local`,
     /// only when the machine has none).
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// Seen sent to the host that holds the FYI. The host's daemon records it
@@ -1185,6 +1424,11 @@ pub struct FleetDecisionSeen {
     pub surface: String,
     /// The controller's machine name.
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// Close all sent to the host that holds the questions. The host's daemon
@@ -1197,6 +1441,11 @@ pub struct FleetCloseUnanswerable {
     pub actor: String,
     pub surface: String,
     pub controller: String,
+    /// A paired device's ([`FLEET_DEVICE_DECISIONS_CAPABILITY`]): sent only
+    /// to a relay that advertises it (an older one refuses the field), and
+    /// the host reads an external participant's card as an unknown id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
 }
 
 /// How a [`FleetOperation::ReviewDispose`] ended on the host.
@@ -2110,6 +2359,8 @@ impl FleetStore {
                     remote.revision.saturating_add(1)
                 ));
             }
+            // The record replaces the old one whole, its own list (or its
+            // lack of one) with it.
             let incoming = transition.agent.as_ref();
             if let Some(existing) = remote.agents.iter_mut().find(|agent| {
                 agent.kind == incoming.kind && agent.session_id == incoming.session_id
@@ -2420,6 +2671,90 @@ fn valid_dns_subdomain(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A host classifies each agent record it sends, inside the record: a
+    /// newer record never takes an older record's list (the snapshot's list
+    /// stays with the snapshot's record), and one without a list of its own
+    /// reads without free text.
+    #[tokio::test]
+    async fn each_agent_record_carries_its_own_public_fields() {
+        async fn public(store: &FleetStore) -> serde_json::Value {
+            let mut value = serde_json::to_value(store.snapshot_selected(None).await).unwrap();
+            public_remote_agents(&mut value);
+            value["hosts"][0]["remote"]["agents"][0].clone()
+        }
+        let store = FleetStore::new();
+        let mut host: FleetHostSnapshot = serde_json::from_value(serde_json::json!({
+            "alias": "mini", "local": false, "ssh_target": "mini", "labels": {}, "annotations": {},
+            "mode": "observe", "state": "online",
+            "capabilities": [FLEET_AGENT_PUBLIC_VIEW_CAPABILITY],
+        }))
+        .unwrap();
+        let record = |pending: &str, response: &str, omit: Option<&[&str]>| -> Agent {
+            let mut agent: Agent = serde_json::from_value(serde_json::json!({
+                "kind": "claude_code", "agent_session_id": "s1", "pane": "%1", "state": "working",
+                "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+                "state_entered_at": "2026-12-14T00:00:00Z",
+                "pending_command": pending, "last_response": response,
+            }))
+            .unwrap();
+            agent.public_omit = omit.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
+            agent
+        };
+        let snapshot_record = record(
+            "tend msg wait dispatch-x",
+            "done",
+            Some(&["pending_command"]),
+        );
+        host.remote = Some(
+            serde_json::from_value(serde_json::json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": [snapshot_record], "panes": [], "sessions": [], "backends": [],
+            }))
+            .unwrap(),
+        );
+        store.upsert_host(host).await;
+        let transition = |agent: Agent| Transition {
+            from: crate::AgentState::Idle,
+            to: crate::AgentState::Working,
+            agent: std::sync::Arc::new(agent),
+        };
+        let row = public(&store).await;
+        assert!(row.get("pending_command").is_none(), "{row}");
+        assert_eq!(row["last_response"], "done");
+        assert!(row.get("public_omit").is_none(), "{row}");
+        // A newer record that names an external row in another field and
+        // came without a list: the snapshot's list does not apply to it.
+        store
+            .apply_transition(
+                "mini",
+                2,
+                transition(record("cargo test", "see dispatch-x", None)),
+            )
+            .await;
+        let row = public(&store).await;
+        assert!(
+            row.get("pending_command").is_none() && row.get("last_response").is_none(),
+            "{row}"
+        );
+        assert_eq!(row["state"], "working");
+        // A record with its own list: exactly that list applies.
+        store
+            .apply_transition(
+                "mini",
+                3,
+                transition(record(
+                    "cargo test",
+                    "see dispatch-x",
+                    Some(&["last_response"]),
+                )),
+            )
+            .await;
+        let row = public(&store).await;
+        assert!(row.get("last_response").is_none(), "{row}");
+        assert_eq!(row["pending_command"], "cargo test");
+        assert!(row.get("public_omit").is_none(), "{row}");
+    }
     use super::*;
 
     #[test]
@@ -2504,6 +2839,7 @@ mod tests {
             request_id: "r".into(),
             limit: 5,
             include_closures: false,
+            hide_external: false,
         })
         .unwrap();
         assert!(plain.get("include_closures").is_none(), "{plain}");
@@ -2511,6 +2847,7 @@ mod tests {
             request_id: "r".into(),
             limit: 5,
             include_closures: true,
+            hide_external: false,
         })
         .unwrap();
         assert_eq!(with["include_closures"], true);
@@ -2855,6 +3192,8 @@ mod tests {
             request_id: "relay-2".into(),
             pane: pane.clone(),
             collaboration_request_id: "collab-42".into(),
+            peek: false,
+            device: false,
         };
         let encoded = serde_json::to_string(&get).unwrap();
         assert!(encoded.contains("\"kind\":\"collaboration_get\""));
@@ -3094,6 +3433,7 @@ mod decision_queue_validator_tests {
             request_id: "r2".into(),
             limit: 100,
             if_unchanged: Some("dq1:abc".into()),
+            external: crate::collaboration::ExternalCards::Include,
         };
         let value = serde_json::to_value(&new).unwrap();
         assert_eq!(value["if_unchanged"], "dq1:abc");
@@ -3101,8 +3441,43 @@ mod decision_queue_validator_tests {
             request_id: "r3".into(),
             limit: 100,
             if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Include,
         })
         .unwrap();
         assert!(plain.get("if_unchanged").is_none());
+        assert!(plain.get("external").is_none(), "{plain}");
+        let hidden = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r4".into(),
+            limit: 100,
+            if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Hide,
+        })
+        .unwrap();
+        assert_eq!(hidden["external"], "hide");
+        // An older relay's own type has no `external`; ours reads a request
+        // without it as the whole queue.
+        let old: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "request_id": "r5", "limit": 100
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            RelayRequest::DecisionQueue {
+                external: crate::collaboration::ExternalCards::Include,
+                ..
+            }
+        ));
+        assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY));
+        // The operator's ordinary read is its own word on the wire, and its
+        // own capability.
+        let ordinary = serde_json::to_value(RelayRequest::DecisionQueue {
+            request_id: "r6".into(),
+            limit: 100,
+            if_unchanged: None,
+            external: crate::collaboration::ExternalCards::Ordinary,
+        })
+        .unwrap();
+        assert_eq!(ordinary["external"], "ordinary");
+        assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_ORDINARY_CAPABILITY));
     }
 }

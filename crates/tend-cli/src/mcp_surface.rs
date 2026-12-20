@@ -193,12 +193,17 @@ pub(crate) fn route(name: &str, args: Value) -> Result<Routed, String> {
 }
 
 /// The kind of a wait handle, from its id alone (where it runs is `host`'s
-/// business): a mailbox request id (`req_…`, or `dispatch-<uuid>` for an
+/// business): a mailbox request id (`req_…`, `xreq_…` for an external row,
+/// or `dispatch-<uuid>` / `xdispatch-<uuid>-x` for an
 /// idempotent send, Fleet ones included), a remembered Fleet request, a
 /// swap job (`swap-<uuid>`), or a bare dispatch UUID. Anything else is taken
 /// as a caller-chosen swap `request_key`.
 fn handle_kind(id: &str) -> &'static str {
-    if id.starts_with("req_") || id.starts_with("dispatch-") || fleet_handle(id).is_some() {
+    if id.starts_with("req_")
+        || id.starts_with("dispatch-")
+        || tend::collaboration::external_id_shape(id)
+        || fleet_handle(id).is_some()
+    {
         "request"
     } else if is_uuid(id) {
         "dispatch"

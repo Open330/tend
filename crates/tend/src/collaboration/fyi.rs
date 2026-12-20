@@ -118,6 +118,19 @@ impl CollaborationStore {
         surface: &str,
         by: Option<String>,
     ) -> Result<SeenOutcome, CollaborationError> {
+        self.mark_seen_as(request_id, surface, by, false).await
+    }
+
+    /// [`Self::mark_seen`], for a paired device when `device`: an external
+    /// participant's card ([`super::hidden_from_devices`]) reads exactly as
+    /// an id that does not exist, so the answer says nothing about it.
+    pub async fn mark_seen_as(
+        &self,
+        request_id: &str,
+        surface: &str,
+        by: Option<String>,
+        device: bool,
+    ) -> Result<SeenOutcome, CollaborationError> {
         self.ensure_enabled()?;
         if !SURFACES.contains(&surface) {
             return Err(CollaborationError::NotFyi(format!(
@@ -129,6 +142,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(request_id)
+            .filter(|row| !(device && super::involves_external(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(request_id.to_owned()))?;
         if !attention_of(&row).is_fyi() {
