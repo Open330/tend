@@ -1218,6 +1218,77 @@ async fn a_429_keeps_the_pending_set_and_badge_updates_go_down_to_zero() {
     assert!(fake.take().is_empty(), "accepted: nothing more");
 }
 
+/// The sender reads less while nothing changes and nothing is owed, and
+/// goes back to the tick at once when something does: a new review is
+/// announced as before, a 429 is retried on time, and the wait is back
+/// to the tick while anything is owed.
+#[tokio::test]
+async fn an_idle_sender_backs_off_and_a_change_or_a_failure_brings_it_back() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let (device, _) = pair(&h.app, "phone").await;
+    register(&h.app, &device, PHONE_A, "production", false).await;
+    let delay = || h.state.push.delay();
+    // Baseline, then quiet reads: 15, 30, 60, 60.
+    tick(&h, 0).await;
+    assert_eq!(delay(), s(15));
+    let mut at = 0;
+    for want in [30, 60, 60] {
+        at += delay().as_secs();
+        tick(&h, at).await;
+        assert_eq!(delay(), s(want));
+    }
+    assert!(fake.take().is_empty());
+    // A new review: the read that sees it alerts, and the pace is back to
+    // the tick.
+    review(&h.state, "x").await;
+    at += delay().as_secs();
+    tick(&h, at).await;
+    assert_eq!(fake.take().len(), 1, "announced as before");
+    assert_eq!(delay(), s(15));
+    // Announced and accepted: backing off again.
+    at += 15;
+    tick(&h, at).await;
+    assert_eq!(delay(), s(15), "the first read of what is known");
+    at += 15;
+    tick(&h, at).await;
+    assert_eq!(delay(), s(30));
+    // Apple refuses the next alert: the back-off keeps the tick so the
+    // retry is not delayed, and it goes out when due.
+    review(&h.state, "y").await;
+    fake.answer("/production", 429, json!({"reason": "TooManyRequests"}));
+    at += 30;
+    tick(&h, at).await;
+    assert_eq!(fake.take().len(), 1);
+    for _ in 0..2 {
+        assert_eq!(delay(), s(15), "owed: read each tick");
+        at += 15;
+        tick(&h, at).await;
+    }
+    assert_eq!(fake.take().len(), 1, "retried after its 30 s back-off");
+    assert_eq!(delay(), s(15));
+    // A signal resets an idle pace too.
+    for _ in 0..3 {
+        at += delay().as_secs();
+        tick(&h, at).await;
+    }
+    assert_eq!(delay(), s(60));
+    h.state.push.signal();
+    assert_eq!(delay(), s(15));
+}
+
+/// With nobody registered nothing is read, and the pace stays at the tick
+/// so a first registration is read within one.
+#[tokio::test]
+async fn no_registration_keeps_the_tick() {
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    for at in [0, 15, 30, 45] {
+        tick(&h, at).await;
+        assert_eq!(h.state.push.delay(), TICK);
+    }
+}
+
 #[tokio::test]
 async fn no_registration_reads_nothing_and_sends_nothing() {
     let fake = Fake::start().await;
