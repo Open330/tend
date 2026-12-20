@@ -722,6 +722,26 @@ UTF-8 기준 `추가 바이트 = 수신 바이트 - body 원문 바이트`,
 보충 내용은 새 작업 대신 `tend_update_request`로 전달합니다. 권한과 경로는
 원래 요청을 유지하며 갱신 자체로 상대를 깨우지 않습니다.
 
+아무도 받지 않은 오래된 조용한 알림은 자동으로 지워지지 않습니다. 운영자가
+수신자별로 묶어 확인한 뒤 골라서 정리합니다.
+
+```bash
+# 읽기 전용: 표본으로 뽑은 오래된 조용한 알림을 정확한 수신자 세션별로 묶어 보여줍니다
+tend msg expire --older-than 24h --quiet-only --by-recipient
+# 한 그룹 미리보기(변경 없음), 확인 후 --yes로 정리
+tend msg expire --older-than 24h --quiet-only --recipient rcpt-KEY
+tend msg expire --older-than 24h --quiet-only --recipient rcpt-KEY --yes
+```
+
+그룹 키(`rcpt-…`)는 daemon이 정확한 수신자 바인딩(세션 id 포함)으로 계산한 불투명
+값이라, 같은 pane을 다시 쓰는 새 세션의 알림은 다른 그룹으로 남습니다. 키를 주지 않는
+이전 daemon이면 명령은 아무것도 고르지 않고 실패하므로 daemon을 업그레이드·재시작하세요.
+대상은 daemon의 quiet-only 표본(최대 100건) 안에서만 고르고 잘림 여부를 함께 표시합니다.
+`--yes`는 미리 본 키와 id 목록을 한 번에 보내며, daemon이 한 트랜잭션 안에서 id마다
+키·경과 시간·조용한 알림·사람 결정 조건을 다시 확인합니다. 그사이 전달·claim된 알림은
+`skipped`로 남습니다. `--yes`는 `--dry-run`과 함께 쓸 수 없습니다. 전송 방식과
+알림 병합은 바꾸지 않습니다.
+
 `[collaboration]`의 `wake_payload = "adaptive"`는 선택 기능입니다. 운영자
 메시지는 기존 직접 전달을 유지하고, 에이전트의 읽기 전용 질문·검토·알림 중
 UTF-8 본문 768바이트 이하, 전체 지시 JSON 1024바이트 이하인 요청을 idle worker에

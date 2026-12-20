@@ -1152,6 +1152,31 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    /// Expire exactly `request_ids` (1-100 queued quiet notices), all or
+    /// nothing, while their recipient still has `recipient_key` from a prior
+    /// summary. Fails closed: never falls back to a broader operation.
+    pub async fn collaboration_expire_quiet_group(
+        &self,
+        older_than_secs: u64,
+        recipient_key: &str,
+        request_ids: &[String],
+    ) -> Result<collaboration::ExpireSummary, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == crate::ipc::QUIET_GROUP_EXPIRE_CAPABILITY)
+        {
+            return Err(RuntimeError::Daemon(
+                "daemon lacks quiet group expiry; upgrade tendd before cleanup".into(),
+            ));
+        }
+        let response = self.call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_expire_quiet_group",
+            "older_than_secs":older_than_secs,"recipient_key":recipient_key,"request_ids":request_ids})).await?;
+        serde_json::from_value(response["collaboration_expire_summary"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
     pub async fn collaboration_expire_filtered(
         &self,
         older_than_secs: u64,

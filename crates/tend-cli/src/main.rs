@@ -887,6 +887,23 @@ enum MsgCmd {
         /// Limit cleanup to one exact request, rechecking all other filters.
         #[arg(long)]
         request_id: Option<String>,
+        /// Read-only: group the sampled stale quiet notices by the daemon's
+        /// exact recipient key (a reused pane with a new session stays separate).
+        #[arg(long, requires = "quiet_only", conflicts_with_all = ["request_id", "recipient"])]
+        by_recipient: bool,
+        /// Select one recipient group key printed by `--by-recipient`.
+        /// Previews only, unless `--yes` is also given.
+        #[arg(
+            long,
+            value_name = "KEY",
+            requires = "quiet_only",
+            conflicts_with = "request_id"
+        )]
+        recipient: Option<String>,
+        /// Confirm expiring the selected recipient's previewed notices in one
+        /// call; the daemon rechecks each id against the key in a transaction.
+        #[arg(long, requires = "recipient", conflicts_with = "dry_run")]
+        yes: bool,
     },
 }
 

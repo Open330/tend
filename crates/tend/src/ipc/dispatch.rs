@@ -468,6 +468,7 @@ fn route<'a>(
         | RequestBody::CollaborationExpire { .. }
         | RequestBody::CollaborationExpireFiltered { .. }
         | RequestBody::CollaborationExpireSummary { .. }
+        | RequestBody::CollaborationExpireQuietGroup { .. }
         | RequestBody::CollaborationRetire { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }
