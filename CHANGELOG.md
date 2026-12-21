@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.84] - 2026-12-21
+
+### Added
+- Every client shows the verified owner behind a command or approval. Collaboration rows carry `verified_owner` and decision history carries `verified_by`, both derived only from the stamp the host recorded (never an email). The web dashboard approves a remote host's approval card in place from a paired device with operate, the iOS app gains Approve… and Decline… on approval cards (local, and remote where allowed), the macOS app shows the verified sender in decision history, and Tend Chat shows per-follow-up provenance (verified, unverified with the reason, or verifying). (#874)
+- `tend fleet trust-hub add|list|remove` works on a host without a dashboard: it goes through new local tendd requests and is authorized by a one-time enrolment code tendd keeps in `$XDG_DATA_HOME/tend/trust-hub-code` (0600), which no Tend surface returns. A caller under an agent is refused even with the right code, a code is spent once even across two daemons, and replacing a hub key needs `--replace`. `--dashboard` keeps the token route. (#875)
+- Device follow-ups (owner commands from a paired device through the hub) are tracked to an evidenced outcome instead of counting as done once delivered: the hub keeps reading the follow-up back and records delivery, reply (awaiting, overdue, replied, host lost or no reply), evidence counts, who acts next and repeats. The owner gets one alert for an expiry, a failure after acceptance, a reply other than completed, a lost request, no reply within 24 h or an unconfirmed hand-off. While the hub's collaboration mailbox is disabled (the default), alerts are recorded but not raised (`owner_alerts: off`). (#877)
+- `tend_start_agent` takes an `account` (for example `work@claude` or `auto`) for one launch of claude or codex. (#878)
+- `[collaboration] expire_queued_after` (default `7d`, minimum `1h`, or `"off"`) expires requests still queued and never claimed past that age in tendd's hourly sweep. Human decisions, interrupted originals, execute reservations, held protected-review parents, console-addressed, external and tend's own items, and user-authorized requests are never expired; the sender sees `expired` with the reason. (#880)
+
+### Changed
+- macOS: when the `dev.open330.tendd` (or `homebrew.mxcl.tend`) LaunchAgent is loaded and Tend.app uses the default socket, launchd is the only tendd owner. The app no longer spawns tendd beside it (which made the losing copy respawn every throttle interval); it kickstarts the LaunchAgent instead, Reload waits for a new process, and an incompatible LaunchAgent tendd is reported with upgrade guidance. Without a LaunchAgent or on a custom `TEND_SOCKET` the bundled tendd is used as before. (#879)
+- Recovery guidance for an interrupted request is derived from the original request and the verified state of its recovery action, so operators no longer answer recovery questions that were already cancelled or completed; the CLI tells inspection, an open question, a possible execute hold and retirement previews apart, and the audit log separates relay-reported queue reads. (#881)
+
+### Fixed
+- A user-authorized request to an idle protected primary (or a freshly launched Codex primary not yet registered) no longer waits forever: tendd types one claim-by-id pointer, at most once, only when the pane is positively idle at an empty prompt with nothing waiting on a person. The body is never typed. Capability `collaboration_user_authorized_v3`. (#878)
+- Automation failures that were recorded as a bare `action_failed` now carry codes (`worker_input_blocked`, `send_failed`, `text_missing`), and the daemon log line carries the failure detail without typed text. (#880)
+- tendd's log masks email addresses from the web decision audit line (email fields, email-shaped OIDC subjects, `web:` labels and addresses in free text) and the paired device name; the owner-only audit file keeps the full record. (#880)
+
+### Tests
+- A hermetic Fleet owner-journey test runs a hub dashboard against a dashboardless host's real IPC server: hub enrolment with a one-time code, a lost answer and retry, an unenrolled host, and an overlap-held follow-up delivered exactly once. (#876)
+
 ## [0.10.83] - 2026-12-21
 
 ### Fixed
