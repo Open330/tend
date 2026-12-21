@@ -751,7 +751,7 @@ const TOOLS: &[Tool] = &[
         name: "send_followup",
         scope: Scope::Operate,
         title: "Send a follow-up",
-        description: "Use this to continue an existing session, including one that asked something in prose without a formal question: e.g. tell it to commit and open a PR. start_work only creates new sessions, and answer_decision answers only formal questions. Sends the person's message to one existing agent session (host and session_id from list_hosts, or a waiting agent's answer_with). It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. State unknown means it may have reached the host and the host cannot confirm: ask the person before sending it again. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice.",
+        description: "Use this to continue an existing session, including one that asked something in prose without a formal question: e.g. tell it to commit and open a PR. start_work only creates new sessions, and answer_decision answers only formal questions. Sends the person's message to one existing agent session (host and session_id from list_hosts, or a waiting agent's answer_with). It goes only to that session, when it is idle (also idle without a question): state delivered. While it works or its host is offline it is kept: state accepted, with phase, and expires_at; read it later with get_followup. Phase waiting_on_conflict: another agent's open work holds those files; Tend retries it itself (conflict.next_retry_at) until expires_at, so do not send it again. If the session ended or was replaced: state failed, reason session_ended or session_replaced, and handoff guidance; it is never sent to another session. State unknown means it may have reached the host and the host cannot confirm: ask the person before sending it again. The idempotency_key (a UUID) makes a retry return the first outcome without sending twice: reuse it to retry the same message, never a new key.",
         read_only: false,
         followup: true,
         schema: || json!({
@@ -770,7 +770,7 @@ const TOOLS: &[Tool] = &[
         name: "get_followup",
         scope: Scope::Operate,
         title: "Get a follow-up",
-        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase), delivered (with delivered_at), failed (with reason and, for an ended or replaced session, handoff guidance) or unknown (it may have reached the host, which cannot confirm).",
+        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase; waiting_on_conflict retries by itself until expires_at), delivered (with delivered_at), failed (with reason and, for an ended or replaced session, handoff guidance) or unknown (it may have reached the host, which cannot confirm).",
         read_only: true,
         followup: true,
         schema: || json!({

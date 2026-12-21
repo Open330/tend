@@ -721,11 +721,15 @@ impl LocalTask {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_send", request.body.len());
                 let origin = fleet_collaboration_origin(&pane, true);
                 let target = collaboration_send_target(&pane, session.as_deref());
-                self.client
-                    .collaboration_send(&origin, &target, &request)
+                match self
+                    .client
+                    .collaboration_send_or_refusal(&origin, &target, &request)
                     .await
-                    .map(FleetCommandResult::collaboration_request)
-                    .map_err(|error| error.to_string())
+                {
+                    Ok(Ok(request)) => Ok(FleetCommandResult::collaboration_request(request)),
+                    Ok(Err((refusal, message))) => Err(refusal.fleet_error(&message)),
+                    Err(error) => Err(error.to_string()),
+                }
             }
             FleetOperation::CollaborationMailbox {
                 pane,
@@ -3053,7 +3057,14 @@ impl HostTask {
                 let code = sanitize_remote_error(&code);
                 let message = sanitize_remote_error(&message);
                 if let Some(request) = pending.remove(&request_id) {
-                    request.fail(format!("remote {code}: {message}"));
+                    // A send's definite refusal keeps its type: the code
+                    // leads the error, where a dashboard reads it.
+                    request.fail(
+                        match tend::collaboration::refusal::SendRefusal::from_relay_code(&code) {
+                            Some(refusal) => refusal.fleet_error(&message),
+                            None => format!("remote {code}: {message}"),
+                        },
+                    );
                 } else {
                     tracing::warn!(host = %self.alias, %code, %message, "unmatched relay error");
                 }

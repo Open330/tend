@@ -1579,7 +1579,9 @@ final class ChatStore {
                     setDelivery(messageID, helper.id, .failed(String(localized: "the computer could not confirm it; look at the helper")))
                     return
                 default:
-                    setDelivery(messageID, helper.id, .queued)
+                    // The same follow-up waits on the dashboard and is
+                    // offered again there; never sent again from here.
+                    setDelivery(messageID, helper.id, state.phase == "waiting_on_conflict" ? .waitingOnConflict : .queued)
                 }
                 guard let id = state.id else { return }
                 try await waitForChange(upTo: 5)
