@@ -3,7 +3,8 @@
     live-bench-report.py <out dir>
 
 `log` (the server): `<ms> req <method> <path>` and `<ms> answer <n>`.
-`shown` (the app): `<ms> shown <n>`; newer apps add `<ms> start`, `loaded`,
+`shown` (the app): `<ms> shown <key>`; newer apps add `<ms> dup <key>`
+(a line shown twice), and `<ms> start`, `loaded`,
 `link = ...`, `problem = ...` and a last `<ms> stop <why>` (LiveBench.swift).
 
 The app runs TAIL_MS past the measured window (live-bench.zsh), so an answer
@@ -17,7 +18,12 @@ every shown answer is timed, and one not shown is missing when it came more
 than TAIL_MS before the last fleet fetch. The last fetch is not taken for
 when the app stopped: later answers are only listed.
 
-Exit status: 1 when an answer in the window never showed, the app stopped
+Keys are the answer numbers, or with BENCH_MIX `q<n>` (questions) and
+`s<k>` (the same words, k-th turn).
+
+Exit status: 1 when an answer in the window never showed, showed twice,
+showed out of order, or (new format) showed without the server sending it;
+the app stopped
 on its own terms (`stop signal`, `stop not-loaded`) or left no stop line
 in the new format (killed or crashed), or there is no valid sample (fewer
 than two fleet fetches, no time between them, no answer timed); else 0.
@@ -53,6 +59,8 @@ def parse_shown(lines):
         ms, kind = int(parts[0]), parts[1]
         if kind == "shown" and len(parts) == 3:
             shown.setdefault(parts[2], ms)
+        elif kind == "dup" and len(parts) == 3:
+            events.append((ms, kind, parts[2]))
         elif kind != "shown":
             rest = " ".join(parts[2:])
             events.append((ms, kind, rest[2:] if rest.startswith("= ") else rest))
@@ -126,6 +134,10 @@ def report(name, log_lines, shown_lines):
         failures.append("no answer to time")
     if missing:
         failures.append(f"answers never shown: {missing}")
+    dups = by_number({rest for _, kind, rest in events if kind == "dup"})
+    if dups:
+        out.append(f"  shown twice: {dups}")
+        failures.append(f"answers shown twice: {dups}")
     notes = []
     if early:
         notes.append(f"{len(early)} before the first fetch {early}")
@@ -146,6 +158,16 @@ def report(name, log_lines, shown_lines):
     unknown = by_number(k for k in shown if k not in answers)
     if unknown:
         out.append(f"  shown but not in the server log: {unknown}")
+        if new:
+            failures.append(f"shown but never sent: {unknown}")
+    # Each helper's lines show in the order they came: one helper's turns
+    # (`s<k>`) must not swap, nor any two lines more than a fetch apart.
+    sent = sorted((t, k) for k, t in answers.items() if k in shown)
+    swapped = [f"{a}>{b}" for (ta, a), (tb, b) in zip(sent, sent[1:])
+               if shown[a] > shown[b] and (tb - ta > 3000 or a.startswith("s") and b.startswith("s"))]
+    if swapped:
+        out.append(f"  shown out of order: {swapped}")
+        failures.append(f"shown out of order: {swapped}")
     problems = [rest for _, kind, rest in events if kind == "problem" and rest != "none"]
     if problems:
         out.append(f"  problems shown: {len(problems)} ({problems[-1]})")

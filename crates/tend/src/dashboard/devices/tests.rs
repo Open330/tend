@@ -3624,12 +3624,30 @@ async fn bench_tick(store: &crate::fleet::FleetStore, tick: usize) {
 
 /// Measures a client: serves on `BENCH_PORT` for `BENCH_SECONDS`, a clock
 /// tick every 50 ms and an answer ("bench-answer-N") every `BENCH_EVERY`
-/// s. Writes the device token to `BENCH_DIR/token`, and each request and
-/// answer, with its time in ms, to `BENCH_DIR/log`.
+/// s, the first `BENCH_PHASE_MS` ms later. Writes the device token to
+/// `BENCH_DIR/token`, and each request and answer, with its time in ms, to
+/// `BENCH_DIR/log`.
+///
+/// `BENCH_MIX=1` turns the answers in turn into the cases a plain answer
+/// does not try, each logged as `answer <key>`:
+/// - `N`: an answer, the helper idle after it (as without the mix);
+/// - `N`: work, an answer 300 ms later and work again 300 ms after it:
+///   inside the app's minimum gap, so only the chat journal holds it;
+/// - `sK`: one helper's K-th turn, ending in the same words every time
+///   ("bench-same"): working, then the answer a second later;
+/// - `qN`: a question ("bench-question-N").
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live bench, run by hand"]
+#[allow(clippy::too_many_lines)] // one loop playing every case in turn
 async fn live_bench_serve() {
+    use crate::event::AgentState;
     use std::io::Write as _;
+    /// One change to a helper, logged as `answer <key>` when it carries one.
+    enum Step {
+        Work(String),
+        Answer(String, String),
+        Ask(String, String),
+    }
     fn ms() -> u128 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3638,7 +3656,9 @@ async fn live_bench_serve() {
     }
     let port = u16::try_from(bench_env("BENCH_PORT").unwrap()).unwrap();
     let seconds = bench_env("BENCH_SECONDS").unwrap();
-    let every = bench_env("BENCH_EVERY").unwrap_or(15);
+    let every = bench_env("BENCH_EVERY").unwrap_or(15) * 1000;
+    let phase = bench_env("BENCH_PHASE_MS").unwrap_or(0);
+    let mix = bench_env("BENCH_MIX") == Some(1);
     let dir = std::path::PathBuf::from(std::env::var("BENCH_DIR").unwrap());
     let log = Arc::new(std::sync::Mutex::new(
         std::fs::File::create(dir.join("log")).unwrap(),
@@ -3667,22 +3687,101 @@ async fn live_bench_serve() {
     ));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let started = std::time::Instant::now();
-    let (mut tick, mut answers) = (0usize, 0u64);
+    let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap();
+    let write = |key: &str| {
+        let line = format!("{} answer {key}\n", ms());
+        log.lock().unwrap().write_all(line.as_bytes()).unwrap();
+    };
+    // Due steps, oldest first: (at ms, host, agent, step).
+    let mut steps: std::collections::VecDeque<(u64, &str, usize, Step)> =
+        std::collections::VecDeque::new();
+    let (mut tick, mut answers, mut same) = (0usize, 0u64, 0u64);
     while started.elapsed() < Duration::from_secs(seconds) {
         bench_tick(&store, tick).await;
-        if started.elapsed().as_secs() >= every * (answers + 1) {
+        if steps.is_empty() && elapsed() >= phase + every * (answers + 1) {
             answers += 1;
+            let now = elapsed();
+            let alias = BENCH_HOSTS[tick % 4];
             let index = usize::try_from(answers % 50).unwrap();
+            let key = answers.to_string();
+            let mut plan =
+                |after: u64, alias, index, step| steps.push_back((now + after, alias, index, step));
+            match if mix { answers % 4 } else { 0 } {
+                1 => {
+                    // The work starting fetches at once; the answer and the
+                    // next work both come inside the app's 1.5 s minimum
+                    // gap, so no snapshot holds the answer: only the
+                    // journal does.
+                    plan(0, alias, index, Step::Work(format!("bench-task-{answers}")));
+                    plan(
+                        300,
+                        alias,
+                        index,
+                        Step::Answer(format!("bench-answer-{answers}"), key),
+                    );
+                    plan(
+                        600,
+                        alias,
+                        index,
+                        Step::Work(format!("bench-next-{answers}")),
+                    );
+                }
+                2 => {
+                    // Always the same helper, the same words, a new turn.
+                    same += 1;
+                    plan(0, "mini", 49, Step::Work(format!("bench-turn-{same}")));
+                    plan(
+                        1000,
+                        "mini",
+                        49,
+                        Step::Answer("bench-same".into(), format!("s{same}")),
+                    );
+                }
+                3 => plan(
+                    0,
+                    alias,
+                    index,
+                    Step::Ask(
+                        format!("bench-question-{answers}: may I go on?"),
+                        format!("q{answers}"),
+                    ),
+                ),
+                _ => plan(
+                    0,
+                    alias,
+                    index,
+                    Step::Answer(format!("bench-answer-{answers}"), key),
+                ),
+            }
+        }
+        while steps.front().is_some_and(|(at, ..)| elapsed() >= *at) {
+            let (_, alias, index, step) = steps.pop_front().unwrap();
             store
-                .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+                .mutate_host(alias, |host| {
+                    let now = time::OffsetDateTime::now_utc();
                     let agent = &mut host.remote.as_mut().unwrap().agents[index];
-                    agent.state = crate::event::AgentState::Idle;
-                    agent.last_response = Some(format!("bench-answer-{answers}"));
-                    agent.last_response_at = Some(time::OffsetDateTime::now_utc());
+                    agent.state_entered_at = now;
+                    match &step {
+                        Step::Work(prompt) => {
+                            agent.state = AgentState::Working;
+                            agent.last_prompt = Some(prompt.clone());
+                            agent.last_prompt_at = Some(now);
+                        }
+                        Step::Answer(text, _) => {
+                            agent.state = AgentState::Idle;
+                            agent.last_response = Some(text.clone());
+                            agent.last_response_at = Some(now);
+                        }
+                        Step::Ask(text, _) => {
+                            agent.state = AgentState::WaitingInput;
+                            agent.last_notification = Some(text.clone());
+                        }
+                    }
                 })
                 .await;
-            let line = format!("{} answer {answers}\n", ms());
-            log.lock().unwrap().write_all(line.as_bytes()).unwrap();
+            if let Step::Answer(_, key) | Step::Ask(_, key) = &step {
+                write(key);
+            }
         }
         tick += 1;
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -99,6 +99,33 @@ class Report(unittest.TestCase):
                                    event(125, "stop done")])
         self.assertEqual(failures, ["answers never shown: ['2', '3', '4']"])
 
+    def test_mixed_keys_are_timed_and_a_dup_fails(self):
+        log = fleet(*range(0, 40, 2)) + [answer("1", 3), answer("q3", 10), answer("s1", 15), answer("s2", 25)]
+        seen = [event(0, "start"), event(0.5, "loaded"), shown("1", 3.5), shown("q3", 10.5),
+                shown("s1", 15.2), shown("s2", 25.3)]
+        text, failures = report(log, seen + [event(40, "stop done")])
+        self.assertIn("4 of 4 answers shown", text)
+        self.assertEqual(failures, [])
+        text, failures = report(log, seen + [event(26, "dup q3"), event(40, "stop done")])
+        self.assertIn("shown twice: ['q3']", text)
+        self.assertEqual(failures, ["answers shown twice: ['q3']"])
+
+    def test_mixed_failures_are_caught(self):
+        log = fleet(*range(0, 40, 2)) + [answer("1", 3), answer("q3", 10), answer("s1", 15), answer("s2", 25)]
+        base = [event(0, "start"), event(0.5, "loaded")]
+        stop = [event(40, "stop done")]
+        # A question that never showed.
+        _, failures = report(log, base + [shown("1", 3.5), shown("s1", 15.2), shown("s2", 25.3)] + stop)
+        self.assertEqual(failures, ["answers never shown: ['q3']"])
+        # A third "bench-same" line the server never sent.
+        _, failures = report(log, base + [shown("1", 3.5), shown("q3", 10.5), shown("s1", 15.2),
+                                          shown("s2", 25.3), shown("s3", 26)] + stop)
+        self.assertEqual(failures, ["shown but never sent: ['s3']"])
+        # Two turns of one helper swapped.
+        _, failures = report(log, base + [shown("1", 3.5), shown("q3", 10.5), shown("s1", 26),
+                                          shown("s2", 25.3)] + stop)
+        self.assertEqual(failures, ["shown out of order: ['s1>s2']"])
+
     def test_answer_before_first_fetch_is_not_timed(self):
         # It is in the first snapshot: its delay is the connect, not an update.
         log = [*fleet(5, 15, 25, 35), answer(1, 2), answer(2, 20)]
