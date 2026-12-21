@@ -2,8 +2,8 @@ use super::*;
 use crate::test_support::*;
 use std::sync::{Arc, Mutex};
 use tend::collaboration::{
-    CollaborationPaneEvidence, CollaborationProvenance, NewRequest, RequestKind, RequestStatus,
-    WorkMode,
+    CollaborationClientKind, CollaborationOriginMatch, CollaborationPaneEvidence,
+    CollaborationProvenance, NewRequest, RequestKind, RequestStatus, WorkMode,
 };
 use tend::event::{AgentEvent, AgentId, AgentKind};
 use tend::tmux::PaneInfo;
@@ -3402,4 +3402,560 @@ fn a_verified_owner_followup_names_its_device_and_hub_in_every_wake() {
         let mailbox = mailbox_collaboration_request_prompt(&unverified);
         assert!(mailbox.contains("origin unverifiable"), "{mailbox}");
     }
+}
+
+/// Codex draws its placeholder dim; typed input is never dim.
+const CODEX_EMPTY: &str = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n";
+
+const EMPTY_CLAUDE_PROMPT: &str =
+    "previous answer\n────────────────────\n❯ \n────────────────────\n? for shortcuts\n";
+
+/// A session that started (and went Idle) `ago` before now.
+async fn add_agent_idle_since(
+    store: &tend::SharedStore,
+    pane: &str,
+    session_id: &str,
+    kind: AgentKind,
+    ago: time::Duration,
+) {
+    store
+        .apply(&AgentEvent::Started {
+            id: AgentId {
+                kind,
+                session_id: session_id.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                tmux_socket: Some("default".into()),
+                cwd: Some(TEST_REPO.into()),
+            },
+            at: OffsetDateTime::now_utc() - ago,
+        })
+        .await;
+}
+
+struct IdlePrimary {
+    store: tend::SharedStore,
+    mailbox: Arc<CollaborationStore>,
+    sender: tend::collaboration::Participant,
+    recipient: tend::collaboration::Participant,
+    sends: Arc<Mutex<Vec<(String, String)>>>,
+    screen: Arc<Mutex<String>>,
+    backend: tend::SharedBackend,
+}
+
+async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "lead", AgentKind::ClaudeCode).await;
+    add_agent_idle_since(&store, "%2", "human", AgentKind::ClaudeCode, idle_for).await;
+    let mut human = collaboration_pane("%2", "1");
+    human.current_command = "claude".into();
+    let panes = vec![collaboration_pane("%1", "0"), human];
+    let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
+    let find = |pane: &str| {
+        participants
+            .iter()
+            .find(|participant| participant.pane == pane)
+            .unwrap()
+            .clone()
+    };
+    let (sender, recipient) = (find("%1"), find("%2"));
+    assert!(!recipient.accepts_peer_work(), "a protected primary");
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let screen = Arc::new(Mutex::new(EMPTY_CLAUDE_PROMPT.to_string()));
+    let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes,
+            sends: sends.clone(),
+        },
+        screen: screen.clone(),
+        fail_send: false,
+    });
+    IdlePrimary {
+        store,
+        mailbox: CollaborationStore::in_memory(CollaborationOptions::default()),
+        sender,
+        recipient,
+        sends,
+        screen,
+        backend,
+    }
+}
+
+/// Caller evidence as the daemon records it for an MCP send from `pane`.
+fn observed_from(pane: &str, origin_match: CollaborationOriginMatch) -> CollaborationProvenance {
+    CollaborationProvenance {
+        client_kind: CollaborationClientKind::Cli,
+        caller_pid: Some(4242),
+        caller_uid: Some(1000),
+        caller_gid: Some(1000),
+        executable: Some("tend".into()),
+        observed_pane: Some(pane.into()),
+        pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
+        origin_match,
+        owner: None,
+    }
+}
+
+impl IdlePrimary {
+    async fn send(&self, user_authorized: bool) -> tend::collaboration::CollaborationRequest {
+        self.send_with(
+            user_authorized,
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
+        )
+        .await
+    }
+
+    async fn send_with(
+        &self,
+        user_authorized: bool,
+        provenance: Option<CollaborationProvenance>,
+    ) -> tend::collaboration::CollaborationRequest {
+        self.mailbox
+            .create_with_provenance(
+                self.sender.clone(),
+                self.recipient.clone(),
+                NewRequest {
+                    body: "secret body only the claim returns".into(),
+                    expects_reply: true,
+                    user_authorized,
+                    ..NewRequest::default()
+                },
+                provenance,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn scan(&self) {
+        wake_idle_collaboration_peers_with_inflight(
+            &self.mailbox,
+            &self.store,
+            std::slice::from_ref(&self.backend),
+            CollaborationWakePayload::Full,
+            &mut HashSet::new(),
+        )
+        .await;
+    }
+
+    /// Typed text, without the separate Enter that submits it.
+    fn typed(&self) -> Vec<(String, String)> {
+        self.sends
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, text)| text != "\r")
+            .cloned()
+            .collect()
+    }
+}
+
+/// The reported deadlock: a user-authorized request to a human primary that
+/// sits idle at its prompt reaches no turn boundary, so it waited for someone
+/// to type. It now gets exactly one claim-by-id pointer (never the body),
+/// while an unauthorized request to the same primary stays queued untouched.
+#[tokio::test]
+async fn an_idle_primary_gets_one_pointer_for_a_user_authorized_request() {
+    let fixture = idle_primary(time::Duration::minutes(2)).await;
+    let unauthorized = fixture.send(false).await;
+    let authorized = fixture.send(true).await;
+    // A quiet one-way notice adds nothing to the fixed pointer.
+    fixture
+        .mailbox
+        .create(
+            fixture.sender.clone(),
+            fixture.recipient.clone(),
+            NewRequest {
+                kind: RequestKind::Notice,
+                body: "fyi".into(),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    fixture.scan().await;
+    let typed = fixture.typed();
+    assert_eq!(typed.len(), 1, "one pointer: {typed:?}");
+    assert_eq!(typed[0].0, "%2");
+    assert_eq!(
+        Some(typed[0].1.clone()),
+        idle_primary_pointer_prompt(&authorized),
+        "fixed text and the id only"
+    );
+    assert!(typed[0].1.contains(&authorized.id));
+    assert!(typed[0].1.contains("user-authorized"));
+    assert!(!typed[0].1.contains(&unauthorized.id));
+    assert!(!typed[0].1.contains("secret body"), "only the pointer");
+
+    // Once: a later scan of the still-idle, still-unclaimed session types
+    // nothing more.
+    fixture.scan().await;
+    assert_eq!(fixture.typed().len(), 1);
+    let pointed = fixture
+        .mailbox
+        .peek_for(&fixture.recipient, &authorized.id)
+        .await
+        .unwrap();
+    assert_eq!(pointed.status, RequestStatus::Queued, "the agent claims it");
+    assert!(pointed.notified_at.is_some());
+    let held = fixture
+        .mailbox
+        .peek_for(&fixture.recipient, &unauthorized.id)
+        .await
+        .unwrap();
+    assert_eq!(held.status, RequestStatus::Queued);
+    assert!(held.notified_at.is_none(), "still protected");
+}
+
+/// The person's draft, a running turn, or a session that only just went
+/// idle keep the terminal untouched; the hook still offers the request.
+#[tokio::test]
+async fn an_idle_primary_pointer_waits_for_an_empty_quiet_prompt() {
+    let draft = idle_primary(time::Duration::minutes(2)).await;
+    *draft.screen.lock().unwrap() =
+        "────────────────────\n❯ half typed\n────────────────────\n? for shortcuts\n".into();
+    draft.send(true).await;
+    draft.scan().await;
+    assert!(draft.typed().is_empty(), "a draft is never submitted");
+
+    let fresh = idle_primary(time::Duration::seconds(1)).await;
+    let request = fresh.send(true).await;
+    fresh.scan().await;
+    assert!(fresh.typed().is_empty(), "just idle: the person may type");
+
+    // Offered by its own hook within the backoff: nothing typed either.
+    let offered = idle_primary(time::Duration::minutes(2)).await;
+    let offered_request = offered.send(true).await;
+    let offers = offered
+        .mailbox
+        .offer_turn_boundary(
+            &offered.recipient,
+            tend::collaboration::turn_offer::TurnBoundaryEvent::PromptSubmit,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offers[0]["request_id"], offered_request.id.as_str());
+    offered.scan().await;
+    assert!(offered.typed().is_empty(), "the hook is carrying it");
+    assert!(fresh
+        .mailbox
+        .peek_for(&fresh.recipient, &request.id)
+        .await
+        .unwrap()
+        .notified_at
+        .is_none());
+}
+
+/// The pointer's reservation keeps the session's own hook from offering the
+/// same request right after it was typed.
+#[tokio::test]
+async fn a_typed_idle_primary_pointer_is_not_also_offered_by_the_hook() {
+    let fixture = idle_primary(time::Duration::minutes(2)).await;
+    let request = fixture.send(true).await;
+    fixture.scan().await;
+    assert_eq!(fixture.typed().len(), 1);
+    let offers = fixture
+        .mailbox
+        .offer_turn_boundary(
+            &fixture.recipient,
+            tend::collaboration::turn_offer::TurnBoundaryEvent::Stop,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        offers
+            .iter()
+            .all(|offer| offer["request_id"] != request.id.as_str()),
+        "{offers:?}"
+    );
+}
+
+/// A freshly launched primary Codex pane registers its session only at its
+/// first prompt, so a user-authorized request addressed to the pane waited
+/// for a person to type there (`awaiting_registration`). With only the
+/// pane's screen-detected row and an empty composer it now gets the one
+/// pointer, whose submission is what registers the session.
+#[tokio::test]
+async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "lead", AgentKind::ClaudeCode).await;
+    let mut launched = collaboration_pane("%2", "1");
+    launched.agent_role = Some("peer".into());
+    launched.agent_program = Some("codex".into());
+    let panes = vec![collaboration_pane("%1", "0"), launched];
+    let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
+    let sender = participants
+        .iter()
+        .find(|participant| participant.pane == "%1")
+        .unwrap()
+        .clone();
+    let pending = tend::collaboration::resolve_pending_pane_target(
+        &sender,
+        "pane:%2",
+        &participants,
+        &store.snapshot().await,
+        &panes,
+        tend::config::CollaborationScope::Window,
+    )
+    .expect("a launched agent pane is addressable by pane id");
+    assert!(!pending.accepts_peer_work(), "launched as a primary");
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let request = mailbox
+        .create_with_provenance(
+            sender,
+            pending,
+            NewRequest {
+                body: "the user asked for this".into(),
+                user_authorized: true,
+                ..NewRequest::default()
+            },
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
+        )
+        .await
+        .unwrap();
+    // Only the screen saw the agent: a synthetic row, idle for a while.
+    add_agent_idle_since(
+        &store,
+        "%2",
+        &format!("{}%2", tend::state::SYNTHETIC_SESSION_PREFIX),
+        AgentKind::Codex,
+        time::Duration::minutes(2),
+    )
+    .await;
+    // The codex process is in the foreground of the pane now.
+    let mut panes = panes;
+    panes[1].current_command = "codex".into();
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let screen = Arc::new(Mutex::new(CODEX_EMPTY.to_string()));
+    let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes,
+            sends: sends.clone(),
+        },
+        screen: screen.clone(),
+        fail_send: false,
+    });
+    let scan = || async {
+        wake_idle_collaboration_peers_with_inflight(
+            &mailbox,
+            &store,
+            std::slice::from_ref(&backend),
+            CollaborationWakePayload::Full,
+            &mut HashSet::new(),
+        )
+        .await;
+    };
+    *screen.lock().unwrap() = "› half typed by the person\n".into();
+    scan().await;
+    // Typed text equal to a placeholder is not drawn dim: still a draft.
+    *screen.lock().unwrap() = "› Write tests\n".into();
+    scan().await;
+    assert!(
+        sends.lock().unwrap().is_empty(),
+        "a draft is never submitted"
+    );
+    *screen.lock().unwrap() = CODEX_EMPTY.into();
+    scan().await;
+    scan().await;
+    let typed: Vec<_> = sends
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, text)| text != "\r")
+        .cloned()
+        .collect();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert!(typed[0].1.contains(&request.id));
+    assert!(!typed[0].1.contains("the user asked for this"));
+}
+
+/// A request whose recorded caller evidence does not match its sender, a
+/// session waiting on a person, and a send whose outcome is unknown: none is
+/// typed (again).
+#[tokio::test]
+async fn an_idle_primary_pointer_fails_closed() {
+    // Caller evidence did not match the claimed sender, was observed on
+    // another pane than the one it names, or was not recorded at all.
+    for provenance in [
+        Some(observed_from("%1", CollaborationOriginMatch::Mismatched)),
+        Some(observed_from("%9", CollaborationOriginMatch::Matched)),
+        None,
+    ] {
+        let spoofed = idle_primary(time::Duration::minutes(2)).await;
+        spoofed.send_with(true, provenance.clone()).await;
+        spoofed.scan().await;
+        assert!(spoofed.typed().is_empty(), "{provenance:?}");
+    }
+
+    // The session asked the person something and waits for the answer.
+    let asking = idle_primary(time::Duration::minutes(2)).await;
+    asking
+        .mailbox
+        .create(
+            asking.recipient.clone(),
+            tend::collaboration::Participant::console(asking.recipient.room.clone()),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "which branch?".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    asking.send(true).await;
+    asking.scan().await;
+    assert!(asking.typed().is_empty(), "waiting on a person");
+
+    // The send failed part-way: it may have landed, so it is the one pointer.
+    let unknown = idle_primary(time::Duration::minutes(2)).await;
+    let failing: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes: unknown.backend.list_panes(),
+            sends: unknown.sends.clone(),
+        },
+        screen: unknown.screen.clone(),
+        fail_send: true,
+    });
+    let request = unknown.send(true).await;
+    for _ in 0..2 {
+        wake_idle_collaboration_peers_with_inflight(
+            &unknown.mailbox,
+            &unknown.store,
+            std::slice::from_ref(&failing),
+            CollaborationWakePayload::Full,
+            &mut HashSet::new(),
+        )
+        .await;
+    }
+    assert_eq!(
+        unknown.typed().len(),
+        1,
+        "never retyped: {:?}",
+        unknown.typed()
+    );
+    assert!(unknown
+        .mailbox
+        .peek_for(&unknown.recipient, &request.id)
+        .await
+        .unwrap()
+        .notified_at
+        .is_some());
+}
+
+/// The pane a pending Codex primary was addressed by now runs another
+/// provider: not the session the user meant, so nothing is typed.
+#[tokio::test]
+async fn a_pending_primary_pane_taken_over_by_another_provider_gets_nothing() {
+    let store = tend::Store::shared();
+    add_agent(&store, "%1", "lead", AgentKind::ClaudeCode).await;
+    let mut launched = collaboration_pane("%2", "1");
+    launched.agent_role = Some("peer".into());
+    launched.agent_program = Some("codex".into());
+    let panes = vec![collaboration_pane("%1", "0"), launched.clone()];
+    let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
+    let sender = participants
+        .iter()
+        .find(|participant| participant.pane == "%1")
+        .unwrap()
+        .clone();
+    let pending = tend::collaboration::resolve_pending_pane_target(
+        &sender,
+        "pane:%2",
+        &participants,
+        &store.snapshot().await,
+        &panes,
+        tend::config::CollaborationScope::Window,
+    )
+    .unwrap();
+    assert_eq!(pending.agent_kind, AgentKind::Codex);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    mailbox
+        .create_with_provenance(
+            sender,
+            pending,
+            NewRequest {
+                body: "for the codex session".into(),
+                user_authorized: true,
+                ..NewRequest::default()
+            },
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
+        )
+        .await
+        .unwrap();
+    // Claude now occupies the pane, registered and idle at an empty prompt.
+    add_agent_idle_since(
+        &store,
+        "%2",
+        "claude-took-over",
+        AgentKind::ClaudeCode,
+        time::Duration::minutes(2),
+    )
+    .await;
+    let mut relaunched = launched;
+    relaunched.agent_program = Some("claude".into());
+    relaunched.current_command = "claude".into();
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes: vec![collaboration_pane("%1", "0"), relaunched],
+            sends: sends.clone(),
+        },
+        screen: Arc::new(Mutex::new(EMPTY_CLAUDE_PROMPT.to_string())),
+        fail_send: false,
+    });
+    for _ in 0..2 {
+        wake_idle_collaboration_peers_with_inflight(
+            &mailbox,
+            &store,
+            std::slice::from_ref(&backend),
+            CollaborationWakePayload::Full,
+            &mut HashSet::new(),
+        )
+        .await;
+    }
+    assert!(
+        sends.lock().unwrap().is_empty(),
+        "{:?}",
+        sends.lock().unwrap()
+    );
+}
+
+/// The agent exited and a shell now runs under its old, empty-looking
+/// screen: the foreground program is not the agent, so nothing is typed.
+#[tokio::test]
+async fn an_old_prompt_over_a_shell_gets_no_pointer() {
+    for foreground in ["zsh", "python3", "node"] {
+        old_prompt_over(foreground).await;
+    }
+}
+
+/// `foreground` runs in the pane with no process evidence that it hosts the
+/// agent (the fixture pane has no pid).
+async fn old_prompt_over(foreground: &str) {
+    let fixture = idle_primary(time::Duration::minutes(2)).await;
+    let mut panes = fixture.backend.list_panes();
+    panes[1].current_command = foreground.into();
+    let shell: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes,
+            sends: fixture.sends.clone(),
+        },
+        screen: fixture.screen.clone(),
+        fail_send: false,
+    });
+    fixture.send(true).await;
+    wake_idle_collaboration_peers_with_inflight(
+        &fixture.mailbox,
+        &fixture.store,
+        std::slice::from_ref(&shell),
+        CollaborationWakePayload::Full,
+        &mut HashSet::new(),
+    )
+    .await;
+    assert!(fixture.typed().is_empty(), "{foreground}");
 }

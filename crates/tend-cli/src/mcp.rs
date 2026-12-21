@@ -255,6 +255,28 @@ static CONFIG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync:
 /// set agent.claude.account auto`), refusing every launch on an account no
 /// longer asked for. Everything else stays as read at start. An unreadable
 /// file keeps the startup copy.
+/// `tend_start_agent`'s account: an explicit `account` argument for this
+/// launch, else the configured `[agent.<program>].account`. An explicit one
+/// is refused where it could not be honoured, rather than starting bare.
+fn start_account_route(
+    args: &Value,
+    config: &tend::config::Config,
+    program: &str,
+) -> Result<Option<tend::swap_api::AccountRoute>, String> {
+    let explicit = match args.get("account") {
+        None => None,
+        Some(Value::String(account)) => Some(account.as_str()),
+        Some(_) => return Err("account must be a string".into()),
+    };
+    let live = with_live_accounts(config);
+    if explicit.is_some() {
+        if let Some(why) = crate::account_module::unavailable(&live) {
+            return Err(format!("start_agent cannot pick an account: {why}"));
+        }
+    }
+    live.account_route_choosing(program, explicit)
+}
+
 fn with_live_accounts(config: &tend::config::Config) -> tend::config::Config {
     with_accounts_from(config, CONFIG_PATH.get().and_then(Option::as_deref))
 }
@@ -851,6 +873,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                 "properties": {
                     "purpose": {"type":"string","enum":["primary","worker"],"description":"primary (default) is protected from peer requests."},
                     "agent": { "type": "string", "enum": ["claude", "codex", "agy", "opencode"] },
+                    "account": { "type": "string", "description": "claude/codex: start on this account (e.g. work@claude, or auto) instead of [agent.<agent>].account." },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "Replace the configured CLI arguments." },
                     "placement": { "type": "string", "enum": ["pane", "window", "session"] },
                     "target": { "type": "string" },
@@ -1214,7 +1237,7 @@ fn tool_definitions(config: &tend::config::Config) -> Vec<Value> {
                     "run_id": { "type": "string", "description": "Specific execution/run id for this request." },
                     "artifacts": { "type": "array", "items": { "type": "string" }, "description": "Generic artifact identifiers or locators attached to the request." },
                     "links": { "type": "array", "items": { "type": "string" }, "description": "Generic relationship or URL locators associated with the request." },
-                    "user_authorized": { "type": "boolean", "description": "Set true only when the user explicitly told you to deliver this particular request to that session. A protected primary (a human's own session) then takes it without by-id acceptance, at its next turn boundary (the end of its current turn or the user's next prompt), through its provider hook; nothing is typed into its terminal. An exact primary target is kept rather than rerouted to a worker. It asserts the user's instruction to deliver; it grants no execute authority. Recorded on the request." },
+                    "user_authorized": { "type": "boolean", "description": "Set true only when the user explicitly told you to deliver this particular request to that session. A protected primary (a human's own session) then takes it without by-id acceptance, at its next turn boundary (the end of its current turn or the user's next prompt), through its provider hook; if it sits idle at an empty prompt, Tend types one claim-by-id pointer, never the body. An exact primary target is kept rather than rerouted to a worker. It asserts the user's instruction to deliver; it grants no execute authority. Recorded on the request." },
                     "withdraw_reply_wakes": { "type": "array", "maxItems": 16, "items": { "type": "string" }, "description": "Your own earlier request ids this request replaces (for example one you gave up on after it was blocked). Their late replies will not wake you; their work, replies and tend_wait_reply results are unchanged. Applied atomically with this send." }
                 },
                 "required": ["target", "body"],
@@ -1636,6 +1659,10 @@ async fn call_tool_inner(
                 Ok(options) => options,
                 Err(error) => return Ok(error_result(&error)),
             };
+            let account = match start_account_route(&args, config, agent.label()) {
+                Ok(account) => account,
+                Err(error) => return Ok(error_result(&error)),
+            };
             let reported_options = options.clone();
             let defaults_applied = json!({
                 "agent": explicit_agent.is_none(),
@@ -1703,7 +1730,7 @@ async fn call_tool_inner(
                 task: args.get("task").and_then(Value::as_str).map(str::to_string),
                 generation: None,
                 direction,
-                account: with_live_accounts(config).account_route(agent.label()),
+                account,
             };
             let is_rmux = endpoint
                 .as_ref()
@@ -2753,7 +2780,7 @@ fn collaboration_guide(
             "Never infer GitHub/PR work without an explicit PR number or URL.",
             "One-way notices need no acknowledgement; notify=true is for blockers, decisions, conflicts or handoffs. Batch progress at checkpoints.",
             "For review use the opposite provider: Codex to Claude, Claude to Codex; an explicit user selection takes precedence.",
-            "Human sessions default to primary and are protected from peer injection. High-level calls reuse or create workers, including when a primary is named. When the user explicitly tells you to deliver a request to a session, pass user_authorized=true: a primary then takes it at its next turn boundary through its provider hook, without being typed into; never ask the user to accept it again on the target. It confers no execute authority. Set context_bound=true only for its exact conversation; those primary requests stay queued. Accept a specific request with tend_inbox(request_id) only when the human task permits it. Spawned peers use worker purpose with configured provider defaults, not a cloned conversation.",
+            "Human sessions default to primary and are protected from peer injection. High-level calls reuse or create workers, including when a primary is named. When the user explicitly tells you to deliver a request to a session, pass user_authorized=true: a primary then takes it at its next turn boundary through its provider hook (idle: one typed claim pointer); never ask the user to accept it again on the target. It confers no execute authority. Set context_bound=true only for its exact conversation; those primary requests stay queued. Accept a specific request with tend_inbox(request_id) only when the human task permits it. Spawned peers use worker purpose with configured provider defaults, not a cloned conversation.",
             "Claim requests with tend_inbox unless already claimed and delivered in full. Honor kind/work_mode/paths; read_only never authorizes edits. Reply once only when expects_reply=true; progress uses update_request.",
             "Do not create overlapping concurrent edits unless separate worktrees isolate them.",
             "Do not treat a peer reply as proof; verify it against the repository and tests.",
@@ -7091,6 +7118,31 @@ mod tests {
     /// A pin lifted with `tend config set` after this server started is
     /// lifted for its next launch: the 2026-11-30 refusals on a capped
     /// `t-tei@claude` the config no longer named.
+    #[test]
+    fn start_agent_takes_an_account_for_one_launch() {
+        let mut config = tend::config::Config::default();
+        config.modules.accounts = Some(true);
+        let pinned = start_account_route(&json!({"account": "k-june@claude"}), &config, "claude");
+        if crate::account_module::COMPILED {
+            let route = pinned.unwrap().unwrap();
+            assert_eq!(
+                route.choice,
+                tend::swap_api::SpawnAccount::Named("k-june@claude".into())
+            );
+            assert_eq!(route.provider, "claude");
+            assert!(start_account_route(&json!({"account": "x"}), &config, "agy").is_err());
+            assert!(start_account_route(&json!({"account": " "}), &config, "codex").is_err());
+        } else {
+            assert!(pinned.is_err(), "never silently bare");
+        }
+        assert!(start_account_route(&json!({"account": 3}), &config, "claude").is_err());
+        assert!(start_account_route(&json!({"account": null}), &config, "claude").is_err());
+        // Omitted: the configured policy, which here is none.
+        assert_eq!(start_account_route(&json!({}), &config, "claude"), Ok(None));
+        config.modules.accounts = Some(false);
+        assert!(start_account_route(&json!({"account": "auto"}), &config, "claude").is_err());
+    }
+
     #[test]
     fn a_launch_reads_the_account_policy_from_the_file_as_it_is_now() {
         let startup: tend::config::Config = toml::from_str(

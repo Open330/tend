@@ -179,7 +179,7 @@ impl TurnOffer {
 
     /// The waker reserved this request for a typed wake within the
     /// backoff; a hook must not also offer it.
-    fn typed_wake_recent(&self, now: OffsetDateTime) -> bool {
+    pub(crate) fn typed_wake_recent(&self, now: OffsetDateTime) -> bool {
         self.typed_wake_at
             .is_some_and(|at| now - at < OFFER_BACKOFF)
     }
@@ -283,6 +283,75 @@ impl CollaborationStore {
         Ok(TypedWake::Allowed {
             reserved_at: Some(now),
         })
+    }
+
+    /// Reserve the one typed pointer an idle human primary may get for a
+    /// user-authorized request (see
+    /// [`super::CollaborationRequest::idle_primary_pointer_due`]). Rechecked
+    /// under the transaction lock against the row as it is now: still queued
+    /// for exactly this session, never pointed at, and not offered by the
+    /// session's own hook within the backoff. The reservation is written
+    /// whatever the hook transport, so the hook offers nothing meanwhile.
+    pub async fn reserve_idle_primary_pointer(
+        &self,
+        request_id: &str,
+        recipient: &Participant,
+    ) -> Result<TypedWake, CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(request_id).filter(|request| {
+                super::addresses(&request.to, recipient)
+                    && request.awaits_turn_boundary(recipient)
+                    && request.idle_primary_pointer_due(now)
+            }) else {
+                return Ok(TypedWake::Refused);
+            };
+            let mut row = request.clone();
+            row.turn_offer
+                .get_or_insert_with(TurnOffer::default)
+                .typed_wake_at = Some(now);
+            // The one attempt is durable before anything is typed: a restart
+            // mid-delivery must not type it again.
+            row.notified_at = Some(now);
+            row
+        };
+        self.commit_request_rows(std::slice::from_ref(&row)).await?;
+        Ok(TypedWake::Allowed {
+            reserved_at: Some(now),
+        })
+    }
+
+    /// Undo the idle-primary pointer reservation taken at `reserved_at`
+    /// when nothing was typed (a definite pre-send refusal, or the final
+    /// screen check failed), so a later scan or the hook may still carry it.
+    pub async fn release_idle_primary_pointer(
+        &self,
+        request_id: &str,
+        reserved_at: OffsetDateTime,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(request_id).filter(|request| {
+                request.notified_at == Some(reserved_at)
+                    && request
+                        .turn_offer
+                        .as_ref()
+                        .and_then(|offer| offer.typed_wake_at)
+                        == Some(reserved_at)
+            }) else {
+                return Ok(());
+            };
+            let mut row = request.clone();
+            row.notified_at = None;
+            if let Some(offer) = row.turn_offer.as_mut() {
+                offer.typed_wake_at = None;
+            }
+            row
+        };
+        self.commit_request_rows(std::slice::from_ref(&row)).await
     }
 
     /// Undo a typed-wake reservation whose attempt typed nothing, so a
@@ -490,12 +559,13 @@ impl CollaborationStore {
                                     || retry.attempts >= super::wake_retry::MAX_WAKE_ATTEMPTS
                             })))
                     && (event == TurnBoundaryEvent::PromptSubmit || request.should_notify())
-                    // Reserved for a typed wake: no candidate mode offers it.
-                    && !(hook_transport
-                        && request
-                            .turn_offer
-                            .as_ref()
-                            .is_some_and(|offer| offer.typed_wake_recent(now)))
+                    // Reserved for a typed wake (with the hook transport, or
+                    // an idle primary's one pointer): no candidate mode
+                    // offers it.
+                    && !request
+                        .turn_offer
+                        .as_ref()
+                        .is_some_and(|offer| offer.typed_wake_recent(now))
                     && request
                         .turn_offer
                         .as_ref()
@@ -1301,6 +1371,69 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// The idle-primary pointer is durably one attempt before anything is
+    /// typed; only its own reservation's release (nothing typed) reopens it,
+    /// and while reserved the hook offers nothing.
+    #[tokio::test]
+    async fn an_idle_primary_pointer_is_reserved_once_and_released_only_by_its_owner() {
+        let store = store();
+        let id = send(&store, "the user asked", true).await;
+        let unauthorized = send(&store, "agent work", false).await;
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&unauthorized, &primary())
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&id, &participant("other", "%3"))
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        let TypedWake::Allowed {
+            reserved_at: Some(at),
+        } = store
+            .reserve_idle_primary_pointer(&id, &primary())
+            .await
+            .unwrap()
+        else {
+            panic!("an idle authorized request reserves");
+        };
+        assert_eq!(
+            store.peek_for(&primary(), &id).await.unwrap().notified_at,
+            Some(at)
+        );
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&id, &primary())
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        assert!(ids(&store
+            .offer_turn_boundary(&primary(), TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap())
+        .is_empty());
+        store
+            .release_idle_primary_pointer(&id, at - time::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(store
+            .peek_for(&primary(), &id)
+            .await
+            .unwrap()
+            .notified_at
+            .is_some());
+        store.release_idle_primary_pointer(&id, at).await.unwrap();
+        let row = store.peek_for(&primary(), &id).await.unwrap();
+        assert!(row.notified_at.is_none());
+        assert!(row.idle_primary_pointer_due(OffsetDateTime::now_utc()));
     }
 
     async fn stop_supporting(store: &CollaborationStore, caller: &Participant) -> Vec<Value> {
