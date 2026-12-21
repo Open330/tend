@@ -229,7 +229,7 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
     }
     let mut links = Vec::new();
     let mut withheld = 0u32;
-    for artifact in &reply.artifacts {
+    for artifact in reply.artifacts.iter().filter(|a| !a.trim().is_empty()) {
         evidence.artifacts += 1;
         match web_link(artifact) {
             Some(link) if links.len() < MAX_ARTIFACTS => links.push(link),

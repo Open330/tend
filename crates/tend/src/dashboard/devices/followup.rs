@@ -483,36 +483,35 @@ impl Devices {
     /// meanwhile stays removed. A store that cannot be written keeps its
     /// last durable state (a hand-off is idempotent on the host).
     fn put_followup(&self, followup: &Followup) {
+        self.record_followup(followup);
+    }
+
+    /// [`Self::put_followup`], and whether it is durably stored (true with
+    /// no store at all; false when it is gone).
+    fn record_followup(&self, followup: &Followup) -> bool {
         let _transition = self.transition();
         let mut list = self.followup_list();
         let Some(slot) = list.iter_mut().find(|f| f.id == followup.id) else {
-            return;
+            return false;
         };
         // A resend counted while this copy was being moved stays counted,
         // and an alert recorded meanwhile stays as it was recorded.
         let mut followup = followup.clone();
         followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
         outcome::keep_alert(&slot.outcome, &mut followup.outcome);
-        if let Ok(Some(storage)) = self.storage() {
-            if let Err(error) = storage.put_followup(&followup) {
-                tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
-            }
-        }
-        *slot = followup;
-    }
-
-    /// [`Self::put_followup`], and whether it is durably stored (true with
-    /// no store at all).
-    fn record_followup(&self, followup: &Followup) -> bool {
-        self.put_followup(followup);
-        let Some(now) = self.followup(&followup.id) else {
-            return false;
-        };
-        match self.storage() {
-            Ok(Some(storage)) => storage.put_followup(&now).is_ok(),
+        let stored = match self.storage() {
+            Ok(Some(storage)) => match storage.put_followup(&followup) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
+                    false
+                }
+            },
             Ok(None) => true,
             Err(_) => false,
-        }
+        };
+        *slot = followup;
+        stored
     }
 
     /// Count a send repeated with a follow-up's own key, durably.
@@ -1273,11 +1272,12 @@ async fn record(state: &AppState, followup: &Followup) {
 }
 
 /// Store and audit a change, if there was one.
-async fn settle(state: &AppState, before: &Followup, mut after: Followup) -> Followup {
+async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: bool) -> Followup {
     let now = now_unix();
     let asked = after.open(now);
-    // Every change a device sees is settled after its host was asked.
-    outcome::flag(&mut after, now, asked, true);
+    // An overdue alert only after the host answered: a reply may have come
+    // while it could not be reached.
+    outcome::flag(&mut after, now, asked, read);
     if &after == before {
         return after;
     }
@@ -1596,11 +1596,13 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
+    // The host answered about its request this pass.
+    let mut read = false;
     if after.maybe_on_host() || outcome::reading(&after, now_unix()) {
         if before.next_check_at.is_some_and(|at| now_unix() < at) {
             return Some(before);
         }
-        follow(fleet, &mut after, hub_node(state).as_ref()).await;
+        read = follow(fleet, &mut after, hub_node(state).as_ref()).await;
         schedule_check(&before, &mut after);
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
@@ -1638,7 +1640,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             }
         }
     }
-    Some(settle(state, &before, after).await)
+    Some(settle(state, &before, after, read).await)
 }
 
 /// Whether a follow-up not yet handed off may go now: the pane to send it
@@ -2053,20 +2055,21 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
         return Lookup::Unreachable;
     };
     let request_id = followup.request_id();
-    let read = on_node(
-        fleet,
-        followup,
-        FleetOperation::CollaborationGet {
-            pane,
-            request_id: request_id.clone(),
-            // A delivered one's reply is the person's to read: never mark it
-            // read from here.
-            peek: followup.state == FollowupState::Delivered,
-            device: false,
-        },
-        READ_TIMEOUT,
-    )
-    .await;
+    let get = |peek| FleetOperation::CollaborationGet {
+        pane: pane.clone(),
+        request_id: request_id.clone(),
+        peek,
+        device: false,
+    };
+    // A reply is the person's to read: never marked read from here, except
+    // through a relay too old for a non-acknowledging read.
+    let mut read = on_node(fleet, followup, get(true), READ_TIMEOUT).await;
+    if read
+        .as_ref()
+        .is_err_and(|error| error.contains(crate::fleet::DEVICE_DECISION_REFUSED))
+    {
+        read = on_node(fleet, followup, get(false), READ_TIMEOUT).await;
+    }
     let absent = |message: &str| message.contains(&format!("request not found: {request_id}"));
     match read {
         Ok(result) => match result.collaboration_request {
@@ -2205,22 +2208,27 @@ async fn follow(
     fleet: &crate::fleet::FleetRuntime,
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
-) {
+) -> bool {
     if followup.state == FollowupState::Delivered {
         // Delivered: only its reply is read back. A request that names
         // another session concludes nothing.
-        match lookup(fleet, followup).await {
+        return match lookup(fleet, followup).await {
             Lookup::Found(request) if request.to.agent_session_id == followup.session_id => {
                 outcome::capture(followup, &request);
+                true
             }
-            Lookup::Absent => outcome::lost(followup),
-            Lookup::Found(_) | Lookup::Unreachable => {}
-        }
-        return;
+            Lookup::Absent => {
+                outcome::lost(followup);
+                true
+            }
+            Lookup::Found(_) | Lookup::Unreachable => false,
+        };
     }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
-    match lookup(fleet, followup).await {
+    let looked = lookup(fleet, followup).await;
+    let answered = matches!(looked, Lookup::Found(_));
+    match looked {
         Lookup::Found(request) => {
             read_back(followup, &request, hub);
             if followup.state == FollowupState::Accepted {
@@ -2250,6 +2258,7 @@ async fn follow(
         ),
         Lookup::Absent | Lookup::Unreachable => {}
     }
+    answered
 }
 
 /// Possibly on the host, and the host cannot say: never called failed.

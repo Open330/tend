@@ -553,3 +553,67 @@ async fn a_failed_reply_without_a_report_is_the_agents_reply_claimed_or_not() {
         assert_eq!(now["alert"]["cause"], "not_completed");
     }
 }
+
+#[tokio::test]
+async fn an_unreachable_host_after_a_long_stop_raises_no_false_no_reply() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), 7 * 24 * 3600);
+    drop((app, state));
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[" ", ""],
+    );
+    hub.host.lock().unwrap().get_fails = true;
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    assert!(
+        view(&state, &out["id"]).get("alert").is_none(),
+        "not read yet"
+    );
+    hub.host.lock().unwrap().get_fails = false;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
+    assert_eq!(
+        now["reply"]["evidence"]["missing"], true,
+        "blank artifacts are none"
+    );
+    assert!(now.get("alert").is_none());
+    assert_eq!(
+        hub.host.lock().unwrap().acking_gets,
+        0,
+        "no read marks the reply read"
+    );
+}
+
+#[tokio::test]
+async fn a_relay_without_non_acknowledging_reads_is_still_read_back() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    hub.host.lock().unwrap().refuse_peek = true;
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[],
+    );
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert_eq!(
+        view(&state, &out["id"])["reply"]["reported_status"],
+        "completed"
+    );
+    assert!(hub.host.lock().unwrap().acking_gets > 0);
+}
