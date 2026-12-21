@@ -747,6 +747,22 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_request)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::DecisionApprovalAttested { input, attestation } => {
+                audit_operation(
+                    LOCAL_HOST_ALIAS,
+                    "decision_approval_attested",
+                    input.note.len(),
+                );
+                self.client
+                    .collaboration_approval_attested(
+                        &tend::decision_queue::operator_origin(),
+                        &input,
+                        &attestation,
+                    )
+                    .await
+                    .map(FleetCommandResult::collaboration_request)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::CollaborationMailbox {
                 pane,
                 operator_only,
@@ -2445,18 +2461,23 @@ impl HostTask {
                         )));
                         continue;
                     }
-                    // An attested follow-up goes only to a relay that hands
-                    // it to a daemon that verifies it.
-                    if matches!(
-                        command.operation,
-                        FleetOperation::CollaborationFollowupAttested { .. }
-                    ) && !connected.hello.capabilities.iter().any(|capability| {
-                        capability == tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY
+                    // An attested follow-up or approval goes only to a relay
+                    // that hands it to a daemon that verifies it.
+                    let attested = match command.operation {
+                        FleetOperation::CollaborationFollowupAttested { .. } => {
+                            Some(tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY)
+                        }
+                        FleetOperation::DecisionApprovalAttested { .. } => {
+                            Some(tend::owner_attestation::FLEET_APPROVAL_CAPABILITY)
+                        }
+                        _ => None,
+                    };
+                    if let Some(needed) = attested.filter(|needed| {
+                        !connected.hello.capabilities.iter().any(|capability| capability == needed)
                     }) {
                         let _ = command.reply.send(Err(format!(
-                            "host '{}' cannot verify an owner attestation (no {}); nothing was sent",
+                            "host '{}' cannot verify an owner attestation (no {needed}); nothing was sent",
                             self.alias,
-                            tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
                         )));
                         continue;
                     }
@@ -2809,6 +2830,14 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::CollaborationFollowupAttested { request_id: id, pane, input, attestation }
+                        }
+                        FleetOperation::DecisionApprovalAttested { input, attestation } => {
+                            audit_operation(&self.alias, "decision_approval_attested", input.note.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::DecisionApprovalAttested { request_id: id, input, attestation }
                         }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);

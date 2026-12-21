@@ -48,7 +48,10 @@ pub(super) async fn handle(
                 // follow-ups (the dashboard feature carries the crypto).
                 if cfg!(feature = "dashboard") && ctx.owner_trust.is_some() {
                     if let Some(capabilities) = r.capabilities.as_mut() {
-                        capabilities.push(crate::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
+                        capabilities.extend([
+                            crate::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY,
+                            crate::owner_attestation::DAEMON_APPROVAL_CAPABILITY,
+                        ]);
                     }
                 }
                 // Only a service that would take a job now is

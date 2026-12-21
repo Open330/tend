@@ -29,6 +29,21 @@ pub(super) async fn handle(
             input,
             attestation,
         } => collaboration_followup_attested(ctx, conn, turn, origin, input, attestation).await,
+        RequestBody::CollaborationApprovalAttested {
+            origin,
+            input,
+            attestation,
+        } => {
+            Box::pin(collaboration_approval_attested(
+                ctx,
+                conn,
+                turn,
+                origin,
+                input,
+                attestation,
+            ))
+            .await
+        }
         body @ RequestBody::CollaborationTurnBoundaryOffer { .. } => {
             collaboration_turn_boundary_offer(ctx, conn, turn, body).await
         }
@@ -344,7 +359,9 @@ async fn collaboration_followup_attested(
     attestation: crate::owner_attestation::Attestation,
 ) -> Result<Flow, RuntimeError> {
     turn.kind = "collaboration_followup_attested";
-    let owner = match verify_followup(ctx, &origin, &input, &attestation) {
+    let owner = match verify_attested(ctx, &origin, &attestation, |claims| {
+        crate::owner_attestation::check_followup(claims, &input)
+    }) {
         Ok(owner) => owner,
         Err(reason) => {
             tracing::warn!(dispatch = %input.dispatch_id, %reason, "owner attestation refused");
@@ -369,16 +386,87 @@ async fn collaboration_followup_attested(
     .await
 }
 
-fn verify_followup(
+/// `collaboration_approval_attested`: a paired device's explicit
+/// approval decision, verified here and recorded as the device's own
+/// decision (its submission key and `device:<id>` actor) with the verified
+/// stamp on the operator approval. The store's checks are unchanged: an
+/// approval card addressed to the console that still needs an answer, the
+/// generation, external rows, and the submission's idempotency.
+async fn collaboration_approval_attested(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    origin: CollaborationOrigin,
+    input: crate::owner_attestation::ApprovalInput,
+    attestation: crate::owner_attestation::Attestation,
+) -> Result<Flow, RuntimeError> {
+    turn.kind = "collaboration_approval_attested";
+    let owner = match verify_attested(ctx, &origin, &attestation, |claims| {
+        crate::owner_attestation::check_approval(claims, &input)
+    }) {
+        Ok(owner) => owner,
+        Err(reason) => {
+            tracing::warn!(request = %input.request_id, %reason, "owner attestation refused");
+            return Ok(Flow::Respond(Response::err(reason)));
+        }
+    };
+    let status = input.status();
+    let (approval, submission) = crate::owner_attestation::approval_record(&input, owner);
+    let backends = &ctx.backends;
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    collaboration_actor.observe_pane(backends).await;
+    let mut audit_context =
+        CollaborationAuditContext::new(CollaborationAuditOperation::Reply, origin.clone());
+    audit_context.request_id = Some(input.request_id.clone());
+    audit_context.status = Some(status);
+    audit_context.message_bytes = Some(input.note.len());
+    let topology = collaboration_participants(
+        &ctx.store,
+        backends,
+        collaboration,
+        origin.agent_session_id.as_deref(),
+        collaboration_actor.take_request_panes(),
+    )
+    .await;
+    let response = match topology.resolve_origin(&origin) {
+        Ok(current) => device_response(
+            collaboration
+                .reply_for_device(
+                    &current,
+                    &input.request_id,
+                    status,
+                    input.note.clone(),
+                    None,
+                    Some(approval),
+                    Some(input.generation),
+                    Some(submission),
+                )
+                .await,
+            &input.request_id,
+        ),
+        Err(error) => Response::err(error.to_string()),
+    };
+    turn.pending_audit = Some(collaboration_audit_entry(
+        collaboration_actor,
+        audit_context,
+        &response,
+    ));
+    Ok(Flow::Respond(response))
+}
+
+/// Verify an attestation for this daemon (console caller, trusted hub,
+/// signature, window), then the operation's own bindings (`check`).
+fn verify_attested(
     ctx: &ServerCtx,
     origin: &CollaborationOrigin,
-    input: &crate::owner_attestation::FollowupInput,
     attestation: &crate::owner_attestation::Attestation,
+    check: impl FnOnce(&crate::owner_attestation::Claims) -> Result<(), String>,
 ) -> Result<crate::owner_attestation::VerifiedOwner, String> {
     use crate::owner_attestation::REFUSED;
     if !origin.console {
         return Err(format!(
-            "{REFUSED}only the operator console sends a follow-up"
+            "{REFUSED}only the operator console sends an attested command"
         ));
     }
     let Some(paths) = ctx.owner_trust.as_deref() else {
@@ -390,12 +478,12 @@ fn verify_followup(
     {
         let (claims, owner) =
             crate::owner_attestation::verify(attestation, paths, time::OffsetDateTime::now_utc())?;
-        crate::owner_attestation::check_followup(&claims, input)?;
+        check(&claims)?;
         Ok(owner)
     }
     #[cfg(not(feature = "dashboard"))]
     {
-        let _ = (paths, input, attestation);
+        let _ = (paths, check, attestation);
         Err(format!(
             "{REFUSED}this daemon was built without verification"
         ))

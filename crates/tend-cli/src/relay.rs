@@ -369,6 +369,9 @@ fn required_capabilities(request: &RelayRequest) -> Vec<&'static str> {
     if matches!(request, RelayRequest::CollaborationFollowupAttested { .. }) {
         required.push(tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
     }
+    if matches!(request, RelayRequest::DecisionApprovalAttested { .. }) {
+        required.push(tend::owner_attestation::DAEMON_APPROVAL_CAPABILITY);
+    }
     required
 }
 
@@ -983,6 +986,26 @@ async fn answer_request(
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
             })
         }
+        RelayRequest::DecisionApprovalAttested {
+            request_id,
+            input,
+            attestation,
+        } => {
+            // As this host's operator console, as a keyed decision; the
+            // daemon verifies the hub's attestation and records it.
+            let request = client
+                .collaboration_approval_attested(
+                    &tend::decision_queue::operator_origin(),
+                    &input,
+                    &attestation,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::CollaborationMailbox {
             request_id,
             pane,
@@ -1548,6 +1571,11 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
         return daemon
             .iter()
             .any(|d| d == tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
+    }
+    if capability == tend::owner_attestation::FLEET_APPROVAL_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::owner_attestation::DAEMON_APPROVAL_CAPABILITY);
     }
     if capability == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY {
         return daemon

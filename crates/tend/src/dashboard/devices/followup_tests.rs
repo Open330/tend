@@ -335,7 +335,7 @@ pub(in crate::dashboard) fn config(allow: bool) -> DashboardConfig {
     cfg
 }
 
-fn app_state(
+pub(super) fn app_state(
     cfg: DashboardConfig,
     runtime: crate::fleet::FleetRuntime,
     audit: Option<std::path::PathBuf>,

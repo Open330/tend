@@ -884,6 +884,15 @@ pub(super) enum RequestBody {
         input: crate::owner_attestation::FollowupInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// `owner_approval_attested_v1`: a paired device's explicit approval
+    /// decision on a card here, signed by the Fleet hub that authenticated
+    /// the device. The daemon verifies it and records the operator approval
+    /// and submission itself; nothing else of the reply is taken.
+    CollaborationApprovalAttested {
+        origin: CollaborationOrigin,
+        input: crate::owner_attestation::ApprovalInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     /// Queue a headless question. Returns the pending entry immediately;
     /// the answer lands in the store when the agent exits.
     AskSend {

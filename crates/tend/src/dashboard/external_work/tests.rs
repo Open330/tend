@@ -272,6 +272,7 @@ impl Env {
                     decision,
                     recorded_by: "owner".into(),
                     credential,
+                    attested: None,
                 },
             )
             .await
@@ -4741,6 +4742,7 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                     decision,
                     recorded_by: "device:phone".into(),
                     credential: ApprovalCredential::PairedDevice,
+                    attested: None,
                 }),
                 None,
                 None,
@@ -4763,6 +4765,7 @@ async fn a_device_approval_decision_never_closes_an_external_card() {
                 decision,
                 recorded_by: "device:phone".into(),
                 credential: ApprovalCredential::PairedDevice,
+                attested: None,
             }),
             true,
         )
@@ -5656,6 +5659,7 @@ async fn an_interrupted_legacy_dispatch_holds_its_budget_slot_after_the_upgrade(
                     decision: ApprovalDecision::Approved,
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
+                    attested: None,
                 },
             )
             .await
@@ -6475,6 +6479,7 @@ async fn a_pending_budget_read_holds_the_engagements_later_sends_in_the_sweep() 
                     decision: ApprovalDecision::Approved,
                     recorded_by: "owner".into(),
                     credential: ApprovalCredential::OperatorToken,
+                    attested: None,
                 },
             )
             .await
@@ -6609,6 +6614,7 @@ async fn a_store_failure_in_recovery_holds_the_engagements_later_sends() {
                 decision: ApprovalDecision::Approved,
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
+                attested: None,
             },
         )
         .await
@@ -6705,6 +6711,7 @@ async fn approve_only(env: &Env, receipt: &Value) {
                 decision: ApprovalDecision::Approved,
                 recorded_by: "owner".into(),
                 credential: ApprovalCredential::OperatorToken,
+                attested: None,
             },
         )
         .await

@@ -233,6 +233,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_OLDER_CAPABILITY,
     crate::collaboration::outside::CAPABILITY,
     crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
+    crate::owner_attestation::FLEET_APPROVAL_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -967,6 +968,14 @@ pub enum RelayRequest {
         input: crate::owner_attestation::FollowupInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// [`crate::owner_attestation::FLEET_APPROVAL_CAPABILITY`]: a paired
+    /// device's approval decision as its hub signed it; the host's daemon
+    /// verifies it and records it.
+    DecisionApprovalAttested {
+        request_id: String,
+        input: crate::owner_attestation::ApprovalInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         request_id: String,
         pane: PaneKey,
@@ -1091,6 +1100,7 @@ impl RelayRequest {
             | Self::CollaborationReply { request_id, .. }
             | Self::CollaborationSendContract { request_id, .. }
             | Self::CollaborationFollowupAttested { request_id, .. }
+            | Self::DecisionApprovalAttested { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
             | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
@@ -1331,6 +1341,13 @@ pub enum FleetOperation {
         input: crate::owner_attestation::FollowupInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// [`crate::owner_attestation::FLEET_APPROVAL_CAPABILITY`]: a paired
+    /// device's approval decision, signed by this dashboard. Sent only to a
+    /// host that lists the capability; the host's daemon verifies it.
+    DecisionApprovalAttested {
+        input: crate::owner_attestation::ApprovalInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         pane: PaneKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1531,6 +1548,7 @@ impl FleetOperation {
                 | Self::DecisionSeen { .. }
                 | Self::CollaborationSend { .. }
                 | Self::CollaborationFollowupAttested { .. }
+                | Self::DecisionApprovalAttested { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }

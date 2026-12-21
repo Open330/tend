@@ -354,6 +354,23 @@ impl Client {
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
+    pub async fn collaboration_approval_attested(
+        &self,
+        origin: &CollaborationOrigin,
+        input: &crate::owner_attestation::ApprovalInput,
+        attestation: &crate::owner_attestation::Attestation,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_approval_attested",
+            "origin": origin,
+            "input": input,
+            "attestation": attestation,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
+    }
+
     /// Ask for turn-boundary offers of user-authorized work for `origin`.
     /// Nothing is claimed; the recipient model claims each offer by id.
     pub async fn collaboration_turn_boundary_offer(

@@ -85,6 +85,8 @@ use std::time::Duration;
 use super::decision_submit;
 use super::server::AppState;
 
+#[path = "decision_attested.rs"]
+mod attested;
 #[path = "decision_check.rs"]
 mod check;
 use crate::collaboration::CollaborationError as E;
@@ -2382,6 +2384,7 @@ fn operator_approval(
         decision,
         recorded_by,
         credential,
+        attested: None,
     })
 }
 
@@ -2536,25 +2539,36 @@ async fn answer_decide(
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
         .map(str::to_owned);
     let (code, body) = if let Some(remote) = &remote {
-        if approval.is_some() {
-            return failure(
-                StatusCode::BAD_REQUEST,
-                "record this approval on the request's host",
-            );
+        if let Some(decision) = answer.approval {
+            // Recorded by the request's host from this dashboard's signed
+            // attestation, for a device with operate access.
+            attested::approve_remote(
+                &state,
+                &hosts,
+                remote,
+                &id,
+                decision,
+                &answer.answer,
+                answer.generation,
+                mine,
+                device.as_ref(),
+            )
+            .await
+        } else {
+            answer_remote(
+                &state,
+                &hosts,
+                remote,
+                &id,
+                status,
+                &answer.answer,
+                answer.generation,
+                mine,
+                can_operate_start(device.as_ref()),
+                device.is_some(),
+            )
+            .await
         }
-        answer_remote(
-            &state,
-            &hosts,
-            remote,
-            &id,
-            status,
-            &answer.answer,
-            answer.generation,
-            mine,
-            can_operate_start(device.as_ref()),
-            device.is_some(),
-        )
-        .await
     } else if hidden {
         // The body is checked first, as the store checks it before looking
         // the request up: a bad body reads alike for a hidden card and an
@@ -2876,7 +2890,7 @@ async fn answer_remote(
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {
         return failure(
             StatusCode::CONFLICT,
-            format!("open the authenticated dashboard on {alias} for approval {id}"),
+            attested::plain_answer_hint(host, id, device && can_operate),
         );
     }
     if let Some(attempt) = crate::collaboration::start_failed::attempt_generation(&stored) {
