@@ -1719,21 +1719,58 @@ pub(super) fn operator_identity(
 /// and any `local@domain.tld` inside other strings, keeping the first
 /// character of the local part and the domain (`k***@example.com`).
 fn mask_emails(value: &mut serde_json::Value) {
+    // A known address is masked wherever it is repeated (the `web:<email>`
+    // label), whatever its syntax; then the scan below catches the rest.
+    let mut known = Vec::new();
+    collect_email_fields(value, &mut known);
+    known.retain(|email| !email.is_empty());
+    known.sort_by_key(|email| std::cmp::Reverse(email.len()));
+    known.dedup();
+    mask_known_and_free(value, &known);
+}
+
+fn collect_email_fields(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_email_fields(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, field) in map {
+                match field {
+                    serde_json::Value::String(text) if key.eq_ignore_ascii_case("email") => {
+                        out.push(text.clone());
+                    }
+                    _ => collect_email_fields(field, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mask_known_and_free(value: &mut serde_json::Value, known: &[String]) {
     match value {
         serde_json::Value::String(text) => {
             if text.contains('@') {
-                *text = mask_emails_in(text);
+                let mut masked = text.clone();
+                for email in known {
+                    masked = masked.replace(email.as_str(), &mask_whole_email(email));
+                }
+                *text = mask_emails_in(&masked);
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_emails),
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| mask_known_and_free(item, known)),
         serde_json::Value::Object(map) => {
             for (key, field) in map.iter_mut() {
-                if key.eq_ignore_ascii_case("email") {
-                    if let serde_json::Value::String(text) = field {
+                match field {
+                    serde_json::Value::String(text) if key.eq_ignore_ascii_case("email") => {
                         *text = mask_whole_email(text);
                     }
-                } else {
-                    mask_emails(field);
+                    _ => mask_known_and_free(field, known),
                 }
             }
         }
@@ -1777,7 +1814,8 @@ fn mask_emails_in(text: &str) -> String {
             .map_or(after.len(), |(index, _)| index);
         let local = &before[local_start..];
         let domain = after[..domain_len].trim_end_matches('.');
-        if local.is_empty() || !domain.contains('.') {
+        // Already masked (a known address above) or not an address.
+        if local.is_empty() || local.ends_with("***") || !domain.contains('.') {
             out.push_str(before);
             out.push('@');
             rest = after;
@@ -3982,6 +4020,27 @@ mod mask_email_tests {
         let mut odd = serde_json::json!({"email": "\"weird local\"@host"});
         mask_emails(&mut odd);
         assert_eq!(odd["email"], "\"***@host");
+        // The whole entry as `operator_identity` and the audit build it: the
+        // account email is repeated in the operator label.
+        for email in [
+            "alice@localhost",
+            "\"alice smith\"@example.com",
+            "bob@example.com",
+        ] {
+            let mut entry = serde_json::json!({
+                "operator": format!("web:{email}"),
+                "account": {"issuer": "https://id.example", "subject": "s1", "email": email},
+                "request_id": "req_1",
+            });
+            mask_emails(&mut entry);
+            let logged = entry.to_string();
+            let local = email.rsplit_once('@').unwrap().0;
+            assert!(!logged.contains(&local[1..]), "{email} leaked: {logged}");
+            assert_eq!(
+                entry["operator"],
+                format!("web:{}", super::mask_whole_email(email))
+            );
+        }
         assert!(!entry.to_string().contains("owner@"));
     }
 }

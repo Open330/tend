@@ -848,6 +848,16 @@ fn reply_wake_prompt(
     now: time::OffsetDateTime,
 ) -> String {
     let entry = |request: &CollaborationRequest| {
+        // Nobody answered: tend expired it unclaimed (`queue_expiry.rs`).
+        if tend::collaboration::queue_expiry::is_queue_expiry(request) {
+            return format!(
+                "Request to {} expired by tend, never claimed{}",
+                request.to.label(),
+                requested_ago(request.created_at, now)
+                    .map(|ago| format!(" (requested {ago} ago)"))
+                    .unwrap_or_default(),
+            );
+        }
         format!(
             "{:?} reply from {}{}{}",
             request.status,

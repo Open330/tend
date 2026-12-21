@@ -33,6 +33,8 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && !request.needs_human_response()
         && !request.peer_interrupted()
         && !super::hold_review::is_execute_hold(request)
+        // Held for a protected session's review: its decision card is open.
+        && !request.review_held()
         && !request.to.console
         && !request.to.is_external()
         && !request.from.is_external()
@@ -226,5 +228,31 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_held_for_protected_review_is_not_expired() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut held = store
+            .create(
+                participant("%1", "sender"),
+                participant("%2", "primary"),
+                NewRequest {
+                    body: "held".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let later = held.created_at + EXPIRE_QUEUED_AFTER + time::Duration::hours(1);
+        assert!(
+            expirable(&held, later),
+            "an ordinary row past the bound expires"
+        );
+        held.protected_review = Some(crate::collaboration::protected_review::Route::Held);
+        assert!(
+            !expirable(&held, later),
+            "its review card would close as ParentClosed"
+        );
     }
 }
