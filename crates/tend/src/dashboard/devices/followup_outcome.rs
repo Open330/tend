@@ -145,10 +145,9 @@ pub(in crate::dashboard) struct OwnerAlert {
     /// The Your turn item, once raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    /// The words it is raised with, fixed (to fit the mailbox's message
-    /// limit) before the first raise, so every raise is the same item.
+    /// When the item was created (retention runs from here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
+    pub raised_at: Option<i64>,
     /// Failed raises so far, and when the next is tried.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tries: u32,
@@ -374,7 +373,7 @@ pub(in crate::dashboard) fn flag(
         at: now,
         what,
         item: None,
-        body: None,
+        raised_at: None,
         tries: 0,
         retry_at: 0,
     });
@@ -391,6 +390,7 @@ pub(in crate::dashboard) fn keep_alert(stored: &Outcome, incoming: &mut Outcome)
         Some(alert) if alert.cause == kept.cause && alert.at == kept.at => {
             if alert.item.is_none() {
                 alert.item.clone_from(&kept.item);
+                alert.raised_at = kept.raised_at;
             }
         }
         other => *other = Some(kept.clone()),
@@ -415,36 +415,6 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
     uuid::Builder::from_random_bytes(bytes)
         .into_uuid()
         .to_string()
-}
-
-/// The words to raise an alert with under a mailbox message limit of
-/// `limit` bytes: the full words, else the brief ones, else the brief ones
-/// cut to fit.
-pub(in crate::dashboard) fn fitted_body(
-    followup: &Followup,
-    alert: &OwnerAlert,
-    limit: usize,
-) -> String {
-    let full = alert_body(followup, alert);
-    if full.len() <= limit {
-        return full;
-    }
-    let mut brief = format!(
-        "Follow-up {} needs you ({}).",
-        followup.id,
-        status_word_of(alert.cause)
-    );
-    while brief.len() > limit.max(1) {
-        brief.pop();
-    }
-    brief
-}
-
-fn status_word_of(cause: AlertCause) -> String {
-    serde_json::to_value(cause)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
 }
 
 /// A caller-given name as one short line.
@@ -685,7 +655,7 @@ mod unit {
             at: 10,
             what: Some("session_ended".into()),
             item: Some("dispatch-x".into()),
-            body: None,
+            raised_at: None,
             tries: 0,
             retry_at: 0,
         };

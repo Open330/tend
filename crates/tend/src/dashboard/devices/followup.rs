@@ -429,7 +429,10 @@ impl Devices {
                         && !outcome::owes_alert(f, at, false)
                         // Kept a full period after its alert, for the
                         // person to read it back.
-                        && f.outcome.alert.as_ref().is_none_or(|a| at - a.at >= SETTLED_KEPT)
+                        && f.outcome
+                            .alert
+                            .as_ref()
+                            .is_none_or(|a| at - a.raised_at.unwrap_or(a.at) >= SETTLED_KEPT)
                 });
             *list = kept;
             if let Some(found) = list
@@ -718,14 +721,22 @@ impl Devices {
     /// earlier, stored so.
     #[cfg(test)]
     pub(in crate::dashboard) fn age_followup(&self, id: &str, by: i64) {
-        let Some(mut followup) = self.followup(id) else {
+        let _transition = self.transition();
+        let mut list = self.followup_list();
+        let Some(followup) = list.iter_mut().find(|f| f.id == id) else {
             return;
         };
         followup.created_at -= by;
         followup.updated_at -= by;
         followup.expires_at -= by;
         followup.delivered_at = followup.delivered_at.map(|at| at - by);
-        self.put_followup(&followup);
+        if let Some(alert) = followup.outcome.alert.as_mut() {
+            alert.at -= by;
+            alert.retry_at -= by;
+        }
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup(followup).unwrap();
+        }
     }
 
     /// Test-only: as if tendd stopped after raising the alert and before
@@ -2325,21 +2336,14 @@ async fn raise_alerts(state: &AppState) {
         let now = now_unix();
         let asked = followup.open(now);
         outcome::flag(&mut followup, now, asked, false);
-        let limit = state.collaboration.max_message_bytes();
-        let fitted = followup
-            .outcome
-            .alert
-            .as_ref()
-            .filter(|a| a.item.is_none() && a.body.is_none())
-            .map(|a| outcome::fitted_body(&followup, a, limit));
-        if let (Some(body), Some(alert)) = (fitted, followup.outcome.alert.as_mut()) {
-            alert.body = Some(body);
-        }
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
             continue;
         };
-        // Its cause and words are on disk before the item exists, so a raise
-        // after a restart sends the same words under the same dispatch id.
+        // Its cause is on disk before the item exists, so a raise after a
+        // restart sends the same words under the same dispatch id. (A
+        // mailbox whose message limit is below these few hundred bytes
+        // refuses it: the alert then stays recorded on the follow-up,
+        // unraised, and logged.)
         if !state.devices.record_followup(&followup) {
             tracing::warn!(followup = %id, "could not record a follow-up alert; not raised yet");
             continue;
@@ -2352,6 +2356,7 @@ async fn raise_alerts(state: &AppState) {
             Ok(item) => {
                 if let Some(recorded) = followup.outcome.alert.as_mut() {
                     recorded.item = Some(item.clone());
+                    recorded.raised_at = Some(now_unix());
                 }
                 state.devices.put_followup(&followup);
                 let mut entry = line(state, "device_followup_alerted", &followup);
@@ -2386,10 +2391,7 @@ async fn raise(
     let request = NewRequest {
         dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
         human_action: Some(HumanAction::Information),
-        body: alert
-            .body
-            .clone()
-            .unwrap_or_else(|| outcome::alert_body(followup, alert)),
+        body: outcome::alert_body(followup, alert),
         expects_reply: true,
         work_mode: WorkMode::ReadOnly,
         ..NewRequest::default()

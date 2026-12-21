@@ -645,36 +645,6 @@ async fn a_reply_after_the_alert_while_the_hub_was_stopped_is_still_read() {
 }
 
 #[tokio::test]
-async fn a_mailbox_with_a_small_message_limit_still_gets_the_alert_in_brief() {
-    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
-    let state = hub.start().await;
-    let (app, token) = pair(&state).await;
-    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
-    state
-        .devices
-        .age_followup(out["id"].as_str().unwrap(), super::followup::TTL + 1);
-    drop((app, state));
-    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
-    let small = CollaborationStore::load(CollaborationOptions {
-        max_message_bytes: 120,
-        ..hub.mailbox.clone()
-    })
-    .await
-    .unwrap();
-    let state =
-        app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(small);
-    super::followup::reconcile(&state).await;
-    assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
-    let items = alerts(&state, &out["id"]).await;
-    assert_eq!(items.len(), 1);
-    assert!(
-        items[0].to_string().contains("needs you (expired)"),
-        "{}",
-        items[0]
-    );
-}
-
-#[tokio::test]
 async fn an_unconfirmed_alert_does_not_hold_later_follow_ups_to_its_session() {
     let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
     hub.host.lock().unwrap().fail_send = true;
@@ -693,50 +663,37 @@ async fn an_unconfirmed_alert_does_not_hold_later_follow_ups_to_its_session() {
     assert_eq!(next["state"], "delivered", "not held behind it: {next}");
 }
 
-async fn with_limit(hub: &Hub, limit: usize) -> AppState {
-    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
-    let mailbox = CollaborationStore::load(CollaborationOptions {
-        max_message_bytes: limit,
-        ..hub.mailbox.clone()
-    })
-    .await
-    .unwrap();
-    app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(mailbox)
-}
-
 #[tokio::test]
-async fn an_alert_keeps_its_words_across_a_limit_change_and_fits_a_tiny_limit() {
+async fn an_alert_raised_late_keeps_its_follow_up_readable() {
     let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
     let state = hub.start().await;
     let (app, token) = pair(&state).await;
     let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
     let id = out["id"].as_str().unwrap().to_owned();
-    state.devices.age_followup(&id, super::followup::TTL + 1);
+    state.devices.expire_without_alert(&id);
     drop((app, state));
-
-    // Raised in brief under a small limit, cut off before it was recorded.
-    let small = with_limit(&hub, 120).await;
-    super::followup::reconcile(&small).await;
-    let item = view(&small, &out["id"])["alert"]["item_id"].clone();
-    assert!(item.is_string());
-    small.devices.forget_alert_item(&id);
-    drop(small);
-    // Restarted with the default limit: the same words, the same item.
+    // The mailbox is off: recorded, not raised; then eight days pass.
+    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
+    let off = CollaborationStore::load(CollaborationOptions {
+        enabled: false,
+        ..hub.mailbox.clone()
+    })
+    .await
+    .unwrap();
+    let down =
+        app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(off);
+    super::followup::reconcile(&down).await;
+    assert_eq!(view(&down, &out["id"])["alert"]["raised"], false);
+    down.devices.age_followup(&id, 8 * 24 * 3600);
+    drop(down);
     let state = hub.start().await;
+    state.devices.followups_due();
     super::followup::reconcile(&state).await;
-    assert_eq!(view(&state, &out["id"])["alert"]["item_id"], item);
-    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
-
-    // A limit below even the brief words still gets one.
-    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
-    let state = hub.start().await;
+    assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
     let (app, token) = pair(&state).await;
-    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
-    state
-        .devices
-        .age_followup(out["id"].as_str().unwrap(), super::followup::TTL + 1);
-    drop((app, state));
-    let tiny = with_limit(&hub, 40).await;
-    super::followup::reconcile(&tiny).await;
-    assert_eq!(view(&tiny, &out["id"])["alert"]["raised"], true);
+    send(&app, &token, &uuid::Uuid::new_v4().to_string(), "next").await;
+    assert!(
+        state.devices.followup(&id).is_some(),
+        "kept after its alert"
+    );
 }
