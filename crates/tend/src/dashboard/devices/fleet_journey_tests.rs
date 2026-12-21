@@ -297,6 +297,7 @@ async fn snapshot(target: &Target) -> FleetHostSnapshot {
     let daemon = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
     let mut capabilities = vec![
         "collaboration".to_owned(),
+        "collaboration_get".to_owned(),
         crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY.to_owned(),
     ];
     if daemon(crate::decision_queue::DEVICE_DECISIONS_CAPABILITY) {
@@ -478,9 +479,10 @@ fn relay(
                 )));
                 continue;
             }
-            // An attested command goes only to a relay whose hello says the
-            // daemon verifies it (the Fleet manager's own gate).
+            // An exact read, or an attested command, goes only to a relay
+            // whose hello offers it (the Fleet manager's own gates).
             let needed = match &command.operation {
+                FleetOperation::CollaborationGet { .. } => Some("collaboration_get"),
                 FleetOperation::CollaborationFollowupAttested { .. } => {
                     Some(oa::FLEET_FOLLOWUP_CAPABILITY)
                 }
@@ -493,7 +495,7 @@ fn relay(
                 let hello = snapshot(&target).await;
                 if !hello.capabilities.iter().any(|c| c == needed) {
                     let _ = command.reply.send(Err(format!(
-                        "host 'mini' cannot verify an owner attestation (no {needed}); nothing was sent"
+                        "host 'mini' does not offer {needed}; upgrade tend on that host; nothing was sent"
                     )));
                     continue;
                 }
