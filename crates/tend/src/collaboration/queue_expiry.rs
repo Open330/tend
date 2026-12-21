@@ -46,6 +46,17 @@ fn reason(after: time::Duration) -> String {
     )
 }
 
+/// Whether `request` was expired by [`CollaborationStore::expire_stale_queued`]:
+/// its reply is tend's notice, not an answer, so it does not hold the thread
+/// back from retention once that is due.
+#[must_use]
+pub fn is_queue_expiry(request: &CollaborationRequest) -> bool {
+    request.status == RequestStatus::Expired
+        && request.reply.as_ref().is_some_and(|reply| {
+            reply.status == RequestStatus::Expired && reply.body.starts_with(QUEUE_EXPIRED_PREFIX)
+        })
+}
+
 impl CollaborationStore {
     /// Set `[collaboration] expire_queued_after`. `None` is off.
     pub fn set_expire_queued_after(&self, after: Option<time::Duration>) {
@@ -69,6 +80,10 @@ impl CollaborationStore {
         &self,
         now: OffsetDateTime,
     ) -> Result<Vec<CollaborationRequest>, CollaborationError> {
+        // Collaboration switched off is not a failure to report hourly.
+        if !self.opts.enabled {
+            return Ok(Vec::new());
+        }
         self.ensure_enabled()?;
         let Some(after) = self.expire_queued_after() else {
             return Ok(Vec::new());
@@ -197,7 +212,12 @@ mod tests {
             let row = by_id(owed);
             assert_eq!(row.reply.as_ref().unwrap().status, RequestStatus::Expired);
             assert!(row.reply_wake_owed(), "the sender is woken with the expiry");
+            assert!(is_queue_expiry(&row));
         }
+        assert!(!is_queue_expiry(&by_id(&notice.id)));
+        // Health counts the expiry as expired, not as an answer.
+        let week = &store.health().await.unwrap().weekly_outcomes[0];
+        assert_eq!((week.expired, week.replied), (1, 0), "{week:?}");
 
         store.set_expire_queued_after(None);
         let much_later = later + time::Duration::days(365);

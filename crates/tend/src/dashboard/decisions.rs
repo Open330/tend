@@ -1715,8 +1715,9 @@ pub(super) fn operator_identity(
     }
 }
 
-/// Mask every email address in `value`'s strings, keeping the first
-/// character of the local part and the domain: `k***@example.com`.
+/// Mask every email address in `value`: a field named `email` entirely,
+/// and any `local@domain.tld` inside other strings, keeping the first
+/// character of the local part and the domain (`k***@example.com`).
 fn mask_emails(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => {
@@ -1725,14 +1726,40 @@ fn mask_emails(value: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(mask_emails),
-        serde_json::Value::Object(map) => map.values_mut().for_each(mask_emails),
+        serde_json::Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                if key.eq_ignore_ascii_case("email") {
+                    if let serde_json::Value::String(text) = field {
+                        *text = mask_whole_email(text);
+                    }
+                } else {
+                    mask_emails(field);
+                }
+            }
+        }
         _ => {}
     }
 }
 
+/// A field that holds one address: nothing of the local part past its
+/// first character is kept, whatever its syntax.
+fn mask_whole_email(text: &str) -> String {
+    match text.rsplit_once('@') {
+        Some((local, domain)) => {
+            let first: String = local.chars().take(1).collect();
+            format!("{first}***@{domain}")
+        }
+        None if text.is_empty() => String::new(),
+        None => "***".into(),
+    }
+}
+
+/// Mask addresses inside free text. The local part runs back from `@` to
+/// whitespace or a delimiter that cannot sit in an unquoted address, so
+/// non-ASCII and unusual local parts are masked whole.
 fn mask_emails_in(text: &str) -> String {
-    let local_char = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
-    let domain_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    let delimiter = |c: char| c.is_whitespace() || "\"<>()[]{},;:\\".contains(c);
+    let domain_char = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('@') {
@@ -1741,7 +1768,7 @@ fn mask_emails_in(text: &str) -> String {
         let local_start = before
             .char_indices()
             .rev()
-            .take_while(|(_, c)| local_char(*c))
+            .take_while(|(_, c)| !delimiter(*c) && *c != '@')
             .last()
             .map_or(before.len(), |(index, _)| index);
         let domain_len = after
@@ -3935,6 +3962,13 @@ mod mask_email_tests {
         );
         assert_eq!(mask_emails_in("no address @ here"), "no address @ here");
         assert_eq!(mask_emails_in("user@localhost"), "user@localhost");
+        assert_eq!(
+            mask_emails_in("by 홍길동@example.com"),
+            "by 홍***@example.com"
+        );
+        assert_eq!(mask_emails_in("alice!@example.com"), "a***@example.com");
+        assert_eq!(mask_emails_in("o'brien@example.com"), "o***@example.com");
+        assert_eq!(mask_emails_in("<x.y@메일.한국>"), "<x***@메일.한국>");
         let mut entry = serde_json::json!({
             "operator": "web:owner@example.com",
             "account": {"approved_by": {"email": "owner@example.com", "subject": "abc"}},
@@ -3945,6 +3979,9 @@ mod mask_email_tests {
         assert_eq!(entry["account"]["approved_by"]["email"], "o***@example.com");
         assert_eq!(entry["account"]["approved_by"]["subject"], "abc");
         assert_eq!(entry["items"][0], "x***@y.io");
+        let mut odd = serde_json::json!({"email": "\"weird local\"@host"});
+        mask_emails(&mut odd);
+        assert_eq!(odd["email"], "\"***@host");
         assert!(!entry.to_string().contains("owner@"));
     }
 }
