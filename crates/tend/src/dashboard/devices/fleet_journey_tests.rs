@@ -124,6 +124,8 @@ impl Target {
         let socket = dir.path().join("tendd.sock");
         let trust = TrustPaths::in_dir(dir.path(), dir.path().join("host-id"));
         let node = crate::fleet::load_or_create_node_id(&trust.node_id).unwrap();
+        // As tendd does at start: the person's one-time enrolment code.
+        crate::trust_enrolment::ensure_code(&trust).unwrap();
         let store: SharedStore = Store::shared();
         for (pane, session) in PANES {
             store
@@ -175,21 +177,38 @@ impl Target {
         }
     }
 
-    /// Enrol `hub` in this host's trust, as `tend fleet trust-hub add` does
-    /// on a host without a dashboard.
-    fn enrol(&self, hub: &TrustPaths) {
+    /// The person enrols `hub` on this host with its one-time code, as
+    /// `tend fleet trust-hub add` does on a host without a dashboard
+    /// (`trusted_hub_add`: the daemon checks the caller is not an agent,
+    /// tested in `ipc/tests/trusted_hubs.rs`, then runs exactly this).
+    async fn enrol(
+        &self,
+        hub: &TrustPaths,
+        code: &str,
+    ) -> Result<(), crate::trust_enrolment::TrustError> {
         let node = crate::fleet::load_or_create_node_id(&hub.node_id).unwrap();
-        let key = oa::HubKey::load_or_create(hub).unwrap();
-        oa::TrustedHubs {
-            hubs: vec![oa::TrustedHub {
-                node_id: node,
-                public_key: key.public_key(),
-                label: "hub".into(),
-                added_at: 0,
-            }],
-        }
-        .save(&self.trust.trusted_hubs)
-        .unwrap();
+        let key = oa::HubKey::load_or_create(hub).unwrap().public_key();
+        crate::trust_enrolment::add(
+            &self.trust,
+            crate::trust_enrolment::AddHub {
+                node_id: node.to_string(),
+                fingerprint: oa::fingerprint(&key),
+                public_key: key,
+                label: Some("hub".into()),
+                replace: false,
+            },
+            crate::trust_enrolment::Authority::Code(code),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The code the person reads with `cat` on this host.
+    fn code(&self) -> String {
+        std::fs::read_to_string(crate::trust_enrolment::code_path(&self.trust))
+            .unwrap()
+            .trim()
+            .to_owned()
     }
 
     /// The hubs this host's relay reports in its hello, from the daemon's
@@ -496,7 +515,15 @@ impl Hub {
         let trust = TrustPaths::in_dir(dir.path(), dir.path().join("host-id"));
         oa::HubKey::load_or_create(&trust).unwrap();
         if enrolled {
-            target.enrol(&trust);
+            let code = target.code();
+            target.enrol(&trust, &code).await.unwrap();
+            // The code is spent: the same code enrols nothing again.
+            assert!(target.enrol(&trust, &code).await.is_err());
+            assert_ne!(target.code(), code);
+            // The dashboardless host lists the hub over its own socket.
+            let listing = target.client.trusted_hubs_list().await.unwrap();
+            assert_eq!(listing["hubs"].as_array().unwrap().len(), 1, "{listing}");
+            assert!(!listing.to_string().contains(&target.code()));
         }
         let target = Arc::new(target);
         let store = Arc::new(FleetStore::new());
