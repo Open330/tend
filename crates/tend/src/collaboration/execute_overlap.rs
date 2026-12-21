@@ -54,8 +54,9 @@ pub(super) fn reserve<'a>(
             "an execute request needs a reply: its reservation lasts until the reply, and a no-reply request ends when it is claimed",
         ));
     }
-    let scope = scope_for(to, &input.paths)?;
-    check(open, &to.agent_session_id, &scope, None)?;
+    let home = home();
+    let scope = scope_for(to, &input.paths, home.as_deref())?;
+    check(open, &to.agent_session_id, &scope, None, home.as_deref())?;
     Ok(Some(scope))
 }
 
@@ -69,8 +70,15 @@ pub(super) fn rebind<'a>(
     if request.work_mode != WorkMode::Execute || request.allow_path_overlap || to.console {
         return Ok(None);
     }
-    let scope = scope_for(to, &request.paths)?;
-    check(open, &to.agent_session_id, &scope, Some(&request.id))?;
+    let home = home();
+    let scope = scope_for(to, &request.paths, home.as_deref())?;
+    check(
+        open,
+        &to.agent_session_id,
+        &scope,
+        Some(&request.id),
+        home.as_deref(),
+    )?;
     Ok(Some(scope))
 }
 
@@ -87,11 +95,18 @@ pub(super) fn adopt<'a>(
     if request.work_mode != WorkMode::Execute || request.allow_path_overlap || caller.console {
         return Ok(None);
     }
-    let scope = scope_for(caller, &request.paths)?;
+    let home = home();
+    let scope = scope_for(caller, &request.paths, home.as_deref())?;
     if request.execute_scope.as_ref() == Some(&scope) {
         return Ok(None);
     }
-    check(open, &caller.agent_session_id, &scope, Some(&request.id))?;
+    check(
+        open,
+        &caller.agent_session_id,
+        &scope,
+        Some(&request.id),
+        home.as_deref(),
+    )?;
     Ok(Some(scope))
 }
 
@@ -99,13 +114,17 @@ fn refused(reason: &str) -> CollaborationError {
     CollaborationError::ExecuteUnreserved(reason.to_owned())
 }
 
-fn scope_for(to: &Participant, paths: &[String]) -> Result<Vec<String>, CollaborationError> {
+fn scope_for(
+    to: &Participant,
+    paths: &[String],
+    home: Option<&Path>,
+) -> Result<Vec<String>, CollaborationError> {
     let Some(cwd) = to.cwd.as_deref().filter(|cwd| Path::new(cwd).is_absolute()) else {
         return Err(refused(
             "the recipient has no known working directory, so its paths cannot be reserved; retry once it has registered, or set allow_path_overlap",
         ));
     };
-    Ok(scope(Path::new(cwd), paths)
+    Ok(scope_with_home(Path::new(cwd), paths, home)
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect())
@@ -116,7 +135,11 @@ fn check<'a>(
     recipient: &str,
     wanted: &[String],
     except: Option<&str>,
+    home: Option<&Path>,
 ) -> Result<(), CollaborationError> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
     for request in open {
         if request.work_mode != WorkMode::Execute
             || request.status.is_terminal()
@@ -130,7 +153,7 @@ fn check<'a>(
             Some(scope) => scope.clone(),
             // Accepted before reservations existed: derive it the same way
             // when its recipient's directory is known.
-            None => match scope_for(&request.to, &request.paths) {
+            None => match scope_for(&request.to, &request.paths, home) {
                 Ok(scope) => scope,
                 Err(_) => continue,
             },
@@ -138,8 +161,7 @@ fn check<'a>(
         // Stored before a pathless request in or above home stopped
         // reserving: it holds nothing now either.
         if names_no_path(&request.paths) {
-            let home = home();
-            held.retain(|path| !home_wide(Path::new(path), home.as_deref()));
+            held.retain(|path| !home_wide(Path::new(path), home));
         }
         for mine in wanted {
             if let Some(other) = held.iter().find(|other| overlaps(mine, other)) {
@@ -160,8 +182,9 @@ fn check<'a>(
 
 /// Absolute paths a request claims. No paths means the whole checkout,
 /// or nothing from a directory in or above home outside any checkout.
+#[cfg(test)]
 fn scope(cwd: &Path, paths: &[String]) -> Vec<PathBuf> {
-    scope_with_home(cwd, paths, home().as_deref())
+    scope_with_home(cwd, paths, None)
 }
 
 fn scope_with_home(cwd: &Path, paths: &[String], home: Option<&Path>) -> Vec<PathBuf> {
@@ -176,7 +199,9 @@ fn scope_with_home(cwd: &Path, paths: &[String], home: Option<&Path>) -> Vec<Pat
         return claimed;
     }
     let root = checkout_root(&base).unwrap_or(base);
-    if home_wide(&root, home) {
+    // Only a request naming no path at all; an explicit path with no
+    // literal prefix (`/*`) keeps claiming the whole directory.
+    if names_no_path(paths) && home_wide(&root, home) {
         Vec::new()
     } else {
         vec![root]
@@ -184,9 +209,7 @@ fn scope_with_home(cwd: &Path, paths: &[String], home: Option<&Path>) -> Vec<Pat
 }
 
 fn names_no_path(paths: &[String]) -> bool {
-    paths
-        .iter()
-        .all(|path| literal_prefix(path.trim()).is_empty())
+    paths.iter().all(|path| path.trim().is_empty())
 }
 
 /// The home directory, resolved the way claims are.
@@ -205,10 +228,18 @@ thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Stand in for the home directory on this test thread.
+/// Stand in for the home directory on this test thread until the guard
+/// drops.
 #[cfg(test)]
-pub(super) fn set_test_home(home: Option<PathBuf>) {
-    TEST_HOME.with(|slot| *slot.borrow_mut() = home);
+pub(super) fn set_test_home(home: PathBuf) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HOME.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    TEST_HOME.with(|slot| *slot.borrow_mut() = Some(home));
+    Reset
 }
 
 /// `dir` holds all of home (home itself or a directory above it) and is
@@ -372,6 +403,43 @@ mod tests {
         assert_eq!(
             checkout_scope(&repo, &["missing/../real/a"]),
             [root.join("repo/real/a")]
+        );
+    }
+
+    #[test]
+    fn only_a_pathless_claim_in_or_above_home_outside_a_checkout_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(dir.path()).unwrap();
+        let home = root.join("plain/home");
+        std::fs::create_dir_all(&home).unwrap();
+        let none: &[String] = &[];
+        let glob = ["/*".to_owned()];
+        // Home and a directory above it, outside any checkout.
+        assert!(scope_with_home(&home, none, Some(&home)).is_empty());
+        assert!(scope_with_home(&root.join("plain"), none, Some(&home)).is_empty());
+        // An explicit path with no literal prefix still claims.
+        assert_eq!(
+            scope_with_home(&home, &glob, Some(&home)),
+            std::slice::from_ref(&home)
+        );
+        // Home that is a checkout, or sits inside one, keeps its claim.
+        let repo_home = root.join("repo/home");
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(&repo_home).unwrap();
+        assert_eq!(
+            scope_with_home(&repo_home, none, Some(&repo_home)),
+            [root.join("repo")]
+        );
+        let git_home = root.join("git-home");
+        std::fs::create_dir_all(git_home.join(".git")).unwrap();
+        assert_eq!(
+            scope_with_home(&git_home, none, Some(&git_home)),
+            std::slice::from_ref(&git_home)
+        );
+        // A sibling of home is not above it.
+        assert_eq!(
+            scope_with_home(&root.join("plain/other"), none, Some(&home)),
+            [root.join("plain/other")]
         );
     }
 

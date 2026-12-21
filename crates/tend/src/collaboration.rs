@@ -9866,7 +9866,7 @@ mod tests {
         std::fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
         std::fs::create_dir_all(home.join("notes")).unwrap();
         std::os::unix::fs::symlink(&tend, home.join("personal/muxa")).unwrap();
-        execute_overlap::set_test_home(Some(home.clone()));
+        let _home = execute_overlap::set_test_home(home.clone());
 
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
         let lead = participant("%1", "lead");
@@ -9972,11 +9972,19 @@ mod tests {
             .create(lead.clone(), at("%9", "unscoped", &home), task(&[]))
             .await
             .unwrap();
+        let above = home.parent().unwrap();
+        let ancestor = store
+            .create(lead.clone(), at("%13", "ancestor", above), task(&[]))
+            .await
+            .unwrap();
+        assert_eq!(ancestor.execute_scope.as_deref(), Some(&[][..]));
         {
             let mut rows = store.requests.write().await;
             rows.get_mut(&legacy.id).unwrap().execute_scope =
                 Some(vec![home.to_string_lossy().into_owned()]);
             rows.get_mut(&unscoped.id).unwrap().execute_scope = None;
+            rows.get_mut(&ancestor.id).unwrap().execute_scope =
+                Some(vec![above.to_string_lossy().into_owned()]);
         }
         let fresh = store
             .create(
@@ -9986,12 +9994,17 @@ mod tests {
             )
             .await
             .unwrap();
-        // Home named explicitly still reserves it, so it meets that one.
-        let explicit = store
-            .create(lead.clone(), at("%11", "explicit", &home), task(&["."]))
-            .await;
-        assert!(overlap_with(&explicit, &fresh.id), "{explicit:?}");
-        execute_overlap::set_test_home(None);
+        // Home named explicitly, or a glob with no literal prefix, still
+        // reserves it, so it meets that one.
+        for paths in [["."], ["/*"]] {
+            let explicit = store
+                .create(lead.clone(), at("%11", "explicit", &home), task(&paths))
+                .await;
+            assert!(
+                overlap_with(&explicit, &fresh.id),
+                "{paths:?}: {explicit:?}"
+            );
+        }
     }
 
     #[tokio::test]
