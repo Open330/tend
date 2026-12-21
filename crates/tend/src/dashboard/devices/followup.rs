@@ -2255,12 +2255,7 @@ async fn follow(
     let accepted = followup.state == FollowupState::Accepted;
     let looked = lookup(fleet, followup).await;
     let answered = matches!(looked, Lookup::Found(_));
-    if followup.state == FollowupState::Unknown
-        && matches!(looked, Lookup::Found(_) | Lookup::Absent)
-        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
-    {
-        followup.outcome.final_read = true;
-    }
+    let host_said = matches!(looked, Lookup::Found(_) | Lookup::Absent);
     match looked {
         Lookup::Found(request) => {
             read_back(followup, &request, hub);
@@ -2290,6 +2285,14 @@ async fn follow(
             "the host could not say whether it was delivered before the session ended",
         ),
         Lookup::Absent | Lookup::Unreachable => {}
+    }
+    // Still unknown after its host answered past the day of read-backs: the
+    // last one owed. (One that turned delivered starts its reply's own.)
+    if followup.state == FollowupState::Unknown
+        && host_said
+        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
+    {
+        followup.outcome.final_read = true;
     }
     answered
 }

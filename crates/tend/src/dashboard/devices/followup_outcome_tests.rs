@@ -749,4 +749,23 @@ async fn an_unconfirmed_hand_off_is_read_once_more_after_a_long_stop_before_its_
     assert_eq!(now["state"], "delivered", "{now}");
     assert!(now.get("alert").is_none(), "no unconfirmed alert: {now}");
     assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
+
+    // Stopped again past the reply's own window; the agent replied
+    // meanwhile: still read.
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), 7 * 24 * 3600);
+    drop(state);
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[],
+    );
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let later = view(&state, &out["id"]);
+    assert_eq!(later["reply"]["reported_status"], "completed", "{later}");
 }
