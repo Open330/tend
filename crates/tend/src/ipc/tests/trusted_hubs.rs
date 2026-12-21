@@ -82,7 +82,7 @@ async fn a_host_without_a_dashboard_trusts_a_hub_with_the_enrolment_code() {
     )
     .await;
     assert_eq!(missing["ok"], false, "{missing}");
-    let wrong = raw_call(&socket, &add_json(&hub, "0000-0000")).await;
+    let wrong = raw_call(&socket, &add_json(&hub, "0000-0000-0000")).await;
     assert_eq!(wrong["ok"], false, "{wrong}");
     assert!(!wrong.to_string().contains(&first));
     assert!(oa::TrustedHubs::load(&paths.trusted_hubs)
@@ -219,7 +219,7 @@ async fn a_caller_under_an_agent_cannot_trust_a_hub_even_with_the_code() {
 fn the_enrolment_code_never_appears_in_a_requests_debug() {
     let hub = request(24);
     let request: crate::ipc::protocol::Request =
-        serde_json::from_value(add_json(&hub, "K7QM-3XRD")).unwrap();
+        serde_json::from_value(add_json(&hub, "K7QM-3XRD-ZZ00")).unwrap();
     let shown = format!("{request:?}");
     assert!(
         shown.contains("TrustedHubAdd") && shown.contains("<redacted>"),
@@ -228,7 +228,7 @@ fn the_enrolment_code_never_appears_in_a_requests_debug() {
     assert!(!shown.contains("K7QM"), "{shown}");
     let removal: crate::ipc::protocol::Request = serde_json::from_value(serde_json::json!({
         "protocol": PROTOCOL_VERSION, "kind": "trusted_hub_remove",
-        "node_id": hub.node_id, "code": "K7QM-3XRD"}))
+        "node_id": hub.node_id, "code": "K7QM-3XRD-ZZ00"}))
     .unwrap();
     assert!(!format!("{removal:?}").contains("K7QM"));
 }

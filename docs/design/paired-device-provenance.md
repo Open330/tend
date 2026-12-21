@@ -64,7 +64,8 @@ ids. Unverified paths keep today's evidence labels unchanged.
     `trusted_hubs_list`, `trusted_hub_remove`, capability
     `trusted_hubs_local_v1`; never relayed, no `FleetOperation`, no MCP
     tool). A change is authorized by the host's **one-time enrolment code**:
-    8 Crockford base32 characters (40 bits) tendd keeps at
+    12 Crockford base32 characters (60 bits: hopeless to guess over the
+    socket, so wrong codes are simply refused) tendd keeps at
     `$XDG_DATA_HOME/tend/trust-hub-code` (`0600`, created at start). No Tend
     surface returns it: IPC responses and errors name only its path, the
     request type's `Debug` redacts it, audit lines never carry it. The person
@@ -73,12 +74,12 @@ ids. Unverified paths keep today's evidence labels unchanged.
     itself. Under the lock, tendd validates the request, then checks the
     code, then **replaces the code before writing the trust file** (a failed
     replacement refuses and changes nothing), so a code once shown is dead
-    once used; three wrong codes also replace it. A replacement is written
-    through a new file and a rename, or in place when the directory refuses a
-    new file, so the code file (which every daemon reads) records it; a code
-    file that cannot be rewritten at all accepts no code, since none could be
-    used up. The wrong-code count itself is per daemon (40 bits make the
-    extra guesses another daemon or a restart allows irrelevant). The lock is a process lock plus
+    once used. A replacement is written through a new file and a rename, or
+    in place when the directory refuses a new file, so the code file (which
+    every daemon reads) records it; a code file that cannot be rewritten at
+    all accepts no code, since none could be used up. A file that does not
+    hold a whole code (missing, empty, torn) is never compared: it is
+    replaced and the request refused. The lock is a process lock plus
     an `flock` on `trust-hub.lock`, so two daemons on one data directory
     cannot spend one code twice. Input errors and conflicts
     are answered before the code is looked at, so they do not use it up.
@@ -310,8 +311,7 @@ the dashboard token from `config.toml` and call the trust route, or read
 `trust-hub-code` and send it over the socket from a process that is not
 under an agent (a detached `tmux` server or `launchd` job is not). A code
 the person shows with `cat` in a pane that Tend's capture tools can read is
-readable by an agent until it is used (or until three wrong codes replace
-it), so the instructions say to read it in a terminal no agent watches; an
+readable by an agent until it is used, so the instructions say to read it in a terminal no agent watches; an
 enrolment abandoned after `cat` leaves that code valid until the next use.
 Only with such a private-file read can an agent enrol a hub through Tend. Tend does
 not claim to stop a deliberately malicious same-UID program; it guarantees
@@ -353,8 +353,9 @@ device and non-operate device (hub refuses to sign); trust changes only with
 operator authentication (dashboard) or the enrolment code (local: works with
 no dashboard, refused for a caller under an agent even with the code, wrong
 or used code refused, fingerprint mismatch refused before the code is used,
-key replacement only when asked, code replaced after use and after three
-wrong codes, a failed replacement changes nothing); observe-only host; plain answer to an approval
+key replacement only when asked, code replaced after use, a torn code file
+accepts nothing, a failed replacement changes nothing, racing requests and
+another daemon spend one code once); observe-only host; plain answer to an approval
 card is not an approval; approval retry with a fresh envelope returns the
 same receipt; concurrent local answer; mixed versions (no capability →
 unverified follow-up / approval refusal with upgrade hint).

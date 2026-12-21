@@ -483,7 +483,7 @@ tend fleet trust-hub list | remove <node-id>
 dashboard. A change needs the host's **one-time enrolment code**, which tendd
 keeps in an owner-only file and never returns through any Tend surface; the
 CLI asks for it on the terminal without echoing it, and tendd replaces it after
-every change and after three wrong codes. tendd also refuses the request from a
+every change. tendd also refuses the request from a
 process under an agent. Changing a trusted hub's key needs `--replace`.
 `--dashboard` keeps the older route through the host's dashboard, authorized
 by the dashboard token typed on the terminal (the CLI checks for a key change

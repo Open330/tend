@@ -6,9 +6,9 @@
 //! The IPC path is authorized by a one-time **enrolment code**: a random
 //! code tendd keeps in an owner-only file beside `trusted-hubs.json`. No
 //! Tend surface returns it; the person reads the file themselves and types
-//! it. It is replaced after every successful change and after
-//! [`MAX_WRONG`] wrong attempts, so a code once shown in a terminal is dead
-//! once it was used. Checking the code, replacing it and writing the trust
+//! it. It is 12 Crockford base32 characters (60 bits), too many to guess
+//! over the socket, and it is replaced after every successful change, so a
+//! code once shown in a terminal is dead once it was used. Checking the code, replacing it and writing the trust
 //! file happen under one lock, and the code is replaced before the trust
 //! file is written (a failure to replace it changes nothing).
 use crate::fleet::NodeId;
@@ -20,8 +20,8 @@ use subtle::ConstantTimeEq as _;
 /// The enrolment code's file, beside `trusted-hubs.json`.
 pub const CODE_FILENAME: &str = "trust-hub-code";
 
-/// Wrong codes before the code is replaced.
-pub const MAX_WRONG: u32 = 3;
+/// Characters in a code (5 bits each).
+const CODE_LEN: usize = 12;
 
 /// Crockford base32, no I, L, O or U.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -33,26 +33,10 @@ const LOCK_FILENAME: &str = "trust-hub.lock";
 /// The audit file tendd gives the dashboard, beside the trust file.
 const AUDIT_FILENAME: &str = "dashboard-decisions.jsonl";
 
-/// Wrong codes since the last replacement, per code file (one in tendd;
-/// tests run several side by side).
-struct Gate {
-    wrong: Vec<(PathBuf, u32)>,
-}
-
-impl Gate {
-    fn wrong(&mut self, path: &Path) -> &mut u32 {
-        if let Some(index) = self.wrong.iter().position(|(p, _)| p == path) {
-            return &mut self.wrong[index].1;
-        }
-        self.wrong.push((path.to_path_buf(), 0));
-        &mut self.wrong.last_mut().expect("just pushed").1
-    }
-}
-
 /// One writer at a time for the trust file and the code, across the
 /// dashboard route and IPC in this process; [`file_lock`] does the same
 /// across processes (two daemons on one data directory).
-static GATE: tokio::sync::Mutex<Gate> = tokio::sync::Mutex::const_new(Gate { wrong: Vec::new() });
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[must_use]
 pub fn code_path(paths: &TrustPaths) -> PathBuf {
@@ -144,18 +128,17 @@ fn load(paths: &TrustPaths) -> Result<TrustedHubs, TrustError> {
 }
 
 fn generate() -> String {
-    let random = uuid::Uuid::new_v4().into_bytes();
-    // 40 bits from the random part of a v4 UUID (bytes 0-5 are random).
-    let mut bits = random[..5]
-        .iter()
-        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
-    let mut out = [0u8; 8];
+    // The low 62 bits of a v4 UUID are random (the variant takes 2 above).
+    let mut bits = uuid::Uuid::new_v4().as_u128();
+    let mut out = [0u8; CODE_LEN];
     for slot in out.iter_mut().rev() {
         *slot = ALPHABET[usize::try_from(bits & 31).unwrap_or(0)];
         bits >>= 5;
     }
-    let text = String::from_utf8_lossy(&out).into_owned();
-    format!("{}-{}", &text[..4], &text[4..])
+    out.chunks(4)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Upper case, no separators, Crockford's look-alikes folded.
@@ -242,33 +225,11 @@ fn unavailable_code(path: &Path, e: &std::io::Error) -> TrustError {
     )
 }
 
-fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), TrustError> {
+fn check_code(paths: &TrustPaths, given: &str) -> Result<(), TrustError> {
     let path = code_path(paths);
-    // Too many wrong codes and the replacement failed: none is accepted
-    // until a new one is written.
-    if *gate.wrong(&path) >= MAX_WRONG {
-        write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
-        *gate.wrong(&path) = 0;
-        return Err(error(
-            TrustErrorKind::Unauthorized,
-            format!(
-                "too many wrong enrolment codes; a new one was written to {}",
-                path.display()
-            ),
-        ));
-    }
     let stored = match std::fs::read_to_string(&path) {
-        Ok(stored) => stored,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
-            return Err(error(
-                TrustErrorKind::Unauthorized,
-                format!(
-                    "there was no enrolment code; one was just written to {}",
-                    path.display()
-                ),
-            ));
-        }
+        Ok(stored) => Some(stored),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(error(
                 TrustErrorKind::Unavailable,
@@ -279,35 +240,21 @@ fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), Tr
             ))
         }
     };
-    let expected = normalize(&stored);
-    if expected.is_empty() {
+    let expected = stored.as_deref().map(normalize).unwrap_or_default();
+    // Missing, or not a whole code (a torn write): never compared, and
+    // replaced so the person can read a good one.
+    if expected.len() != CODE_LEN || !expected.iter().all(|c| ALPHABET.contains(c)) {
         write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
         return Err(error(
             TrustErrorKind::Unauthorized,
             format!(
-                "the enrolment code was empty; a new one was written to {}",
+                "there was no usable enrolment code; a new one was written to {}",
                 path.display()
             ),
         ));
     }
-    let typed = normalize(given);
-    if bool::from(expected.ct_eq(&typed)) {
+    if bool::from(expected.ct_eq(&normalize(given))) {
         return Ok(());
-    }
-    let wrong = gate.wrong(&path);
-    *wrong += 1;
-    if *wrong >= MAX_WRONG {
-        // On failure the count stays, so every later attempt is refused
-        // until a new code is written.
-        write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
-        *gate.wrong(&path) = 0;
-        return Err(error(
-            TrustErrorKind::Unauthorized,
-            format!(
-                "wrong enrolment code; after {MAX_WRONG} wrong codes a new one was written to {}",
-                path.display()
-            ),
-        ));
     }
     Err(error(
         TrustErrorKind::Unauthorized,
@@ -317,16 +264,11 @@ fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), Tr
 
 /// Check the authority and, for a code, use it up: the code is replaced
 /// before anything changes, and a failure to replace it refuses.
-fn authorize(
-    paths: &TrustPaths,
-    authority: &Authority<'_>,
-    gate: &mut Gate,
-) -> Result<(), TrustError> {
+fn authorize(paths: &TrustPaths, authority: &Authority<'_>) -> Result<(), TrustError> {
     let Authority::Code(given) = authority else {
         return Ok(());
     };
-    check_code(paths, given, gate)?;
-    *gate.wrong(&code_path(paths)) = 0;
+    check_code(paths, given)?;
     write_code(&code_path(paths)).map_err(|e| {
         error(
             TrustErrorKind::Unavailable,
@@ -398,7 +340,7 @@ pub async fn add(
         .take(80)
         .collect();
     let label = label.trim().to_owned();
-    let mut gate = GATE.lock().await;
+    let _gate = GATE.lock().await;
     let _lock = locked(paths)?;
     let mut hubs = load(paths)?;
     let existing = hubs.find(&node).cloned();
@@ -417,7 +359,7 @@ pub async fn add(
             ));
         }
     }
-    authorize(paths, &authority, &mut gate)?;
+    authorize(paths, &authority)?;
     hubs.hubs.retain(|hub| hub.node_id != node);
     let label = if !label.is_empty() {
         label
@@ -456,7 +398,7 @@ pub async fn remove(
     authority: Authority<'_>,
 ) -> Result<Change, TrustError> {
     let node = node.trim();
-    let mut gate = GATE.lock().await;
+    let _gate = GATE.lock().await;
     let _lock = locked(paths)?;
     let mut hubs = load(paths)?;
     let Some(old) = hubs
@@ -467,7 +409,7 @@ pub async fn remove(
     else {
         return Err(error(TrustErrorKind::NotFound, "no such trusted hub"));
     };
-    authorize(paths, &authority, &mut gate)?;
+    authorize(paths, &authority)?;
     hubs.hubs.retain(|hub| hub.node_id.as_str() != node);
     save(paths, &hubs)?;
     let audit = json!({
@@ -510,15 +452,15 @@ mod tests {
     }
 
     #[test]
-    fn codes_are_eight_crockford_characters_and_compare_loosely() {
+    fn codes_are_twelve_crockford_characters_and_compare_loosely() {
         let code = generate();
-        assert_eq!(code.len(), 9);
+        assert_eq!(code.len(), 14, "{code}");
         assert_eq!(&code[4..5], "-");
-        assert!(code
-            .chars()
-            .filter(|c| *c != '-')
-            .all(|c| ALPHABET.contains(&u8::try_from(c).unwrap())));
-        assert_eq!(normalize("ab0l-1oxy"), normalize("AB01 10XY"));
+        assert_eq!(&code[9..10], "-");
+        let symbols = normalize(&code);
+        assert_eq!(symbols.len(), CODE_LEN);
+        assert!(symbols.iter().all(|c| ALPHABET.contains(c)));
+        assert_eq!(normalize("ab0l-1oxy-zz00"), normalize("AB01 10XY ZZ00"));
         assert_ne!(generate(), generate());
     }
 
@@ -550,25 +492,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_codes_change_nothing_and_three_replace_the_code() {
+    async fn wrong_codes_change_nothing_and_leave_the_code() {
         let (_dir, paths) = paths();
         ensure_code(&paths).unwrap();
         let first = code(&paths);
-        for attempt in 1..=MAX_WRONG {
+        for wrong in ["0000-0000-0000", "", &first[..9]] {
             let (_, body) = hub(4, false);
-            let refused = add(&paths, body, Authority::Code("0000-0000"))
-                .await
-                .unwrap_err();
+            let refused = add(&paths, body, Authority::Code(wrong)).await.unwrap_err();
             assert_eq!(refused.kind, TrustErrorKind::Unauthorized);
             assert!(!refused.message.contains(&first));
-            if attempt < MAX_WRONG {
-                assert_eq!(code(&paths), first);
-            }
         }
-        assert_ne!(code(&paths), first, "guessing is cut off");
+        assert_eq!(code(&paths), first);
         assert!(load(&paths).unwrap().hubs.is_empty());
-        let (_, body) = hub(4, false);
-        assert!(add(&paths, body, Authority::Code("")).await.is_err());
     }
 
     #[tokio::test]
@@ -772,25 +707,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wrong_codes_replace_the_code_in_place_when_the_directory_is_read_only() {
+    async fn a_used_code_is_replaced_in_place_when_the_directory_is_read_only() {
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, paths) = paths();
         ensure_code(&paths).unwrap();
         drop(file_lock(&paths).unwrap());
+        std::fs::write(&paths.trusted_hubs, "{}").unwrap();
         let first = code(&paths);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        for _ in 0..MAX_WRONG {
-            let (_, body) = hub(42, false);
-            assert!(add(&paths, body, Authority::Code("0000-0000"))
-                .await
-                .is_err());
-        }
+        let (_, body) = hub(42, false);
+        // The trust file cannot be replaced either, but the code is used up
+        // first, in place: the file every daemon reads records it.
+        let result = add(&paths, body, Authority::Code(&first)).await;
         let replaced = code(&paths);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        // The file is the record every daemon reads: the old code is dead
-        // everywhere, not only in this process.
+        assert_eq!(result.unwrap_err().kind, TrustErrorKind::Unavailable);
         assert_ne!(replaced, first);
-        assert_eq!(replaced.len(), 9);
+        assert_eq!(normalize(&replaced).len(), CODE_LEN);
     }
 
     #[cfg(unix)]
@@ -804,33 +737,29 @@ mod tests {
         let file = code_path(&paths);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let mut kinds = Vec::new();
-        for _ in 0..MAX_WRONG {
-            let (_, body) = hub(43, false);
-            kinds.push(
-                add(&paths, body, Authority::Code("0000-0000"))
-                    .await
-                    .unwrap_err()
-                    .kind,
-            );
-        }
         // Even the right code: a code that cannot be used up is never used.
         let (_, body) = hub(43, false);
         let right = add(&paths, body, Authority::Code(&first)).await;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(kinds.last(), Some(&TrustErrorKind::Unavailable));
         assert_eq!(right.unwrap_err().kind, TrustErrorKind::Unavailable);
         assert!(load(&paths).unwrap().hubs.is_empty());
     }
 
     #[tokio::test]
-    async fn an_empty_code_file_accepts_nothing_and_gets_a_new_code() {
+    async fn a_torn_or_empty_code_file_accepts_nothing_and_gets_a_new_code() {
         let (_dir, paths) = paths();
-        std::fs::write(code_path(&paths), "\n").unwrap();
-        let (_, body) = hub(44, false);
-        let refused = add(&paths, body, Authority::Code("")).await.unwrap_err();
-        assert_eq!(refused.kind, TrustErrorKind::Unauthorized);
-        assert_eq!(code(&paths).len(), 9);
+        // A partial in-place write could leave a short prefix: matching
+        // it must not be a 5-bit guess.
+        for torn in ["\n", "K\n", "K7QM-3XRD\n", "K7QM-3XRD-!!!!\n"] {
+            std::fs::write(code_path(&paths), torn).unwrap();
+            let (_, body) = hub(44, false);
+            let refused = add(&paths, body, Authority::Code(torn.trim()))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.kind, TrustErrorKind::Unauthorized, "{torn:?}");
+            assert_eq!(normalize(&code(&paths)).len(), CODE_LEN);
+            assert!(load(&paths).unwrap().hubs.is_empty());
+        }
     }
 }
