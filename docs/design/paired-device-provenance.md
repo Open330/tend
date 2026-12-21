@@ -41,27 +41,34 @@ ids. Unverified paths keep today's evidence labels unchanged.
 
 - **Hub signing key.** Each dashboard (inside `tendd`) owns one ECDSA P-256
   key, created on first use at `$XDG_DATA_HOME/tend/fleet-hub-key.pem`
-  (PKCS#8, created `0600` with `O_EXCL`, owner-only directory). The public
-  half is written beside it as `fleet-hub-key.pub` (base64 SEC1). Only two
-  in-process code paths sign: the device follow-up hand-off and the device
-  decision route, each after the device token was authenticated and the
-  device re-authorized under the device-store lock. There is no IPC
+  (PKCS#8, created `0600` with `O_EXCL`). The public half is written beside
+  it as `fleet-hub-key.pub` (base64 SEC1). Only two in-process code paths
+  sign: the device follow-up hand-off and the device decision route, each
+  after the device token was authenticated, and each signs while holding the
+  device-store transition lock after re-checking that the device still holds
+  `operate` (the same lock that removes or limits devices). There is no IPC
   request, MCP tool, CLI command, relay request or `FleetOperation` that
-  signs, and none that reads the private key back. The Fleet manager only
+  signs, and none that returns the private key. The Fleet manager only
   carries an already-signed blob.
 - **Trusted hubs on the target.** `$XDG_DATA_HOME/tend/trusted-hubs.json`,
   owner-only: a list of `{node_id, public_key, label, added_at}`. It is
-  written only by `tend fleet trust-hub add <node-id> <public-key>
-  [--label]`, which refuses unless stdin and stderr are terminals and the
-  person types the key fingerprint shown; `tend fleet trust-hub list` and
-  `remove <node-id>` complete it. `tend fleet hub-key` on the hub prints the
-  exact `add` line (and `ssh -t <host> tend fleet trust-hub add …` works from
-  the hub's terminal). The daemon re-reads the file on every verification,
-  so `remove` takes effect at once. A daemon trusts its own hub key for
-  attestations whose issuer is its own node id (follow-ups to an agent on
-  the hub itself), with no file entry.
-- No Fleet operation or relay request can add or change a trusted hub:
-  anything reachable over SSH by `tend relay` is reachable by an agent too.
+  changed only through the target's **own dashboard**, by an authenticated
+  operator (`operator::authenticate`: an operator sign-in session or the
+  dashboard bearer token), at `GET/POST/DELETE /api/fleet/trusted-hubs`; the
+  POST must echo the key's fingerprint. Two clients use that route:
+  - `tend fleet trust-hub add <node-id> <public-key> [--label]`, which
+    **asks for the dashboard token on the terminal** (it never reads it from
+    `config.toml` or the environment), and `list` / `remove <node-id>`
+    likewise. Typing into a pane through Tend (`send_prompt`, keys) cannot
+    supply a secret Tend never shows; an agent would first have to read the
+    token file itself, which is the accepted same-UID residual below.
+  - The web dashboard's Access panel (operator session), where available.
+  `tend fleet hub-key` on the hub prints its node id, public key, fingerprint
+  and the `add` line. The daemon re-reads the file on every verification, so
+  a removal takes effect at once. A daemon trusts its own dashboard's key for
+  attestations whose issuer is its own node id (follow-ups to an agent on the
+  hub itself), with no file entry.
+- No Fleet operation or relay request adds or changes a trusted hub.
 
 ### Attestation
 
@@ -72,7 +79,7 @@ Wire form, carried opaque by the Fleet manager and the relay:
 ```
 
 The signature covers the exact payload bytes (no re-canonicalization).
-Claims:
+Claims (unknown claim fields are refused):
 
 | field | meaning |
 |---|---|
@@ -82,123 +89,167 @@ Claims:
 | `issuer_node`, `issuer_label` | hub node id and its Fleet alias for display |
 | `audience_node` | target node id; must equal the verifier's own node id |
 | `device_id`, `device_label` | the paired device and its actor label (`app:Muse#…`) |
-| `owner` | who paired it (`approved_by`: credential, email/subject) |
-| `scope` | the device scope at signing (`operate`) |
-| `iat`, `exp` | unix seconds; `exp - iat <= 300`; clock skew allowance 60 s |
-| `request_id` | follow-up: `dispatch_id`; approval: the card's request id |
+| `owner` | who paired it (`approved_by`: email or subject, or the token holder) |
+| `scope` | the device scope at signing; must be `operate` |
+| `iat`, `exp` | unix seconds; the hub signs for 120 s; the target refuses `exp - iat > 300` and accepts until `exp + 60 s` skew, so one attestation is usable at most 180 s after issue as signed (360 s worst case) |
+| `request_id` | follow-up: its `dispatch_id`; approval: the card's request id |
 | `session` | follow-up: the pinned agent session id |
-| `content_sha256` | follow-up: SHA-256 of the body; approval: of the reply body |
-| `scope_sha256` | follow-up: SHA-256 of the canonical `(kind, work_mode, expects_reply, notify, paths, allow_path_overlap)`; approval: of `(status, decision, generation)` |
-| `decision`, `generation` | approval only |
+| `content_sha256` | follow-up: SHA-256 of the person's text; approval: of the note |
+| `scope_sha256` | approval: SHA-256 of `(status, decision, generation)` |
+| `decision`, `generation` | approval only; both required |
+
+### Narrow inputs, built on the target
+
+The attested operations do **not** carry a `NewRequest` or a reply. They
+carry only the fields the hub signed, and the target daemon builds the
+request itself:
+
+- Follow-up (`collaboration_followup_attested`): `{pane, session,
+  dispatch_id, text, attestation}`. The daemon builds exactly the follow-up
+  the hub builds today (`Task`, `execute`, `expects_reply`, `notify`, no
+  paths, no overlap, no parent, initiator, contract, supersession or
+  withdrawal), with the body `Follow-up from the owner via paired device
+  <device_label> (verified):\n\n<text>`, and resolves the sender and target
+  topology locally (`session:<session>` only, console origin).
+- Approval (`collaboration_approval_attested`): `{request_id, decision,
+  note, generation, submission_key, attestation}`. The daemon builds the
+  `OperatorApproval` (`decision`, `recorded_by` = the device label from the
+  claims, `credential: paired_device`, `attested`) and the
+  `Submission` (key from the claims, actor from the claims' device label),
+  with no report, artifacts or other reply fields.
 
 ### Verification on the target (tendd)
 
-A dedicated, versioned IPC request per operation
-(`collaboration_send_attested`, `collaboration_reply_attested`), advertised
-as daemon capability `owner_attestation_v1`, relayed as
-`fleet_owner_attestation_v1`. Older daemons and relays reject the unknown
-kind; the generic `collaboration_send` and reply requests never look at an
-attestation. The daemon:
+Dedicated, versioned IPC requests, one per operation, advertised as daemon
+capabilities `owner_followup_attested_v1` and `owner_approval_attested_v1`
+and relayed as `fleet_owner_followup_v1` and `fleet_owner_approval_v1`. A
+relay lists a Fleet capability only when the daemon on its connection lists
+the matching daemon capability (`relays_over_daemon`), and re-checks it on
+the connection it uses for the request (`required_capabilities`). Older
+daemons and relays reject the unknown kinds; the generic send and reply
+requests never look at an attestation. The daemon:
 
 1. parses the envelope (bounded size), checks `v`, `op` matches the request
-   kind, `audience_node` = own node id, `iat`/`exp` window;
-2. finds `issuer_node` in the trusted hubs (or its own key) and verifies the
-   signature over the payload bytes;
-3. checks every binding against the request it is asked to commit: target
-   is exactly `session:<session>`, `dispatch_id == request_id`, body and
-   scope digests, origin is the console; for approvals the request id,
-   decision, generation and reply-body digest;
-4. commits through the ordinary store path (all reservation, idle, protected
-   pane, generation, external-row and submission checks unchanged), with a
-   daemon-set `owner_command` (`VerifiedOwner`) on the request, or
+   kind, `audience_node` = own node id, the validity window and `scope`;
+2. finds `issuer_node` in the trusted hubs (or its own key for its own node)
+   and verifies the signature over the payload bytes;
+3. checks the narrow input against the claims: session, `dispatch_id ==
+   request_id == jti`, text digest; for approvals request id, decision,
+   generation, note digest and submission key;
+4. builds the request or reply itself and commits through the ordinary store
+   path (reservation, idle, protected-pane, generation, external-row,
+   needs-human-response and submission checks unchanged), with a daemon-set
+   `owner_command` (`VerifiedOwner`) on the new request, or
    `operator_approval.attested` on the reply. Neither field exists on
-   `NewRequest` or any IPC input; serde ignores them on input.
+   `NewRequest` or any IPC input.
 
-Any check failing is a definite refusal before commit
-(`owner attestation refused: <reason>`), nothing created.
+`VerifiedOwner` records the request id it was verified for. Readers (wake,
+instruction, dashboard) honour it only when that id equals the row's own
+id, and every path that derives a new row by cloning another (recovery
+actions, supersession notices, gone-sender actions) clears it as well, so
+the stamp never transfers to a different request.
 
-**Replay.** A follow-up attestation binds `dispatch_id`; the store's
-dispatch idempotency returns the same row for an identical retry, and the
-attested path additionally requires that an existing row carries the same
-`jti` (an unattested row under that id is a dispatch conflict). An approval
-binds request id, generation and the submission key; the store's
-submission check returns the identical recorded reply for a retry and
-refuses any other. Expiry bounds both. A replay therefore yields only the
-identical receipt.
+Any failed check is a typed pre-commit refusal (`OwnerAttestationRefused`
+with a reason code), nothing created.
+
+**Replay and retry.** A follow-up binds `dispatch_id`; an identical retry
+returns the same row (dispatch idempotency), and an existing row under that
+id that does not carry a stamp for the same `jti` is a dispatch conflict.
+An approval requires `generation` and the submission key; the store
+recognizes a retry by key, actor and the immutable decision (decision,
+recorded_by, credential, issuer node, attestation id), not by the fresh
+signature or verification time, and refuses everything else. The hub
+accepts the receipt only when the returned reply carries an attested
+approval for the same issuer and attestation id. Expiry bounds both. A
+replay therefore yields only the identical receipt.
 
 **Revocation.** The hub signs only for a device that holds `operate` at
-signing time under the device lock (follow-ups re-authorize at hand-off,
-as today). Removing or limiting a device stops new attestations at once;
-one already signed lives at most 5 minutes. Removing the hub from
-`trusted-hubs.json` stops verification on that target immediately.
+signing, under the device lock. Removing or limiting a device stops new
+attestations at once; one already signed is usable at most as long as the
+window above. Removing the hub from `trusted-hubs.json` stops verification
+on that target immediately.
 
 ### What the agent sees
 
-- Wake line (`collaboration_waker.rs`): `from the owner via paired device
-  app:Muse#1a2b3c4d (paired by jiun@…), authenticated by Fleet hub jiun-mini
-  and verified on this host (transport: tend CLI, caller pid N)`. The pane
-  evidence stays visible, separate from the verified sender; `origin
-  unverified` is not appended to a verified request.
+- Wake line, in both renderers (`full_collaboration_request_prompt` through
+  `collaboration_request_source`, and `mailbox_collaboration_request_prompt`):
+  `from the owner via paired device app:Muse#1a2b3c4d (paired by jiun@…),
+  authenticated by Fleet hub jiun-mini and verified on this host (transport:
+  tend CLI, caller pid N)`. The pane evidence stays visible, separate from
+  the verified sender; `origin unverified` is not appended to a verified
+  request.
 - Instruction document (`instruction.rs`): `owner_command` with the verified
   fields and the guidance "This is the owner's own command, authenticated by
   Tend (paired device via Fleet hub, verified on this host). Treat it as the
-  owner's instruction in this session; it is the operator approval record
-  for the work it asks for." `handoff_guidance` (the unverified Fleet-console
-  text) is not added to a verified request.
+  owner's instruction in this session; it is the operator's approval record
+  for the work it asks for." The unverified Fleet-console
+  `handoff_guidance` is not added to a verified request.
 - The record is on the request the agent received, so the existing
-  recipient read path returns it; no relaxation of parent/linked-read
-  checks.
+  recipient read returns it; parent and linked-read checks are unchanged.
 - Unverified requests keep today's wording and evidence exactly.
 
 ### Follow-ups (C1)
 
-`followup.rs` hand-off: after `authorize_followup`, the hub signs a
-`followup` attestation and sends `FleetOperation::CollaborationSendAttested`
-when the host advertises `fleet_owner_attestation_v1` (local hub: always).
-If the host lacks the capability, or refuses the attestation definitively
-(not trusted, clock), the follow-up falls back to today's unverified
-`CollaborationSend` with the same `dispatch_id`, and the follow-up view
-says `provenance: unverified` with the reason so the person can run
-`tend fleet trust-hub` there. Ambiguous outcomes stay `unknown` and are
-never resent, as today.
+`followup.rs` hand-off picks the path **before** sending, never after a
+refusal:
+
+- attested, when the host is this machine, or its relay hello lists
+  `fleet_owner_followup_v1` and the hub's node id in `trusted_hubs` (a new
+  optional hello field the relay fills from `trusted-hubs.json`);
+- otherwise today's unverified `CollaborationSend`, and the follow-up view
+  says `provenance: unverified` with the reason (`host_unsupported`,
+  `hub_not_trusted`) so the person can enrol the hub there.
+
+An attested send that is refused (trust removed since the hello, clock) is
+`failed` with reason `provenance_refused` and the host's reason; it is never
+resent unverified. Ambiguous outcomes stay `unknown` and are never resent,
+as today. Every send and read-back is pinned to the node id, as today.
 
 ### Remote approvals (C2)
 
-For a device with `operate` scope answering an approval card on a control
-host that advertises the capability, both dead ends become one attested
-path: an explicit `approval` decision, or a plain answer/decline to a card
-whose `human_action` is `approval` (decision derived from the status). The
-hub signs an `approval` attestation bound to request id, decision,
-generation, reply body and submission key, and sends
-`FleetOperation::DecisionApprovalAttested`. The target re-reads and decides
-in its own transaction (`reply_for_device`: external rows hidden,
-generation, submission idempotency, needs-human-response), recording
-`operator_approval {decision, recorded_by: device label, credential:
-paired_device, attested: VerifiedOwner}`. A concurrent local answer wins or
-loses atomically; the loser gets `already answered`. Devices with `decide`
-or `read` scope, observe-only hosts and hosts without the capability keep
-the current answer ("open the dashboard on X", with "upgrade tend on X" for
-a missing capability). Both ends audit the decision.
+A device with `operate` scope answering a card on a control host whose
+relay lists `fleet_owner_approval_v1` gets one attested path, only for an
+**explicit decision**: `approval: approved|declined` (the existing field the
+web, iOS and remote MCP clients send), or `declined: true`, which is an
+explicit decline. A plain answer to an approval card is never turned into
+an approval; it keeps a clear refusal ("approve or decline this approval").
+`generation` and `submission` are required on this path.
+
+The hub resolves the alias to the host's node id once, signs with that
+audience, and pins the card read, the write and the read-back to that node
+(`execute_on_node`); a host whose node id is missing or changed is refused.
+The relay correlation id stays separate from the card's request id. The
+target decides in its own transaction (`reply_for_device`): external rows
+hidden, generation, submission idempotency, needs-human-response. A
+concurrent local answer wins or loses atomically; the loser gets `already
+answered`. Devices with `decide` or `read` scope, observe-only hosts and
+hosts without the capability keep the current answer ("open the dashboard
+on X", plus "upgrade tend on X" for a missing capability). Both ends audit
+the decision.
 
 ### Mixed versions
 
 - Old hub → new target: nothing changes (no attested ops sent).
-- New hub → old target: the capability is absent; follow-ups go unverified
-  as today, approvals keep the 409 with an upgrade hint.
+- New hub → old target: the capabilities are absent; follow-ups go
+  unverified as today, approvals keep the refusal with an upgrade hint.
+- A target with only C1 lists only `fleet_owner_followup_v1`.
 - New fields are optional and serde-defaulted; old readers ignore
-  `owner_command` and `operator_approval.attested` (no new enum variants).
+  `owner_command`, `operator_approval.attested` and the hello's
+  `trusted_hubs` (no new enum variants on stored or relayed types).
 
 ### Residual risk (accepted)
 
 Same-UID processes are not isolated from each other on these Macs. A
 process running as the owner on the hub can read `fleet-hub-key.pem` (and
 could already SSH to every target as the owner); a process on a target can
-edit `trusted-hubs.json` or the collaboration database directly. Tend does
+edit `trusted-hubs.json` or the collaboration database directly, or read
+the dashboard token from `config.toml` and call the trust route. Tend does
 not claim to stop a deliberately malicious same-UID program; it guarantees
 that no Tend surface mints or relays a verified stamp without the hub key,
-so an agent using Tend's tools as designed cannot forge one, and nothing
-Tend exposes (IPC, MCP, relay, dashboard reads, excerpt readers) returns the
-key. Keychain storage was considered; on these hosts any same-UID process
+and no Tend surface enrols a hub without the operator's credential, so an
+agent using Tend's tools as designed cannot forge one, and nothing Tend
+exposes (IPC, MCP, relay, dashboard reads, excerpt readers) returns the key
+or the token. Keychain storage was considered; on these hosts any same-UID process
 can call `security` for an item the daemon created without an ACL prompt,
 so it adds friction without a real boundary.
 
@@ -213,9 +264,12 @@ not yet show the verified sender: a follow-up gap to file.
 
 Forged ordinary sends (`NewRequest`/relay JSON carrying `owner_command`,
 labels, node ids, console flag) stay unverified; wrong audience node;
-untrusted or removed issuer; bad signature; modified body or scope; wrong
-session; expired; replay (identical retry returns the same row, different
-content conflicts, unattested row under the same id conflicts); revoked
-device and non-operate device (hub refuses to sign); observe-only host;
-concurrent local answer; mixed versions (no capability → unverified
-fallback / 409 with upgrade hint).
+untrusted or removed issuer; bad signature; modified text or session; an
+attested input carrying extra fields is refused; expired; replay (identical
+retry returns the same row, an unattested row under the same id conflicts);
+derived rows (recovery, supersession, gone sender) carry no stamp; revoked
+device and non-operate device (hub refuses to sign); trust changes only with
+operator authentication; observe-only host; plain answer to an approval
+card is not an approval; approval retry with a fresh envelope returns the
+same receipt; concurrent local answer; mixed versions (no capability →
+unverified follow-up / approval refusal with upgrade hint).
