@@ -230,7 +230,7 @@ thread_local! {
 
 /// Stand in for the home directory on this test thread until the guard
 /// drops.
-#[cfg(test)]
+#[cfg(all(test, unix))] // its only caller symlinks
 pub(super) fn set_test_home(home: PathBuf) -> impl Drop {
     struct Reset;
     impl Drop for Reset {
