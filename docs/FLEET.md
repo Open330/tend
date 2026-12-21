@@ -483,7 +483,16 @@ each follow-up for one host, session and text; the host's daemon verifies it
 and the agent sees `from the owner via paired device … verified on this
 host`, with an `owner_command` record on the request. Hosts that do not trust
 the hub keep receiving follow-ups unverified, as before; the follow-up's
-`provenance` says which. See
+`provenance` says which.
+
+The same trust lets a paired device with **operate** access approve or
+decline an approval card held by another control host: the hub signs the
+decision for that card, generation and submission key, and the host records
+it as the device's own decision with a verified operator approval. Only an
+explicit approve/decline counts (a plain answer to an approval card is
+refused), and an answer given at the host first wins. Devices with `decide`
+or `read` scope, observe-only hosts, and hosts that are older or do not
+trust the hub keep the refusal, with what to do instead. See
 [design/paired-device-provenance.md](design/paired-device-provenance.md) for
 the protocol and its residual same-user risk.
 

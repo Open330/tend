@@ -1467,6 +1467,13 @@ pub struct OperatorApproval {
     pub decision: ApprovalDecision,
     pub recorded_by: String,
     pub credential: ApprovalCredential,
+    /// Set only by this daemon, from a verified owner attestation: a paired
+    /// device's decision relayed by a Fleet hub
+    /// (`docs/design/paired-device-provenance.md`). Equality ignores when
+    /// it was verified, so a retry with a fresh envelope is the same
+    /// decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<Box<crate::owner_attestation::VerifiedOwner>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

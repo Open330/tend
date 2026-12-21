@@ -395,6 +395,32 @@ impl ApprovalInput {
     }
 }
 
+/// What a verified approval is recorded as on the target: the operator
+/// approval (the device's label, `paired_device`, the stamp) and the
+/// device's own submission (`device:<id>`, the format the dashboard uses
+/// for a device answering locally).
+#[must_use]
+pub fn approval_record(
+    input: &ApprovalInput,
+    owner: VerifiedOwner,
+) -> (
+    crate::collaboration::OperatorApproval,
+    crate::decision::Submission,
+) {
+    let submission = crate::decision::Submission {
+        key: input.submission_key.clone(),
+        actor: format!("device:{}", owner.device_id),
+        by: Some(owner.device_label.clone()),
+    };
+    let approval = crate::collaboration::OperatorApproval {
+        decision: input.decision,
+        recorded_by: owner.device_label.clone(),
+        credential: crate::collaboration::ApprovalCredential::PairedDevice,
+        attested: Some(Box::new(owner)),
+    };
+    (approval, submission)
+}
+
 /// Bindings beyond the signature, for a follow-up.
 pub fn check_followup(claims: &Claims, input: &FollowupInput) -> Result<(), String> {
     if claims.op != AttestedOp::Followup {

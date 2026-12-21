@@ -454,6 +454,7 @@ fn route<'a>(
         | RequestBody::CollaborationSetIdentity { .. }
         | RequestBody::CollaborationSend { .. }
         | RequestBody::CollaborationFollowupAttested { .. }
+        | RequestBody::CollaborationApprovalAttested { .. }
         | RequestBody::CollaborationTurnBoundaryOffer { .. }
         | RequestBody::CollaborationInbox { .. }
         | RequestBody::CollaborationPurpose { .. }

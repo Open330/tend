@@ -37,7 +37,8 @@ pub(super) async fn handle(
                 FleetOperation::ReviewDispose { .. }
                 | FleetOperation::ReviewSubmissionCheck { .. }
                 | FleetOperation::StartRecovery { .. }
-                | FleetOperation::DecisionAnswer { .. } => Some(
+                | FleetOperation::DecisionAnswer { .. }
+                | FleetOperation::DecisionApprovalAttested { .. } => Some(
                     "review decisions over Fleet are taken from the dashboard's Needs you page"
                         .into(),
                 ),

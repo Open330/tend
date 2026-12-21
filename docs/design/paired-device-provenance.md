@@ -233,7 +233,8 @@ and read-back is pinned to the node id, as today.
 A device with `operate` scope answering a card on a control host whose
 relay lists `fleet_owner_approval_v1` gets one attested path, only for an
 **explicit decision**: `approval: approved|declined` (the existing field the
-web, iOS and remote MCP clients send), or `declined: true`, which is an
+web dashboard and remote MCP clients send), or `declined: true` (which the
+iOS app sends), an
 explicit decline. A plain answer to an approval card is never turned into
 an approval; it keeps a clear refusal ("approve or decline this approval").
 `generation` and `submission` are required on this path.
@@ -249,6 +250,16 @@ answered`. Devices with `decide` or `read` scope, observe-only hosts and
 hosts without the capability keep the current answer ("open the dashboard
 on X", plus "upgrade tend on X" for a missing capability). Both ends audit
 the decision.
+
+As built: the hub skips a separate card read and sends the attested
+decision straight to the node; the host's store makes every check in the
+reply transaction (console card, approval card, still open, generation,
+external rows, submission). The note signed is the reply body as the
+dashboard normalizes it ("Approved." for an empty approval). A host whose
+cached trust list lacks the hub is refreshed once before refusing, as for
+follow-ups. The hub's receipt requires the returned card's reply to carry
+the submission key, the `device:<id>` actor, the decision and a stamp with
+this hub's node, the submission key as attestation id and the device id.
 
 ### Mixed versions
 
@@ -283,7 +294,15 @@ instruction name the verified device and hub. The follow-up view (device
 API) carries `provenance` and `provenance_reason`. No client renders them
 yet: the web dashboard, macOS app, iOS app and Tend Chat show the request's
 `from` label and not the verified sender, and the web dashboard has no
-trusted-hubs control. These are follow-up gaps to file, not part of C1.
+trusted-hubs control. For C2, the remote MCP `answer_decision` tool
+sends `approval`, `generation` and `submission`, so a remote MCP client
+(Muse) approves on any host without change. The iOS app answers an
+approval card as a plain answer or `declined: true`: its declines work
+remotely, its approvals need the app to send `approval: approved` (a
+follow-up). The web dashboard links a remote approval card to that host's
+dashboard and is used with an operator session, not a paired device, so it
+does not take this path. The success body adds `verified: true`; the
+recorded `operator_approval.attested` is not yet rendered by any client. These are follow-up gaps to file, not part of C1.
 
 ### Tests
 

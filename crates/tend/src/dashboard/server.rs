@@ -2019,6 +2019,7 @@ async fn fleet_command_handler(
             | FleetOperation::ReviewSubmissionCheck { .. }
             | FleetOperation::StartRecovery { .. }
             | FleetOperation::DecisionAnswer { .. }
+            | FleetOperation::DecisionApprovalAttested { .. }
     ) {
         return (
             StatusCode::FORBIDDEN,
@@ -12988,6 +12989,7 @@ mod tests {
                             decision: ApprovalDecision::Approved,
                             recorded_by: "owner".into(),
                             credential: ApprovalCredential::OperatorToken,
+                            attested: None,
                         },
                     )
                     .await

@@ -48,6 +48,8 @@
 //! an exclusive lock and its own application id. Nothing is created until
 //! the first device is paired; an existing store is opened at start.
 
+#[cfg(test)]
+mod approval_attested_tests;
 mod events;
 mod followup;
 #[cfg(test)]

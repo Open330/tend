@@ -85,6 +85,8 @@ use std::time::Duration;
 use super::decision_submit;
 use super::server::AppState;
 
+#[path = "decision_attested.rs"]
+mod attested;
 #[path = "decision_check.rs"]
 mod check;
 use crate::collaboration::CollaborationError as E;
@@ -2382,6 +2384,7 @@ fn operator_approval(
         decision,
         recorded_by,
         credential,
+        attested: None,
     })
 }
 
@@ -2536,25 +2539,36 @@ async fn answer_decide(
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
         .map(str::to_owned);
     let (code, body) = if let Some(remote) = &remote {
-        if approval.is_some() {
-            return failure(
-                StatusCode::BAD_REQUEST,
-                "record this approval on the request's host",
-            );
+        if let Some(decision) = answer.approval {
+            // Recorded by the request's host from this dashboard's signed
+            // attestation, for a device with operate access.
+            attested::approve_remote(
+                &state,
+                &hosts,
+                remote,
+                &id,
+                decision,
+                &answer.answer,
+                answer.generation,
+                mine,
+                device.as_ref(),
+            )
+            .await
+        } else {
+            answer_remote(
+                &state,
+                &hosts,
+                remote,
+                &id,
+                status,
+                &answer.answer,
+                answer.generation,
+                mine,
+                can_operate_start(device.as_ref()),
+                device.as_ref(),
+            )
+            .await
         }
-        answer_remote(
-            &state,
-            &hosts,
-            remote,
-            &id,
-            status,
-            &answer.answer,
-            answer.generation,
-            mine,
-            can_operate_start(device.as_ref()),
-            device.is_some(),
-        )
-        .await
     } else if hidden {
         // The body is checked first, as the store checks it before looking
         // the request up: a bad body reads alike for a hidden card and an
@@ -2801,9 +2815,10 @@ async fn answer_remote(
     generation: Option<u64>,
     mine: Option<&Submission>,
     can_operate: bool,
-    device: bool,
+    auth: Option<&super::devices::DeviceAuth>,
 ) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
+    let device = auth.is_some();
     let Some(fleet) = &state.fleet else {
         return failure(StatusCode::NOT_FOUND, "Fleet is not enabled here");
     };
@@ -2828,20 +2843,36 @@ async fn answer_remote(
     if device && !device_decisions(host) {
         return unknown();
     }
+    // A paired device's read and write go to the machine the snapshot
+    // named, so a card classified there (an approval card's decline goes
+    // the attested way) is answered there and nowhere else.
+    let pinned = host.node_id.clone().filter(|_| device);
+    let run = |operation: FleetOperation| {
+        let pinned = pinned.clone();
+        async move {
+            match pinned {
+                Some(node) => {
+                    fleet
+                        .execute_on_node(alias.to_owned(), node, operation, FLEET_WRITE_TIMEOUT)
+                        .await
+                }
+                None => {
+                    fleet
+                        .execute(alias.to_owned(), operation, FLEET_WRITE_TIMEOUT)
+                        .await
+                }
+            }
+        }
+    };
     let read_back = || async {
-        fleet
-            .execute(
-                alias.to_owned(),
-                FleetOperation::CollaborationGet {
-                    pane: console_route(),
-                    request_id: id.to_owned(),
-                    peek: device,
-                    device,
-                },
-                FLEET_WRITE_TIMEOUT,
-            )
-            .await
-            .map(|result| result.collaboration_request)
+        run(FleetOperation::CollaborationGet {
+            pane: console_route(),
+            request_id: id.to_owned(),
+            peek: device,
+            device,
+        })
+        .await
+        .map(|result| result.collaboration_request)
     };
     let stored = match read_back().await {
         // A paired device reads an external participant's card on that host
@@ -2874,9 +2905,25 @@ async fn answer_remote(
         );
     }
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {
+        // `declined: true` is an explicit decline: a paired device's goes
+        // the attested way, as `approval: declined` does.
+        if let (Some(auth), crate::collaboration::RequestStatus::Declined) = (auth, status) {
+            return Box::pin(attested::approve_remote(
+                state,
+                hosts,
+                alias,
+                id,
+                crate::collaboration::ApprovalDecision::Declined,
+                body,
+                generation,
+                mine,
+                Some(auth),
+            ))
+            .await;
+        }
         return failure(
             StatusCode::CONFLICT,
-            format!("open the authenticated dashboard on {alias} for approval {id}"),
+            attested::plain_answer_hint(host, id, device && can_operate),
         );
     }
     if let Some(attempt) = crate::collaboration::start_failed::attempt_generation(&stored) {
@@ -2956,20 +3003,15 @@ async fn answer_remote(
     if let (Some(submission), true) = (mine, checks_submissions(host)) {
         // The host checks the generation and the key in its own reply
         // transaction; what it then holds is the answer.
-        let result = fleet
-            .execute(
-                alias.to_owned(),
-                FleetOperation::DecisionAnswer {
-                    request_id: id.to_owned(),
-                    status,
-                    body: body.to_owned(),
-                    generation,
-                    submission: submission.clone(),
-                    device,
-                },
-                FLEET_WRITE_TIMEOUT,
-            )
-            .await;
+        let result = run(FleetOperation::DecisionAnswer {
+            request_id: id.to_owned(),
+            status,
+            body: body.to_owned(),
+            generation,
+            submission: submission.clone(),
+            device,
+        })
+        .await;
         return match result {
             Ok(result) => {
                 let proven = result
@@ -3046,20 +3088,15 @@ async fn answer_remote(
             }),
         );
     }
-    match fleet
-        .execute(
-            alias.to_owned(),
-            FleetOperation::CollaborationReply {
-                pane: console_route(),
-                request_id: id.to_owned(),
-                status,
-                body: body.to_owned(),
-                report: None,
-                device,
-            },
-            FLEET_WRITE_TIMEOUT,
-        )
-        .await
+    match run(FleetOperation::CollaborationReply {
+        pane: console_route(),
+        request_id: id.to_owned(),
+        status,
+        body: body.to_owned(),
+        report: None,
+        device,
+    })
+    .await
     {
         Ok(_) => recorded(receipt),
         Err(error) if device && device_unknown_message(&error, id) => unknown(),
