@@ -486,7 +486,9 @@ CLI asks for it on the terminal without echoing it, and tendd replaces it after
 every change and after three wrong codes. tendd also refuses the request from a
 process under an agent. Changing a trusted hub's key needs `--replace`.
 `--dashboard` keeps the older route through the host's dashboard, authorized
-by the dashboard token typed on the terminal. The hub signs
+by the dashboard token typed on the terminal (the CLI checks for a key change
+first, because a dashboard older than this change replaces a key without
+`--replace`). The hub signs
 each follow-up for one host, session and text; the host's daemon verifies it
 and the agent sees `from the owner via paired device … verified on this
 host`, with an `owner_command` record on the request. Hosts that do not trust

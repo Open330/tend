@@ -73,7 +73,10 @@ ids. Unverified paths keep today's evidence labels unchanged.
     itself. Under the lock, tendd validates the request, then checks the
     code, then **replaces the code before writing the trust file** (a failed
     replacement refuses and changes nothing), so a code once shown is dead
-    once used; three wrong codes also replace it. Input errors and conflicts
+    once used; three wrong codes also replace it, and while a replacement
+    cannot be written no code is accepted. The lock is a process lock plus
+    an `flock` on `trust-hub.lock`, so two daemons on one data directory
+    cannot spend one code twice. Input errors and conflicts
     are answered before the code is looked at, so they do not use it up.
     tendd also refuses a caller under an agent first (`refuse_agent_caller`,
     the check Fleet decisions use: the caller's pane holds no live agent and
@@ -82,7 +85,9 @@ ids. Unverified paths keep today's evidence labels unchanged.
   - **Through the target's own dashboard**, by an authenticated operator
     (`operator::authenticate`: an operator sign-in session or the dashboard
     bearer token), at `GET/POST/DELETE /api/fleet/trusted-hubs` (`replace`
-    is an optional POST field). `tend fleet trust-hub --dashboard …` uses it
+    is an optional POST field; a dashboard older than it replaces a key
+    without being asked, so the CLI checks the listing for a key change
+    first). `tend fleet trust-hub --dashboard …` uses it
     and **asks for the dashboard token on the terminal** (never from
     `config.toml` or the environment, read without echo). A web dashboard
     control on the operator session is a follow-up.

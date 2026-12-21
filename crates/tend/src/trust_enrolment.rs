@@ -26,6 +26,10 @@ pub const MAX_WRONG: u32 = 3;
 /// Crockford base32, no I, L, O or U.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Held (`flock`) while the code is checked and replaced and the trust
+/// file is written.
+const LOCK_FILENAME: &str = "trust-hub.lock";
+
 /// The audit file tendd gives the dashboard, beside the trust file.
 const AUDIT_FILENAME: &str = "dashboard-decisions.jsonl";
 
@@ -46,7 +50,8 @@ impl Gate {
 }
 
 /// One writer at a time for the trust file and the code, across the
-/// dashboard route and IPC.
+/// dashboard route and IPC in this process; [`file_lock`] does the same
+/// across processes (two daemons on one data directory).
 static GATE: tokio::sync::Mutex<Gate> = tokio::sync::Mutex::const_new(Gate { wrong: Vec::new() });
 
 #[must_use]
@@ -174,6 +179,7 @@ fn write_code(path: &Path) -> std::io::Result<()> {
 
 /// Make sure an enrolment code exists (tendd calls this at start).
 pub fn ensure_code(paths: &TrustPaths) -> std::io::Result<()> {
+    let _lock = file_lock(paths)?;
     let path = code_path(paths);
     match std::fs::metadata(&path) {
         Ok(_) => Ok(()),
@@ -182,12 +188,64 @@ pub fn ensure_code(paths: &TrustPaths) -> std::io::Result<()> {
     }
 }
 
+/// The cross-process lock, released when the file is dropped. Blocking:
+/// the only other holder is the same short section in another daemon.
+fn file_lock(paths: &TrustPaths) -> std::io::Result<std::fs::File> {
+    let path = paths.trusted_hubs.with_file_name(LOCK_FILENAME);
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn locked(paths: &TrustPaths) -> Result<std::fs::File, TrustError> {
+    file_lock(paths).map_err(|e| {
+        error(
+            TrustErrorKind::Unavailable,
+            format!("could not lock the trusted hubs file: {e}"),
+        )
+    })
+}
+
+fn unavailable_code(path: &Path, e: &std::io::Error) -> TrustError {
+    error(
+        TrustErrorKind::Unavailable,
+        format!(
+            "could not write a new enrolment code to {} ({e}); no code is accepted until \
+             one can be written",
+            path.display()
+        ),
+    )
+}
+
 fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), TrustError> {
     let path = code_path(paths);
+    // Too many wrong codes and the replacement failed: none is accepted
+    // until a new one is written.
+    if *gate.wrong(&path) >= MAX_WRONG {
+        write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
+        *gate.wrong(&path) = 0;
+        return Err(error(
+            TrustErrorKind::Unauthorized,
+            format!(
+                "too many wrong enrolment codes; a new one was written to {}",
+                path.display()
+            ),
+        ));
+    }
     let stored = match std::fs::read_to_string(&path) {
         Ok(stored) => stored,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let _ = write_code(&path);
+            write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
             return Err(error(
                 TrustErrorKind::Unauthorized,
                 format!(
@@ -214,8 +272,10 @@ fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), Tr
     let wrong = gate.wrong(&path);
     *wrong += 1;
     if *wrong >= MAX_WRONG {
-        *wrong = 0;
-        let _ = write_code(&path);
+        // On failure the count stays, so every later attempt is refused
+        // until a new code is written.
+        write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
+        *gate.wrong(&path) = 0;
         return Err(error(
             TrustErrorKind::Unauthorized,
             format!(
@@ -250,7 +310,20 @@ fn authorize(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fail the next trust-file write on this thread.
+    static FAIL_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn save(paths: &TrustPaths, hubs: &TrustedHubs) -> Result<(), TrustError> {
+    #[cfg(test)]
+    if FAIL_SAVE.with(|fail| fail.replace(false)) {
+        return Err(error(
+            TrustErrorKind::Unavailable,
+            "could not write the trusted hubs file: test",
+        ));
+    }
     hubs.save(&paths.trusted_hubs).map_err(|e| {
         error(
             TrustErrorKind::Unavailable,
@@ -301,6 +374,7 @@ pub async fn add(
         .collect();
     let label = label.trim().to_owned();
     let mut gate = GATE.lock().await;
+    let _lock = locked(paths)?;
     let mut hubs = load(paths)?;
     let existing = hubs.find(&node).cloned();
     let replaced = existing
@@ -358,6 +432,7 @@ pub async fn remove(
 ) -> Result<Change, TrustError> {
     let node = node.trim();
     let mut gate = GATE.lock().await;
+    let _lock = locked(paths)?;
     let mut hubs = load(paths)?;
     let Some(old) = hubs
         .hubs
@@ -548,8 +623,9 @@ mod tests {
         let (dir, paths) = paths();
         ensure_code(&paths).unwrap();
         let first = code(&paths);
-        // A directory where the replacement's temporary file would go is
-        // fine, but a read-only directory refuses the rename.
+        // A read-only directory refuses the replacement's temporary file;
+        // the lock file exists already, so only the replacement fails.
+        drop(file_lock(&paths).unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -559,6 +635,10 @@ mod tests {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let refused = refused.unwrap_err();
             assert_eq!(refused.kind, TrustErrorKind::Unavailable, "{refused}");
+            assert!(
+                refused.message.contains("replace the used enrolment code"),
+                "{refused}"
+            );
             assert!(load(&paths).unwrap().hubs.is_empty());
             assert_eq!(code(&paths), first);
         }
@@ -574,5 +654,92 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.kind, TrustErrorKind::NotFound);
         assert_eq!(code(&paths), first);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_code_authorizes_one_change_however_many_race() {
+        let (_dir, paths) = paths();
+        ensure_code(&paths).unwrap();
+        let first = code(&paths);
+        let tasks: Vec<_> = (0..6u8)
+            .map(|seed| {
+                let paths = paths.clone();
+                let first = first.clone();
+                tokio::spawn(async move {
+                    let (_, body) = hub(30 + seed, false);
+                    add(&paths, body, Authority::Code(&first)).await.is_ok()
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for task in tasks {
+            won += usize::from(task.await.unwrap());
+        }
+        assert_eq!(won, 1);
+        assert_eq!(load(&paths).unwrap().hubs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_process_holding_the_lock_is_waited_for() {
+        let (_dir, paths) = paths();
+        let held = file_lock(&paths).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let (_, body) = hub(40, false);
+        add(&paths, body, Authority::Operator).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        release.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_trust_write_still_uses_the_code_up_and_changes_nothing() {
+        let (_dir, paths) = paths();
+        ensure_code(&paths).unwrap();
+        let first = code(&paths);
+        FAIL_SAVE.with(|fail| fail.set(true));
+        let (_, body) = hub(41, false);
+        let refused = add(&paths, body, Authority::Code(&first))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, TrustErrorKind::Unavailable);
+        assert!(load(&paths).unwrap().hubs.is_empty());
+        assert_ne!(
+            code(&paths),
+            first,
+            "the code was replaced before the write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_code_that_cannot_be_replaced_after_wrong_codes_blocks_every_code() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, paths) = paths();
+        ensure_code(&paths).unwrap();
+        // Take the lock file first, so only the code's replacement fails.
+        drop(file_lock(&paths).unwrap());
+        let first = code(&paths);
+        for _ in 1..MAX_WRONG {
+            let (_, body) = hub(42, false);
+            assert!(add(&paths, body, Authority::Code("0000-0000"))
+                .await
+                .is_err());
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (_, body) = hub(42, false);
+        let third = add(&paths, body.clone(), Authority::Code("0000-0000")).await;
+        // The right (old) code is refused while no new one can be written.
+        let right = add(&paths, body.clone(), Authority::Code(&first)).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(third.unwrap_err().kind, TrustErrorKind::Unavailable);
+        assert_eq!(right.unwrap_err().kind, TrustErrorKind::Unavailable);
+        // Writable again: the next attempt writes a new code and is refused.
+        let after = add(&paths, body.clone(), Authority::Code(&first)).await;
+        assert_eq!(after.unwrap_err().kind, TrustErrorKind::Unauthorized);
+        assert_ne!(code(&paths), first);
+        assert!(load(&paths).unwrap().hubs.is_empty());
     }
 }

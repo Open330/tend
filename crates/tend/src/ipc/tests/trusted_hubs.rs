@@ -214,3 +214,21 @@ async fn a_caller_under_an_agent_cannot_trust_a_hub_even_with_the_code() {
     stop.send(()).unwrap();
     serving.await.unwrap();
 }
+
+#[test]
+fn the_enrolment_code_never_appears_in_a_requests_debug() {
+    let hub = request(24);
+    let request: crate::ipc::protocol::Request =
+        serde_json::from_value(add_json(&hub, "K7QM-3XRD")).unwrap();
+    let shown = format!("{request:?}");
+    assert!(
+        shown.contains("TrustedHubAdd") && shown.contains("<redacted>"),
+        "{shown}"
+    );
+    assert!(!shown.contains("K7QM"), "{shown}");
+    let removal: crate::ipc::protocol::Request = serde_json::from_value(serde_json::json!({
+        "protocol": PROTOCOL_VERSION, "kind": "trusted_hub_remove",
+        "node_id": hub.node_id, "code": "K7QM-3XRD"}))
+    .unwrap();
+    assert!(!format!("{removal:?}").contains("K7QM"));
+}

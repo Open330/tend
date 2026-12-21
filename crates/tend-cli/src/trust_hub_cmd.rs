@@ -165,6 +165,35 @@ fn fingerprint_of<'a>(listing: &'a Value, node: &str) -> Option<&'a str> {
         .and_then(|hub| hub["fingerprint"].as_str())
 }
 
+/// Say what `add` will do, against the hubs trusted now: a hub already
+/// trusted with another key is refused unless `--replace` (checked here
+/// too, so an older dashboard that would replace silently does not).
+fn announce_add(listing: &Value, node_id: &str, print: &str, replace: bool) -> Result<()> {
+    if let Some(old) = fingerprint_of(listing, node_id) {
+        if !old.eq_ignore_ascii_case(print) {
+            if !replace {
+                bail!(
+                    "hub {node_id} is already trusted with key {old}, not {print}; \
+                     pass --replace to change its key"
+                );
+            }
+            eprintln!("Replacing hub {node_id}'s key {old} with {print}.");
+        }
+    }
+    eprintln!("Hub {node_id}, key fingerprint {print}.");
+    eprintln!("Check it against `tend fleet hub-key` on the hub before you go on.");
+    Ok(())
+}
+
+/// Name the hub `remove` will drop, or refuse one not trusted.
+fn announce_remove(listing: &Value, node_id: &str) -> Result<()> {
+    let Some(print) = fingerprint_of(listing, node_id) else {
+        bail!("this host does not trust hub {node_id}");
+    };
+    eprintln!("Removing hub {node_id} (key {print}).");
+    Ok(())
+}
+
 pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Result<()> {
     if args.dashboard {
         return run_dashboard(args.command, cfg).await;
@@ -199,19 +228,7 @@ pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Re
             require_terminal("the enrolment code")?;
             let node_id = node_id.trim().to_owned();
             let print = fingerprint(&public_key);
-            if let Some(old) = fingerprint_of(&listing, &node_id) {
-                if !old.eq_ignore_ascii_case(&print) {
-                    if !replace {
-                        bail!(
-                            "hub {node_id} is already trusted with key {old}, not {print}; \
-                             pass --replace to change its key"
-                        );
-                    }
-                    eprintln!("Replacing hub {node_id}'s key {old} with {print}.");
-                }
-            }
-            eprintln!("Hub {node_id}, key fingerprint {print}.");
-            eprintln!("Check it against `tend fleet hub-key` on the hub before you go on.");
+            announce_add(&listing, &node_id, &print, replace)?;
             let code = ask_code(&code_path)?;
             let hub = TrustedHubRequest {
                 node_id,
@@ -226,11 +243,8 @@ pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Re
         }
         TrustHubCommand::Remove { node_id } => {
             let node_id = node_id.trim().to_owned();
-            let Some(print) = fingerprint_of(&listing, &node_id) else {
-                bail!("this host does not trust hub {node_id}");
-            };
+            announce_remove(&listing, &node_id)?;
             require_terminal("the enrolment code")?;
-            eprintln!("Removing hub {node_id} (key {print}).");
             let code = ask_code(&code_path)?;
             let value = client.trusted_hub_remove(&node_id, &code).await?;
             println!("Removed.");
@@ -259,10 +273,13 @@ async fn run_dashboard(command: TrustHubCommand, cfg: &Config) -> Result<()> {
             if !plausible_public_key(&public_key) {
                 bail!("that is not a hub public key (see `tend fleet hub-key` on the hub)");
             }
+            let node_id = node_id.trim().to_owned();
             let print = fingerprint(&public_key);
-            eprintln!("Hub {node_id}, key fingerprint {print}.");
-            eprintln!("Check it against `tend fleet hub-key` on the hub.");
             let token = ask_token()?;
+            let listing =
+                crate::external_cli::call_with(cfg, &token, reqwest::Method::GET, path, None)
+                    .await?;
+            announce_add(&listing, &node_id, &print, replace)?;
             let mut body = json!({
                 "node_id": node_id,
                 "public_key": public_key,
@@ -286,6 +303,10 @@ async fn run_dashboard(command: TrustHubCommand, cfg: &Config) -> Result<()> {
         }
         TrustHubCommand::Remove { node_id } => {
             let token = ask_token()?;
+            let listing =
+                crate::external_cli::call_with(cfg, &token, reqwest::Method::GET, path, None)
+                    .await?;
+            announce_remove(&listing, node_id.trim())?;
             let value = crate::external_cli::call_with(
                 cfg,
                 &token,
@@ -299,4 +320,24 @@ async fn run_dashboard(command: TrustHubCommand, cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing() -> Value {
+        json!({"hubs": [{"node_id": "n1", "fingerprint": "aaaa-bbbb-cccc-dddd", "label": "mini"}]})
+    }
+
+    #[test]
+    fn a_new_key_for_a_trusted_hub_needs_replace() {
+        assert!(announce_add(&listing(), "n2", "1111-2222-3333-4444", false).is_ok());
+        assert!(announce_add(&listing(), "n1", "AAAA-BBBB-CCCC-DDDD", false).is_ok());
+        let refused = announce_add(&listing(), "n1", "1111-2222-3333-4444", false).unwrap_err();
+        assert!(refused.to_string().contains("--replace"), "{refused}");
+        assert!(announce_add(&listing(), "n1", "1111-2222-3333-4444", true).is_ok());
+        assert!(announce_remove(&listing(), "n1").is_ok());
+        assert!(announce_remove(&listing(), "n2").is_err());
+    }
 }
