@@ -662,6 +662,12 @@ pub struct HumanAnswerEntry {
     /// where.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure: Option<crate::collaboration::subject_check::QuestionClosure>,
+    /// The owner's paired device recorded this decision, verified by this
+    /// host from its Fleet hub's attestation
+    /// (`docs/design/paired-device-provenance.md`). Absent for every other
+    /// answer, and from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_by: Option<crate::owner_attestation::VerifiedSender>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1588,6 +1594,12 @@ fn history_items(
                 answer: reply.body.clone(),
                 answered_at: reply.at,
                 closure: request.closure.clone(),
+                verified_by: reply
+                    .operator_approval
+                    .as_ref()
+                    .and_then(|approval| approval.attested.as_deref())
+                    .filter(|owner| owner.stamps(&request.id))
+                    .map(crate::owner_attestation::VerifiedOwner::sender),
             })))
         }))
         .chain(closed.iter().filter_map(|request| {
@@ -2210,6 +2222,7 @@ mod tests {
             answer: "a".into(),
             answered_at: OffsetDateTime::now_utc(),
             closure: None,
+            verified_by: None,
         }));
         let review = PendingItem::Review(Box::new(reviewed.clone()));
         let decided = DecidedItem::Review(Box::new(reviewed));
@@ -2276,6 +2289,7 @@ mod tests {
                 answer: "a".into(),
                 answered_at: time::macros::datetime!(2026-12-14 00:01:00 UTC),
                 closure: None,
+                verified_by: None,
             }))
         };
         let closed = |request: HumanRequestEntry| {
@@ -2955,6 +2969,56 @@ mod tests {
         let history = assemble_history(Vec::new(), &answered, MAX_QUEUE_LIMIT);
         assert!(history.truncated);
         assert!(serde_json::to_vec(&history).unwrap().len() <= MAX_QUEUE_BYTES + 1024);
+    }
+
+    /// A decision the owner's paired device made on another host, as that
+    /// host verified it, says so in history: device and hub. A stamp for
+    /// another row (copied onto this one) says nothing.
+    #[test]
+    fn history_names_the_verified_owner_of_an_attested_decision() {
+        let attested = |row: &str| {
+            let mut request = human("rq_v", "2026-11-12T07:00:00Z", Some("2026-11-12T07:05:00Z"));
+            request.reply.as_mut().unwrap().operator_approval =
+                Some(crate::collaboration::OperatorApproval {
+                    decision: crate::collaboration::ApprovalDecision::Approved,
+                    recorded_by: "app:Muse#1a2b3c4d".into(),
+                    credential: crate::collaboration::ApprovalCredential::PairedDevice,
+                    attested: Some(Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "op": "approval", "request_id": row, "attestation_id": "sub-1",
+                            "hub_node": "node-hub", "hub_label": "jiun-mini",
+                            "device_id": "dev-1", "device_label": "app:Muse#1a2b3c4d",
+                            "owner": "owner@example.invalid",
+                            "verified_at": "2026-11-12T07:05:00Z",
+                        }))
+                        .unwrap(),
+                    )),
+                });
+            let history = assemble_history(Vec::new(), &[request], 10);
+            let DecidedItem::HumanAnswer(entry) = &history.items[0] else {
+                panic!("{history:?}");
+            };
+            serde_json::to_value(entry.as_ref()).unwrap()
+        };
+        let shown = attested("rq_v");
+        assert_eq!(
+            shown["verified_by"],
+            serde_json::json!({"device": "app:Muse#1a2b3c4d", "hub": "jiun-mini", "hub_node_id": "node-hub"})
+        );
+        assert!(shown.get("owner").is_none(), "{shown}");
+        assert!(attested("rq_other").get("verified_by").is_none());
+        let plain = assemble_history(
+            Vec::new(),
+            &[human(
+                "rq_p",
+                "2026-11-12T07:00:00Z",
+                Some("2026-11-12T07:05:00Z"),
+            )],
+            10,
+        );
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("verified_by"));
     }
 
     #[test]

@@ -1284,15 +1284,7 @@ async fn collaboration_handler(
     let requests = page
         .requests
         .into_iter()
-        .map(|request| {
-            let mut value =
-                serde_json::to_value(request).expect("collaboration request serializes");
-            if !details_included {
-                redact_collaboration_details(&mut value);
-                scrub_external_ids(&mut value);
-            }
-            value
-        })
+        .map(|request| collaboration_row(&request, details_included))
         .collect();
     let mut response = Json(CollaborationHttpResponse {
         generated_at: OffsetDateTime::now_utc(),
@@ -1896,6 +1888,35 @@ fn scrub_external_ids(value: &mut serde_json::Value) {
     }
 }
 
+/// One row of `GET /api/collaboration`: whole for the operator, redacted
+/// for anyone else. Either way it says who sent it when this host verified
+/// the owner's paired device (`verified_owner`): the redacted view drops
+/// `provenance`, which holds the raw stamp.
+fn collaboration_row(
+    request: &crate::collaboration::CollaborationRequest,
+    details_included: bool,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(request).expect("collaboration request serializes");
+    if let Some(owner) = request.verified_owner() {
+        value["verified_owner"] = json!(owner.sender());
+    }
+    // A decision the owner's paired device recorded on this row.
+    if let Some(owner) = request
+        .reply
+        .as_ref()
+        .and_then(|reply| reply.operator_approval.as_ref())
+        .and_then(|approval| approval.attested.as_deref())
+        .filter(|owner| owner.stamps(&request.id))
+    {
+        value["reply"]["verified_by"] = json!(owner.sender());
+    }
+    if !details_included {
+        redact_collaboration_details(&mut value);
+        scrub_external_ids(&mut value);
+    }
+    value
+}
+
 fn redact_collaboration_details(request: &mut serde_json::Value) {
     let Some(request) = request.as_object_mut() else {
         return;
@@ -1930,8 +1951,19 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
         .get_mut("reply")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for field in ["body", "artifacts"] {
+        // `submission`: the decision's client key, which is also the
+        // attestation id of a paired device's attested decision.
+        for field in ["body", "artifacts", "submission"] {
             reply.remove(field);
+        }
+        // A paired device's attested decision: the raw stamp names who
+        // paired it and its attestation (`reply.verified_by` is the display
+        // form, [`collaboration_row`]).
+        if let Some(approval) = reply
+            .get_mut("operator_approval")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            approval.remove("attested");
         }
     }
 }
@@ -3960,6 +3992,68 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    /// A follow-up the owner's paired device sent, verified by this host,
+    /// names the device and hub for every reader, the redacted one too; a
+    /// stamp copied onto another row names nobody.
+    #[test]
+    fn collaboration_rows_name_the_verified_owner() {
+        let row = |stamped: &str| -> crate::collaboration::CollaborationRequest {
+            serde_json::from_value(json!({
+                "id": "dispatch-1", "kind": "task", "body": "push it", "expects_reply": true,
+                "work_mode": "execute", "status": "queued", "created_at": "2026-12-21T00:00:00Z",
+                "from": {"agent_kind":"codex","agent_session_id":"console","pane":"console","console":true,
+                         "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"},
+                "to": {"agent_kind":"codex","agent_session_id":"s-1","pane":"%1",
+                       "room":{"host":"tmux","window_id":"@1"},"state":"idle","launch_purpose":"worker"},
+                "provenance": {"client_kind": "cli", "origin_match": "unverifiable", "owner": {
+                    "op": "followup", "request_id": stamped, "attestation_id": "a-1",
+                    "hub_node": "node-hub", "hub_label": "jiun-mini", "device_id": "dev-1",
+                    "device_label": "app:Muse#1a2b3c4d", "owner": "owner@example.invalid",
+                    "verified_at": "2026-12-21T00:00:00Z"}},
+            }))
+            .unwrap()
+        };
+        let expected =
+            json!({"device": "app:Muse#1a2b3c4d", "hub": "jiun-mini", "hub_node_id": "node-hub"});
+        // An approval card the device approved: the raw stamp (who paired
+        // it, its attestation) is the operator's alone.
+        let approved = |stamped: &str| {
+            let mut card = row("dispatch-1");
+            card.reply = Some(
+                serde_json::from_value(json!({
+                    "status": "completed", "body": "Approved.", "at": "2026-12-21T00:01:00Z",
+                    "submission": {"key": "sub-1", "actor": "device:dev-1", "by": "app:Muse#1a2b3c4d"},
+                    "operator_approval": {"decision": "approved", "recorded_by": "app:Muse#1a2b3c4d",
+                        "credential": "paired_device", "attested": {
+                            "op": "approval", "request_id": stamped, "attestation_id": "sub-1",
+                            "hub_node": "node-hub", "hub_label": "jiun-mini", "device_id": "dev-1",
+                            "device_label": "app:Muse#1a2b3c4d", "owner": "owner@example.invalid",
+                            "verified_at": "2026-12-21T00:01:00Z"}},
+                }))
+                .unwrap(),
+            );
+            card
+        };
+        for details in [true, false] {
+            let shown = collaboration_row(&approved("dispatch-1"), details);
+            assert_eq!(shown["reply"]["verified_by"], expected, "details={details}");
+            let text = shown.to_string();
+            assert_eq!(text.contains("owner@example.invalid"), details, "{text}");
+            assert_eq!(text.contains("sub-1"), details, "{text}");
+            assert!(collaboration_row(&approved("dispatch-0"), details)["reply"]
+                .get("verified_by")
+                .is_none());
+        }
+        for details in [true, false] {
+            let shown = collaboration_row(&row("dispatch-1"), details);
+            assert_eq!(shown["verified_owner"], expected, "details={details}");
+            assert_eq!(shown.get("provenance").is_some(), details);
+            assert!(collaboration_row(&row("dispatch-0"), details)
+                .get("verified_owner")
+                .is_none());
+        }
+    }
     /// The owner's next page starts after its last row whatever that row's
     /// id shape: `req_`, `xreq_`, `dispatch-` and `xdispatch-` cursors read
     /// back; anything else is refused.
@@ -8667,6 +8761,9 @@ mod tests {
         full.capabilities = vec![crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into()];
         let mut busy = fleet_host("busy", "dev");
         busy.mode = HostAccessMode::Control;
+        // Its relay takes the owner's attested approvals.
+        busy.node_id = Some(crate::fleet::NodeId::generate());
+        busy.capabilities = vec![crate::owner_attestation::FLEET_APPROVAL_CAPABILITY.into()];
         for host in [here, mini, observe, offline, full, busy] {
             store.upsert_host(host).await;
         }
@@ -8756,6 +8853,12 @@ mod tests {
         );
         let busy = section("busy");
         assert_eq!(busy["queue"]["truncated"], true);
+        // Only a control host whose relay verifies attested approvals takes
+        // a paired device's approval; the operator (a bearer token) decides
+        // on the host's own dashboard.
+        assert_eq!(busy["owner_approvals"], true);
+        assert!(section("mini").get("owner_approvals").is_none());
+        assert_eq!(body["remote_approvals"], false);
         assert!(busy["unavailable"][0]
             .as_str()
             .unwrap()

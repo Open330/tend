@@ -54,5 +54,28 @@ final class FixtureDecodingTests: XCTestCase {
         let accepted = try XCTUnwrap(items.first { $0.outcome == "Accepted" })
         XCTAssertTrue(accepted.by?.hasPrefix("app:UI test") == true)
         XCTAssertNotNil(accepted.at)
+        XCTAssertTrue(items.allSatisfy { $0.verifiedBy == nil })
+    }
+
+    /// The owner's paired device decided it, as the host verified
+    /// (`verified_by`): shown on the decided card; a stamp naming nobody
+    /// shows nothing and never hides the entry.
+    func testAVerifiedOwnerDecisionNamesTheDeviceAndHub() throws {
+        let json = #"""
+        {"items":[
+          {"kind":"human_answer","request_id":"rq_v","body":"Deploy?","action":"approval","from_session_id":"s","from_pane":"%1",
+           "created_at":"2026-12-21T01:00:00Z","status":"completed","answer":"Approved.","answered_at":"2026-12-21T02:00:00Z",
+           "verified_by":{"device":"app:Muse#1a2b3c4d","hub":"jiun-mini","hub_node_id":"6f1c0e9a-0000-4000-8000-000000000001"}},
+          {"kind":"human_answer","request_id":"rq_x","body":"Ship?","from_session_id":"s","from_pane":"%1",
+           "created_at":"2026-12-21T01:00:00Z","status":"completed","answer":"Yes","answered_at":"2026-12-21T02:00:00Z",
+           "verified_by":{"hub":"jiun-mini"}}
+        ]}
+        """#
+        let history = try JSONDecoder().decode(TendDecisionHistory.self, from: Data(json.utf8))
+        XCTAssertEqual(history.undecoded, 0)
+        let items = history.items.map { PastDecision(item: $0, host: "mini") }
+        XCTAssertEqual(items[0].verifiedBy?.text, "Verified: owner via app:Muse#1a2b3c4d (hub jiun-mini)")
+        XCTAssertEqual(items[0].verifiedBy?.hubNodeID, "6f1c0e9a-0000-4000-8000-000000000001")
+        XCTAssertNil(items[1].verifiedBy)
     }
 }

@@ -2109,6 +2109,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn queue_and_history_render_one_line_per_item() {
         let now = datetime!(2026-11-12 12:00 UTC);
         let entry = HumanRequestEntry {
@@ -2202,6 +2203,7 @@ mod tests {
                     answer: "merge it".into(),
                     answered_at: datetime!(2026-11-12 11:30 UTC),
                     closure: None,
+                    verified_by: None,
                 },
             ))],
             ..DecisionHistory::default()

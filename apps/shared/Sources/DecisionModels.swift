@@ -656,6 +656,11 @@ struct TendHumanAnswerEntry: Decodable, Hashable, Sendable {
     let answeredAt: String
     /// A person closed it because its asker was gone (Close all).
     var closure: TendQuestionClosure?
+    /// The owner's paired device recorded this decision, and the card's
+    /// host verified its Fleet hub's attestation
+    /// (docs/design/paired-device-provenance.md). Absent for every other
+    /// answer, and from an older host.
+    var verifiedBy: TendVerifiedSender?
 
     /// An FYI the person marked seen (`collaboration_fyi_v1`): Seen
     /// answered it, so the reply text is tendd's, not the person's.
@@ -664,14 +669,19 @@ struct TendHumanAnswerEntry: Decodable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case status, answer, closure
         case answeredAt = "answered_at"
+        case verifiedBy = "verified_by"
     }
 
-    init(request: TendHumanRequestEntry, status: String, answer: String, answeredAt: String, closure: TendQuestionClosure? = nil) {
+    init(
+        request: TendHumanRequestEntry, status: String, answer: String, answeredAt: String,
+        closure: TendQuestionClosure? = nil, verifiedBy: TendVerifiedSender? = nil
+    ) {
         self.request = request
         self.status = status
         self.answer = answer
         self.answeredAt = answeredAt
         self.closure = closure
+        self.verifiedBy = verifiedBy
     }
 
     init(from decoder: Decoder) throws {
@@ -682,6 +692,46 @@ struct TendHumanAnswerEntry: Decodable, Hashable, Sendable {
         answer = try values.decode(String.self, forKey: .answer)
         answeredAt = try values.decode(String.self, forKey: .answeredAt)
         closure = (try? values.decodeIfPresent(TendLenient<TendQuestionClosure>.self, forKey: .closure))??.value
+        verifiedBy = (try? values.decodeIfPresent(TendLenient<TendVerifiedSender>.self, forKey: .verifiedBy))??.value
+    }
+}
+
+/// The owner, verified: their paired device sent it, and the host checked
+/// the Fleet hub's attestation (`verified_by`). tendd derives it from the
+/// stamp it recorded for that very row; the app only shows it.
+struct TendVerifiedSender: Decodable, Hashable, Sendable {
+    /// The paired device's label (`app:Muse#1a2b3c4d`).
+    var device: String
+    /// The Fleet hub that authenticated the device, by its alias.
+    var hub: String
+    var hubNodeID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case device, hub
+        case hubNodeID = "hub_node_id"
+    }
+
+    init(device: String, hub: String, hubNodeID: String? = nil) {
+        self.device = device
+        self.hub = hub
+        self.hubNodeID = hubNodeID
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        device = try values.decode(String.self, forKey: .device)
+        hub = try values.decode(String.self, forKey: .hub)
+        hubNodeID = try? values.decodeIfPresent(String.self, forKey: .hubNodeID)
+        // A stamp that names nobody says nothing.
+        guard !device.isEmpty, !hub.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "empty verified sender"))
+        }
+    }
+
+    /// `Verified: owner via app:Muse#1a2b3c4d (hub jiun-mini)`, as the web
+    /// dashboard words it.
+    var text: String {
+        String(localized: "Verified: owner via \(device) (hub \(hub))")
     }
 }
 

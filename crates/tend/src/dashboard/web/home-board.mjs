@@ -241,6 +241,9 @@ function decisionUnit(item, host, index) {
       askerMissing: !item.from_alias && !item.from_pane && !system,
       action: item.action || null,
       approvalDashboard: remote ? host.approval_dashboard || null : null,
+      // The host takes an explicit approval from a paired device with
+      // operate access as the owner's verified decision.
+      ownerApprovals: remote && host.owner_approvals === true,
       title: needed || String(item.body || ""),
       detail: needed ? String(item.body || "") : "",
       since: item.created_at || null,
@@ -343,6 +346,14 @@ export function taskOf(item) {
   return { workspace: String(target.workspace), work: String(target.work) };
 }
 
+/// A verified owner as the host recorded it (`verified_owner` on a
+/// request, `verified_by` on a decision): the paired device and the Fleet
+/// hub that vouched for it, or null.
+export function verifiedSender(value) {
+  if (!value || typeof value.device !== "string" || !value.device) return null;
+  return { device: value.device, hub: String(value.hub || value.hub_node_id || ""), hubNode: String(value.hub_node_id || "") };
+}
+
 /// A decision already made, shown in Finished.
 function decidedUnit(item, host, now) {
   const card = decidedCard(item, now);
@@ -394,6 +405,9 @@ function decidedUnit(item, host, now) {
     taskLeftOpen: item.kind === "review" && item.work_close?.state === "left_open" ? String(item.work_close.reason || "") : null,
     // A person closed it from Can't be answered: why (the asker's cause).
     closure: item.kind === "human_answer" && item.closure ? { cause: String(item.closure.cause || ""), surface: item.closure.surface || null, by: item.closure.by || "person" } : null,
+    // Decided by the owner's paired device and verified by its host
+    // (`docs/design/paired-device-provenance.md`).
+    verified: item.kind === "human_answer" ? verifiedSender(item.verified_by) : null,
   };
 }
 
@@ -716,6 +730,7 @@ function serverDecision(item, sections) {
     control: section.control !== false,
     decides_reviews: section.decides_reviews === true,
     approval_dashboard: section.approval_dashboard,
+    owner_approvals: section.owner_approvals === true,
     subject_check: section.subject_check === true,
     close_unanswerable: section.close_unanswerable === true,
   };

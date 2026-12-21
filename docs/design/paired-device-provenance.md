@@ -291,18 +291,39 @@ so it adds friction without a real boundary.
 
 The request JSON carries `owner_command`, and the agent's wake and
 instruction name the verified device and hub. The follow-up view (device
-API) carries `provenance` and `provenance_reason`. No client renders them
-yet: the web dashboard, macOS app, iOS app and Tend Chat show the request's
-`from` label and not the verified sender, and the web dashboard has no
-trusted-hubs control. For C2, the remote MCP `answer_decision` tool
-sends `approval`, `generation` and `submission`, so a remote MCP client
-(Muse) approves on any host without change. The iOS app answers an
-approval card as a plain answer or `declined: true`: its declines work
-remotely, its approvals need the app to send `approval: approved` (a
-follow-up). The web dashboard links a remote approval card to that host's
-dashboard and is used with an operator session, not a paired device, so it
-does not take this path. The success body adds `verified: true`; the
-recorded `operator_approval.attested` is not yet rendered by any client. These are follow-up gaps to file, not part of C1.
+API) carries `provenance` and `provenance_reason`.
+
+Clients (PR-E, `feat/verified-owner-clients`) read a display form,
+`VerifiedSender {device, hub, hub_node_id}`, derived only from a stamp the
+host recorded for that very row (never the owner's email):
+
+- `GET /api/collaboration` rows carry `verified_owner` for every reader
+  (the redacted view still drops `provenance`); the web dashboard's
+  Messages list and detail say "Verified: owner via <device> (hub <hub>)",
+  or "Unverified (relayed console message)" for a console message handed
+  over from another Fleet host without it.
+- Decision history `human_answer` items carry `verified_by` from the
+  reply's attested approval; the web dashboard, Tend for Mac and the iOS
+  app show it on the decided item.
+- Tend Chat shows each sent follow-up's `provenance` (verified, or
+  unverified with the reason so the person can enrol the hub).
+- `GET /api/decisions` (and a device's `/api/device/home` and
+  `/api/decisions/turn`, in `decision_hosts`) says `remote_approvals` (this caller is a paired
+  device with `operate` on a dashboard with a hub key) and, per remote
+  host section, `owner_approvals` (control mode and
+  `fleet_owner_approval_v1`). Where both hold, the web dashboard approves
+  another host's approval card in place through the attested path; the iOS
+  app offers Approve and Decline on every approval card it may decide and
+  sends `approval: approved` (or `declined: true`), so it approves on any
+  such host the same way.
+- An operator session or token on the web dashboard does not sign: the
+  attestation names a paired device, and the hub signs only for a device
+  that holds `operate` under the device lock. A remote approval card there
+  keeps its link to the host's dashboard and says that a paired device with
+  operate access approves it from anywhere.
+- The web dashboard still has no trusted-hubs control; enrolment stays
+  `tend fleet trust-hub add` on the target (the route already accepts an
+  operator session).
 
 ### Tests
 

@@ -341,6 +341,16 @@
         }
       }
     },
+    "Approve": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인"
+          }
+        }
+      }
+    },
     "Camera access is unavailable. Enter the dashboard address manually." : {
       "localizations" : {
         "ko" : {
@@ -1711,6 +1721,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 휴대폰 승인하기"
+          }
+        }
+      }
+    },
+    "Approved.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인했습니다."
+          }
+        }
+      }
+    },
+    "Approve…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "승인…"
           }
         }
       }
@@ -4547,6 +4577,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "이 체크아웃을 사용 중인 작업: %@."
+          }
+        }
+      }
+    },
+    "Verified: owner via %@ (hub %@)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인됨: %@(으)로 보낸 소유자 (허브 %@)"
           }
         }
       }

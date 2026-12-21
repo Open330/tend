@@ -455,6 +455,7 @@ dialog .error:empty { display: none; }
 .meta .state { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; color: var(--tint); white-space: nowrap; flex: none; }
 .meta .state .icon { width: 11px; height: 11px; }
 .meta .repo, .meta .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meta .verified, .mx-row-context .mx-verified { color: var(--green); }
 .meta .when { margin-left: auto; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
 .meta > .icon { width: 11px; height: 11px; flex: none; }
 
