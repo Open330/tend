@@ -960,7 +960,8 @@ function answering(unit, surface = "board") {
     // Why not here: only a paired device with operate access approves on
     // another host (signed by this dashboard as its Fleet hub, verified
     // there); an operator session decides on the host's own dashboard.
-    const why = el("div", "sub", S.approvalElsewhere(unit.host));
+    // A host that cannot take it (an older tend, observe-only) is said as such.
+    const why = el("div", "sub", unit.ownerApprovals ? S.approvalElsewhere(unit.host) : S.approvalHostOnly(unit.host));
     if (dashboard && canDecide()) {
       try {
         const url = new URL(dashboard);

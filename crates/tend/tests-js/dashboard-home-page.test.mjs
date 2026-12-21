@@ -587,6 +587,8 @@ test("a paired device with operate access approves another host's approval card 
   mini.owner_approvals = false;
   await home.refresh();
   assert.equal(find(inspector(), (n) => n.tag === "button" && /^Approve/.test(n.text.trim())), null);
+  assert.match(inspector().text, /only on its own dashboard/);
+  assert.doesNotMatch(inspector().text, /approve it from anywhere/);
   delete queue.remote_approvals;
   queue.hosts = saved;
   posts.length = 0;
