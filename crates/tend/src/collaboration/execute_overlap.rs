@@ -314,10 +314,29 @@ fn literal_prefix(path: &str) -> &str {
     }
 }
 
+/// `inner` is `outer` or inside it, by whole components. On macOS and
+/// Windows, whose default volumes ignore case, components compare without
+/// case: the part of a claim that does not exist yet keeps the spelling it
+/// was given, and `../wt-api` and `../wt-API` name one future directory
+/// there. Folding can only find more overlaps, never fewer. It is plain
+/// lowercasing, not the volume's own folding or Unicode normalization:
+/// names that alias only through those (`ſ` for `s`, a decomposed accent)
+/// are not caught, so one worktree must be spelled one way.
+fn within(inner: &str, outer: &str) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let (inner, outer) = (inner.to_lowercase(), outer.to_lowercase());
+        Path::new(&inner).starts_with(Path::new(&outer))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        Path::new(inner).starts_with(Path::new(outer))
+    }
+}
+
 /// One path is the other or inside it, by whole components.
 fn nested(a: &str, b: &str) -> bool {
-    let (a, b) = (Path::new(a), Path::new(b));
-    a.starts_with(b) || b.starts_with(a)
+    within(a, b) || within(b, a)
 }
 
 /// Two claims touch the same files: one is the other or inside it, unless
@@ -327,19 +346,17 @@ fn overlaps(a: &str, b: &str) -> bool {
     if !nested(a, b) {
         return false;
     }
-    let (outer, inner) = if Path::new(b).starts_with(a) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let (outer, inner) = (Path::new(outer), Path::new(inner));
-    let existing = inner
+    let (outer, inner) = if within(b, a) { (a, b) } else { (b, a) };
+    let existing = Path::new(inner)
         .ancestors()
         .find(|ancestor| ancestor.exists())
-        .unwrap_or(inner);
+        .unwrap_or(Path::new(inner));
     // Only positive evidence of a distinct checkout (its own `.git`
     // strictly inside the outer claim) separates them.
-    !checkout_root(existing).is_some_and(|root| root != outer && root.starts_with(outer))
+    !checkout_root(existing).is_some_and(|root| {
+        let root = root.to_string_lossy();
+        within(&root, outer) && !within(outer, &root)
+    })
 }
 
 #[cfg(test)]
@@ -371,6 +388,17 @@ mod tests {
         );
         assert!(overlaps("/a/b", "/a/b/c"));
         assert!(!overlaps("/a/b", "/a/bc"));
+    }
+
+    /// Two spellings of one future worktree on a volume that ignores case
+    /// are one claim; a case-sensitive host keeps them apart, as its
+    /// filesystem does.
+    #[test]
+    fn claims_differing_only_in_case_follow_the_platform_volume() {
+        let folded = cfg!(any(target_os = "macos", windows));
+        assert_eq!(overlaps("/w/repo-wt-api", "/w/repo-wt-API"), folded);
+        assert_eq!(overlaps("/w/Repo-wt-api/src", "/w/repo-WT-api"), folded);
+        assert!(!overlaps("/w/repo-wt-api", "/w/repo-wt-apix"));
     }
 
     #[test]
