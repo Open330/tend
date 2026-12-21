@@ -368,6 +368,15 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub working_unverified_since: Option<OffsetDateTime>,
+    /// The fields of this exact record a reader other than the operator
+    /// never gets, as its own host's tendd classified them when it wrote
+    /// the record for a Fleet relay
+    /// ([`crate::collaboration::public_omissions`],
+    /// [`crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]). Set only on
+    /// such a copy, never on a stored row; a record without it reaches such
+    /// a reader without free text ([`crate::fleet::public_remote_agents`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_omit: Option<Vec<String>>,
 }
 
 /// Capability a daemon advertises once its rows carry
@@ -601,6 +610,7 @@ impl Agent {
         at: OffsetDateTime,
     ) -> Self {
         Self {
+            public_omit: None,
             ask_origin: None,
             kind,
             session_id,
@@ -4353,6 +4363,7 @@ mod tests {
     ) -> Agent {
         let at = datetime!(2026-05-05 12:00:00 UTC);
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -4391,6 +4402,54 @@ mod tests {
             last_response_at: None,
             awaiting_reply: None,
             working_unverified_since: None,
+        }
+    }
+
+    /// tend's wake about an external participant's work is kept as typed in
+    /// the registry (pane matching, attribution and delivery receipts read
+    /// it); every non-operator response leaves it out instead
+    /// ([`crate::collaboration::omit_external_wake`]), whatever wording it
+    /// has, this version's or an earlier one.
+    #[tokio::test]
+    async fn an_external_wake_prompt_is_kept_and_left_out_of_non_operator_rows() {
+        let store = Store::shared();
+        let at = datetime!(2026-04-24 12:00:00 UTC);
+        for (n, wake) in [
+            "[tend:dispatch-secret-1] An external participant posted a question on your assignment to unknown@. Read it with `tend msg list --request-id dispatch-secret-1 --after-update 1`.",
+            "[tend] 2 external assignments have a new question from the participant. Read each (dispatch-secret-1 --after-update 1).",
+            "2 external assignments have a new question from the participant. Read each with `tend msg list --request-id <id> --after-update <seq>` (dispatch-secret-1 --after-update 1).",
+            "[tend:req_notice_1] @muse (external participant) posted 1 new update(s) on your assignment, latest #4.",
+            "[tend:dispatch-secret-1] Completed reply from an external participant is ready.",
+            "[tend:dispatch-secret-1] Completed reply from unknown@ is ready. Read it with tend_wait or `tend msg wait dispatch-secret-1`.",
+            "[tend] 2 replies are ready: dispatch-secret-1: Completed reply from unknown@; req_2: Completed reply from codex@%2.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: id("woken"),
+                    prompt: wake.into(),
+                    at: at + time::Duration::seconds(i64::try_from(n).unwrap()),
+                })
+                .await;
+            let agent = store.by_session("woken").await.unwrap();
+            assert_eq!(agent.last_prompt.as_deref(), Some(wake), "kept as typed");
+            let mut rows = serde_json::to_value(store.snapshot().await).unwrap();
+            crate::collaboration::omit_external_wake(&mut rows);
+            assert!(rows[0].get("last_prompt").is_none(), "{wake}");
+            let text = rows.to_string();
+            assert!(!text.contains("secret") && !text.contains("muse"), "{text}");
+        }
+        for ordinary in [
+            "[tend:req_1] Task from codex@%1. Claim once for instructions",
+            "[tend:req_1] Completed reply from codex@%152 is ready.",
+            "check the external API docs",
+        ] {
+            assert!(
+                !crate::collaboration::external_wake_prompt(ordinary),
+                "{ordinary}"
+            );
         }
     }
 
@@ -8956,6 +9015,7 @@ mod tests {
             agents.insert(
                 "real-old".into(),
                 Agent {
+                    public_omit: None,
                     ask_origin: None,
                     tmux_socket: None,
                     tmux_session: None,
@@ -8999,6 +9059,7 @@ mod tests {
             agents.insert(
                 "real-new".into(),
                 Agent {
+                    public_omit: None,
                     ask_origin: None,
                     tmux_socket: None,
                     tmux_session: None,
@@ -9071,6 +9132,7 @@ mod tests {
                 agents.insert(
                     sid.into(),
                     Agent {
+                        public_omit: None,
                         ask_origin: None,
                         tmux_socket: None,
                         tmux_session: None,
@@ -9148,6 +9210,7 @@ mod tests {
         // Two candidates: "live" already exists (must skip),
         // "fresh" is new (must insert).
         let mk = |sid: &str, pane: &str, prompt: &str| Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

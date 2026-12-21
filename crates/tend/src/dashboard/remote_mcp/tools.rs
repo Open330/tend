@@ -256,6 +256,7 @@ fn modern_request(headers: &HeaderMap, message: &Value, id: &Value) -> Result<bo
 /// optional), both served statelessly.
 pub(super) async fn mcp(
     State(state): State<AppState>,
+    admission: Option<axum::Extension<crate::dashboard::server::WriteAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -284,6 +285,13 @@ pub(super) async fn mcp(
     let Some(device) = caller(&state, &headers) else {
         return unauthorized(&state);
     };
+    // Admitted once the caller is known, before any tool runs; the routes
+    // a tool calls in process take no slot of their own.
+    if let Some(axum::Extension(admission)) = &admission {
+        if let Err(busy) = admission.admit() {
+            return busy.into_response();
+        }
+    }
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return rpc_error(StatusCode::BAD_REQUEST, &Value::Null, -32700, "parse error");
     };
@@ -313,7 +321,22 @@ pub(super) async fn mcp(
             if modern {
                 result["resultType"] = json!("complete");
             }
-            rpc_result(&id, result)
+            // An `ext_*` result answered for an external participant (or a
+            // device acting as its linked one) is that participant's own
+            // scoped projection: it needs its rows' ids, so the redactor
+            // passes it. Nothing else a non-operator gets is passed.
+            let scoped = method == "tools/call"
+                && params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(external_work::tools::is_tool);
+            let mut response = rpc_result(&id, result);
+            if scoped {
+                response
+                    .extensions_mut()
+                    .insert(crate::dashboard::server::ScopedExternalResult);
+            }
+            response
         }
         // A modern server answers an unknown method `404` (a legacy one
         // `200`, as before).
@@ -807,6 +830,10 @@ async fn route(
             json!({ "error": "invalid request" }),
         );
     };
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(crate::dashboard::server::AdmittedInProcess);
     let app = crate::dashboard::server::router(state.clone());
     let Ok(response) = app.oneshot(request).await;
     let status = response.status();

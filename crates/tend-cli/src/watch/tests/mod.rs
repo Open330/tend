@@ -18,6 +18,7 @@ pub(super) fn fake_agent(
 ) -> Agent {
     let now = OffsetDateTime::now_utc();
     Agent {
+        public_omit: None,
         ask_origin: None,
         tmux_socket: None,
         tmux_session: None,

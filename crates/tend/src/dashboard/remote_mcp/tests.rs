@@ -2589,8 +2589,9 @@ async fn followup_state_with(
     audit: std::path::PathBuf,
     agents: Value,
 ) -> (AppState, crate::dashboard::devices::followup_tests::Host) {
-    use crate::dashboard::devices::followup_tests::fleet;
-    let (runtime, _, host) = fleet(agents).await;
+    use crate::dashboard::devices::followup_tests::{fleet, with_decision_queue};
+    let (runtime, store, host) = fleet(agents).await;
+    with_decision_queue(&store).await;
     let mut config = DashboardConfig::loopback_default();
     config.token = Some(TOKEN.into());
     config.remote_mcp_origin = Some(ORIGIN.to_owned());

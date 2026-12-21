@@ -298,6 +298,82 @@ fn local_host(
     }
 }
 
+type CommandReply = oneshot::Sender<Result<FleetCommandResult, String>>;
+
+/// A `decision_queue` read of this host's own whole queue (external cards
+/// included, the operator's). A read without or with only external cards
+/// runs alone: it is never answered with, nor answers, another's queue.
+fn is_local_decision_read(command: &HostCommand) -> bool {
+    command.expected_node.is_none()
+        && matches!(
+            command.operation,
+            FleetOperation::DecisionQueue { external, .. } if external.is_include()
+        )
+}
+
+/// `first` and the local decision queue reads queued right behind it,
+/// with the first other command, which must run after them. Every read
+/// taken here arrived before any of their reads starts, so sharing one
+/// read among them answers each with the queue as of after it asked.
+fn take_local_decision_reads(
+    first: HostCommand,
+    commands: &mut mpsc::Receiver<HostCommand>,
+) -> (Vec<(usize, CommandReply)>, Option<HostCommand>) {
+    let mut reads = Vec::new();
+    let mut next = Some(first);
+    while let Some(command) = next.take() {
+        if !is_local_decision_read(&command) {
+            return (reads, Some(command));
+        }
+        let FleetOperation::DecisionQueue { limit, .. } = command.operation else {
+            unreachable!("checked above");
+        };
+        reads.push((limit, command.reply));
+        next = commands.try_recv().ok();
+    }
+    (reads, None)
+}
+
+/// Answer local decision queue reads that waited together with as few
+/// reads of the daemon as answer each exactly: one per page, largest
+/// first, and none for a page a whole queue already read answers
+/// (`PendingQueue::answers_limit`). Returns how many reads it made.
+async fn serve_local_decision_reads<F, Fut>(reads: Vec<(usize, CommandReply)>, mut read: F) -> usize
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<tend::decision_queue::PendingQueue, String>>,
+{
+    let page = |limit: usize| limit.clamp(1, tend::decision_queue::MAX_QUEUE_LIMIT);
+    let mut pages: Vec<usize> = reads.iter().map(|(limit, _)| page(*limit)).collect();
+    pages.sort_unstable_by(|a, b| b.cmp(a));
+    pages.dedup();
+    let mut answers: Vec<(usize, Result<tend::decision_queue::PendingQueue, String>)> = Vec::new();
+    let mut made = 0;
+    for limit in pages {
+        let shared = answers.iter().find_map(|(_, answer)| match answer {
+            Ok(queue) if queue.answers_limit(limit) => Some(queue.clone()),
+            _ => None,
+        });
+        let answer = if let Some(queue) = shared {
+            Ok(queue)
+        } else {
+            made += 1;
+            read(limit).await
+        };
+        answers.push((limit, answer));
+    }
+    for (limit, reply) in reads {
+        audit_operation(LOCAL_HOST_ALIAS, "decision_queue", 0);
+        let answer = answers
+            .iter()
+            .find(|(page_limit, _)| *page_limit == page(limit))
+            .map(|(_, answer)| answer.clone())
+            .expect("every page was answered");
+        let _ = reply.send(answer.map(FleetCommandResult::decision_queue));
+    }
+    made
+}
+
 struct LocalTask {
     fleet: FleetConfig,
     store: Arc<FleetStore>,
@@ -357,21 +433,52 @@ impl LocalTask {
                 }
                 command = self.commands.recv() => {
                     let Some(command) = command else { break; };
-                    if command.expected_node.is_some() {
-                        let _ = command.reply.send(Err("this Fleet command requires a remote relay".into()));
-                        continue;
+                    if is_local_decision_read(&command) {
+                        // Reads already waiting behind it share its reads;
+                        // the first other command waits its turn, in order.
+                        let (reads, held) = take_local_decision_reads(command, &mut self.commands);
+                        let client = &self.client;
+                        serve_local_decision_reads(reads, |limit| async move {
+                            client
+                                .decision_queue(&tend::decision_queue::operator_origin(), limit)
+                                .await
+                                .map_err(|error| error.to_string())
+                        })
+                        .await;
+                        if let Some(command) = held {
+                            self.run_command(command).await;
+                        }
+                    } else {
+                        self.run_command(command).await;
                     }
-                    // A `work` child may run for its whole budget; never let
-                    // it stall local refreshes and transition handling.
-                    let Some(command) = self.spawn_work_command(command) else { continue; };
-                    let Some(command) = spawn_worktree_inventory(command) else { continue; };
-                    let Some(command) = spawn_worktree_change(command) else { continue; };
-                    let Some(command) = spawn_server_inventory(command, &self.agents) else { continue; };
-                    let result = self.execute(command.operation).await;
-                    let _ = command.reply.send(result);
                 }
             }
         }
+    }
+
+    async fn run_command(&self, command: HostCommand) {
+        if command.expected_node.is_some() {
+            let _ = command
+                .reply
+                .send(Err("this Fleet command requires a remote relay".into()));
+            return;
+        }
+        // A `work` child may run for its whole budget; never let
+        // it stall local refreshes and transition handling.
+        let Some(command) = self.spawn_work_command(command) else {
+            return;
+        };
+        let Some(command) = spawn_worktree_inventory(command) else {
+            return;
+        };
+        let Some(command) = spawn_worktree_change(command) else {
+            return;
+        };
+        let Some(command) = spawn_server_inventory(command, &self.agents) else {
+            return;
+        };
+        let result = self.execute(command.operation).await;
+        let _ = command.reply.send(result);
     }
 
     /// Run a `work_command` on this host in its own task, or hand any other
@@ -434,11 +541,21 @@ impl LocalTask {
                     "refreshed local revision {revision}"
                 )))
             }
-            FleetOperation::Capture { pane } => {
+            FleetOperation::Capture { pane, device } => {
                 if self.fleet.capture_policy == FleetCapturePolicy::Never {
                     return Err("fleet capture policy is 'never'".into());
                 }
                 audit_operation(LOCAL_HOST_ALIAS, "capture", 0);
+                if device {
+                    // The daemon captures the pane itself and redacts it; a
+                    // device gets the text only, never the raw bytes.
+                    return self
+                        .client
+                        .device_capture(&pane)
+                        .await
+                        .map(FleetCommandResult::capture)
+                        .map_err(|error| error.to_string());
+                }
                 local_capture(&self.backends, pane).await
             }
             FleetOperation::CaptureWindow { window } => {
@@ -483,10 +600,14 @@ impl LocalTask {
                 audit_operation(LOCAL_HOST_ALIAS, "send_keys", keys.len());
                 local_send_keys(&self.backends, pane, keys).await
             }
-            FleetOperation::DecisionQueue { limit } => {
+            FleetOperation::DecisionQueue { limit, external } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_queue", 0);
                 self.client
-                    .decision_queue(&tend::decision_queue::operator_origin(), limit)
+                    .decision_queue_filtered(
+                        &tend::decision_queue::operator_origin(),
+                        limit,
+                        external,
+                    )
                     .await
                     .map(FleetCommandResult::decision_queue)
                     .map_err(|error| error.to_string())
@@ -494,13 +615,15 @@ impl LocalTask {
             FleetOperation::DecisionHistory {
                 limit,
                 include_closures,
+                hide_external,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_history", 0);
                 self.client
-                    .decision_history_with(
+                    .decision_history_filtered(
                         &tend::decision_queue::operator_origin(),
                         limit,
                         include_closures,
+                        hide_external,
                     )
                     .await
                     .map(FleetCommandResult::decision_history)
@@ -514,9 +637,9 @@ impl LocalTask {
                     .map(FleetCommandResult::review_evidence_diff)
                     .map_err(|error| error.to_string())
             }
-            FleetOperation::ReviewSubmissionCheck { check } => self
+            FleetOperation::ReviewSubmissionCheck { check, device } => self
                 .client
-                .review_submission_check(&check)
+                .review_submission_check(&check, device)
                 .await
                 .map(FleetCommandResult::review_submission_check)
                 .map_err(|error| error.to_string()),
@@ -623,13 +746,21 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_snapshot)
                     .map_err(|error| error.to_string())
             }
-            FleetOperation::CollaborationGet { pane, request_id } => {
+            FleetOperation::CollaborationGet {
+                pane,
+                request_id,
+                peek,
+                ..
+            } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_get", 0);
-                self.client
-                    .collaboration_get(&fleet_collaboration_origin(&pane, true), &request_id)
-                    .await
-                    .map(FleetCommandResult::collaboration_request)
-                    .map_err(|error| error.to_string())
+                let origin = fleet_collaboration_origin(&pane, true);
+                if peek {
+                    self.client.collaboration_peek(&origin, &request_id).await
+                } else {
+                    self.client.collaboration_get(&origin, &request_id).await
+                }
+                .map(FleetCommandResult::collaboration_request)
+                .map_err(|error| error.to_string())
             }
             FleetOperation::CollaborationClaim { pane } => {
                 exact_local_backend(&self.backends, &pane).await?;
@@ -662,6 +793,7 @@ impl LocalTask {
                 status,
                 body,
                 report,
+                device,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "collaboration_reply", body.len());
                 let request = self
@@ -673,7 +805,7 @@ impl LocalTask {
                     exact_local_backend(&self.backends, &pane).await?;
                 }
                 self.client
-                    .collaboration_reply_report_view(
+                    .collaboration_reply_report_view_as(
                         &fleet_collaboration_origin(&pane, request.to.console),
                         &request_id,
                         status,
@@ -681,6 +813,7 @@ impl LocalTask {
                         &[],
                         report.as_ref(),
                         tend::collaboration::CollaborationReadView::Full,
+                        device,
                     )
                     .await
                     .map(FleetCommandResult::collaboration_request)
@@ -692,6 +825,7 @@ impl LocalTask {
                 body,
                 generation,
                 submission,
+                device,
             } => {
                 audit_operation(LOCAL_HOST_ALIAS, "decision_answer", body.len());
                 self.client
@@ -702,6 +836,7 @@ impl LocalTask {
                         &body,
                         generation,
                         &submission,
+                        device,
                     )
                     .await
                     .map(FleetCommandResult::collaboration_request)
@@ -847,6 +982,28 @@ fn decision_queue_refusal(
             tend::collaboration::start_failed::START_RECOVERY_CAPABILITY,
             "start recovery",
         ),
+        // The operator's ordinary read needs a relay (and daemon) that
+        // knows it; an older one would refuse or misread it.
+        FleetOperation::DecisionQueue {
+            external: tend::collaboration::ExternalCards::Ordinary,
+            ..
+        } => (
+            tend::fleet::FLEET_DECISION_ORDINARY_CAPABILITY,
+            "queue of ordinary cards",
+        ),
+        // A filtered read needs a relay that applies the filter; an older
+        // one would answer the whole queue, which is not what was asked for.
+        FleetOperation::DecisionQueue { external, .. } if !external.is_include() => (
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            "queue without external cards",
+        ),
+        FleetOperation::DecisionHistory {
+            hide_external: true,
+            ..
+        } => (
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            "history without external cards",
+        ),
         FleetOperation::DecisionQueue { .. } => (FLEET_DECISION_QUEUE_CAPABILITY, "queue"),
         FleetOperation::ReviewEvidenceDiff { .. } => {
             (tend::review_evidence::CAPABILITY, "review evidence diff")
@@ -869,6 +1026,81 @@ fn decision_queue_refusal(
     }
     Some(format!(
         "host '{alias}' cannot send its decision {what}; upgrade tend on that host"
+    ))
+}
+
+/// A paired device's decision goes only to a relay that advertises
+/// [`tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`] now, at dispatch, so
+/// a relay that reconnected older since the controller last looked never
+/// gets one. The refusal starts with
+/// [`tend::fleet::DEVICE_DECISION_REFUSED`], which a controller answers as
+/// for an unknown id.
+fn device_decision_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let device = match operation {
+        FleetOperation::DecisionSeen { seen } => seen.device,
+        FleetOperation::DecisionKeep { keep } => keep.device,
+        FleetOperation::DecisionCloseUnanswerable { close } => close.device,
+        FleetOperation::DecisionAnswer { device, .. }
+        | FleetOperation::CollaborationReply { device, .. } => *device,
+        // A device's read, and any non-acknowledging read: an older relay
+        // would mark a reply read.
+        FleetOperation::CollaborationGet { peek, device, .. } => *peek || *device,
+        _ => false,
+    };
+    if !device
+        || hello
+            .capabilities
+            .iter()
+            .any(|c| c == tend::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}: host '{alias}' does not take a paired device's decisions",
+        tend::fleet::DEVICE_DECISION_REFUSED
+    ))
+}
+
+/// A paired device's exact review receipt check goes only to a relay that
+/// leaves external cards out of its decision reads at the source, as every
+/// other device read of that host: the controller's snapshot can be older
+/// than the relay connected now. Refused like a device's decision on an older
+/// host, which the device reads as not known.
+fn device_filter_refusal(
+    alias: &str,
+    hello: &RelayHello,
+    operation: &FleetOperation,
+) -> Option<String> {
+    let device = match operation {
+        FleetOperation::ReviewSubmissionCheck { device, .. }
+        | FleetOperation::Capture { device, .. }
+        | FleetOperation::CollaborationGet { device, .. } => *device,
+        FleetOperation::DecisionQueue { external, .. } => {
+            *external == tend::collaboration::ExternalCards::Hide
+        }
+        FleetOperation::DecisionHistory { hide_external, .. } => *hide_external,
+        FleetOperation::DecisionOlder { action } => {
+            action.surface == tend::collaboration_audit::DEVICE_SURFACE
+        }
+        _ => false,
+    };
+    if !device {
+        return None;
+    }
+    let has = |capability: &str| hello.capabilities.iter().any(|c| c == capability);
+    if has(tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
+        && has(tend::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
+        && has(tend::fleet::FLEET_DEVICE_REDACTION_CAPABILITY)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}: host '{alias}' does not leave external cards out for a paired device",
+        tend::fleet::DEVICE_DECISION_REFUSED
     ))
 }
 
@@ -1513,6 +1745,24 @@ impl PendingRequest {
 /// bounds how late one can show up.
 const DECISION_QUEUE_REUSE: Duration = Duration::from_secs(10);
 
+/// One page of a host's decision queue: its limit and which external
+/// participants' cards it holds. A paired device's read (`hide`, `only`) is
+/// never answered with the operator's (`include`), or the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecisionPage {
+    limit: usize,
+    external: tend::collaboration::ExternalCards,
+}
+
+impl From<usize> for DecisionPage {
+    fn from(limit: usize) -> Self {
+        Self {
+            limit,
+            external: tend::collaboration::ExternalCards::Include,
+        }
+    }
+}
+
 /// A page of a host's decision queue read over this connection, kept to
 /// answer reads within [`DECISION_QUEUE_REUSE`].
 struct FreshDecisionQueue {
@@ -1539,10 +1789,10 @@ enum DecisionQueueServe {
 struct DecisionQueueReuse {
     /// Bumped by every sign the host's queue may have changed.
     epoch: u64,
-    fresh: HashMap<usize, FreshDecisionQueue>,
+    fresh: HashMap<DecisionPage, FreshDecisionQueue>,
     /// The read of each page in flight: its request id and the epoch it
     /// left at.
-    inflight: HashMap<usize, (String, u64)>,
+    inflight: HashMap<DecisionPage, (String, u64)>,
 }
 
 impl DecisionQueueReuse {
@@ -1553,16 +1803,31 @@ impl DecisionQueueReuse {
 
     fn serve(
         &self,
-        limit: usize,
+        page: impl Into<DecisionPage>,
         pending: &HashMap<String, PendingRequest>,
         now: Instant,
     ) -> DecisionQueueServe {
-        if let Some(fresh) = self.fresh.get(&limit) {
-            if fresh.epoch == self.epoch
+        let limit = page.into();
+        let current = |fresh: &FreshDecisionQueue| {
+            fresh.epoch == self.epoch
                 && now.saturating_duration_since(fresh.at) < DECISION_QUEUE_REUSE
-            {
-                return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
-            }
+        };
+        if let Some(fresh) = self.fresh.get(&limit).filter(|fresh| current(fresh)) {
+            return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
+        }
+        // Another page under the same rules (the same external cards: a
+        // paired device's page is never the operator's), when it holds the
+        // whole queue and fits this limit: exactly what this page's read
+        // would return (`PendingQueue::answers_limit`). Home's limit-100 and
+        // push's limit-500 polls of a short queue share one read.
+        if let Some(fresh) = self
+            .fresh
+            .iter()
+            .filter(|(page, _)| page.external == limit.external)
+            .map(|(_, fresh)| fresh)
+            .find(|fresh| current(fresh) && fresh.queue.answers_limit(limit.limit))
+        {
+            return DecisionQueueServe::Fresh(Arc::clone(&fresh.queue));
         }
         if let Some((id, epoch)) = self.inflight.get(&limit) {
             if *epoch == self.epoch && pending.contains_key(id) {
@@ -1572,20 +1837,21 @@ impl DecisionQueueReuse {
         DecisionQueueServe::Read
     }
 
-    fn sent(&mut self, limit: usize, request_id: String) {
-        self.inflight.insert(limit, (request_id, self.epoch));
+    fn sent(&mut self, page: impl Into<DecisionPage>, request_id: String) {
+        self.inflight.insert(page.into(), (request_id, self.epoch));
     }
 
     /// The answer to read `request_id` of page `limit`, which left at
     /// `epoch`: kept only when nothing changed since it left.
     fn answered(
         &mut self,
-        limit: usize,
+        page: impl Into<DecisionPage>,
         request_id: &str,
         epoch: u64,
         queue: Option<&tend::decision_queue::PendingQueue>,
         now: Instant,
     ) {
+        let limit = page.into();
         if self
             .inflight
             .get(&limit)
@@ -1636,7 +1902,7 @@ const DECISION_QUEUE_CACHE_PAGES: usize = 8;
 /// A kept queue and the token the relay gave it.
 type KeptDecisionQueue = (String, Arc<tend::decision_queue::PendingQueue>);
 
-type DecisionQueueCache = HashMap<usize, KeptDecisionQueue>;
+type DecisionQueueCache = HashMap<DecisionPage, KeptDecisionQueue>;
 
 /// One `decision_queue` read in flight: its page and the queue it sent the
 /// token of as `if_unchanged`. The read holds that queue itself, so a reply
@@ -1644,17 +1910,39 @@ type DecisionQueueCache = HashMap<usize, KeptDecisionQueue>;
 /// when a concurrent read of the same page replaced the cache meanwhile
 /// (the relay serves requests concurrently and replies arrive in any order).
 struct DecisionQueueRead {
-    limit: usize,
+    limit: DecisionPage,
     sent: Option<KeptDecisionQueue>,
     /// [`DecisionQueueReuse::epoch`] when the read left.
     epoch: u64,
 }
 
 impl DecisionQueueRead {
-    fn of(cache: &DecisionQueueCache, limit: usize) -> Self {
+    /// The page's own kept queue, else another page's under the same
+    /// external cards (a paired device's page never offers the operator's,
+    /// nor the reverse) that holds the whole queue and fits `limit`
+    /// (`PendingQueue::answers_limit`): a read at `limit` of the same state
+    /// sends exactly those bytes, so their token is the one this page would
+    /// carry. That only names a candidate; the relay still compares it with
+    /// the queue it reads now, and anything changed comes back whole. Home's
+    /// limit-100 and push's limit-500 polls of a short queue then share a
+    /// token after an invalidation instead of each reading the whole queue
+    /// once more.
+    fn of(cache: &DecisionQueueCache, limit: impl Into<DecisionPage>) -> Self {
+        let limit = limit.into();
+        let sent = cache.get(&limit).cloned().or_else(|| {
+            cache
+                .iter()
+                .filter(|(page, (_, queue))| {
+                    page.external == limit.external && queue.answers_limit(limit.limit)
+                })
+                // Deterministic pick; each match is only a candidate the
+                // relay checks, so which one is sent never affects freshness.
+                .min_by_key(|(page, _)| page.limit)
+                .map(|(_, kept)| kept.clone())
+        });
         Self {
             limit,
-            sent: cache.get(&limit).cloned(),
+            sent,
             epoch: 0,
         }
     }
@@ -1682,6 +1970,16 @@ fn resolve_decision_queue_reply(
         let token = result.decision_queue_token.as_deref();
         return match read.sent {
             Some((sent, queue)) if Some(sent.as_str()) == token => {
+                // The relay matched the token against its read at this
+                // limit, so the queue is this page's too (it may have come
+                // from another page). Kept only when the page holds nothing
+                // yet: a concurrent read may have kept a newer one.
+                if !cache.contains_key(&limit) {
+                    if cache.len() >= DECISION_QUEUE_CACHE_PAGES {
+                        cache.clear();
+                    }
+                    cache.insert(limit, (sent, Arc::clone(&queue)));
+                }
                 result.decision_queue = Some(Box::new(
                     Arc::try_unwrap(queue).unwrap_or_else(|queue| (*queue).clone()),
                 ));
@@ -2173,6 +2471,20 @@ impl HostTask {
                                 )
                             })
                             .or_else(|| {
+                                device_decision_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
+                                device_filter_refusal(
+                                    &self.alias,
+                                    &connected.hello,
+                                    &command.operation,
+                                )
+                            })
+                            .or_else(|| {
                                 review_dispose_refusal(
                                     &self.alias,
                                     &connected.hello,
@@ -2234,8 +2546,9 @@ impl HostTask {
                         let _ = command.reply.send(Err("fleet capture_policy is 'never'".into()));
                         continue;
                     }
-                    if let FleetOperation::DecisionQueue { limit } = &command.operation {
-                        match connected.decision_reuse.serve(*limit, &pending, Instant::now()) {
+                    if let FleetOperation::DecisionQueue { limit, external } = &command.operation {
+                        let page = DecisionPage { limit: *limit, external: *external };
+                        match connected.decision_reuse.serve(page, &pending, Instant::now()) {
                             DecisionQueueServe::Fresh(queue) => {
                                 let queue = Arc::try_unwrap(queue).unwrap_or_else(|queue| (*queue).clone());
                                 let _ = command.reply.send(Ok(FleetCommandResult::decision_queue(queue)));
@@ -2272,13 +2585,13 @@ impl HostTask {
                             );
                             RelayRequest::Snapshot { request_id: id }
                         }
-                        FleetOperation::Capture { pane } => {
+                        FleetOperation::Capture { pane, device } => {
                             audit_operation(&self.alias, "capture", 0);
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            RelayRequest::Capture { request_id: id, pane }
+                            RelayRequest::Capture { request_id: id, pane, device }
                         }
                         FleetOperation::CaptureWindow { window } => {
                             audit_operation(&self.alias, "capture_window", 0);
@@ -2320,22 +2633,24 @@ impl HostTask {
                             );
                             RelayRequest::WorktreeChange { request_id: id, change }
                         }
-                        FleetOperation::DecisionQueue { limit } => {
+                        FleetOperation::DecisionQueue { limit, external } => {
                             audit_operation(&self.alias, "decision_queue", 0);
                             let mut request = PendingRequest::new(PendingReply::Command(command.reply), command_timeout);
+                            let page = DecisionPage { limit, external };
                             // The queue this connection last read for the
                             // page: an unchanged one comes back as a token.
-                            let mut read = DecisionQueueRead::of(&connected.decision_queues, limit);
+                            let mut read = DecisionQueueRead::of(&connected.decision_queues, page);
                             read.epoch = connected.decision_reuse.epoch;
                             let if_unchanged = read.if_unchanged();
                             request.decision_queue = Some(read);
                             pending.insert(id.clone(), request);
-                            connected.decision_reuse.sent(limit, id.clone());
-                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged }
+                            connected.decision_reuse.sent(page, id.clone());
+                            RelayRequest::DecisionQueue { request_id: id, limit, if_unchanged, external }
                         }
                         FleetOperation::DecisionHistory {
                             limit,
                             include_closures,
+                            hide_external,
                         } => {
                             audit_operation(&self.alias, "decision_history", 0);
                             pending.insert(
@@ -2346,6 +2661,7 @@ impl HostTask {
                                 request_id: id,
                                 limit,
                                 include_closures,
+                                hide_external,
                             }
                         }
                         FleetOperation::ReviewEvidenceDiff { review_id } => {
@@ -2356,10 +2672,10 @@ impl HostTask {
                             );
                             RelayRequest::ReviewEvidenceDiff { request_id: id, review_id }
                         }
-                        FleetOperation::ReviewSubmissionCheck { check } => {
+                        FleetOperation::ReviewSubmissionCheck { check, device } => {
                             audit_operation(&self.alias, "review_submission_check", 0);
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
-                            RelayRequest::ReviewSubmissionCheck { request_id: id, check }
+                            RelayRequest::ReviewSubmissionCheck { request_id: id, check, device }
                         }
                         FleetOperation::StartRecovery { recovery, target } => {
                             if target != connected.hello.node_id {
@@ -2458,7 +2774,7 @@ impl HostTask {
                             );
                             RelayRequest::CollaborationMailbox { request_id: id, pane, operator_only, if_unchanged }
                         }
-                        FleetOperation::CollaborationGet { pane, request_id } => {
+                        FleetOperation::CollaborationGet { pane, request_id, peek, device } => {
                             audit_operation(&self.alias, "collaboration_get", 0);
                             pending.insert(
                                 id.clone(),
@@ -2468,6 +2784,8 @@ impl HostTask {
                                 request_id: id,
                                 pane,
                                 collaboration_request_id: request_id,
+                                peek,
+                                device,
                             }
                         }
                         FleetOperation::CollaborationClaim { pane } => {
@@ -2483,25 +2801,25 @@ impl HostTask {
                             pending.insert(id.clone(), PendingRequest::new(PendingReply::Command(command.reply), command_timeout));
                             RelayRequest::CollaborationUpdate { request_id: id, pane, collaboration_request_id: request_id, body }
                         }
-                        FleetOperation::CollaborationReply { pane, request_id, status, body, report } => {
+                        FleetOperation::CollaborationReply { pane, request_id, status, body, report, device } => {
                             audit_operation(&self.alias, "collaboration_reply", body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             if report.is_some() {
-                                RelayRequest::CollaborationReplyContract {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
+                                RelayRequest::CollaborationReplyContract {request_id:id,pane,collaboration_request_id:request_id,status,body,report,device}
                             } else {
-                                RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report}
+                                RelayRequest::CollaborationReply {request_id:id,pane,collaboration_request_id:request_id,status,body,report,device}
                             }
                         }
-                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission } => {
+                        FleetOperation::DecisionAnswer { request_id, status, body, generation, submission, device } => {
                             audit_operation(&self.alias, "decision_answer", body.len());
                             pending.insert(
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
-                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission }
+                            RelayRequest::DecisionAnswer { request_id: id, collaboration_request_id: request_id, status, body, generation, submission, device }
                         }
                         FleetOperation::WorkCommand { args, stdin } => {
                             audit_operation(&self.alias, "work_command", stdin.as_ref().map_or(0, String::len));
@@ -2952,7 +3270,7 @@ mod tests {
     /// A read of `limit` sent and answered at once.
     fn resolve_page(
         cache: &mut DecisionQueueCache,
-        limit: usize,
+        limit: impl Into<DecisionPage>,
         result: FleetCommandResult,
     ) -> Result<FleetCommandResult, String> {
         let read = DecisionQueueRead::of(cache, limit);
@@ -2968,7 +3286,7 @@ mod tests {
         let (reply, response) = oneshot::channel();
         let mut request = PendingRequest::new(PendingReply::Command(reply), Duration::from_secs(5));
         request.decision_queue = Some(DecisionQueueRead {
-            limit: 100,
+            limit: 100.into(),
             sent: None,
             epoch,
         });
@@ -3006,11 +3324,26 @@ mod tests {
             reuse.serve(100, &pending, now + Duration::from_secs(9)),
             DecisionQueueServe::Fresh(kept) if *kept == queue
         ));
-        // Another page is its own read.
+        // The whole (empty) queue answers any other page too.
         assert!(matches!(
             reuse.serve(500, &pending, now),
-            DecisionQueueServe::Read
+            DecisionQueueServe::Fresh(kept) if *kept == queue
         ));
+        // But a read without (a paired device's) or with only external
+        // cards, of this limit or another, is its own: never answered with
+        // the operator's page, whole or not.
+        for external in [
+            tend::collaboration::ExternalCards::Hide,
+            tend::collaboration::ExternalCards::Only,
+        ] {
+            for limit in [100, 500] {
+                let page = DecisionPage { limit, external };
+                assert!(matches!(
+                    reuse.serve(page, &pending, now),
+                    DecisionQueueServe::Read
+                ));
+            }
+        }
         // Past the window the host is asked again.
         assert!(matches!(
             reuse.serve(100, &pending, now + DECISION_QUEUE_REUSE),
@@ -3101,13 +3434,15 @@ mod tests {
     #[test]
     fn only_reads_leave_the_kept_queue_standing() {
         assert!(!may_change_decision_queue(&FleetOperation::DecisionQueue {
-            limit: 100
+            limit: 100,
+            external: tend::collaboration::ExternalCards::Include,
         }));
         assert!(!may_change_decision_queue(&FleetOperation::Refresh));
         assert!(!may_change_decision_queue(
             &FleetOperation::DecisionHistory {
                 limit: 10,
                 include_closures: false,
+                hide_external: false,
             }
         ));
         assert!(may_change_decision_queue(&FleetOperation::WorkCommand {
@@ -3116,16 +3451,20 @@ mod tests {
         }));
     }
 
-    /// The caller mix seen live: Home rebuilds (2s reuse) and
-    /// `/api/decisions` polls from a few clients, about one limit-100 read
-    /// every 2.3s, plus push's limit-500 read every 15s. Over five quiet
-    /// minutes the host is asked once per page per reuse window.
-    #[test]
-    fn the_observed_caller_mix_reads_the_host_once_per_window() {
+    /// The caller mix seen live, over five quiet minutes: Home rebuilds
+    /// (2s reuse) and `/api/decisions` polls from a few clients, about one
+    /// limit-100 read every 2.3s, plus push's limit-500 read every 15s
+    /// (its busiest pace; an idle push sender reads up to 60s apart, see
+    /// `tend::dashboard::push::pace`).
+    /// `queue(limit)` is the host's answer to a read of that page. Returns
+    /// (asks, host reads by page).
+    fn observed_caller_mix(
+        queue: impl Fn(usize) -> tend::decision_queue::PendingQueue,
+    ) -> (usize, HashMap<usize, usize>) {
         let mut reuse = DecisionQueueReuse::default();
         let mut pending = HashMap::new();
         let start = Instant::now();
-        let mut reads = 0;
+        let mut reads: HashMap<usize, usize> = HashMap::new();
         let mut asks = 0;
         let mut ms = 0_u64;
         while ms < 300_000 {
@@ -3139,23 +3478,248 @@ mod tests {
             for limit in pages {
                 asks += 1;
                 let now = start + Duration::from_millis(ms);
-                if matches!(reuse.serve(limit, &pending, now), DecisionQueueServe::Read) {
-                    reads += 1;
-                    let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
-                    let id = format!("r{reads}");
-                    let epoch = reuse.epoch;
-                    let (request, _response) = pending_read(epoch);
-                    pending.insert(id.clone(), request);
-                    reuse.sent(limit, id.clone());
-                    pending.remove(&id);
-                    reuse.answered(limit, &id, epoch, Some(&queue), now);
+                match reuse.serve(limit, &pending, now) {
+                    DecisionQueueServe::Read => {
+                        *reads.entry(limit).or_default() += 1;
+                        let id = format!("r{asks}");
+                        let epoch = reuse.epoch;
+                        let (request, _response) = pending_read(epoch);
+                        pending.insert(id.clone(), request);
+                        reuse.sent(limit, id.clone());
+                        pending.remove(&id);
+                        reuse.answered(limit, &id, epoch, Some(&queue(limit)), now);
+                    }
+                    // Whatever answers, it is what this page's read returns.
+                    DecisionQueueServe::Fresh(kept) => assert_eq!(*kept, queue(limit)),
+                    DecisionQueueServe::Join(_) => unreachable!("reads answer at once here"),
                 }
             }
             ms += 100;
         }
+        (asks, reads)
+    }
+
+    fn local_command(
+        operation: FleetOperation,
+    ) -> (
+        HostCommand,
+        oneshot::Receiver<Result<FleetCommandResult, String>>,
+    ) {
+        let (reply, response) = oneshot::channel();
+        (
+            HostCommand {
+                expected_node: None,
+                operation,
+                reply,
+            },
+            response,
+        )
+    }
+
+    fn local_queue_read(
+        limit: usize,
+    ) -> (
+        HostCommand,
+        oneshot::Receiver<Result<FleetCommandResult, String>>,
+    ) {
+        local_command(FleetOperation::DecisionQueue {
+            limit,
+            external: tend::collaboration::ExternalCards::Include,
+        })
+    }
+
+    /// Serve `reads` against a host whose answer to a read of a page is
+    /// `queue(page)`; the pages the daemon was asked for.
+    async fn serve_counting(
+        reads: Vec<(usize, CommandReply)>,
+        queue: impl Fn(usize) -> Result<tend::decision_queue::PendingQueue, String>,
+    ) -> Vec<usize> {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let made = serve_local_decision_reads(reads, |limit| {
+            asked.lock().unwrap().push(limit);
+            let answer = queue(limit);
+            async move { answer }
+        })
+        .await;
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(made, asked.len());
+        asked
+    }
+
+    /// A read without (a paired device's) or with only external cards is
+    /// never taken into a shared read: it waits as the next command, and
+    /// is never a shared read's first.
+    #[tokio::test]
+    async fn a_filtered_local_decision_read_is_never_shared() {
+        for external in [
+            tend::collaboration::ExternalCards::Hide,
+            tend::collaboration::ExternalCards::Only,
+            tend::collaboration::ExternalCards::Ordinary,
+        ] {
+            let (tx, mut rx) = mpsc::channel(8);
+            let (first, _first_reply) = local_queue_read(100);
+            let (filtered, _filtered_reply) = local_command(FleetOperation::DecisionQueue {
+                limit: 100,
+                external,
+            });
+            assert!(!is_local_decision_read(&filtered));
+            tx.send(filtered).await.unwrap();
+            let (later, _later_reply) = local_queue_read(100);
+            tx.send(later).await.unwrap();
+            let (reads, held) = take_local_decision_reads(first, &mut rx);
+            assert_eq!(reads.len(), 1);
+            assert!(matches!(
+                held.map(|command| command.operation),
+                Some(FleetOperation::DecisionQueue { external: held, .. }) if held == external
+            ));
+        }
+    }
+
+    /// Home's limit-100 and push's limit-500 reads queued together on the
+    /// local host: one daemon read answers all of them while the queue is
+    /// whole, and a command queued between reads keeps them apart.
+    #[tokio::test]
+    async fn queued_local_decision_reads_share_one_read() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (first, first_reply) = local_queue_read(100);
+        let mut replies = vec![first_reply];
+        for limit in [500, 100, 0] {
+            let (command, reply) = local_queue_read(limit);
+            tx.send(command).await.unwrap();
+            replies.push(reply);
+        }
+        let (write, _write_reply) = local_command(FleetOperation::WorkCommand {
+            args: vec!["done".into()],
+            stdin: None,
+        });
+        tx.send(write).await.unwrap();
+        let (behind, _behind_reply) = local_queue_read(100);
+        tx.send(behind).await.unwrap();
+
+        let (reads, held) = take_local_decision_reads(first, &mut rx);
+        assert_eq!(reads.len(), 4);
+        assert!(matches!(
+            held.map(|command| command.operation),
+            Some(FleetOperation::WorkCommand { .. })
+        ));
+        // The read queued after the write is not taken: it must see it.
+        assert!(matches!(
+            rx.try_recv().map(|command| command.operation),
+            Ok(FleetOperation::DecisionQueue { limit: 100, .. })
+        ));
+
+        let whole = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        let asked = serve_counting(reads, |_| Ok(whole.clone())).await;
+        assert_eq!(asked, [500], "one read for four callers");
+        for mut reply in replies {
+            let result = reply.try_recv().unwrap().unwrap();
+            assert_eq!(result.decision_queue.as_deref(), Some(&whole));
+        }
+    }
+
+    /// A queue cut by a page is read per page; a failed read fails only
+    /// the callers of its page.
+    #[tokio::test]
+    async fn local_reads_of_a_long_queue_keep_their_own_pages() {
+        let page_of = |limit| {
+            let mut queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+            queue.truncated = true;
+            queue
+        };
+        let mut reads = Vec::new();
+        let mut replies = Vec::new();
+        for limit in [100, 500, 100] {
+            let (command, reply) = local_queue_read(limit);
+            let FleetOperation::DecisionQueue { limit, .. } = command.operation else {
+                unreachable!()
+            };
+            reads.push((limit, command.reply));
+            replies.push((limit, reply));
+        }
+        let asked = serve_counting(reads, |limit| Ok(page_of(limit))).await;
+        assert_eq!(asked, [500, 100]);
+        for (limit, mut reply) in replies {
+            let result = reply.try_recv().unwrap().unwrap();
+            assert_eq!(result.decision_queue.as_deref(), Some(&page_of(limit)));
+        }
+
+        let (a, mut a_reply) = local_queue_read(500);
+        let (b, mut b_reply) = local_queue_read(100);
+        let reads = vec![(500, a.reply), (100, b.reply)];
+        let asked = serve_counting(reads, |limit| {
+            if limit == 500 {
+                Err("daemon busy".into())
+            } else {
+                Ok(page_of(limit))
+            }
+        })
+        .await;
+        assert_eq!(asked, [500, 100], "an error answers no other page");
+        assert_eq!(a_reply.try_recv().unwrap().unwrap_err(), "daemon busy");
+        assert!(b_reply.try_recv().unwrap().is_ok());
+    }
+
+    /// A read meant for a remote relay is never taken into a local batch.
+    #[test]
+    fn a_relay_bound_read_ends_the_local_batch() {
+        let (_tx, mut rx) = mpsc::channel::<HostCommand>(1);
+        let (mut remote, _reply) = local_queue_read(100);
+        remote.expected_node = Some(NodeId::generate());
+        let (reads, held) = take_local_decision_reads(remote, &mut rx);
+        assert!(reads.is_empty());
+        assert!(held.is_some_and(|command| command.expected_node.is_some()));
+    }
+
+    /// A quiet host with a short queue: the limit-500 polls ride the
+    /// limit-100 page (before cross-page reuse: 27 + 20 reads).
+    #[test]
+    fn the_observed_caller_mix_reads_the_host_once_per_window() {
+        let short = |limit| tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+        let (asks, reads) = observed_caller_mix(short);
         assert_eq!(asks, 131 + 20);
-        eprintln!("caller mix: {asks} asks, {reads} host reads");
-        assert!(reads <= 27 + 20, "{reads} host reads for {asks} asks");
+        let total: usize = reads.values().sum();
+        eprintln!("caller mix: {asks} asks, {total} host reads {reads:?}");
+        // Any page read covers both for the window: reads are 10s apart
+        // (27 here, 3 of them limit-500 polls that found the window ended).
+        assert!(total <= 28, "{total} host reads for {asks} asks: {reads:?}");
+        assert!(reads.get(&500).copied().unwrap_or(0) <= 3, "{reads:?}");
+    }
+
+    /// A queue longer than the smaller page: each page is still read on its
+    /// own, as a limit-500 read sees items a limit-100 page cut.
+    #[test]
+    fn a_page_cut_short_answers_only_itself() {
+        // More than 500 waiting: every page is cut.
+        let long = |limit| {
+            let mut queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), limit);
+            queue.truncated = true;
+            queue
+        };
+        let (_, reads) = observed_caller_mix(long);
+        assert_eq!(reads.get(&500), Some(&20), "{reads:?}");
+
+        let pending = HashMap::new();
+        let now = Instant::now();
+        let mut reuse = DecisionQueueReuse::default();
+        let whole = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        let mut unreadable = whole.clone();
+        unreadable.unavailable.push("review items: closed".into());
+        reuse.answered(500, "r1", reuse.epoch, Some(&unreadable), now);
+        assert!(
+            matches!(reuse.serve(100, &pending, now), DecisionQueueServe::Read),
+            "a page missing a source answers only itself"
+        );
+        // A whole queue from another page still ends with any change.
+        reuse.answered(500, "r2", reuse.epoch, Some(&whole), now);
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Fresh(kept) if *kept == whole
+        ));
+        reuse.invalidate();
+        assert!(matches!(
+            reuse.serve(100, &pending, now),
+            DecisionQueueServe::Read
+        ));
     }
 
     #[test]
@@ -3186,7 +3750,7 @@ mod tests {
         assert_eq!(late.decision_queue.as_deref(), Some(&queue));
         // The cache keeps the newer queue for the next read.
         assert_eq!(
-            cache.get(&100).map(|(t, _)| t.clone()),
+            cache.get(&100.into()).map(|(t, _)| t.clone()),
             tend::decision_queue::queue_token(&changed)
         );
     }
@@ -3198,7 +3762,7 @@ mod tests {
         let first = resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
         assert!(first.decision_queue.is_some());
         let token = cache
-            .get(&100)
+            .get(&100.into())
             .map(|(token, _)| token.clone())
             .expect("kept");
 
@@ -3217,11 +3781,119 @@ mod tests {
         changed.truncated = true;
         resolve_page(&mut cache, 100, queue_reply(&changed, Some(&token))).unwrap();
         assert_ne!(
-            cache.get(&100).map(|(t, _)| t.as_str()),
+            cache.get(&100.into()).map(|(t, _)| t.as_str()),
             Some(token.as_str())
         );
         // Other pages are kept apart.
-        assert!(!cache.contains_key(&500));
+        assert!(!cache.contains_key(&500.into()));
+    }
+
+    #[test]
+    fn a_whole_queue_kept_for_one_page_offers_its_token_to_another_page() {
+        // Home reads limit 100, push reads limit 500, alternating; the
+        // reuse window was invalidated, so each goes to the host. A short
+        // queue read at 100 is exactly what 500 reads, so 500 sends its token.
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+
+        let read = DecisionQueueRead::of(&cache, 500);
+        assert_eq!(read.if_unchanged().as_deref(), Some(token.as_str()));
+        // The relay still decides: it matched, so the queue comes back as a token.
+        let reply = queue_reply(&queue, read.if_unchanged().as_deref());
+        assert!(reply.decision_queue_unchanged && reply.decision_queue.is_none());
+        let served = resolve_decision_queue_reply(&mut cache, read, reply).unwrap();
+        assert!(!served.decision_queue_unchanged);
+        assert_eq!(served.decision_queue.as_deref(), Some(&queue));
+        // The page now holds its own entry for the next read.
+        assert_eq!(
+            cache.get(&500.into()).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+    }
+
+    /// A page under other external cards never offers its token: a paired
+    /// device's read never borrows the operator's queue, nor the reverse;
+    /// a device's page offers its own to another device page.
+    #[test]
+    fn a_kept_queue_is_offered_only_under_the_same_external_cards() {
+        use tend::collaboration::ExternalCards;
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+        let device = |limit| DecisionPage {
+            limit,
+            external: ExternalCards::Hide,
+        };
+        assert_eq!(
+            DecisionQueueRead::of(&cache, device(500)).if_unchanged(),
+            None
+        );
+        assert_eq!(
+            DecisionQueueRead::of(&cache, device(100)).if_unchanged(),
+            None
+        );
+        cache.clear();
+        resolve_page(&mut cache, device(100), queue_reply(&queue, None)).unwrap();
+        assert_eq!(DecisionQueueRead::of(&cache, 500).if_unchanged(), None);
+        assert_eq!(
+            DecisionQueueRead::of(&cache, device(500))
+                .if_unchanged()
+                .as_deref(),
+            Some(token.as_str())
+        );
+    }
+
+    #[test]
+    fn a_changed_queue_on_another_page_comes_back_whole() {
+        // The borrowed token is only a candidate: the host's queue changed,
+        // so the relay sends it whole and the page keeps the new one.
+        let mut cache = DecisionQueueCache::new();
+        let queue = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        let token = tend::decision_queue::queue_token(&queue).unwrap();
+        resolve_page(&mut cache, 100, queue_reply(&queue, None)).unwrap();
+
+        let mut changed = queue.clone();
+        changed.unanswerable_count = 1;
+        let read = DecisionQueueRead::of(&cache, 500);
+        let reply = queue_reply(&changed, read.if_unchanged().as_deref());
+        assert!(!reply.decision_queue_unchanged);
+        let served = resolve_decision_queue_reply(&mut cache, read, reply).unwrap();
+        assert_eq!(served.decision_queue.as_deref(), Some(&changed));
+        assert_eq!(
+            cache.get(&500.into()).map(|(t, _)| t.clone()),
+            tend::decision_queue::queue_token(&changed)
+        );
+        // The other page keeps what it read; its own next read checks it.
+        assert_eq!(
+            cache.get(&100.into()).map(|(t, _)| t.as_str()),
+            Some(token.as_str())
+        );
+
+        // An unchanged reply naming a token the read never sent is refused.
+        let read = DecisionQueueRead::of(&cache, 200);
+        let mut foreign = queue_reply(&queue, Some(&token));
+        foreign.decision_queue_token = Some("dq1:other".into());
+        assert!(resolve_decision_queue_reply(&mut cache, read, foreign).is_err());
+    }
+
+    #[test]
+    fn a_cut_or_partial_page_offers_no_token_to_another_page() {
+        let mut cache = DecisionQueueCache::new();
+        let mut cut = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 100);
+        cut.truncated = true;
+        resolve_page(&mut cache, 100, queue_reply(&cut, None)).unwrap();
+        assert!(DecisionQueueRead::of(&cache, 500).if_unchanged().is_none());
+        // Its own page still uses it.
+        assert!(DecisionQueueRead::of(&cache, 100).if_unchanged().is_some());
+
+        let mut cache = DecisionQueueCache::new();
+        let mut partial = tend::decision_queue::assemble_queue(&[], &[], Vec::new(), 500);
+        partial.unavailable.push("reviews".into());
+        resolve_page(&mut cache, 500, queue_reply(&partial, None)).unwrap();
+        assert!(DecisionQueueRead::of(&cache, 100).if_unchanged().is_none());
     }
 
     #[test]
@@ -3416,6 +4088,7 @@ mod tests {
                 actor: "web:owner".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         };
         let close = FleetOperation::DecisionCloseUnanswerable {
@@ -3427,6 +4100,7 @@ mod tests {
                 actor: "web:owner".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         };
         assert!(keep.is_control() && close.is_control());
@@ -3448,11 +4122,15 @@ mod tests {
         assert!(unanswerable_refusal("remote", &current, &keep).is_none());
         assert!(unanswerable_refusal("remote", &current, &close).is_none());
         // Nothing else is judged here.
-        let queue = FleetOperation::DecisionQueue { limit: 1 };
+        let queue = FleetOperation::DecisionQueue {
+            limit: 1,
+            external: tend::collaboration::ExternalCards::Include,
+        };
         assert!(unanswerable_refusal("remote", &older, &queue).is_none());
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one matrix of gated operations
     fn the_decision_history_reaches_only_relays_that_send_it() {
         let hello = |capabilities: &[&str]| RelayHello {
             fleet_protocol: FLEET_PROTOCOL_VERSION,
@@ -3473,6 +4151,7 @@ mod tests {
         let history = FleetOperation::DecisionHistory {
             limit: 50,
             include_closures: false,
+            hide_external: false,
         };
         let refusal = decision_queue_refusal("remote", &older, &history).unwrap();
         assert!(refusal.contains("decision history"), "{refusal}");
@@ -3485,9 +4164,236 @@ mod tests {
         let with_closures = FleetOperation::DecisionHistory {
             limit: 50,
             include_closures: true,
+            hide_external: false,
         };
         let refusal = decision_queue_refusal("remote", &plain_only, &with_closures).unwrap();
         assert!(refusal.contains("tend's closures"), "{refusal}");
+        // A device's filtered reads go only to a relay that applies the
+        // filter; the operator's plain reads still reach an older one.
+        let hidden = FleetOperation::DecisionHistory {
+            limit: 50,
+            include_closures: false,
+            hide_external: true,
+        };
+        let refusal = decision_queue_refusal("remote", &plain_only, &hidden).unwrap();
+        assert!(refusal.contains("without external cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &hidden).is_none());
+        let only = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Only,
+        };
+        let refusal = decision_queue_refusal("remote", &older, &only).unwrap();
+        assert!(refusal.contains("without external cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &only).is_none());
+        // The operator's ordinary read goes only to a relay that passes it
+        // on, not to one that only filters for a device.
+        let ordinary = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Ordinary,
+        };
+        let filtering = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+        ]);
+        let refusal = decision_queue_refusal("remote", &filtering, &ordinary).unwrap();
+        assert!(refusal.contains("queue of ordinary cards"), "{refusal}");
+        assert!(decision_queue_refusal("remote", &current, &ordinary).is_none());
+        // A non-acknowledging read (a device's) goes only to a relay that
+        // does one; the plain read still reaches an older one.
+        let console = tend::PaneKey {
+            window: tend::WindowKey {
+                session: tend::SessionKey {
+                    endpoint: tend::BackendEndpoint {
+                        host: HostKind::Tmux,
+                        socket: "default".into(),
+                    },
+                    session_id: "console".into(),
+                },
+                window_id: "console".into(),
+            },
+            pane_id: "console".into(),
+        };
+        let read = |peek, device| FleetOperation::CollaborationGet {
+            pane: console.clone(),
+            request_id: "req_1".into(),
+            peek,
+            device,
+        };
+        for (peek, device) in [(true, true), (true, false), (false, true)] {
+            let refusal = device_decision_refusal("remote", &older, &read(peek, device)).unwrap();
+            assert!(
+                refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+                "{refusal}"
+            );
+            assert!(device_decision_refusal("remote", &current, &read(peek, device)).is_none());
+        }
+        // The operator's plain read still reaches an older relay.
+        assert!(device_decision_refusal("remote", &older, &read(false, false)).is_none());
+        // A device's exact review receipt goes only to a relay that filters
+        // external cards now, whatever the snapshot said; the owner's goes
+        // to any relay that checks receipts.
+        let receipt = |device| FleetOperation::ReviewSubmissionCheck {
+            check: tend::decision::ReviewSubmissionCheck {
+                id: "rev_1".into(),
+                submission: tend::decision::Submission {
+                    key: "k".into(),
+                    actor: "device:phone".into(),
+                    by: None,
+                },
+                generation: None,
+            },
+            device,
+        };
+        let checks_only = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+        ]);
+        let refusal = device_filter_refusal("remote", &checks_only, &receipt(true)).unwrap();
+        assert!(
+            refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+            "{refusal}"
+        );
+        assert!(device_filter_refusal("remote", &checks_only, &receipt(false)).is_none());
+        assert!(device_filter_refusal("remote", &current, &receipt(true)).is_none());
+        // Every device read (queue, history, Bulk Older, receipt) needs the
+        // live relay to redact at its source too: one that only filters
+        // (an earlier build of this change) is refused; the owner's reads
+        // still go.
+        let filters_only = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            tend::fleet::FLEET_DECISION_OLDER_CAPABILITY,
+        ]);
+        let older_action = |surface: &str| tend::collaboration::older::OnHost {
+            node_id: None,
+            items: Vec::new(),
+            confirm: false,
+            actor: "person".into(),
+            surface: surface.into(),
+        };
+        let reads = |device: bool| {
+            vec![
+                FleetOperation::DecisionQueue {
+                    limit: 10,
+                    external: if device {
+                        tend::collaboration::ExternalCards::Hide
+                    } else {
+                        tend::collaboration::ExternalCards::Include
+                    },
+                },
+                FleetOperation::DecisionHistory {
+                    limit: 10,
+                    include_closures: false,
+                    hide_external: device,
+                },
+                FleetOperation::DecisionOlder {
+                    action: older_action(if device { "ios" } else { "web" }),
+                },
+                receipt(device),
+                FleetOperation::Capture {
+                    pane: console.clone(),
+                    device,
+                },
+                FleetOperation::CollaborationGet {
+                    pane: console.clone(),
+                    request_id: "req_1".into(),
+                    peek: true,
+                    device,
+                },
+            ]
+        };
+        // Unreleased intermediate builds of this change advertised
+        // `fleet_device_redaction_v1`/`_v2` and `fleet_device_decisions_v1`
+        // before the behaviour they now name was complete: a relay listing
+        // only those old names is treated as without the capabilities, for
+        // device reads and device writes alike.
+        let intermediate = hello(&[
+            FLEET_DECISION_QUEUE_CAPABILITY,
+            tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY,
+            tend::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
+            tend::fleet::FLEET_DECISION_OLDER_CAPABILITY,
+            "fleet_device_redaction_v1",
+            "fleet_device_redaction_v2",
+            "fleet_device_decisions_v1",
+        ]);
+        for operation in reads(true) {
+            for relay in [&filters_only, &intermediate] {
+                let refusal = device_filter_refusal("remote", relay, &operation)
+                    .unwrap_or_else(|| panic!("{operation:?}"));
+                assert!(
+                    refusal.starts_with(tend::fleet::DEVICE_DECISION_REFUSED),
+                    "{refusal}"
+                );
+            }
+            assert!(device_filter_refusal("remote", &current, &operation).is_none());
+        }
+        for operation in reads(false) {
+            assert!(device_filter_refusal("remote", &filters_only, &operation).is_none());
+        }
+        // A device's Seen, Keep, Close all and answer likewise, checked at
+        // dispatch against the relay connected now; the operator's still go.
+        for device in [false, true] {
+            let seen = FleetOperation::DecisionSeen {
+                seen: tend::fleet::FleetDecisionSeen {
+                    id: "req_1".into(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let keep = FleetOperation::DecisionKeep {
+                keep: tend::fleet::FleetDecisionKeep {
+                    id: "req_1".into(),
+                    episode: "e1".into(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let close = FleetOperation::DecisionCloseUnanswerable {
+                close: tend::fleet::FleetCloseUnanswerable {
+                    items: Vec::new(),
+                    actor: "a".into(),
+                    surface: "ios".into(),
+                    controller: "c".into(),
+                    device,
+                },
+            };
+            let answer = FleetOperation::DecisionAnswer {
+                request_id: "req_1".into(),
+                status: tend::collaboration::RequestStatus::Completed,
+                body: "ok".into(),
+                generation: None,
+                submission: tend::decision::Submission {
+                    key: "k".into(),
+                    actor: "a".into(),
+                    by: None,
+                },
+                device,
+            };
+            // An older host's unkeyed answer.
+            let reply = FleetOperation::CollaborationReply {
+                pane: console.clone(),
+                request_id: "req_1".into(),
+                status: tend::collaboration::RequestStatus::Completed,
+                body: "ok".into(),
+                report: None,
+                device,
+            };
+            for operation in [&seen, &keep, &close, &answer, &reply] {
+                for relay in [&older, &intermediate] {
+                    assert_eq!(
+                        device_decision_refusal("remote", relay, operation).is_some(),
+                        device,
+                        "{operation:?}"
+                    );
+                }
+                assert!(device_decision_refusal("remote", &current, operation).is_none());
+            }
+        }
         assert!(decision_queue_refusal("remote", &current, &with_closures).is_none());
         assert!(
             !history.is_control(),
@@ -3529,7 +4435,10 @@ mod tests {
             pane: pane.clone(),
             keys: vec![tend::fleet::FleetKey::Down, tend::fleet::FleetKey::Enter],
         };
-        let capture = FleetOperation::Capture { pane };
+        let capture = FleetOperation::Capture {
+            pane,
+            device: false,
+        };
         // A relay from before navigation keys advertised send_prompt only.
         let legacy = hello(&["capture", "send_prompt"]);
         let refusal = send_keys_refusal("remote", &legacy, &keys).unwrap();
@@ -3585,7 +4494,10 @@ mod tests {
         assert!(server_inventory_refusal("remote", &older, &inventory).is_none());
         assert!(relay_timeout(configured, &servers) > tend::worktree_inventory::SCAN_BUDGET);
         // The decision queue goes only to a relay that answers it.
-        let queue = FleetOperation::DecisionQueue { limit: 50 };
+        let queue = FleetOperation::DecisionQueue {
+            limit: 50,
+            external: tend::collaboration::ExternalCards::Include,
+        };
         let refusal = decision_queue_refusal("remote", &older, &queue).unwrap();
         assert!(refusal.contains("upgrade tend"), "{refusal}");
         assert!(decision_queue_refusal("remote", &current, &queue).is_none());
@@ -3623,6 +4535,7 @@ mod tests {
             body: "yes".into(),
             generation: Some(0),
             submission: submission.clone(),
+            device: false,
         };
         let mut keyed = dispose.clone();
         if let FleetOperation::ReviewDispose { dispose } = &mut keyed {
@@ -3801,6 +4714,8 @@ mod tests {
                 operation: FleetOperation::CollaborationGet {
                     pane: pane.clone(),
                     request_id: "dispatch-x".into(),
+                    peek: false,
+                    device: false,
                 },
                 reply,
             };

@@ -48,6 +48,15 @@ enum Action {
         /// Also retire workers in an error state.
         #[arg(long)]
         error: bool,
+        /// Restrict the plan and execution to this exact agent session ID.
+        /// Repeat for several workers. Missing or ambiguous IDs stop the whole run.
+        #[arg(long = "session-id", value_name = "ID")]
+        session_ids: Vec<String>,
+        /// Retire at most N workers this run, longest idle first. The rest
+        /// stay eligible for a later run and are listed as deferred. Without
+        /// it every eligible worker is in the plan.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
         /// Quit the eligible workers. Without it only the plan is shown.
         #[arg(long)]
         execute: bool,
@@ -71,11 +80,23 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
     if let Some(Action::Prune {
         idle_hours,
         error,
+        session_ids,
+        limit,
         execute,
         json,
     }) = args.action
     {
-        return prune(client, idle_hours, error, execute, json).await;
+        let limit = limit.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        return prune(
+            client,
+            idle_hours,
+            error,
+            &session_ids,
+            limit,
+            execute,
+            json,
+        )
+        .await;
     }
     if let Some(Action::Release { launch_id, reason }) = args.action {
         let origin = crate::watch::watch_collaboration_origin(crate::mcp::own_tmux_pane());
@@ -311,6 +332,25 @@ fn render(inventory: &WorkerInventory) -> String {
         duration(inventory.idle_threshold_secs),
         overlap,
     );
+    if idle > 0 {
+        // Idle is a flag, not a verdict: tendd still refuses a worker with
+        // open work, a primary, or one it cannot reach. Say which is which.
+        let quiet = inventory
+            .workers
+            .iter()
+            .filter(|w| {
+                w.flags.contains(&WorkerFlag::LongIdle)
+                    && w.queued_requests == 0
+                    && w.claimed_requests == 0
+            })
+            .count();
+        let _ = writeln!(
+            out,
+            "{quiet} of the {idle} long-idle worker(s) hold no open request. Only tendd \
+             decides which can be retired: preview with `tend workers prune` (a dry run; \
+             add --limit N to work through them a few at a time)."
+        );
+    }
     let _ = writeln!(
         out,
         "{} launch grant(s) on record, including finished sessions.",
@@ -524,6 +564,75 @@ mod tests {
     }
 
     #[test]
+    fn prune_selection_is_exact_and_never_expands_eligibility() {
+        use clap::Parser;
+        use tend::collaboration::{WorkerDrainCandidate, WorkerDrainPlan, WorkerDrainTarget};
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: Action,
+        }
+        let Action::Prune {
+            session_ids,
+            execute,
+            ..
+        } = TestCli::try_parse_from([
+            "workers",
+            "prune",
+            "--session-id",
+            "one",
+            "--session-id",
+            "two",
+        ])
+        .unwrap()
+        .action
+        else {
+            panic!("expected prune")
+        };
+        assert!(!execute);
+        let candidate = |id: &str, eligible: bool| WorkerDrainCandidate {
+            target: WorkerDrainTarget {
+                session_id: id.into(),
+                agent_kind: AgentKind::Codex,
+                pane: "%1".into(),
+                socket: None,
+                room: RoomId {
+                    host: "tmux".into(),
+                    socket: None,
+                    window_id: "@1".into(),
+                },
+            },
+            state: AgentState::Idle,
+            observed_idle_since: None,
+            eligible,
+            reason: if eligible {
+                "eligible"
+            } else {
+                "active_child_work"
+            }
+            .into(),
+        };
+        let mut plan = WorkerDrainPlan {
+            candidates: vec![
+                candidate("one", true),
+                candidate("two", false),
+                candidate("one-new", true),
+            ],
+        };
+        restrict_plan(&mut plan, &[]).unwrap();
+        for missing in ["", "on", "gone"] {
+            assert!(restrict_plan(&mut plan, &["one".into(), missing.into()]).is_err());
+            assert_eq!(plan.candidates.len(), 3);
+        }
+        restrict_plan(&mut plan, &session_ids).unwrap();
+        assert_eq!(plan.candidates.len(), 2);
+        assert_eq!(plan.candidates[0].target.session_id, "one");
+        assert!(!plan.candidates[1].eligible);
+        plan.candidates.push(candidate("one", true));
+        assert!(restrict_plan(&mut plan, &session_ids).is_err());
+    }
+
+    #[test]
     fn the_plan_separates_what_would_go_from_what_stays() {
         use tend::collaboration::{WorkerDrainCandidate, WorkerDrainPlan, WorkerDrainTarget};
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
@@ -575,7 +684,13 @@ mod tests {
             },
             now,
         );
-        assert!(none.starts_with("No worker can be retired now."), "{none}");
+        assert!(
+            none.starts_with(
+                "1 candidate(s) checked: 0 eligible, 1 kept, 0 primary.\n\
+                 No worker can be retired now."
+            ),
+            "{none}"
+        );
         assert!(!none.contains("--execute"), "{none}");
         let mut errored = candidate("rmux:%9", true, "eligible");
         errored.state = AgentState::Error;
@@ -587,6 +702,163 @@ mod tests {
             now,
         );
         assert!(text.contains("  rmux:%9  codex  error\n"), "{text}");
+    }
+
+    fn drain_candidate(
+        session: &str,
+        eligible: bool,
+        reason: &str,
+        idle_hours: Option<i64>,
+    ) -> tend::collaboration::WorkerDrainCandidate {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        tend::collaboration::WorkerDrainCandidate {
+            target: tend::collaboration::WorkerDrainTarget {
+                session_id: session.into(),
+                agent_kind: AgentKind::Codex,
+                pane: format!("rmux:%{session}"),
+                socket: None,
+                room: RoomId {
+                    host: "rmux".into(),
+                    socket: None,
+                    window_id: "@1".into(),
+                },
+            },
+            state: if idle_hours.is_some() {
+                AgentState::Idle
+            } else {
+                AgentState::Error
+            },
+            observed_idle_since: idle_hours.map(|h| now - time::Duration::hours(h)),
+            eligible,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn limit_keeps_the_longest_idle_and_never_widens_eligibility() {
+        use clap::Parser;
+        use tend::collaboration::WorkerDrainPlan;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: Action,
+        }
+        let fresh = || WorkerDrainPlan {
+            candidates: vec![
+                drain_candidate("a", true, "eligible", Some(30)),
+                drain_candidate("b", false, "open_requests_or_reply_wakes", Some(90)),
+                drain_candidate("c", true, "eligible", None),
+                drain_candidate("d", true, "eligible", Some(70)),
+                drain_candidate("e", false, "primary", Some(99)),
+            ],
+        };
+        let eligible = |plan: &WorkerDrainPlan| -> Vec<String> {
+            plan.candidates
+                .iter()
+                .filter(|c| c.eligible)
+                .map(|c| c.target.session_id.clone())
+                .collect()
+        };
+        // No limit: the daemon's plan, untouched.
+        let mut plan = fresh();
+        limit_plan(&mut plan, None);
+        assert_eq!(eligible(&plan), ["a", "c", "d"]);
+        // Limit 2: the two longest idle; the errored one (no age) goes last.
+        let mut plan = fresh();
+        limit_plan(&mut plan, Some(2));
+        assert_eq!(eligible(&plan), ["a", "d"]);
+        assert_eq!(plan.candidates[2].reason, DEFERRED_BY_LIMIT);
+        // Kept reasons from tendd are never rewritten.
+        assert_eq!(plan.candidates[1].reason, "open_requests_or_reply_wakes");
+        assert_eq!(plan.candidates[4].reason, "primary");
+        // A limit above the eligible count changes nothing.
+        let mut plan = fresh();
+        limit_plan(&mut plan, Some(10));
+        assert_eq!(eligible(&plan), ["a", "c", "d"]);
+        // The CLI refuses a zero limit rather than retiring nothing silently.
+        assert!(TestCli::try_parse_from(["workers", "prune", "--limit", "0"]).is_err());
+        let Action::Prune { limit, execute, .. } = TestCli::try_parse_from(["workers", "prune"])
+            .unwrap()
+            .action
+        else {
+            panic!("expected prune")
+        };
+        assert_eq!(
+            (limit, execute),
+            (None, false),
+            "defaults stay a full dry run"
+        );
+    }
+
+    #[test]
+    fn a_large_plan_reports_candidates_apart_from_eligible_and_stays_bounded() {
+        use tend::collaboration::WorkerDrainPlan;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let mut candidates = Vec::new();
+        for i in 0..3 {
+            candidates.push(drain_candidate(
+                &format!("e{i}"),
+                true,
+                "eligible",
+                Some(48),
+            ));
+        }
+        for i in 0..30 {
+            candidates.push(drain_candidate(&format!("k{i}"), false, "busy", Some(1)));
+        }
+        for i in 0..4 {
+            candidates.push(drain_candidate(
+                &format!("o{i}"),
+                false,
+                "open_requests_or_reply_wakes",
+                Some(30),
+            ));
+        }
+        for i in 0..20 {
+            candidates.push(drain_candidate(&format!("p{i}"), false, "primary", Some(5)));
+        }
+        let mut plan = WorkerDrainPlan { candidates };
+        limit_plan(&mut plan, Some(1));
+        let text = render_plan(&plan, now);
+        let counts =
+            "57 candidate(s) checked: 1 eligible, 34 kept, 2 deferred by --limit, 20 primary.\n";
+        assert!(text.starts_with(counts), "{text}");
+        assert!(
+            text.contains("… and 16 more (`--json` lists every one)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Kept by reason: busy 30, open_requests_or_reply_wakes 4, deferred_by_limit 2"
+            ),
+            "{text}"
+        );
+        assert!(text.lines().count() < 40, "bounded: {text}");
+        assert!(text.contains("1 worker(s) eligible"), "{text}");
+    }
+
+    #[test]
+    fn the_listing_tells_idle_apart_from_retirable() {
+        let mut busy = worker("rmux:%2", vec![WorkerFlag::LongIdle]);
+        busy.queued_requests = 2;
+        let mut quiet = worker("rmux:%3", vec![WorkerFlag::LongIdle]);
+        quiet.queued_requests = 0;
+        let text = render(&WorkerInventory {
+            workers: vec![busy, quiet],
+            idle_threshold_secs: 86_400,
+            recorded_grants: 0,
+        });
+        assert!(
+            text.contains("1 of the 2 long-idle worker(s) hold no open request"),
+            "{text}"
+        );
+        assert!(text.contains("`tend workers prune` (a dry run"), "{text}");
+        let calm = render(&WorkerInventory {
+            workers: vec![worker("rmux:%4", vec![])],
+            idle_threshold_secs: 86_400,
+            recorded_grants: 0,
+        });
+        assert!(!calm.contains("tend workers prune"), "{calm}");
     }
 
     #[test]
@@ -649,10 +921,72 @@ impl Pruned {
     }
 }
 
+/// Resolve every selection before acquiring the first worker. A reused pane
+/// must never substitute for a session that vanished since the dry run.
+fn restrict_plan(
+    plan: &mut tend::collaboration::WorkerDrainPlan,
+    session_ids: &[String],
+) -> Result<()> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let selected: std::collections::HashSet<_> = session_ids.iter().map(String::as_str).collect();
+    let mut seen = std::collections::HashSet::new();
+    for candidate in &plan.candidates {
+        let id = candidate.target.session_id.as_str();
+        if selected.contains(id) && !seen.insert(id) {
+            anyhow::bail!("ambiguous session ID {id:?}; refresh the worker plan");
+        }
+    }
+    for id in session_ids {
+        if id.trim().is_empty() || !seen.contains(id.as_str()) {
+            anyhow::bail!(
+                "session ID {id:?} missing from the current plan; run `tend workers prune` again"
+            );
+        }
+    }
+    plan.candidates
+        .retain(|c| selected.contains(c.target.session_id.as_str()));
+    Ok(())
+}
+
+/// The reason a candidate tendd found eligible carries when `--limit` left it
+/// for a later run.
+const DEFERRED_BY_LIMIT: &str = "deferred_by_limit";
+
+/// Keep at most `limit` eligible candidates, longest observed idle first
+/// (errored ones, which have no idle age, after them; ties in daemon order).
+/// The rest stay in the plan, marked not eligible with
+/// [`DEFERRED_BY_LIMIT`]. Only narrows: never makes a candidate eligible.
+fn limit_plan(plan: &mut tend::collaboration::WorkerDrainPlan, limit: Option<usize>) {
+    let Some(limit) = limit else {
+        return;
+    };
+    let mut eligible: Vec<usize> = plan
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.eligible)
+        .map(|(i, _)| i)
+        .collect();
+    // Stable sort: `None` (no idle age) after every `Some`, oldest first.
+    eligible.sort_by_key(|&i| {
+        let since = plan.candidates[i].observed_idle_since;
+        (since.is_none(), since)
+    });
+    for &i in eligible.iter().skip(limit) {
+        let candidate = &mut plan.candidates[i];
+        candidate.eligible = false;
+        candidate.reason = DEFERRED_BY_LIMIT.into();
+    }
+}
+
 async fn prune(
     client: &Client,
     idle_hours: u64,
     allow_error: bool,
+    session_ids: &[String],
+    limit: Option<usize>,
     execute: bool,
     json: bool,
 ) -> Result<()> {
@@ -662,11 +996,18 @@ async fn prune(
         min_observed_idle_secs: idle_hours.saturating_mul(3600),
         allow_error,
     };
-    // The daemon judges eligibility; the CLI never filters on its own.
-    let plan = client
+    // Only the daemon judges eligibility. Selection can narrow its plan.
+    let mut plan = client
         .worker_drain_plan(&origin, &policy)
         .await
         .context("asking tendd which workers can be retired (an older daemon lacks it)")?;
+    restrict_plan(&mut plan, session_ids)?;
+    limit_plan(&mut plan, limit);
+    let deferred = plan
+        .candidates
+        .iter()
+        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
+        .count();
     if !execute {
         if json {
             println!("{}", serde_json::to_string(&plan)?);
@@ -721,12 +1062,31 @@ async fn prune(
         println!("{}", serde_json::to_string(&results)?);
     } else {
         print!("{}", render_pruned(&results));
+        if deferred > 0 {
+            println!(
+                "{deferred} more eligible worker(s) left for a later run by --limit; \
+                 run `tend workers prune` again to see them."
+            );
+        }
     }
     if results.iter().any(Pruned::unfinished) {
         // Unfinished, not failed: the same exit as other partial results.
         std::process::exit(2);
     }
     Ok(())
+}
+
+/// Rows per section of the human-readable plan; `--json` lists all.
+const MAX_PLAN_ROWS: usize = 20;
+
+fn more_rows(out: &mut String, total: usize) {
+    if total > MAX_PLAN_ROWS {
+        let _ = writeln!(
+            out,
+            "  … and {} more (`--json` lists every one)",
+            total - MAX_PLAN_ROWS
+        );
+    }
 }
 
 fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDateTime) -> String {
@@ -743,11 +1103,30 @@ fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDat
         .iter()
         .filter(|c| !c.eligible && c.reason != "primary")
         .collect();
+    let deferred = kept
+        .iter()
+        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
+        .count();
+    // Candidates are every worker tendd looked at, not what it would retire:
+    // name both numbers so a large candidate count is not read as backlog.
+    let _ = writeln!(
+        out,
+        "{} candidate(s) checked: {} eligible, {} kept{}, {} primary.",
+        plan.candidates.len(),
+        eligible.len(),
+        kept.len() - deferred,
+        if deferred > 0 {
+            format!(", {deferred} deferred by --limit")
+        } else {
+            String::new()
+        },
+        primaries,
+    );
     if eligible.is_empty() {
         out.push_str("No worker can be retired now.\n");
     } else {
         out.push_str("Would retire (dry run):\n");
-        for c in &eligible {
+        for c in eligible.iter().take(MAX_PLAN_ROWS) {
             // Only an idle worker has an idle age; an errored one says so.
             let idle = c.observed_idle_since.map_or_else(
                 || wire_name(c.state),
@@ -763,11 +1142,17 @@ fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDat
                 wire_name(c.target.agent_kind),
                 idle
             );
+            let _ = writeln!(
+                out,
+                "    session ID: {}",
+                c.target.session_id.escape_default()
+            );
         }
+        more_rows(&mut out, eligible.len());
     }
     if !kept.is_empty() {
         out.push_str("Kept:\n");
-        for c in &kept {
+        for c in kept.iter().take(MAX_PLAN_ROWS) {
             let _ = writeln!(
                 out,
                 "  {}  {}  {}",
@@ -776,6 +1161,20 @@ fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDat
                 c.reason
             );
         }
+        more_rows(&mut out, kept.len());
+        // Per reason, so a long list still says why at a glance.
+        let mut reasons: Vec<(&str, usize)> = Vec::new();
+        for c in &kept {
+            match reasons.iter_mut().find(|(r, _)| *r == c.reason) {
+                Some((_, n)) => *n += 1,
+                None => reasons.push((c.reason.as_str(), 1)),
+            }
+        }
+        if kept.len() > MAX_PLAN_ROWS || reasons.len() > 1 {
+            reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let summary: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} {n}")).collect();
+            let _ = writeln!(out, "Kept by reason: {}", summary.join(", "));
+        }
     }
     if primaries > 0 {
         let _ = writeln!(out, "({primaries} primary session(s) are never retired.)");
@@ -783,7 +1182,8 @@ fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDat
     if !eligible.is_empty() {
         let _ = writeln!(
             out,
-            "\n{} worker(s) eligible. Re-run with --execute to quit them: each gets \
+            "\n{} worker(s) eligible. Re-run with --execute to quit eligible workers. \
+             Add --session-id ID for each worker to limit the run. Each gets \
              its own quit command once, only at an empty prompt, and its pane is kept.",
             eligible.len()
         );

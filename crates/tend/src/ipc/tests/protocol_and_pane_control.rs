@@ -1276,7 +1276,8 @@ fn subscribe_request_defaults_and_opt_in_parse() {
     assert!(matches!(
         req.body,
         RequestBody::Subscribe {
-            lagged_markers: false
+            lagged_markers: false,
+            public_omissions: false
         }
     ));
     // Explicit opt-in parses through.
@@ -1285,7 +1286,8 @@ fn subscribe_request_defaults_and_opt_in_parse() {
     assert!(matches!(
         req.body,
         RequestBody::Subscribe {
-            lagged_markers: true
+            lagged_markers: true,
+            ..
         }
     ));
 }
@@ -1533,6 +1535,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                 actor: "web:someone".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         },
         FleetOperation::DecisionCloseUnanswerable {
@@ -1541,6 +1544,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                 actor: "web:someone".into(),
                 surface: "web".into(),
                 controller: "here".into(),
+                device: false,
             },
         },
     ] {

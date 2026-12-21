@@ -361,7 +361,11 @@ async fn run() -> Result<()> {
         tend::dashboard::work_store::WorkStore::load(paths::default_dashboard_work_file()),
     ));
     // One review store for IPC and the dashboard's decision queue.
-    let reviews = build_reviews().with_work_store(work_store.clone());
+    // Every filed summary is classified against the agent rows, so no
+    // client's derived summary of an external wake reaches a device.
+    let reviews = build_reviews()
+        .with_work_store(work_store.clone())
+        .with_agents(store.clone());
     // A result filed with its completion that a crash interrupted: finish
     // it before IPC or the reconciler can touch the alias.
     recover_completions(&pipeline_runs, &reviews, owns_data_dir).await;
@@ -448,6 +452,9 @@ async fn run() -> Result<()> {
         shutdown_tx.subscribe(),
     )
     .await;
+    // A summary Tend for Mac derived from a remote Fleet agent is classified
+    // against that host's agent rows too.
+    reviews.attach_fleet(fleet_runtime.store.clone());
 
     let (activity_log, activity_writer_handle) =
         build_activity_log(&cfg, &writer_shutdown_tx).await;
@@ -2072,6 +2079,7 @@ async fn hydrate_state(cfg: &Config, store: &tend::SharedStore) {
 /// An idle row for `pane`, rebuilt from its newest prompt in the history.
 fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> tend::Agent {
     tend::Agent {
+        public_omit: None,
         ask_origin: None,
         kind: entry.kind,
         session_id: entry.session_id,

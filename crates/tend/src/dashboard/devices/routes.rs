@@ -119,6 +119,9 @@ pub(in crate::dashboard) fn device_routes(state: AppState) -> Router<AppState> {
             "/api/device/push/remove",
             post(push_remove).layer(DefaultBodyLimit::max(1024)),
         )
+        .layer(middleware::from_fn(
+            crate::dashboard::server::admit_write_middleware,
+        ))
         .layer(middleware::from_fn_with_state(state, device_only))
         .layer(middleware::map_response(no_store))
 }
@@ -190,6 +193,9 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
             "/api/device/tasks/{workspace}/{work}/cleanup",
             post(super::super::task_finish::cleanup).layer(DefaultBodyLimit::max(1024)),
         )
+        .layer(middleware::from_fn(
+            crate::dashboard::server::admit_write_middleware,
+        ))
         .layer(middleware::from_fn_with_state(state.clone(), operate_only))
         .layer(middleware::from_fn_with_state(state, device_only))
         .layer(middleware::map_response(no_store))

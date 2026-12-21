@@ -980,10 +980,100 @@ async fn hidden_mailbox_reads_open_badges_then_loads_history_only_when_opened() 
     );
     assert!(app.collaboration.human[0].body.is_empty());
     assert!(app.collaboration_history.previews.is_empty());
+    assert!(app.collaboration_history.last_visible_refresh.is_none());
+    assert!(app
+        .collaboration_history
+        .poll_due(std::time::Instant::now(), false));
     open_watch_collaboration_mailbox(&client, &mut app).await;
     assert_eq!(app.collaboration.human[0].body, human.body);
     assert_eq!(app.collaboration_history.previews.len(), 1);
     server.await.unwrap();
+}
+
+/// An open mailbox re-polled on an unchanged revision skips the history list
+/// but still re-reads the room. The room is not revision-scoped: peers follow
+/// agent topology, and the header's unread badge reads it, so reusing the
+/// previous context would be a stale cache rather than a saved round trip.
+#[cfg(unix)]
+#[tokio::test]
+async fn open_mailbox_repoll_rereads_room_but_not_unchanged_history() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("repoll-mailbox.sock");
+    let mut human = collab_request("%2");
+    human.to = Participant::console(human.from.room.clone());
+    let room = |unread: usize, peers: Vec<Participant>| RoomContext {
+        current: human.to.clone(),
+        peers,
+        unread,
+        unread_replies: 0,
+    };
+    let first_room = room(1, vec![human.from.clone()]);
+    let second_room = room(0, vec![]);
+    let page = |requests: Vec<CollaborationRequest>| {
+        json!({"ok":true,"collaboration_scope":"all",
+        "collaboration_page":{"total":requests.len(),"requests":requests,"has_more":false}})
+    };
+    let server = crate::collaboration_output::mock_collaboration_responses(
+        &socket,
+        vec![
+            (
+                json!({"/kind":"collaboration_context"}),
+                json!({"ok":true,"room":first_room}),
+            ),
+            (json!({"/view":"preview"}), page(vec![human.clone()])),
+            // Same revision: the second poll's only read is the room.
+            (
+                json!({"/kind":"collaboration_context"}),
+                json!({"ok":true,"room":second_room}),
+            ),
+        ],
+    );
+    let client = Client::new(socket);
+    let mut app = collab_app("%2");
+    app.apply_screen(WatchScreen::Board);
+    app.collaboration_mailbox.open = true;
+    app.collaboration.origin = Some(CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+    });
+    let (_sender, changes) = tokio::sync::watch::channel(Some(4));
+    app.collaboration_history.changes = Some(changes);
+
+    refresh_watch_collaboration(&client, &mut app).await;
+    assert_eq!(
+        app.collaboration.room.as_ref().map(|room| room.unread),
+        Some(1)
+    );
+    assert_eq!(app.collaboration_history.previews.len(), 1);
+
+    let cache = &app.collaboration_history;
+    let refreshed = cache
+        .last_visible_refresh
+        .expect("visible refresh recorded");
+    assert!(!cache.poll_due(refreshed, false));
+    assert!(!cache.poll_due(refreshed + Duration::from_millis(199), true));
+    assert!(cache.poll_due(refreshed + Duration::from_millis(200), true));
+    assert!(!cache.poll_due(refreshed + Duration::from_secs(1), false));
+    assert!(cache.poll_due(refreshed + Duration::from_secs(2), false));
+
+    refresh_watch_collaboration(&client, &mut app).await;
+    let room = app.collaboration.room.as_ref().expect("room stays loaded");
+    assert_eq!(room.unread, 0, "the header badge follows the fresh room");
+    assert!(room.peers.is_empty(), "routing follows the fresh peer list");
+    assert_eq!(
+        app.collaboration_history.previews.len(),
+        1,
+        "an unchanged revision reuses the history it already read"
+    );
+    assert!(app.collaboration.unavailable.is_none());
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("every scripted read, and no extra list, was served")
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -1182,6 +1272,63 @@ async fn board_legacy_listing_filters_terminal_bodies_in_one_read() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0].body.is_empty());
     server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_subscription_backs_off_without_caching_legacy_snapshots() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("legacy.sock");
+    let reject = (
+        json!({"/kind":"collaboration_subscribe"}),
+        json!({"ok":false,"error":"unsupported"}),
+    );
+    let page = |items: Vec<CollaborationRequest>| {
+        (
+            json!({"/view":"preview"}),
+            json!({"ok":true,"collaboration_scope":"all","collaboration_page":{"total":items.len(),"requests":items,"has_more":false}}),
+        )
+    };
+    let server = crate::collaboration_output::mock_collaboration_responses(
+        &socket,
+        vec![
+            reject.clone(),
+            page(vec![]),
+            page(vec![collab_request("%2")]),
+            reject,
+            page(vec![]),
+        ],
+    );
+    let client = Client::new(socket);
+    let mut app = collab_app("%2");
+    let origin = CollaborationOrigin {
+        console: true,
+        exact_session: false,
+        pane: "%1".into(),
+        socket: None,
+        agent_session_id: None,
+    };
+    assert!(watch_history(&client, &mut app, &origin)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        watch_history(&client, &mut app, &origin)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    app.collaboration_history.subscribe_retry_after = Some(std::time::Instant::now());
+    assert!(watch_history(&client, &mut app, &origin)
+        .await
+        .unwrap()
+        .is_empty());
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[cfg(unix)]

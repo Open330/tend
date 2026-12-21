@@ -41,10 +41,21 @@ const MAX_SEEN: usize = 4096;
 const MAX_CURSOR: usize = 128;
 
 /// One recorded agent: the host it is on and the agent at that moment.
+/// The host's trust facts are kept as they were when recorded, so a reader
+/// filters the event as that host was then, not as a later snapshot says
+/// (a host that dropped its public-view capability, or a new host under
+/// the local alias, never widens what an old event shows).
 #[derive(Debug, Clone)]
 pub struct ChatEvent {
     pub seq: u64,
     pub host: String,
+    /// The host was the controller node itself ([`FleetHostSnapshot::local`]).
+    pub local: bool,
+    /// The host classified its own agents for a public view
+    /// ([`super::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]): the agent's
+    /// `public_omit` is that host's own list.
+    pub public_view: bool,
+    /// The agent as recorded, `public_omit` included.
     pub agent: Agent,
 }
 
@@ -208,7 +219,7 @@ impl ChatJournal {
                 },
             );
             if new {
-                self.push(alias, agent);
+                self.push(alias, host, agent);
             }
         }
         if self.seen.len() > MAX_SEEN {
@@ -220,9 +231,10 @@ impl ChatJournal {
     }
 
     /// Keep `agent` as the next event, without the fields a chat client is
-    /// never sent. One bigger than [`MAX_BYTES`] is not kept: its number is
-    /// a gap.
-    fn push(&mut self, alias: &str, agent: &Agent) {
+    /// never sent (its `public_omit` is kept), with `host`'s trust facts as
+    /// they are now. One bigger than [`MAX_BYTES`] is not kept: its number
+    /// is a gap.
+    fn push(&mut self, alias: &str, host: &FleetHostSnapshot, agent: &Agent) {
         self.head += 1;
         let size = 512
             + [
@@ -250,6 +262,11 @@ impl ChatJournal {
             ChatEvent {
                 seq: self.head,
                 host: alias.to_owned(),
+                local: host.local,
+                public_view: host
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == super::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY),
                 agent,
             },
             size,
@@ -611,6 +628,38 @@ mod tests {
         let read = journal.read(Some(&past));
         assert!(!read.gap);
         assert_eq!(responses(&read), ["after"]);
+    }
+
+    #[test]
+    fn an_event_keeps_the_hosts_trust_facts_and_public_omit_as_recorded() {
+        let mut journal = enabled(&[host("mini", vec![agent("s", None, None)])]);
+        let start = journal.read(None);
+        // A local host that classified its own agents.
+        let mut classified = host(
+            "mini",
+            vec![{
+                let mut agent = agent("s", Some(("A", second(6).as_str())), None);
+                agent["public_omit"] = json!(["cwd"]);
+                agent
+            }],
+        );
+        classified.local = true;
+        classified.capabilities = vec![crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY.to_owned()];
+        journal.observe("mini", &classified);
+        // The same alias later: remote, without the capability.
+        journal.observe("mini", &said("mini", "s", "B", &second(7)));
+        let read = journal.read(Some(&start.cursor));
+        assert_eq!(responses(&read), ["A", "B"]);
+        let [first, later] = &read.events[..] else {
+            panic!("{:?}", responses(&read));
+        };
+        assert!(first.local && first.public_view);
+        assert_eq!(
+            first.agent.public_omit.as_deref(),
+            Some(&["cwd".to_owned()][..])
+        );
+        assert!(!later.local && !later.public_view);
+        assert_eq!(later.agent.public_omit, None);
     }
 
     #[test]

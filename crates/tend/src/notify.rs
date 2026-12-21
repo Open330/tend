@@ -271,6 +271,7 @@ mod tests {
 
     fn agent(state: AgentState) -> Agent {
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -410,6 +411,24 @@ mod tests {
             AgentState::Error,
             window,
         ));
+    }
+
+    /// A desktop notification falls back to the last prompt as on main,
+    /// tend's external wake prompt included: it is the owner's own screen
+    /// (owner parity).
+    #[test]
+    fn render_falls_back_to_an_external_wake_for_the_owner() {
+        let mut a = agent(AgentState::Working);
+        a.last_notification = None;
+        a.last_prompt =
+            Some("[tend] 2 external assignments have a new question from @muse.".into());
+        let t = Transition {
+            from: AgentState::Idle,
+            to: AgentState::Working,
+            agent: Arc::new(a),
+        };
+        let (_, body) = render("tend", &t);
+        assert!(body.contains("@muse"), "{body}");
     }
 
     #[test]

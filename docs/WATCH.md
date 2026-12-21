@@ -345,7 +345,12 @@ the Work's agents that tend launched for peer work, matched by agent session,
 and how many are long idle (over 24h), in error, or possibly overlapping; it is
 read-only and points at `tend workers prune`, which plans host-wide, dry-runs
 by default, skips workers with open work, and takes errored ones only with
-`--error`. `b` (or `M`) opens that agent's
+`--error`. To narrow the plan to reviewed workers, copy each full agent session
+ID from the preview and repeat `--session-id ID` on `tend workers prune`.
+Keep those flags when adding `--execute`. A missing or ambiguous ID stops the
+run before any worker is reserved. The daemon still checks each worker.
+
+`b` (or `M`) opens that agent's
 mailbox, read-only until you act; `i` claims its queued requests and `e`
 replies, both as that agent, never as the console. In any mailbox, `x` on the
 Sent tab withdraws a request this console sent that is still queued, after a
@@ -497,6 +502,88 @@ selects a request, `i` claims pending incoming work, and `e` replies. Aggregate
 window/session history has one combined stream, so `Tab`, `m`, `i`, and `e`
 are disabled there. A watch opened from a normal shell still collaborates as
 the operator console; it never borrows an agent identity from the launch pane.
+
+### Triage what has sat too long
+
+Review results nobody disposed of and requests a recipient claimed but never
+answered pile up out of sight. `tend review backlog` lists both, read-only:
+
+```sh
+tend review backlog                    # older than 24h, 20 rows per section
+tend review backlog --older-than 3d --limit 50
+tend review backlog --summaries        # add each result's first summary line
+tend review backlog --queued           # also requests nobody claimed
+tend review backlog --queued --plan    # counts plus disjoint triage batches
+tend review backlog --json
+```
+
+Each row has the stable id (`rv_…` or `req_…`), its age (since the review was
+requested, the request was claimed, or a queued request was created), and
+`next:` commands — every one either read-only or a preview:
+
+| Row | Signal | next |
+|---|---|---|
+| result | any | `tend review show`, then `accept\|return\|withdraw` |
+| result | `session_not_tracked` | also `tend status --all` to confirm the session is gone |
+| claim/queued | any | `tend msg list --scope all --request-id` |
+| claim/queued | `interrupted` | `tend msg retire` preview (`--execute` retires) |
+| claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
+| queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
+| queued | `worker_launch_closed` | `tend workers`, then `tend review queue --filter questions --limit 500` for its recovery item; never expire or resend |
+
+A queued request for a live recipient with no signal gets only the inspect
+step: it is delivered at that agent's next turn boundary. The command itself
+changes nothing.
+
+Signals in brackets are shown only where they are reliable:
+`recipient_not_tracked` means the recipient is a pane agent on this host that
+the daemon's agent table no longer lists; `recipient_unregistered` means the
+request still names a pane whose agent never registered; `interrupted` means
+tend recorded this request's own attempt as interrupted (recovery records that
+mirror it are not flagged); `quiet_notice` is a one-way notice still waiting
+for the recipient's next user turn; `worker_launch_closed` is a P0 recovery
+tend holds on a queued request whose worker launch closed after a wake was
+typed (or part-way) but before anyone claimed it. It replaces `interrupted`
+and `recipient_unregistered` on that row: the request is not still awaiting
+registration, and delivery is uncertain, since the worker may have read the
+wake. Expiring would wrongly call it undelivered and resending could run the
+work twice, so its steps only inspect (`tend workers`, the pane) and point to
+the recovery decision in `tend review queue --filter questions --limit 500`
+(the default page can omit it on a busy host; once tend has opened that
+recovery item, the row's hint names its id); `session_not_tracked` and
+`deadline_passed` apply to review results. Fleet-relayed and external
+recipients are never judged, and when the daemon lists no agents at all the
+output says liveness was not checked instead of flagging everyone. Confirm with
+`tend status --all` before retiring, expiring or withdrawing anything.
+
+Each section opens with a `by signal:` line counting its rows per signal
+(`signal_counts` in JSON, omitted when empty); a row can carry more than one.
+Counts cover the rows read, so with `+` the true numbers may be higher.
+
+`--plan` is opt-in. With it, the text output keeps each section's heading and
+`by signal:` counts but replaces the per-row lines with `Batch preview`, so no
+id is printed twice; JSON keeps every row and adds a `plan` array. Without
+`--plan` neither appears and the JSON is unchanged. The batches are disjoint,
+each with its exact ids, one `inspect:` command for all of them, and a `then:`
+line naming the per-item step. A row with several signals sits in its first
+batch: results `deadline_passed`, `session_not_tracked`, `waiting`; claims
+`interrupted`, `recipient_unregistered`, `recipient_not_tracked`, `waiting`;
+with `--queued`, queued `worker_launch_closed` (P0, first), `interrupted`,
+`recipient_unregistered`, `quiet_notice`, `recipient_not_tracked`, `waiting`.
+Only `interrupted` batches carry a `preview:`, a loop of `tend msg retire`
+previews that change nothing without `--execute`. No batch accepts, returns,
+withdraws, declines, expires, resends or deletes anything; queued expiry stays a
+per-row `--dry-run` preview, and the `worker_launch_closed` batch offers only
+inspection. A not-tracked session is shown as something to confirm, not as
+proof it ended. With `+`, the batches cover only the rows read.
+
+Reads are bounded: one oldest-first page of open review items and one
+metadata-only page per request section (claimed, and queued with `--queued`)
+created before the cutoff, so request bodies and full history are never
+transferred. `+` after a count, or `… more: --limit N`, means more rows
+qualify. A daemon too old to page requests reports that section as unavailable
+rather than reading its whole history. The JSON `queued` key appears only with
+`--queued`. The operator's own questions stay in `tend review queue`.
 
 ## Preview
 

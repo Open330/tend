@@ -523,6 +523,33 @@ impl Tracker {
         sends
     }
 
+    /// Whether nothing is owed at `now`: no back-off running (the sender's
+    /// or a target's), and every target registered here with no alert
+    /// pending and its current badge accepted. The sender may then wait
+    /// longer for its next read ([`super::pace`]); anything owed keeps the
+    /// tick, so retries and rate-limited sends go out as before.
+    pub(super) fn settled(&self, now: Duration, targets: &[Target]) -> bool {
+        if self.backoff.active(now) {
+            return false;
+        }
+        let (operate_badge, decide_badge) = (self.badge_for(true), self.badge_for(false));
+        targets.iter().all(|target| {
+            let total =
+                self.scoped_badge(&target.device, target.operate)
+                    .unwrap_or(if target.operate {
+                        operate_badge
+                    } else {
+                        decide_badge
+                    });
+            self.devices.get(&target.device).is_some_and(|state| {
+                state.generation == target.generation
+                    && !state.backoff.active(now)
+                    && !state.has_pending()
+                    && state.accepted_badge == Some(total)
+            })
+        })
+    }
+
     /// What content the alert for `newest` on `host` would show, as the
     /// queue is known now (the caller decides consent).
     pub(super) fn content(&self, host: &str, newest: &Key) -> Option<Content> {

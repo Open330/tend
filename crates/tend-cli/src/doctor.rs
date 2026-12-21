@@ -827,6 +827,36 @@ async fn check_collaboration(socket: &Path) -> Vec<CheckResult> {
     results
 }
 
+fn stale_claimed_line(health: &tend::collaboration::CollaborationHealth) -> String {
+    let examples = if health.example_stale_claimed_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Examples: {}.",
+            health.example_stale_claimed_ids.join(", ")
+        )
+    };
+    format!(
+        "{} ordinary agent request(s) claimed over 24h ago without a reply (not interrupted; human and Tend questions excluded).{} Inspect with `tend msg list --request-id REQUEST --full` and check the claimant's pane or existing work. A long claim does not show the work stopped; do not blindly resend.",
+        health.stale_claimed, examples
+    )
+}
+
+fn awaiting_registration_line(health: &tend::collaboration::CollaborationHealth) -> String {
+    let examples = if health.example_awaiting_registration_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Examples: {}.",
+            health.example_awaiting_registration_ids.join(", ")
+        )
+    };
+    format!(
+        "{} request(s) queued over 5m for a pane whose agent has not registered a session yet (separate from the 24h backlog; older ones may appear there too).{} Delivery waits for that pane's agent to register; it is not waiting on a primary turn. Inspect with `tend msg list --request-id REQUEST --full` and look at the addressed pane: a slow or stuck agent start keeps these queued. This does not show the process is gone; do not blindly resend.",
+        health.awaiting_registration, examples
+    )
+}
+
 fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<CheckResult> {
     let mut results = synthetic_verdicts(&health.synthetic_agents);
     results.push(if health.interrupted_requests == 0 && health.pending_recovery_decisions == 0 {
@@ -841,6 +871,14 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
     } else {
         CheckResult::Warn(format!("{} ordinary queued request(s) older than 24h; {} quiet undelivered notice(s) eligible for selective cleanup ({}). Preview with `tend msg expire --older-than 24h --quiet-only --request-id REQUEST --dry-run`; remove `--dry-run` only after reviewing. Other requests require individual review.",health.stale_queued,health.stale_quiet_notices,health.example_quiet_notice_ids.join(", ")))
     });
+    // Older daemons omit the count; reporting nothing keeps them from
+    // looking healthier than they are.
+    if health.awaiting_registration > 0 {
+        results.push(CheckResult::Warn(awaiting_registration_line(health)));
+    }
+    if health.stale_claimed > 0 {
+        results.push(CheckResult::Warn(stale_claimed_line(health)));
+    }
     for week in &health.weekly_outcomes {
         results.push(outcome_line(week));
         if let Some(worker) = &week.worker_delivery {
@@ -850,6 +888,7 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
                 worker.slow_claim_early_evidence, worker.slow_claim_late_evidence,
                 worker.slow_claim_no_evidence,
             )));
+            results.extend(slow_claim_causes_line(worker).map(CheckResult::Ok));
             let timings = &worker.timings;
             let stages: Vec<_> = [
                 ("send to recorded wake/offer", &timings.created_to_evidence),
@@ -877,8 +916,47 @@ fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<Che
                 )));
             }
         }
+        results.extend(primary_delivery_line(week).map(CheckResult::Ok));
     }
     results
+}
+
+/// Slow Worker claims grouped by retained evidence (send-time recipient
+/// state and whether a wake/offer was recorded by 5m). Buckets are hints,
+/// not proven causes, so the line says so and names how to inspect one.
+/// `None` when there are no slow claims or the daemon predates the split.
+fn slow_claim_causes_line(worker: &tend::collaboration::WorkerDeliveryOutcome) -> Option<String> {
+    let causes = worker.slow_claim_causes.as_ref()?;
+    let total = causes.busy_at_send
+        + causes.transport_unacted
+        + causes.idle_without_transport
+        + causes.unknown;
+    (total > 0).then(|| {
+        format!(
+            "slow worker claims by retained evidence (hints, not proven causes; state is a send-time snapshot): {} recorded Working at send with no wake/offer by 5m (consistent with waiting for a turn boundary), {} wake/offer recorded by 5m but claimed later (not recorded whether the model saw it), {} recorded Idle at send with no wake/offer by 5m, {} send-time state not retained; to inspect one, `tend msg list --scope all --request-id REQUEST --full`",
+            causes.busy_at_send,
+            causes.transport_unacted,
+            causes.idle_without_transport,
+            causes.unknown,
+        )
+    })
+}
+
+/// Kept apart from Worker delivery: a primary is protected and only takes
+/// user-authorized work at its turn boundary.
+fn primary_delivery_line(week: &tend::collaboration::WeeklyOutcome) -> Option<String> {
+    let primary = week.primary_delivery.as_ref()?;
+    let claim = match &primary.created_to_claim {
+        Some(stage) => format!(
+            "send to claim p50/p95 {}/{} ms (n={})",
+            stage.p50_ms, stage.p95_ms, stage.samples
+        ),
+        None => "no claims".to_string(),
+    };
+    Some(format!(
+        "user-authorized requests to a primary {}..{}: {} sent, {} still queued over 5m, {} claimed after 5m; {claim}",
+        week.since, week.until, primary.requests, primary.still_queued_over_5m, primary.slow_claims,
+    ))
 }
 
 /// One informational line per rolling week of agent requests that expected a
@@ -919,12 +997,18 @@ fn synthetic_verdicts(
 ) -> Vec<CheckResult> {
     let mut results = Vec::new();
     for (bucket, explanation) in [
-        (&diagnostics.unbound_hooks,"pane observed but hook session not correlated; trigger an agent event and review hook configuration"),
+        (&diagnostics.unbound_hooks,"pane(s) observed running an agent whose hook session is not correlated. In each pane, submit any prompt so a hook fires; if it stays uncorrelated, check the Hooks lines in this report (a missing hook: `tend init`; Codex hooks awaiting review: open Codex there and trust them), then restart that agent so it loads the current hooks. Only that pane's tracking is affected"),
         (&diagnostics.unobserved_backend,"record(s) from a backend this daemon does not observe; review backend scope and orphan retention, not agent hooks"),
         (&diagnostics.unseen_panes,"record(s) absent from a recent complete pane inventory; verify topology and allow reconciliation, not an agent restart"),
         (&diagnostics.unknown,"record(s) with unavailable, stale or incomplete topology evidence; hook correlation is unknown"),
     ] {
-        if bucket.count > 0 { results.push(CheckResult::Warn(format!("{} {explanation} ({})",bucket.count,bucket.examples.join(", ")))); }
+        if bucket.count > 0 {
+            results.push(CheckResult::Warn(format!(
+                "{} {explanation} ({})",
+                bucket.count,
+                bounded_examples(&bucket.examples, bucket.count)
+            )));
+        }
     }
     if diagnostics.unknown.count > 0 {
         results.push(CheckResult::Warn(format!("cached topology age: {:?} ms; freshness budget: {} ms; invalidated: {}. Recheck with an explicit agent lookup refresh when fresh evidence is needed",diagnostics.inventory_age_ms,diagnostics.max_inventory_age_ms,diagnostics.inventory_invalidated)));
@@ -936,6 +1020,24 @@ fn synthetic_verdicts(
     }
     results
 }
+
+/// Examples joined, capped at [`MAX_EXAMPLES`], with how many more there
+/// are when `total` exceeds what is shown.
+fn bounded_examples<S: AsRef<str>>(examples: &[S], total: usize) -> String {
+    let shown: Vec<&str> = examples
+        .iter()
+        .take(MAX_EXAMPLES)
+        .map(AsRef::as_ref)
+        .collect();
+    let rest = total.saturating_sub(shown.len());
+    if rest == 0 {
+        shown.join(", ")
+    } else {
+        format!("{}, +{rest} more", shown.join(", "))
+    }
+}
+
+const MAX_EXAMPLES: usize = 5;
 
 /// Workers tend launched that are in error or long idle. `None` when the
 /// daemon does not answer or predates the inventory.
@@ -971,7 +1073,7 @@ fn workers_verdict(inventory: &tend::collaboration::WorkerInventory) -> CheckRes
         format!(
             "; {} possibly overlapping ({}), which can be deliberate",
             overlap.len(),
-            overlap.join(", ")
+            bounded_examples(&overlap, overlap.len())
         )
     };
     if error.is_empty() && idle.is_empty() {
@@ -985,19 +1087,36 @@ fn workers_verdict(inventory: &tend::collaboration::WorkerInventory) -> CheckRes
         parts.push(format!(
             "{} in error ({}) — never reused, so a new worker may be spawned beside it",
             error.len(),
-            error.join(", ")
+            bounded_examples(&error, error.len())
         ));
     }
     if !idle.is_empty() {
+        // Idle is not the same as retirable: a worker holding a request is
+        // kept by tendd however long it has been idle.
+        let quiet = inventory
+            .workers
+            .iter()
+            .filter(|w| {
+                w.flags.contains(&WorkerFlag::LongIdle)
+                    && w.queued_requests == 0
+                    && w.claimed_requests == 0
+            })
+            .count();
         parts.push(format!(
-            "{} observed idle over {}h ({})",
+            "{} observed idle over {}h ({}), {quiet} of them holding no open request",
             idle.len(),
             inventory.idle_threshold_secs / 3600,
-            idle.join(", ")
+            bounded_examples(&idle, idle.len())
         ));
     }
+    let next = if idle.is_empty() && !error.is_empty() {
+        "Review with `tend workers`; `tend workers prune --error` previews retiring errored ones"
+    } else {
+        "Review with `tend workers`; `tend workers prune` previews which tendd would actually \
+         retire (a dry run; nothing quits without --execute, and --limit N bounds a run)"
+    };
     CheckResult::Warn(format!(
-        "{total} live worker(s): {}{overlap_note}. Review with `tend workers`",
+        "{total} live worker(s): {}{overlap_note}. {next}",
         parts.join("; ")
     ))
 }
@@ -2112,6 +2231,81 @@ mod tests {
         assert!(message.contains("can be deliberate"), "{message}");
     }
 
+    #[test]
+    fn many_idle_workers_stay_one_bounded_line_that_separates_idle_from_retirable() {
+        use tend::collaboration::{WorkerFlag, WorkerInventory};
+        let mut workers: Vec<_> = (0..14)
+            .map(|i| worker(&format!("rmux:%{i}"), vec![WorkerFlag::LongIdle]))
+            .collect();
+        workers[0].queued_requests = 1;
+        workers[1].claimed_requests = 1;
+        workers.push(worker("rmux:%99", vec![]));
+        let CheckResult::Warn(message) = workers_verdict(&WorkerInventory {
+            workers,
+            idle_threshold_secs: 24 * 3600,
+            recorded_grants: 0,
+        }) else {
+            panic!("long idle warns");
+        };
+        assert!(
+            message.contains(
+                "14 observed idle over 24h (rmux:%0, rmux:%1, rmux:%2, rmux:%3, rmux:%4, +9 more), \
+                 12 of them holding no open request"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("rmux:%13"), "{message}");
+        assert!(
+            message.contains("`tend workers prune` previews"),
+            "{message}"
+        );
+        assert!(
+            message.contains("nothing quits without --execute"),
+            "{message}"
+        );
+        // Errors alone point at the errored preview, not the idle one.
+        let CheckResult::Warn(message) = workers_verdict(&WorkerInventory {
+            workers: vec![worker("rmux:%7", vec![WorkerFlag::Error])],
+            idle_threshold_secs: 24 * 3600,
+            recorded_grants: 0,
+        }) else {
+            panic!("errors warn");
+        };
+        assert!(message.contains("tend workers prune --error"), "{message}");
+    }
+
+    #[test]
+    fn uncorrelated_hook_panes_get_steps_and_bounded_examples() {
+        use tend::agent_directory::{SyntheticBucket, SyntheticDiagnostics};
+        let diagnostics = SyntheticDiagnostics {
+            unbound_hooks: SyntheticBucket {
+                count: 3,
+                examples: vec!["sock:%1".into(), "sock:%2".into(), "sock:%3".into()],
+            },
+            unseen_panes: SyntheticBucket {
+                count: 9,
+                examples: vec!["?:%4".into(), "?:%5".into(), "?:%6".into()],
+            },
+            ..SyntheticDiagnostics::default()
+        };
+        let results = synthetic_verdicts(&diagnostics);
+        let [CheckResult::Warn(hooks), CheckResult::Warn(unseen)] = results.as_slice() else {
+            panic!("expected two warnings, got {}", results.len());
+        };
+        assert!(hooks.starts_with("3 pane(s) observed"), "{hooks}");
+        assert!(hooks.contains("submit any prompt"), "{hooks}");
+        assert!(hooks.contains("`tend init`"), "{hooks}");
+        assert!(hooks.contains("restart that agent"), "{hooks}");
+        assert!(hooks.ends_with("(sock:%1, sock:%2, sock:%3)"), "{hooks}");
+        // The daemon sends at most three examples; the rest are counted.
+        assert!(unseen.ends_with("(?:%4, ?:%5, ?:%6, +6 more)"), "{unseen}");
+        assert!(matches!(
+            synthetic_verdicts(&SyntheticDiagnostics::default()).as_slice(),
+            [CheckResult::Ok(_)]
+        ));
+        assert_eq!(bounded_examples(&["a"; 7], 7), "a, a, a, a, a, +2 more");
+    }
+
     /// A shell rc autostart is the supported setup without systemd.
     #[test]
     fn a_shellrc_autostart_is_healthy_without_systemd() {
@@ -2164,6 +2358,70 @@ mod tests {
     }
 
     #[test]
+    fn health_verdicts_report_long_claims_separately_without_resend_advice() {
+        let mut health = tend::collaboration::CollaborationHealth::default();
+        let quiet = health_verdicts(&health);
+        assert!(!quiet
+            .iter()
+            .any(|r| message(r).contains("claimed over 24h")));
+        health.stale_claimed = 5;
+        health.example_stale_claimed_ids = vec!["claimed-a".into(), "claimed-b".into()];
+        let results = health_verdicts(&health);
+        assert_eq!(results.len(), quiet.len() + 1);
+        let line = results
+            .iter()
+            .find(|r| message(r).contains("claimed over 24h"))
+            .expect("stale claim line");
+        assert!(matches!(line, CheckResult::Warn(_)));
+        let text = message(line);
+        assert!(text.contains("5 ordinary agent request(s)"), "{text}");
+        assert!(text.contains("claimed-a, claimed-b"), "{text}");
+        assert!(text.contains("not interrupted"), "{text}");
+        assert!(text.contains("do not blindly resend"), "{text}");
+        assert!(!text.contains("msg expire"), "{text}");
+        // Interruptions keep their own line and count.
+        assert!(results
+            .iter()
+            .any(|r| message(r).contains("no interrupted original")));
+        health.example_stale_claimed_ids.clear();
+        assert!(!stale_claimed_line(&health).contains("Examples"));
+    }
+
+    #[test]
+    fn health_verdicts_warn_early_about_unregistered_recipients_apart_from_backlog() {
+        let mut health = tend::collaboration::CollaborationHealth::default();
+        let quiet = health_verdicts(&health);
+        assert!(!quiet
+            .iter()
+            .any(|r| message(r).contains("has not registered a session")));
+        health.awaiting_registration = 2;
+        health.example_awaiting_registration_ids = vec!["pending-a".into(), "pending-b".into()];
+        let results = health_verdicts(&health);
+        assert_eq!(results.len(), quiet.len() + 1);
+        // The 24h backlog line is untouched by the early signal.
+        assert!(results
+            .iter()
+            .any(|r| message(r).contains("no ordinary queued request has waited over 24h")));
+        let line = results
+            .iter()
+            .find(|r| message(r).contains("not registered"))
+            .expect("awaiting registration line");
+        assert!(matches!(line, CheckResult::Warn(_)));
+        let text = message(line);
+        assert!(text.contains("2 request(s) queued over 5m"), "{text}");
+        assert!(text.contains("pending-a, pending-b"), "{text}");
+        assert!(text.contains("not waiting on a primary turn"), "{text}");
+        assert!(text.contains("does not show the process is gone"), "{text}");
+        assert!(
+            text.contains("tend msg list --request-id REQUEST --full"),
+            "{text}"
+        );
+        assert!(!text.contains("msg expire"), "{text}");
+        health.example_awaiting_registration_ids.clear();
+        assert!(!awaiting_registration_line(&health).contains("Examples"));
+    }
+
+    #[test]
     fn weekly_outcomes_are_informational_lines_with_shares() {
         let health = tend::collaboration::CollaborationHealth {
             weekly_outcomes: vec![tend::collaboration::WeeklyOutcome {
@@ -2178,6 +2436,7 @@ mod tests {
                 wake_unsubmitted: 1,
                 other_interruptions: 0,
                 worker_delivery: None,
+                primary_delivery: None,
             }],
             ..Default::default()
         };
@@ -2196,6 +2455,78 @@ mod tests {
         assert!(
             text.contains("1 wake_unsubmitted (2%)") || text.contains("1 wake_unsubmitted (3%)"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn primary_delivery_has_its_own_weekly_line() {
+        let week = |primary: serde_json::Value| -> tend::collaboration::WeeklyOutcome {
+            serde_json::from_value(serde_json::json!({
+                "since": "2026-12-09", "until": "2026-12-16", "requests": 3, "replied": 0,
+                "expired": 0, "open": 3, "reply_overdue": 0, "wake_unsubmitted": 0,
+                "other_interruptions": 0, "primary_delivery": primary
+            }))
+            .unwrap()
+        };
+        let health = tend::collaboration::CollaborationHealth {
+            weekly_outcomes: vec![week(serde_json::json!({
+                "requests": 3, "still_queued_over_5m": 1, "slow_claims": 1,
+                "created_to_claim": {"samples": 2, "p50_ms": 120_000, "p95_ms": 540_000}
+            }))],
+            ..Default::default()
+        };
+        let text = message(health_verdicts(&health).last().unwrap()).to_string();
+        assert!(
+            text.contains("user-authorized requests to a primary 2026-12-09..2026-12-16: 3 sent, 1 still queued over 5m, 1 claimed after 5m; send to claim p50/p95 120000/540000 ms (n=2)"),
+            "{text}"
+        );
+        assert!(!text.contains("worker"), "{text}");
+        // Older daemons omit fields; nothing is fabricated.
+        let legacy = week(serde_json::json!({}));
+        assert!(primary_delivery_line(&legacy).unwrap().contains("0 sent"));
+        let mut absent = legacy;
+        absent.primary_delivery = None;
+        assert_eq!(primary_delivery_line(&absent), None);
+    }
+
+    #[test]
+    fn slow_worker_claims_report_evidence_buckets_not_causes() {
+        let worker = |causes: serde_json::Value| -> tend::collaboration::WorkerDeliveryOutcome {
+            let mut value = serde_json::json!({
+                "requests": 28, "still_queued_over_5m": 0, "slow_claim_early_evidence": 3,
+                "slow_claim_late_evidence": 18, "slow_claim_no_evidence": 1
+            });
+            if !causes.is_null() {
+                value["slow_claim_causes"] = causes;
+            }
+            serde_json::from_value(value).unwrap()
+        };
+        let line = slow_claim_causes_line(&worker(serde_json::json!({
+            "busy_at_send": 17, "transport_unacted": 3, "idle_without_transport": 1, "unknown": 1
+        })))
+        .unwrap();
+        assert!(line.contains("17 recorded Working at send"), "{line}");
+        assert!(line.contains("3 wake/offer recorded by 5m"), "{line}");
+        assert!(line.contains("1 recorded Idle at send"), "{line}");
+        assert!(line.contains("1 send-time state not retained"), "{line}");
+        assert!(line.contains("not proven causes"), "{line}");
+        assert!(
+            line.contains("tend msg list --scope all --request-id"),
+            "{line}"
+        );
+        // Retained markers cannot prove a cause or that a wait was expected.
+        for overclaim in ["expected", "transport loss", "delivery stall", "by cause"] {
+            assert!(!line.contains(overclaim), "{overclaim}: {line}");
+        }
+        // An older daemon has no split: nothing is fabricated as all-zero.
+        assert_eq!(
+            slow_claim_causes_line(&worker(serde_json::Value::Null)),
+            None
+        );
+        assert_eq!(
+            slow_claim_causes_line(&worker(serde_json::json!({}))),
+            None,
+            "no slow claims, no line"
         );
     }
 

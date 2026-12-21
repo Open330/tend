@@ -8,9 +8,12 @@
 //! broadcast (`FleetStore::subscribe`): every host insert or visible change
 //! publishes there. Once a device has opened a stream, every published
 //! change carries a fingerprint of what a device reads of that host (the
-//! route's own cut, without the fields that move on their own: the host's
-//! `last_seen_at` and each agent's `last_activity_at`), computed once by
-//! the store for all streams ([`device_digest`]). Each stream remembers the
+//! route's own answer, [`super::operate::device_fleet`], without the fields
+//! that move on their own: the host's `last_seen_at` and each agent's
+//! `last_activity_at`), computed once by the store for all streams
+//! ([`device_digest`]). Since that answer hides an external participant's
+//! agent's moments and another host's free text, an external participant's
+//! agent moving only a moment it hides signals nothing. Each stream remembers the
 //! fingerprint per host and signals an update whose fingerprint differs,
 //! so a busy Fleet whose agents only tick their activity clocks (and hosts
 //! their relay pings, latency, panes the device never sees) is quiet; a
@@ -18,7 +21,9 @@
 //! update carries the host as it was then, so a state that came and went
 //! again (one a fetch may have caught) is signalled too. Mailbox-only
 //! notices are skipped without a look; the app's slow poll picks up the
-//! timestamps. On the wire (`text/event-stream`):
+//! timestamps, and timestamp-only changes are never published (a host's
+//! `last_seen_at` moving alone, the snapshot's `generated_at`). On the wire
+//! (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
@@ -140,35 +145,54 @@ fn visible(update: &FleetUpdate) -> bool {
 /// that move on their own: two equal fingerprints answer the same to
 /// `/api/device/fleet` but for timestamps. The host's own fields come from
 /// its whole serialization (its remote observation, if any, is replaced by
-/// `agents`), so the route's field lists decide what counts.
+/// `agents`), so the route's own projection decides what counts.
 pub(super) fn fingerprint(host: Option<(&FleetHostSnapshot, &[Agent])>) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let seen = host.and_then(|(host, agents)| {
         let mut host = serde_json::to_value(host).ok()?;
         let agents = serde_json::to_value(agents).ok()?;
         host.as_object_mut()?
             .insert("remote".into(), json!({ "agents": agents }));
-        Some(super::operate::cut(&json!({ "hosts": [host] })))
+        Some(json!({ "hosts": [host] }))
     });
-    match seen {
-        Some(mut seen) => {
-            if let Some(host) = seen["hosts"].get_mut(0).and_then(Value::as_object_mut) {
-                host.remove("last_seen_at");
-                if let Some(agents) = host
-                    .get_mut("remote")
-                    .and_then(|remote| remote.get_mut("agents"))
-                    .and_then(Value::as_array_mut)
-                {
-                    for agent in agents.iter_mut().filter_map(Value::as_object_mut) {
-                        agent.remove("last_activity_at");
-                    }
-                }
-            }
-            seen["hosts"].to_string().hash(&mut hasher);
-        }
-        None => "absent".hash(&mut hasher),
+    if let Some(seen) = seen {
+        answer_digest(seen)
+    } else {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "absent".hash(&mut hasher);
+        hasher.finish()
     }
+}
+
+/// A digest of `/api/device/fleet`'s hosts for a serialized snapshot
+/// ([`super::operate::device_fleet`], which hides an external
+/// participant's agent's moments and another host's free text), without
+/// the moments that move on their own (`generated_at`, a host's
+/// `last_seen_at`, an agent's `last_activity_at`).
+pub(super) fn answer_digest(snapshot: Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut answer = super::operate::device_fleet(snapshot);
+    for host in answer
+        .get_mut("hosts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        host.remove("last_seen_at");
+        for agent in host
+            .get_mut("remote")
+            .and_then(|remote| remote.get_mut("agents"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            agent.remove("last_activity_at");
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    answer["hosts"].to_string().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -428,6 +452,53 @@ pub(super) async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent an external participant woke and an ordinary one: the
+    /// woken agent's moments moving alone leave the device's answer digest
+    /// the same (no `changed` signal), as do a new `generated_at` and a
+    /// host's `last_seen_at`; the ordinary agent's moment moving changes it.
+    #[test]
+    fn only_a_change_the_devices_answer_shows_moves_its_digest() {
+        let wake = format!(
+            "[tend:dispatch-secret-1] @muse{}an update on your assignment.\n\nMerged?",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let snapshot = |woken: &str, ordinary: &str, seen: &str| {
+            json!({
+                "generated_at": seen,
+                "hosts": [{"alias": "this", "local": true, "state": "online", "last_seen_at": seen,
+                    "remote": {"agents": [
+                        {"agent_session_id": "woken", "state": "idle", "last_prompt": wake.clone(),
+                         "started_at": "2026-11-16T00:00:00Z", "state_entered_at": woken,
+                         "last_activity_at": woken},
+                        {"agent_session_id": "ordinary", "state": "idle", "last_prompt": "fix toast",
+                         "started_at": "2026-11-16T00:00:00Z", "state_entered_at": ordinary,
+                         "last_activity_at": ordinary},
+                    ]}}],
+            })
+        };
+        let base = answer_digest(snapshot(
+            "2026-11-16T00:10:00Z",
+            "2026-11-16T00:05:00Z",
+            "2026-11-16T01:00:00Z",
+        ));
+        assert_eq!(
+            base,
+            answer_digest(snapshot(
+                "2026-11-16T00:50:00Z",
+                "2026-11-16T00:05:00Z",
+                "2026-11-16T01:05:00Z"
+            ))
+        );
+        assert_ne!(
+            base,
+            answer_digest(snapshot(
+                "2026-11-16T00:10:00Z",
+                "2026-11-16T00:06:00Z",
+                "2026-11-16T01:00:00Z"
+            ))
+        );
+    }
 
     #[test]
     fn the_first_change_after_a_quiet_window_is_sent_at_once() {

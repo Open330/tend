@@ -249,8 +249,34 @@ pub(super) enum SwapEnd {
 enum Performed {
     Done,
     Failed,
+    /// Attempted and could not be done, with a stable code saying where.
+    FailedAt(&'static str),
+    /// A fresh pre-send check found nothing safe to do; nothing was sent.
+    /// The ledger marks this waiting episode as handled.
+    Skipped(&'static str),
     /// Its pane was busy; nothing was done, and it is tried again later.
     Busy,
+}
+
+// Stable, non-sensitive detail codes for `confirm_selected_yes`. Never a
+// screen excerpt or command: only where the check stopped.
+const ENTER_CHOICE_NOT_VISIBLE: &str = "choice_not_visible";
+const ENTER_APPROVAL_NOT_MATCHED: &str = "approval_not_matched";
+const ENTER_RULE_REMOVED: &str = "rule_removed";
+const ENTER_CONFIGURATION_CHANGED: &str = "configuration_changed";
+const ENTER_RULE_INACTIVE: &str = "rule_inactive";
+const ENTER_AGENT_GONE: &str = "agent_gone";
+const ENTER_AGENT_STATE_CHANGED: &str = "agent_state_changed";
+const ENTER_PANE_HOST_UNKNOWN: &str = "pane_host_unknown";
+const ENTER_BACKEND_UNAVAILABLE: &str = "backend_unavailable";
+const ENTER_CAPTURE_TIMEOUT: &str = "capture_timeout";
+const ENTER_CAPTURE_TASK_FAILED: &str = "capture_task_failed";
+const ENTER_CAPTURE_UNAVAILABLE: &str = "capture_unavailable";
+const ENTER_SEND_FAILED: &str = "send_failed";
+
+/// The ledger detail for an action that failed at `code`.
+fn action_failed_detail(code: &str) -> String {
+    format!("{}: {code}", SkipReason::ActionFailed)
 }
 
 /// Where a swap firing stands after it asks to be admitted.
@@ -373,7 +399,31 @@ impl AutomationEngine {
         } else {
             subjects_from(&agents, &[])
         };
+        self.collect_handled_episodes(&subjects, now).await;
         self.arm_all(&rules, &subjects, now).await;
+    }
+
+    /// Let the ledger drop handled episodes the registry proves are over.
+    /// Only the whole-registry pass may do this: a single transition does
+    /// not show every row, and a row missing from `subjects` only ever
+    /// keeps its records (see `AutomationLedger::retain_live_episodes`).
+    async fn collect_handled_episodes(
+        &self,
+        subjects: &[AutomationSubject],
+        now: time::OffsetDateTime,
+    ) {
+        let live: Vec<(String, String)> = subjects
+            .iter()
+            .filter_map(|subject| subject.pane.clone().map(|pane| (pane, subject.episode())))
+            .collect();
+        let collected = self
+            .automation
+            .ledger()
+            .retain_live_episodes(&live, now)
+            .await;
+        if collected > 0 {
+            tracing::debug!(collected, "automation handled episodes collected");
+        }
     }
 
     async fn arm_all(
@@ -549,23 +599,23 @@ impl AutomationEngine {
                     self.fire_swap(*confirmed, rule, revision, key, now).await;
                     return;
                 }
-                let delivered = match self.perform(&confirmed).await {
-                    Performed::Done => true,
-                    Performed::Failed => false,
+                let (outcome, detail) = match self.perform(&confirmed).await {
+                    Performed::Done => (AutomationOutcome::Fired, confirmed.text.clone()),
+                    Performed::Failed => (
+                        AutomationOutcome::Failed,
+                        Some(SkipReason::ActionFailed.to_string()),
+                    ),
+                    Performed::FailedAt(code) => {
+                        (AutomationOutcome::Failed, Some(action_failed_detail(code)))
+                    }
+                    Performed::Skipped(code) => (
+                        AutomationOutcome::Skipped,
+                        Some(format!("{}{code}", tend::automation::PRESS_ENTER_CHECKED)),
+                    ),
                     Performed::Busy => {
                         self.requeue(*confirmed, rule, revision, now + AUTOMATION_BUSY_DEFER);
                         return;
                     }
-                };
-                let outcome = if delivered {
-                    AutomationOutcome::Fired
-                } else {
-                    AutomationOutcome::Failed
-                };
-                let detail = if delivered {
-                    confirmed.text.clone()
-                } else {
-                    Some(SkipReason::ActionFailed.to_string())
                 };
                 tracing::info!(
                     rule = %confirmed.rule,
@@ -778,6 +828,13 @@ impl AutomationEngine {
                         execution = "action_failed".into();
                         outcome = AutomationOutcome::Failed;
                     }
+                    Performed::FailedAt(code) => {
+                        execution = action_failed_detail(code);
+                        outcome = AutomationOutcome::Failed;
+                    }
+                    // Like a refused re-check: the judgment keeps its
+                    // episode, and the execution says why nothing was sent.
+                    Performed::Skipped(code) => execution = code.into(),
                     Performed::Busy => {
                         self.deferred_judgments.push_back(completed);
                         return;
@@ -901,7 +958,7 @@ impl AutomationEngine {
         };
         let done = match firing.action {
             AutomationAction::PressEnter => {
-                self.confirm_selected_yes(firing, io_guard.clone()).await
+                return self.confirm_selected_yes(firing, io_guard).await;
             }
             AutomationAction::SendPrompt => {
                 let Some(text) = firing.text.as_deref() else {
@@ -1150,10 +1207,10 @@ impl AutomationEngine {
         &self,
         firing: &PlannedFiring,
         io_guard: Option<WorkerIoGuard>,
-    ) -> bool {
+    ) -> Performed {
         let revision = *self.automation.subscribe().borrow();
         let Some(kind) = tend::backend::pane_id_host_kind(&firing.pane) else {
-            return false;
+            return Performed::FailedAt(ENTER_PANE_HOST_UNKNOWN);
         };
         let Some(backend) = self
             .backends
@@ -1161,36 +1218,36 @@ impl AutomationEngine {
             .find(|backend| backend.kind() == kind)
             .cloned()
         else {
-            return false;
+            return Performed::FailedAt(ENTER_BACKEND_UNAVAILABLE);
         };
         let pane = firing.pane.clone();
         let socket = firing.socket.clone();
         let capture =
             tokio::task::spawn_blocking(move || backend.capture_pane_on(socket.as_deref(), &pane));
-        let Ok(Ok(Some(screen))) =
-            tokio::time::timeout(std::time::Duration::from_secs(3), capture).await
-        else {
-            return false;
+        let screen = match tokio::time::timeout(std::time::Duration::from_secs(3), capture).await {
+            Ok(Ok(Some(screen))) => screen,
+            Ok(Ok(None)) => return Performed::FailedAt(ENTER_CAPTURE_UNAVAILABLE),
+            Ok(Err(_)) => return Performed::FailedAt(ENTER_CAPTURE_TASK_FAILED),
+            Err(_) => return Performed::FailedAt(ENTER_CAPTURE_TIMEOUT),
         };
         if !tend::automation_choice::affirmative_choice_visible(&screen) {
-            return false;
+            return Performed::Skipped(ENTER_CHOICE_NOT_VISIBLE);
         }
         let config = self.automation.config().await;
         let Some(rule) = config.rule_named(&firing.rule) else {
-            return false;
+            return Performed::Skipped(ENTER_RULE_REMOVED);
         };
-        if revision != *self.automation.subscribe().borrow() {
-            return false;
-        }
-        if !config.active_at(time::OffsetDateTime::now_utc())
-            || !rule.enabled
+        if revision != *self.automation.subscribe().borrow()
             || rule.action != AutomationAction::PressEnter
         {
-            return false;
+            return Performed::Skipped(ENTER_CONFIGURATION_CHANGED);
+        }
+        if !config.active_at(time::OffsetDateTime::now_utc()) || !rule.enabled {
+            return Performed::Skipped(ENTER_RULE_INACTIVE);
         }
 
         let Some(agent) = self.store.by_session(&firing.agent_session_id).await else {
-            return false;
+            return Performed::Skipped(ENTER_AGENT_GONE);
         };
         let subject = AutomationSubject::from_agent(&agent);
         if subject.pane.as_deref() != Some(firing.pane.as_str())
@@ -1198,7 +1255,7 @@ impl AutomationEngine {
             || subject.episode() != firing.episode
             || !subject.satisfies(tend::automation::AutomationCondition::WaitingInput)
         {
-            return false;
+            return Performed::Skipped(ENTER_AGENT_STATE_CHANGED);
         }
         // A rule that names the command confirms only that command: the one
         // the agent's hook reported must be the one in the dialog on this
@@ -1209,10 +1266,14 @@ impl AutomationEngine {
                 agent.pending_command.as_deref(),
                 pattern,
             ) {
-                return false;
+                return Performed::Skipped(ENTER_APPROVAL_NOT_MATCHED);
             }
         }
-        send_automation_text(&self.backends, firing, "\r", io_guard.clone()).await
+        if send_automation_text(&self.backends, firing, "\r", io_guard.clone()).await {
+            Performed::Done
+        } else {
+            Performed::FailedAt(ENTER_SEND_FAILED)
+        }
     }
 
     /// The registry row behind a firing, as the live store has it now.

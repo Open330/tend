@@ -68,6 +68,7 @@ impl CollaborationStore {
         };
         let mut rows = Vec::new();
         let mut receipts = Vec::new();
+        let device = action.surface == crate::collaboration_audit::DEVICE_SURFACE;
         for item in &action.items {
             let item = item.clone();
             let Some(request) = snapshot.get(&item.id) else {
@@ -92,7 +93,7 @@ impl CollaborationStore {
                 ));
                 continue;
             }
-            let mut receipt = eligible_receipt(item, request);
+            let mut receipt = eligible_receipt(item, request, device);
             if action.confirm
                 && ((kind == older::Kind::Fyi && request.seen.is_some())
                     || request
@@ -141,17 +142,31 @@ impl CollaborationStore {
     }
 }
 
-fn eligible_receipt(item: older::Fence, request: &CollaborationRequest) -> older::Receipt {
-    let title = request
+/// A question's Older receipt. For a paired device (`device`, the `ios`
+/// surface) the whole source text is classified before it is cut to a
+/// title (a stored full-format wake used as a body carries its external
+/// marker past the cut): such a text reads as the generic question title.
+/// The operator's title is as before.
+fn eligible_receipt(
+    item: older::Fence,
+    request: &CollaborationRequest,
+    device: bool,
+) -> older::Receipt {
+    let source = request
         .decision
         .as_ref()
         .and_then(|decision| decision.needed.as_deref())
         .filter(|text| !text.trim().is_empty())
         .unwrap_or(&request.body);
+    let title = if device && crate::collaboration::stale_external_text(source) {
+        older::GENERIC_QUESTION_TITLE.to_owned()
+    } else {
+        older::preview_title(source)
+    };
     older::Receipt {
         item,
         status: older::Status::Eligible,
-        title: Some(older::preview_title(title)),
+        title: Some(title),
         reason: None,
     }
 }
@@ -204,5 +219,49 @@ fn reply(status: RequestStatus, body: &str, at: OffsetDateTime) -> Collaboration
         operator_approval: None,
         report: None,
         artifacts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collaboration::{Participant, RoomId};
+
+    /// A legacy full-format wake stored as a question's body, its external
+    /// marker past the 240-character title cut: a device's Older receipt is
+    /// classified on the whole body (generic), the operator's title is cut
+    /// as before.
+    #[test]
+    fn a_devices_older_title_is_classified_before_the_cut() {
+        let header = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).";
+        let body = format!(
+            "{header} {}\n\n[tend:dispatch-secret-1] @muse (external participant) posted an update: done",
+            "x".repeat(300)
+        );
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let request: CollaborationRequest = serde_json::from_value(serde_json::json!({
+            "id": "req_q", "kind": "question", "body": body, "expects_reply": true,
+            "work_mode": "read_only", "status": "queued",
+            "created_at": "2026-10-21T06:47:00Z",
+            "from": Participant::console(room.clone()), "to": Participant::console(room),
+        }))
+        .unwrap();
+        let fence = || older::Fence {
+            id: "req_q".into(),
+            kind: older::Kind::Question,
+            generation: 1,
+        };
+        let owner = eligible_receipt(fence(), &request, false).title.unwrap();
+        assert!(owner.starts_with(header), "{owner}");
+        assert!(
+            !owner.contains("external participant"),
+            "the marker is past the cut"
+        );
+        let device = eligible_receipt(fence(), &request, true).title.unwrap();
+        assert_eq!(device, older::GENERIC_QUESTION_TITLE);
     }
 }

@@ -55,6 +55,11 @@ pub(super) enum RequestBody {
     Snapshot {
         #[serde(default)]
         launch_identity: bool,
+        /// Write each agent with its own list of the fields a reader other
+        /// than the operator never gets (a Fleet relay's public agent view,
+        /// [`crate::state::Agent::public_omit`]).
+        #[serde(default)]
+        public_omissions: bool,
     },
     InvalidateAgentDirectory,
     AgentFind {
@@ -151,6 +156,15 @@ pub(super) enum RequestBody {
         session_id: String,
         choice: crate::provider_approval::Choice,
     },
+    /// A paired device's capture of the exact pane `pane`, relayed over
+    /// Fleet: this daemon captures the pane itself (it must be listed by
+    /// the backend now) and returns its sanitized text with this daemon's
+    /// external row ids redacted
+    /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]); no
+    /// raw bytes, and no text from the caller. Refused to an agent caller.
+    DeviceCapture {
+        pane: crate::topology::PaneKey,
+    },
     #[cfg(feature = "dashboard")]
     HomeWhy {
         hosts: Option<Vec<String>>,
@@ -193,6 +207,17 @@ pub(super) enum RequestBody {
         limit: usize,
         #[serde(default)]
         origin: Option<collaboration::CollaborationOrigin>,
+        /// External participants' cards: left out (`hide`) or alone
+        /// (`only`) for a paired device read relayed over Fleet. An older
+        /// tendd ignores it and answers the whole queue.
+        #[serde(default)]
+        external: collaboration::ExternalCards,
+        /// The `decision_queue_token` of a prior read. When this fresh read
+        /// still has it, the reply carries only the token and
+        /// `decision_queue_unchanged`. Older daemons ignore it and answer
+        /// in full.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_unchanged: Option<String>,
     },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).
@@ -205,9 +230,17 @@ pub(super) enum RequestBody {
         /// (`decision_history_closures_v1`).
         #[serde(default)]
         include_closures: bool,
+        /// Leave external participants' cards out (a paired device's read
+        /// relayed over Fleet). An older tendd ignores it.
+        #[serde(default)]
+        hide_external: bool,
     },
     ReviewSubmissionCheck {
         check: crate::decision::ReviewSubmissionCheck,
+        /// A paired device's read relayed over Fleet: the receipt comes back
+        /// with this daemon's external row ids redacted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     StartRecovery {
         recovery: crate::collaboration::start_failed::StartRecovery,
@@ -254,7 +287,9 @@ pub(super) enum RequestBody {
         #[serde(default)]
         origin: Option<collaboration::CollaborationOrigin>,
         /// Sent by a Fleet relay for another host's controller: recorded
-        /// in the collaboration audit, never trusted for authority.
+        /// in the collaboration audit, never trusted for authority, only to
+        /// take some away: a paired device's (`surface: "ios"`) reads an
+        /// external participant's card as an unknown id.
         #[serde(default)]
         via_fleet: Option<crate::collaboration_audit::FleetVia>,
     },
@@ -755,6 +790,12 @@ pub(super) enum RequestBody {
     Subscribe {
         #[serde(default)]
         lagged_markers: bool,
+        /// Write each transition's agent with its own list of the fields a
+        /// reader other than the operator never gets, computed from that
+        /// record as it is written
+        /// ([`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`]).
+        #[serde(default)]
+        public_omissions: bool,
     },
 
     /// Control action: inject `text` into `pane` as literal keystrokes,
@@ -1162,6 +1203,11 @@ pub(super) enum RequestBody {
         report: Option<collaboration::TaskReport>,
         #[serde(default)]
         view: collaboration::CollaborationReadView,
+        /// A paired device's answer, relayed by a Fleet controller
+        /// (`device_decisions_v2`): an external row reads as no such
+        /// request, decided under the transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     /// `decision_submission_v1`, operator console only: a person's answer,
     /// checked against `generation` and recorded under `submission` in the
@@ -1175,6 +1221,11 @@ pub(super) enum RequestBody {
         #[serde(default)]
         generation: Option<u64>,
         submission: crate::decision::Submission,
+        /// A paired device's answer, relayed by a Fleet controller
+        /// (`device_decisions_v2`): an external row reads as no such
+        /// request, decided under the transaction lock.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationGet {
         origin: CollaborationOrigin,
@@ -1188,6 +1239,12 @@ pub(super) enum RequestBody {
         request_id: String,
         #[serde(default)]
         view: collaboration::CollaborationReadView,
+        /// A paired device's read relayed over Fleet: an external row (or
+        /// a pruned one's id) reads exactly as an unknown id, before any
+        /// other check, and any other row comes back with this daemon's
+        /// external row ids redacted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        device: bool,
     },
     CollaborationUpdate {
         origin: CollaborationOrigin,
@@ -1280,6 +1337,14 @@ pub(super) enum RequestBody {
         request_id: Option<String>,
         #[serde(default)]
         dry_run: bool,
+    },
+    /// Expire exactly these queued quiet notices, all or nothing, while
+    /// their recipient still has `recipient_key`. A distinct operation so an
+    /// older daemon refuses it instead of expiring anything broader.
+    CollaborationExpireQuietGroup {
+        older_than_secs: u64,
+        recipient_key: String,
+        request_ids: Vec<String>,
     },
 
     /// Wholesale pane-metadata snapshot pushed by an out-of-process
@@ -1432,6 +1497,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     "collaboration_expire_filtered_v1",
     collaboration::FILTERED_EXPIRE_CAPABILITY,
     collaboration::EXPIRE_SUMMARY_CAPABILITY,
+    QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
@@ -1477,6 +1543,11 @@ pub(super) const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     collaboration::outside::CAPABILITY,
     crate::decision_queue::DECISION_HISTORY_CLOSURES_CAPABILITY,
+    crate::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
+    crate::decision_queue::DECISION_ORDINARY_CAPABILITY,
+    crate::decision_queue::DEVICE_DECISIONS_CAPABILITY,
+    collaboration::AGENT_PUBLIC_VIEW_CAPABILITY,
+    collaboration::redact::DEVICE_REDACTION_CAPABILITY,
     collaboration::system_asks::SYSTEM_ASK_CLEANUP_CAPABILITY,
     collaboration::start_failed::START_FAILED_CAPABILITY,
     crate::decision::SUBMISSION_CHECK_CAPABILITY,
@@ -1550,6 +1621,10 @@ pub(super) const CAPABILITIES: &[&str] = &[
 /// changed `boot_id` as proof of a different daemon process; without it, the
 /// client must fall back to weaker evidence.
 pub const DAEMON_BOOT_ID_CAPABILITY: &str = "daemon_boot_id_v1";
+
+/// The daemon serves `collaboration_expire_quiet_group` and keys quiet
+/// notices in expiry summaries (`ExpireSample::recipient_key`).
+pub const QUIET_GROUP_EXPIRE_CAPABILITY: &str = "collaboration_expire_quiet_group_v1";
 
 /// A random identity drawn once per daemon process image.
 ///
@@ -1792,6 +1867,13 @@ pub struct Response {
     /// `decision_queue_v1`: everything pending on the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_queue: Option<Box<crate::decision_queue::PendingQueue>>,
+    /// The validator of a conditional `decision_queue` read (`if_unchanged`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_queue_token: Option<String>,
+    /// The fresh queue still matched `if_unchanged`, so `decision_queue`
+    /// was left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_queue_unchanged: bool,
     #[cfg(feature = "dashboard")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_turn: Option<serde_json::Value>,
@@ -1968,6 +2050,8 @@ impl Response {
             review_has_more: None,
             review_summary: None,
             decision_queue: None,
+            decision_queue_token: None,
+            decision_queue_unchanged: false,
             #[cfg(feature = "dashboard")]
             home_turn: None,
             home_older: None,

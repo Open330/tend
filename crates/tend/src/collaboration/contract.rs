@@ -383,7 +383,10 @@ pub(super) fn supersession_notice(
     now: time::OffsetDateTime,
 ) -> CollaborationRequest {
     let mut notice = old.clone();
-    notice.id = super::next_request_id(now);
+    notice.id = super::request_id_for(
+        now,
+        super::involves_external(old) || super::involves_external(new),
+    );
     notice.dispatch_id = None;
     notice.source_node_id = None;
     notice.delegation_parent = None;

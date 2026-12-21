@@ -403,10 +403,17 @@ async fn a_linked_device_keeps_its_tools_gains_ext_tools_and_loses_them_with_the
     }
     assert!(after.iter().any(|name| name == "ext_events"), "{after:?}");
 
-    // Its ext_* calls act as the linked participant, under its engagements.
-    env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // Its ext_* calls act as the linked participant, under its engagements,
+    // and their results keep its own rows' ids (an `ext_*` result is the
+    // one thing the external-id redactor passes for a device).
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let assignment = env.sent_assignment(&engagement.id).await;
     let (events, is_error) = env.tool(&device, "ext_events", json!({})).await;
     assert!(!is_error, "{events}");
+    assert!(events.to_string().contains(&assignment), "{events}");
+    // The same device's other reads never show it.
+    let (_, queue) = env.get("/api/decisions", &device).await;
+    assert!(!queue.to_string().contains(&assignment), "{queue}");
 
     // A device needs a pairing token: linking is owner-only.
     let (status, _) = env
@@ -998,6 +1005,166 @@ async fn the_mcp_body_cap_holds_for_external_tokens() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// A chunked `/mcp` body (no size known up front) is read like a sized one:
+/// a JSON-RPC id that is an external row's comes back exactly as a made-up
+/// id of the same shape does (both `[external]`: redaction reads the shape,
+/// never which rows exist); past the route's limit the body is refused.
+#[tokio::test]
+async fn a_chunked_mcp_body_echoes_its_own_id_and_an_oversized_one_is_refused() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    assert!(crate::collaboration::external_id_shape(&id), "{id}");
+    let unknown = "xreq_0123456789abcdef_9_x".to_owned();
+    let device = device_token(&env).await;
+    let chunked = |text: String| {
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = text
+            .into_bytes()
+            .chunks(7)
+            .map(|chunk| Ok(axum::body::Bytes::copy_from_slice(chunk)))
+            .collect();
+        Body::from_stream(futures::stream::iter(chunks))
+    };
+    let call = |body: Body| {
+        let request = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {device}"))
+            .body(body)
+            .unwrap();
+        env.app.clone().oneshot(request)
+    };
+    let mut answers = Vec::new();
+    for rpc_id in [&id, &unknown] {
+        let body = json!({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}});
+        let response = call(chunked(body.to_string())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["id"], json!("[external]"), "{reply}");
+        answers.push(reply.to_string());
+    }
+    assert_eq!(answers[0], answers[1]);
+    // A cut piece of the external row's id as the JSON-RPC id (its start,
+    // its end) comes back as a made-up piece of the same shape does.
+    let prefix = crate::collaboration::EXTERNAL_ID_PREFIXES
+        .iter()
+        .find(|prefix| id.starts_with(*prefix))
+        .unwrap()
+        .len();
+    let cuts = [
+        (
+            id[..prefix + 3].to_owned(),
+            format!("{}{}", &id[..prefix], "0".repeat(3)),
+        ),
+        (
+            id[id.len() - 10..].to_owned(),
+            format!("{}{}", "9".repeat(8), &id[id.len() - 2..]),
+        ),
+    ];
+    for (cut, random) in cuts {
+        assert_ne!(cut, random);
+        let mut answers = Vec::new();
+        for rpc_id in [&cut, &random] {
+            let body =
+                json!({"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}});
+            let (status, reply) = env.post("/mcp", &device, &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(reply["id"], json!("[external]"), "{rpc_id}: {reply}");
+            answers.push(reply.to_string());
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
+    // The protocol version a client asks for is echoed, before any
+    // credential, the same for a piece of an external id as for a made-up
+    // one of the same shape.
+    let mut answers = Vec::new();
+    for version in [id[..prefix + 3].to_owned(), format!("{}000", &id[..prefix])] {
+        let request = Request::post("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("mcp-protocol-version", version.as_str())
+            .body(Body::from(
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
+            ))
+            .unwrap();
+        let response = env.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            reply["error"]["data"]["requested"],
+            json!("[external]"),
+            "{reply}"
+        );
+        answers.push((status, reply.to_string()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    let big = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": {"pad": "x".repeat(70 * 1024)}});
+    let response = call(chunked(big.to_string())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// A write takes a slot only once its route has authenticated it and its
+/// body is in: without a credential it never takes one (401, not 503),
+/// with one and no slot free its handler never runs (an empty 503, the
+/// device still paired), and a remote MCP tool's own in-process route call
+/// takes no second slot under the tool's.
+#[tokio::test]
+async fn writes_are_admitted_after_authentication_once_per_logical_write() {
+    static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let env = env().await;
+    let device = device_token(&env).await;
+    let send = |app: Router, uri: &str, bearer: Option<&str>, body: Value| {
+        let mut request = Request::post(uri).header(header::CONTENT_TYPE, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+            (status, bytes)
+        }
+    };
+    let full = router(env.state.clone().with_redaction_slots(&READS, &NONE_FREE));
+    // No credential: refused by the route, never by the slots.
+    let (status, _) = send(full.clone(), "/api/device/forget", None, json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+    let (status, _) = send(full.clone(), "/mcp", None, rpc.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A device, no slot free: an empty 503 and the handler never ran.
+    let (status, body) = send(full.clone(), "/api/device/forget", Some(&device), json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.is_empty(), "{body:?}");
+    let (status, body) = send(full.clone(), "/mcp", Some(&device), rpc).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.is_empty(), "{body:?}");
+    let (status, _) = env.get("/api/device", &device).await;
+    assert_eq!(status, StatusCode::OK, "the device was not forgotten");
+    // One slot: the tool's in-process POST runs under the tool's own slot.
+    let one = router(env.state.clone().with_redaction_slots(&READS, &ONE));
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "mark_reviewed", "arguments": {"id": "rev_missing", "review_key": "k"}}});
+    let (status, body) = send(one, "/mcp", Some(&device), call).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("503"), "{text}");
+    assert_eq!(ONE.available_permits(), 1);
+}
+
 // ---- A local agent's proposals ----
 
 fn agent(cwd: Option<&std::path::Path>) -> Participant {
@@ -1134,6 +1301,24 @@ async fn a_local_agents_assignment_by_name_follows_the_same_rules() {
         .expect("a notice for the local agent");
     assert!(!notice.body.contains(secret_question), "metadata only");
     assert!(notice.body.contains("untrusted"));
+    // An external row: a reader who is not the operator never gets it, nor
+    // a count of it, in collaboration history.
+    assert!(crate::collaboration::involves_external(notice));
+    let hidden = env
+        .state
+        .collaboration
+        .query_for(
+            &relay_console(),
+            crate::collaboration::RequestMailbox::All,
+            crate::collaboration::MailboxScope::All,
+            &crate::collaboration::CollaborationQuery {
+                hide_external: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(hidden.requests.iter().all(|r| r.id != notice.id));
     // Told once.
     env.relay().process_follow_ups().await;
     let count = env
@@ -1832,11 +2017,444 @@ async fn a_device_never_sees_an_external_card_in_the_queue() {
     );
 }
 
-/// F3: a paired device cannot answer an external participant's card through the
-/// generic decision route — only the local owner may.
+/// A paired device gets only how many external cards were taken out of its
+/// queue (`external_waiting`), per host: a number, never the card. The owner's
+/// queue is unaffected: the card is still there and no count is added.
 #[tokio::test]
-async fn a_device_cannot_decide_an_external_card() {
+async fn a_device_gets_only_the_count_of_external_cards() {
     let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    // An external participant's question to the owner: a card with its text.
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "secret-question-text"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let id = sent["id"].as_str().unwrap().to_owned();
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let local = &queue["hosts"][0];
+    assert_eq!(local["local"], true, "{queue}");
+    assert_eq!(local["external_waiting"], 1, "{queue}");
+    let text = queue.to_string();
+    for leaked in [id.as_str(), "secret-question-text", "dots"] {
+        assert!(
+            !text.contains(leaked),
+            "{leaked} leaked to a device: {text}"
+        );
+    }
+    // The owner still sees the card itself, and gets no device count.
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    assert!(owner.to_string().contains(&id), "{owner}");
+    assert!(
+        owner["hosts"][0].get("external_waiting").is_none(),
+        "{owner}"
+    );
+}
+
+/// The Access page's External participants list reads only owner routes: a
+/// paired device's token is refused on both, so a device never gets names,
+/// linked devices or engagements.
+#[tokio::test]
+async fn a_device_cannot_read_the_external_participant_lists() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let device = device_token(&env).await;
+    for route in ["/api/external/participants", "/api/external/engagements"] {
+        let (status, body) = env.get(route, &device).await;
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+            "{route} answered a device: {status} {body}"
+        );
+        assert!(!body.to_string().contains("dots"), "{route}: {body}");
+        let (status, body) = env.get(route, TOKEN).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {body}");
+    }
+}
+
+/// Two operators share a host: an external question assigned to alice (the
+/// host's turn audience) and one assigned to nobody. Each paired device's
+/// count (`decisions::external_counts`, used by `/api/decisions` and the
+/// device boards) is the cards its person is listed for plus those listed
+/// for nobody: alice's phone 2, bob's 1, a phone with no person 1. Whether
+/// the phone could decide them does not enter.
+#[test]
+fn the_external_count_follows_per_person_scoping() {
+    let external = format!("{}dots", crate::collaboration::EXTERNAL_SESSION_PREFIX);
+    let entry = |id: &str| {
+        json!({"kind": "human_request", "request_id": id, "from_session_id": external,
+               "body": "secret external text", "created_at": "2026-12-01T00:00:00Z"})
+    };
+    let people = json!({"human_request:req_alice": ["alice"]});
+    let section = json!({"alias": "here", "local": true, "control": true, "queue": {
+        "turn_people": people, "items": [entry("req_alice"), entry("req_nobody")],
+    }});
+    let audiences = vec![("here".to_owned(), super::external_audiences(&section))];
+    assert!(!format!("{audiences:?}").contains("secret"));
+    for (person, expected) in [(Some("alice"), 2), (Some("bob"), 1), (None, 1)] {
+        let counts = crate::dashboard::decisions::external_counts(&audiences, person);
+        assert_eq!(counts.get("here"), Some(&expected), "{person:?}");
+    }
+}
+
+/// The count looks at the same items the strip removes (top-level or under
+/// `entry`), except those not waiting on a decision (unanswerable, FYI), and
+/// a section strip also takes the stripped unanswerable ones out of
+/// `unanswerable_count`.
+#[test]
+fn the_external_count_matches_what_the_strip_removes() {
+    let external = format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX);
+    let gone = json!({"cause": "ended", "episode": "e", "since": "2026-12-01T00:00:00Z"});
+    let mut section = json!({"alias": "here", "queue": {"unanswerable_count": 3, "items": [
+        {"kind": "human_request", "request_id": "a", "from_session_id": super::OUTBOUND_SESSION},
+        {"kind": "human_request", "request_id": "b", "from_session_id": "sess-pane"},
+        {"kind": "human_request", "request_id": "c", "from_session_id": external, "unanswerable": gone},
+        {"kind": "human_request", "request_id": "d", "from_session_id": external, "attention": "fyi"},
+        {"kind": "agent_waiting", "session_id": "s1"},
+    ]}});
+    assert_eq!(super::external_audiences(&section).len(), 1);
+    super::strip_external_from_section(&mut section);
+    assert_eq!(section["queue"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(section["queue"]["unanswerable_count"], 2);
+    assert!(super::external_audiences(&section).is_empty());
+}
+
+/// The device board's strip leaves nothing that hints at an external card:
+/// the lane count and the board's counts drop by what was removed, and a
+/// group the strip emptied (whose workspace label would name the external
+/// item's project) is gone. A group with other cards stays.
+#[test]
+fn the_board_strip_fixes_counts_and_drops_emptied_groups() {
+    let external = format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX);
+    let ext = |id: &str, extra: Value| {
+        let mut card = json!({"type": "decision", "id": id, "host": "here", "actionable": true,
+            "entry": {"kind": "human_request", "request_id": id, "from_session_id": external}});
+        card.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        card
+    };
+    let local = json!({"type": "decision", "id": "mine", "host": "here", "actionable": true,
+        "entry": {"kind": "human_request", "request_id": "mine", "from_session_id": "sess-pane"}});
+    let mut board = json!({
+        "decision_hosts": [{"alias": "here", "unanswerable_count": 2}, {"alias": "other", "unanswerable_count": 1}],
+        "counts": {"your_turn": 3, "actionable": 3, "older": 1, "fyi": 1, "cant_answer": 1},
+        "lanes": {
+            "needs_you": {"count": 3, "groups": [
+                {"project": "secret-external-project", "items": [ext("e1", json!({"older": true}))]},
+                {"project": "shared", "items": [local.clone(), ext("e2", json!({}))]},
+                {"project": "gone", "items": [ext("e3", json!({"entry": {"kind": "human_request", "request_id": "e3",
+                    "from_session_id": external, "unanswerable": {"cause": "ended"}}}))]},
+                {"project": "empty-before", "items": []},
+            ]},
+            "fyi": {"count": 1, "groups": [{"project": "fyi-project", "items": [ext("e4", json!({}))]}]},
+        },
+    });
+    super::strip_external_from_board(&mut board);
+    let needs = &board["lanes"]["needs_you"];
+    let projects: Vec<_> = needs["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["project"].clone())
+        .collect();
+    assert_eq!(
+        projects,
+        vec![json!("shared"), json!("empty-before")],
+        "{board}"
+    );
+    assert_eq!(needs["count"], 1, "{board}");
+    assert_eq!(board["lanes"]["fyi"]["groups"], json!([]), "{board}");
+    assert_eq!(board["lanes"]["fyi"]["count"], 0);
+    assert_eq!(
+        board["counts"],
+        json!({"your_turn": 1, "actionable": 1, "older": 0, "fyi": 0, "cant_answer": 0})
+    );
+    // Group order follows the first remaining card: a group whose oldest card
+    // was hidden moves behind a group with an older visible card.
+    let card = |id: &str, since: &str, hidden: bool| {
+        let from = if hidden {
+            external.clone()
+        } else {
+            "sess-pane".to_owned()
+        };
+        json!({"type": "decision", "id": id, "host": "here", "since": since,
+               "entry": {"kind": "human_request", "request_id": id, "from_session_id": from}})
+    };
+    let mut ordered = json!({"lanes": {"needs_you": {"count": 3, "groups": [
+        {"project": "x", "items": [card("hx", "2026-12-01T00:00:00Z", true), card("vx", "2026-12-03T00:00:00Z", false)]},
+        {"project": "y", "items": [card("vy", "2026-12-02T00:00:00Z", false)]},
+        {"project": null, "system": true, "items": [card("vs", "2026-11-01T00:00:00Z", false)]},
+    ]}}});
+    super::strip_external_from_board(&mut ordered);
+    let order: Vec<_> = ordered["lanes"]["needs_you"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["project"].clone())
+        .collect();
+    assert_eq!(
+        order,
+        vec![json!("y"), json!("x"), Value::Null],
+        "{ordered}"
+    );
+    // Equal `since`: the order comes from visible data (the first card's id),
+    // whatever order the hidden cards gave the groups.
+    for hidden_first in [true, false] {
+        let mut groups = vec![
+            json!({"project": "b", "items": [card("hb", "2026-11-30T00:00:00Z", true), card("vb", "2026-12-05T00:00:00Z", false)]}),
+            json!({"project": "a", "items": [card("va", "2026-12-05T00:00:00Z", false)]}),
+        ];
+        if !hidden_first {
+            groups.reverse();
+        }
+        let mut tied = json!({"lanes": {"needs_you": {"count": 2, "groups": groups}}});
+        super::strip_external_from_board(&mut tied);
+        let order: Vec<_> = tied["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["project"].clone())
+            .collect();
+        assert_eq!(order, vec![json!("a"), json!("b")], "{tied}");
+    }
+    // The host's exact count no longer includes the stripped unanswerable card.
+    assert_eq!(board["decision_hosts"][0]["unanswerable_count"], 1);
+    assert_eq!(board["decision_hosts"][1]["unanswerable_count"], 1);
+    assert!(!board.to_string().contains("secret-external-project"));
+    assert!(!board.to_string().contains(&external));
+}
+
+/// The operator's own `/api/decisions/turn` is unchanged by the device-only
+/// handling: external cards go by the plain strip (as before), and nothing is
+/// recounted, dropped or added — no `external_waiting`, the lane count, the
+/// counts, the hosts' `unanswerable_count` and an emptied group as they were.
+#[test]
+fn the_owner_turn_board_is_unchanged() {
+    let external = format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX);
+    let board = |with_external: bool| {
+        let mut items = vec![
+            json!({"type": "decision", "id": "mine", "host": "here", "actionable": true,
+            "entry": {"kind": "human_request", "request_id": "mine", "from_session_id": "sess-pane"}}),
+        ];
+        if with_external {
+            items.push(
+                json!({"type": "decision", "id": "e1", "host": "here", "actionable": true,
+                "entry": {"kind": "human_request", "request_id": "e1", "from_session_id": external,
+                          "unanswerable": {"cause": "ended"}}}),
+            );
+        }
+        json!({
+            "decision_hosts": [{"alias": "here", "local": true, "unanswerable_count": 1}],
+            "counts": {"your_turn": 2, "cant_answer": 1},
+            "lanes": {"needs_you": {"count": 2, "groups": [
+                {"project": "shared", "items": items},
+                {"project": "external-only", "items": if with_external {
+                    json!([{"type": "decision", "id": "e2", "host": "here", "entry":
+                        {"kind": "human_request", "request_id": "e2", "from_session_id": external}}])
+                } else { json!([]) }},
+            ]}},
+        })
+    };
+    let owner = crate::dashboard::devices::turn_board(&board(true), false);
+    // Exactly the projection of the same board with the cards already gone.
+    assert_eq!(
+        owner,
+        crate::dashboard::devices::turn_board(&board(false), false)
+    );
+    assert!(
+        owner["decision_hosts"][0].get("external_waiting").is_none(),
+        "{owner}"
+    );
+    assert_eq!(owner["decision_hosts"][0]["unanswerable_count"], 1);
+    assert_eq!(owner["counts"], json!({"your_turn": 2, "cant_answer": 1}));
+    assert_eq!(owner["lanes"]["needs_you"]["count"], 2);
+    assert_eq!(
+        owner["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!owner.to_string().contains(&external));
+    // The device projection of the same board does all of that.
+    let device = crate::dashboard::devices::turn_board(&board(true), true);
+    // No count was read for this board: none is claimed.
+    assert!(
+        device["decision_hosts"][0]
+            .get("external_waiting")
+            .is_none(),
+        "{device}"
+    );
+    assert_eq!(device["decision_hosts"][0]["unanswerable_count"], 0);
+    assert_eq!(device["lanes"]["needs_you"]["count"], 1);
+    assert_eq!(
+        device["lanes"]["needs_you"]["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// The standalone history route strips external cards for a device too: a
+/// decided outbound approval still carries its body (objective, inputs,
+/// recipient) and the reply. The owner's history keeps it.
+#[tokio::test]
+async fn a_device_never_sees_a_decided_external_card_in_the_history() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
+    env.bind_checkout(WORK, checkout.path()).await;
+    let (status, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "excerpt", "path": "a.txt", "text": ""}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval");
+    let card = receipt["approval_request_id"].as_str().unwrap().to_owned();
+    env.decide(&card, ApprovalDecision::Approved).await;
+    let (status, owner) = env.get("/api/decisions/history", TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{owner}");
+    assert!(
+        owner.to_string().contains(&card),
+        "the owner keeps it: {owner}"
+    );
+    let device = device_token(&env).await;
+    for route in [
+        "/api/decisions/history",
+        "/api/decisions/history?closures=true",
+    ] {
+        let (status, history) = env.get(route, &device).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {history}");
+        let text = history.to_string();
+        assert!(!text.contains(&card), "{route} leaked the card: {text}");
+        assert!(!text.contains(super::OUTBOUND_SESSION), "{route}: {text}");
+        assert!(!text.contains("@dots"), "{route}: {text}");
+    }
+}
+
+/// An outbound assignment that waits for the owner's approval; its card id.
+async fn approval_card(env: &Env, engagement: &str, path: &str) -> String {
+    let (status, receipt) = env
+        .assign(
+            engagement,
+            json!([{"kind": "excerpt", "path": path, "text": ""}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    receipt["approval_request_id"].as_str().unwrap().to_owned()
+}
+
+/// External cards take no slot of a device's page: with `limit=1` and an
+/// external card ahead of an ordinary one (older in the queue, newer in the
+/// history), the device still gets the ordinary one and no false
+/// `truncated`.
+#[tokio::test]
+async fn external_cards_take_no_slot_of_a_device_page() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::write(checkout.path().join("a.txt"), "x\n").unwrap();
+    std::fs::write(checkout.path().join("b.txt"), "y\n").unwrap();
+    for name in ["c.txt", "d.txt"] {
+        std::fs::write(checkout.path().join(name), "z\n").unwrap();
+    }
+    env.bind_checkout(WORK, checkout.path()).await;
+    let ordinary = |id: &'static str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("sess-{id}");
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Approval),
+                body: format!("ordinary {id}"),
+                ..NewRequest::default()
+            },
+        )
+    };
+    // History: an external decision, an ordinary one, then an external one.
+    let earlier = approval_card(&env, &engagement.id, "c.txt").await;
+    env.decide(&earlier, ApprovalDecision::Approved).await;
+    let (from, request) = ordinary("old");
+    let old = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap();
+    env.decide(&old.id, ApprovalDecision::Approved).await;
+    let decided = approval_card(&env, &engagement.id, "a.txt").await;
+    env.decide(&decided, ApprovalDecision::Approved).await;
+    // Queue: an external card, then an ordinary question.
+    let waiting = approval_card(&env, &engagement.id, "b.txt").await;
+    let (from, request) = ordinary("new");
+    let new = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap();
+    // And an external card after it: a hidden row past the device's page.
+    let later = approval_card(&env, &engagement.id, "d.txt").await;
+    // The setup: the external card takes the owner's single slot each time.
+    let (_, owner) = env.get("/api/decisions?limit=1", TOKEN).await;
+    assert!(owner.to_string().contains(&waiting), "{owner}");
+    let (_, owner) = env.get("/api/decisions/history?limit=1", TOKEN).await;
+    assert!(owner.to_string().contains(&decided), "{owner}");
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions?limit=1", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let local = &queue["hosts"][0];
+    let ids: Vec<_> = local["queue"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["request_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(new.id)], "{queue}");
+    assert_eq!(local["queue"]["truncated"], false, "{queue}");
+    assert!(!queue.to_string().contains(&waiting));
+    assert!(!queue.to_string().contains(&later));
+    let (status, history) = env.get("/api/decisions/history?limit=1", &device).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let page = &history["hosts"][0]["history"];
+    let ids: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["request_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(old.id)], "{history}");
+    assert_eq!(page["truncated"], false, "{history}");
+    assert_eq!(history["history"], *page, "the top-level copy matches");
+    assert!(!history.to_string().contains(&decided));
+    assert!(!history.to_string().contains(&earlier));
+}
+
+/// F3: a paired device cannot answer, mark seen, keep or close an external
+/// participant's card through the generic decision routes, and the refusal is
+/// exactly what an id that does not exist gets: nothing says the card is
+/// there. The owner's own answer still lands.
+#[tokio::test]
+async fn a_device_cannot_decide_an_external_card_nor_learn_it_exists() {
+    let env = env().await;
+    env.state.collaboration.set_close_unanswerable(true);
     let (pid, token) = env.participant("dots");
     let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
     // An external message to the owner creates a human request (a card).
@@ -1849,16 +2467,78 @@ async fn a_device_cannot_decide_an_external_card() {
         .await;
     assert!(!is_error, "{sent}");
     let id = sent["id"].as_str().unwrap().to_owned();
-    // A device tries to answer it: refused (403), and nothing is projected.
+    let unknown = "xreq_0123456789abcdef_9_x".to_owned();
     let device = device_token(&env).await;
-    let (status, body) = env
+    let calls = |id: &str| {
+        vec![
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "use main"}),
+            ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "use main", "approval": "approved"}),
+            ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "  "}),
+            ),
+            (
+                format!("/api/decisions/requests/{id}"),
+                json!({"answer": "x".repeat(70 * 1024)}),
+            ),
+            ("/api/decisions/seen".to_owned(), json!({"request_id": id})),
+            (
+                "/api/decisions/keep".to_owned(),
+                json!({"request_id": id, "episode": "e1"}),
+            ),
+            (
+                "/api/decisions/close-unanswerable".to_owned(),
+                json!({"items": [{"request_id": id, "episode": "e1"}], "by_label": "web"}),
+            ),
+        ]
+    };
+    for ((path, body), (unknown_path, unknown_body)) in calls(&id).into_iter().zip(calls(&unknown))
+    {
+        let (status, response) = env.post(&path, &device, &body).await;
+        let (unknown_status, unknown_response) =
+            env.post(&unknown_path, &device, &unknown_body).await;
+        assert_eq!(
+            status, unknown_status,
+            "{path}: {response} vs {unknown_response}"
+        );
+        assert_eq!(
+            response.to_string().replace(&id, "ID"),
+            unknown_response.to_string().replace(&unknown, "ID"),
+            "{path}"
+        );
+        assert!(
+            !status.is_success() || path.ends_with("close-unanswerable"),
+            "{path}"
+        );
+    }
+    // The id percent-encoded in the path: the handler decodes and echoes
+    // it, and it still reads exactly as an unknown id does.
+    let encoded = |id: &str| id.replace('-', "%2D").replace('_', "%5F");
+    let (status, response) = env
         .post(
-            &format!("/api/decisions/requests/{id}"),
+            &format!("/api/decisions/requests/{}", encoded(&id)),
             &device,
-            &json!({"answer": "use main", "approval": "approved"}),
+            &json!({"answer": "use main"}),
         )
         .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (unknown_status, unknown_response) = env
+        .post(
+            &format!("/api/decisions/requests/{}", encoded(&unknown)),
+            &device,
+            &json!({"answer": "use main"}),
+        )
+        .await;
+    assert_eq!(status, unknown_status, "{response} vs {unknown_response}");
+    assert_eq!(
+        response.to_string().replace(&id, "ID"),
+        unknown_response.to_string().replace(&unknown, "ID")
+    );
     let request = env
         .state
         .collaboration
@@ -1866,6 +2546,8 @@ async fn a_device_cannot_decide_an_external_card() {
         .await
         .unwrap();
     assert!(request.reply.is_none(), "a device answer must not land");
+    assert!(request.seen.is_none(), "a device Seen must not land");
+    assert!(request.needs_human_response());
 }
 
 /// F5: a retry carrying the same `dispatch_id` reuses the one proposal rather
@@ -2037,6 +2719,16 @@ async fn device_boards_never_carry_an_external_card() {
             "{route} leaked an external card: {board}"
         );
     }
+    // Each board carries the number of waiting external cards per host, and
+    // only the number.
+    for route in ["/api/decisions/turn", "/api/device/home"] {
+        let (_, board) = env.get(route, &device).await;
+        let local = board["decision_hosts"]
+            .as_array()
+            .and_then(|hosts| hosts.iter().find(|h| h["local"] == true))
+            .unwrap_or_else(|| panic!("{route}: no local decision host: {board}"));
+        assert_eq!(local["external_waiting"], 1, "{route}: {board}");
+    }
     // The owner's own Home board still shows it (not device-filtered).
     let (status, owner) = env.get("/api/decisions/turn", TOKEN).await;
     assert_eq!(status, StatusCode::OK, "{owner}");
@@ -2157,8 +2849,10 @@ async fn an_answer_with_no_named_sequence_is_still_shown_from_cs_record() {
         .set_relayed(
             &format!("xo_{}", uuid::Uuid::new_v4().simple()),
             &id,
+            1,
             None,
             "the approved answer",
+            false,
         )
         .unwrap();
     let (view, is_error) = env
@@ -2538,19 +3232,23 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
     };
     env.state.outbound.insert(&row).unwrap();
     // First send succeeds and dispatches the request.
-    let request_id = env.relay().execute(&row).await.unwrap();
-    // Cancel the request in the mailbox so it is terminal. A retry of the same
-    // dispatch id now returns Ok(existing) with status Cancelled — the exact
-    // finding-7 case: B returns a committed-but-terminal request, not an error.
-    env.state
-        .collaboration
-        .external_cancel(
-            &super::endpoint(&engagement),
-            &request_id,
-            super::engagement_deadline(&engagement),
-        )
+    let request_id = env
+        .relay()
+        .execute(&row, &super::Blocked::default())
         .await
         .unwrap();
+    // The request as the mailbox commits a dispatch whose window closed
+    // before it landed: cancelled at the deadline, with that evidence — the
+    // finding-7 case (B returns a committed-but-terminal request, not an
+    // error). A request closed for any other reason after it was delivered
+    // is a send that happened (round 39 #4, round 45 #3).
+    env.state
+        .collaboration
+        .cancel_in_memory_for_test(
+            &request_id,
+            crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE,
+        )
+        .await;
     // Reset the row to AwaitingApproval (as a crash-retry would re-run execute)
     // and clear the engagement's record of this approved payload.
     env.state
@@ -2573,7 +3271,7 @@ async fn a_dispatch_that_b_returns_cancelled_is_recorded_failed() {
     // The retry: B returns the Cancelled request. The relay must treat it as a
     // failed send — not Sent again, and the guard must not re-approve a payload
     // for a terminal dispatch.
-    let result = env.relay().execute(&row).await;
+    let result = env.relay().execute(&row, &super::Blocked::default()).await;
     assert!(
         result.is_err(),
         "a dispatch B returns terminal must be a failed send, not Sent: {result:?}"
@@ -3296,6 +3994,77 @@ async fn recovery_cancels_a_dangling_card_before_refusing() {
     );
 }
 
+/// The same, for a card committed before external ids had their own shape:
+/// stored as `dispatch-<uuid>`, it is found and cancelled too, never taken
+/// for already gone.
+#[tokio::test]
+async fn recovery_cancels_a_dangling_card_stored_under_the_legacy_shape() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: Some("the first send on this engagement".into()),
+        card_body: Some("Send to @dots? (frozen)".into()),
+    };
+    env.state.outbound.insert(&row).unwrap();
+    // The card exists in the mailbox (created but the link was lost), with the
+    // row's deterministic card dispatch id.
+    let card = card_request_for(&row);
+    let created = env
+        .state
+        .collaboration
+        .create(super::outbound_sender(), relay_console(), card)
+        .await
+        .unwrap();
+    assert!(!created.status.is_terminal(), "the card starts open");
+    let legacy = format!("dispatch-{}", super::card_dispatch_id(&row.id));
+    env.state
+        .collaboration
+        .rekey_for_test(&created.id, &legacy)
+        .await;
+    // The engagement dies, then recovery runs.
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    // The row is Refused AND the dangling card was cancelled (no longer
+    // actionable).
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    let card = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &legacy)
+        .await
+        .unwrap();
+    assert!(
+        card.status.is_terminal(),
+        "the dangling approval card must be cancelled, not left actionable: {card:?}"
+    );
+}
+
 /// The approval-card request for a row, built from its frozen body with the
 /// deterministic dispatch id — the same request recovery would create.
 fn card_request_for(row: &super::store::Row) -> crate::collaboration::NewRequest {
@@ -3352,4 +4121,3091 @@ async fn recovery_with_a_disabled_mailbox_does_not_refuse_the_row() {
     env.relay().recover_unlinked(&row).await;
     let after = env.state.outbound.get(&row.id).unwrap().unwrap();
     assert_eq!(after.state, State::AwaitingApproval, "{after:?}");
+}
+
+/// A device's single-card writes (`/api/decisions/later`,
+/// `/api/decisions/outside`) find the card on the board that device was
+/// shown, even when 100 hidden external cards wait: they take no slot of
+/// the page of 100, on the operator's board or the device's.
+#[tokio::test]
+async fn device_card_writes_resolve_on_the_device_board() {
+    let env = env().await;
+    let ask = |session: String, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session;
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Information),
+                body: body.into(),
+                ..NewRequest::default()
+            },
+        )
+    };
+    for i in 0..100 {
+        let (from, request) = ask(format!("external:p1:e{i}"), "outside words");
+        env.state
+            .collaboration
+            .create(from, relay_console(), request)
+            .await
+            .unwrap();
+    }
+    let mut ordinary = Vec::new();
+    for name in ["later", "outside"] {
+        let (from, request) = ask(format!("sess-{name}"), name);
+        ordinary.push(
+            env.state
+                .collaboration
+                .create(from, relay_console(), request)
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    // The operator's page of 100 holds the ordinary cards beside them.
+    let owner = crate::dashboard::home::board(&env.state, 100).await;
+    assert!(owner.to_string().contains(&ordinary[0]));
+    let device = device_token(&env).await;
+    let (status, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(!turn.to_string().contains("outside words"));
+    let shown = |id: &str| {
+        crate::home_board::cards(&turn, "needs_you")
+            .find(|card| card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{id} not shown: {turn}"))
+            .clone()
+    };
+    let later = shown(&ordinary[0]);
+    let (status, body) = env
+        .post(
+            "/api/decisions/later",
+            &device,
+            &json!({"id": later["authority"], "revision": later["later_revision"], "choice": "hour"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let outside = shown(&ordinary[1]);
+    let recheck = (time::OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let (status, body) = env
+        .post(
+            "/api/decisions/outside",
+            &device,
+            &json!({"authority": outside["authority"], "generation": outside["generation"],
+                "waiting": {"note": "on paper", "recheck_at": recheck}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert!(crate::home_board::cards(&turn, "deferred").any(|c| c["request_id"] == ordinary[0]));
+    assert!(
+        crate::home_board::cards(&turn, "waiting_on_you").any(|c| c["request_id"] == ordinary[1]),
+        "{turn}"
+    );
+}
+
+/// Open external questions from `n` engagements, as the store holds them.
+async fn external_questions(env: &Env, n: usize) {
+    for i in 0..n {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("external:p1:e{i}");
+        pane.pane = "%9".into();
+        env.state
+            .collaboration
+            .create(
+                pane,
+                relay_console(),
+                NewRequest {
+                    human_action: Some(crate::collaboration::HumanAction::Approval),
+                    body: format!("outside {i}"),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// A device's `external_waiting` counts every open external card, past the
+/// largest queue page (500), and is absent, never a guessed zero, when the
+/// questions cannot be read.
+#[tokio::test]
+async fn the_external_count_has_no_page_cap_and_is_absent_when_unreadable() {
+    let env = env().await;
+    external_questions(&env, crate::decision_queue::MAX_QUEUE_LIMIT + 20).await;
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    // Nobody is assigned these (no login here): a token device counts them
+    // all, the 20 past the largest page included.
+    assert_eq!(
+        queue["hosts"][0]["external_waiting"],
+        crate::decision_queue::MAX_QUEUE_LIMIT + 20,
+        "{}",
+        queue["hosts"][0]
+    );
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(
+        turn["decision_hosts"][0]["external_waiting"],
+        crate::decision_queue::MAX_QUEUE_LIMIT + 20
+    );
+
+    let off = env_with(false).await;
+    let device = device_token(&off).await;
+    let (status, queue) = off.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert!(
+        queue["hosts"][0].get("external_waiting").is_none(),
+        "{queue}"
+    );
+    let (_, turn) = off.get("/api/decisions/turn", &device).await;
+    assert!(!turn.to_string().contains("external_waiting"), "{turn}");
+}
+
+/// Timing of a paired device's `/api/decisions` and `/api/device/home` with
+/// 500 ordinary and 200 external questions waiting (synthetic, in-process).
+/// Run with `--ignored --nocapture`; it prints the medians.
+#[tokio::test]
+#[ignore = "benchmark; run by hand"]
+async fn bench_device_reads_with_many_external_cards() {
+    let env = env().await;
+    for i in 0..500 {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("sess-{i}");
+        pane.pane = "%9".into();
+        env.state
+            .collaboration
+            .create(
+                pane,
+                relay_console(),
+                NewRequest {
+                    human_action: Some(crate::collaboration::HumanAction::Information),
+                    body: format!("ordinary {i}"),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    external_questions(&env, 200).await;
+    let device = device_token(&env).await;
+    let (_, queue) = env.get("/api/decisions?limit=500", &device).await;
+    println!(
+        "BENCH setup: device sees {} items, external_waiting {}",
+        queue["hosts"][0]["queue"]["items"]
+            .as_array()
+            .map_or(0, Vec::len),
+        queue["hosts"][0]["external_waiting"]
+    );
+    for route in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+        for cold in [true, false] {
+            let mut times = Vec::new();
+            for _ in 0..15 {
+                if cold {
+                    // Nothing kept from the last read.
+                    env.state.home_sources.forget_boards().await;
+                }
+                let started = std::time::Instant::now();
+                let (status, _) = env.get(route, &device).await;
+                times.push(started.elapsed());
+                assert_eq!(status, StatusCode::OK);
+            }
+            times.sort();
+            let label = if cold { "cold" } else { "polling" };
+            println!(
+                "BENCH {route} {label}: median {:?} min {:?}",
+                times[7], times[0]
+            );
+        }
+    }
+}
+
+/// An operator's snooze takes its baseline from the operator's own read,
+/// and a device's board is that board worded for it: external cards take
+/// no slot of either page, so an ordinary card of the same project behind
+/// 100 of them reads the same on both, and the snooze holds on both.
+#[tokio::test]
+async fn an_owner_snooze_is_based_on_the_owner_page_only() {
+    let env = env().await;
+    let ask = |session: String, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session;
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Choice),
+                expects_reply: true,
+                body: body.into(),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-a".into(), "First?");
+    let first = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    for i in 0..100 {
+        let (from, request) = ask(format!("external:p1:e{i}"), "outside");
+        env.state
+            .collaboration
+            .create(from, relay_console(), request)
+            .await
+            .unwrap();
+    }
+    let (from, request) = ask("sess-b".into(), "Second?");
+    let second = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert!(owner.to_string().contains(&second), "on the owner page");
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let (status, receipts) = env
+        .post(
+            "/api/decisions/triage",
+            TOKEN,
+            &json!({"cards": [card["triage"]], "action": "snooze_project"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert!(receipts[0].get("error").is_none(), "{receipts}");
+    env.state.home_sources.forget_boards().await;
+    let device = device_token(&env).await;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    let snoozed = crate::home_board::cards(&owner, "deferred")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("woken for the operator: {owner}"));
+    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    let held = crate::home_board::cards(&turn, "deferred")
+        .find(|card| card["request_id"] == first.as_str())
+        .unwrap_or_else(|| panic!("woken for the device: {turn}"));
+    assert!(held.get("snooze_wake").is_none(), "{held}");
+    // The card behind the external ones reads the same on both boards.
+    for board in [&owner, &turn] {
+        assert!(
+            crate::home_board::cards(board, "needs_you").any(|card| card["request_id"] == second),
+            "{board}"
+        );
+    }
+}
+
+/// A decision forgets the board kept for paired devices: an owner's answer
+/// to an external question shows in a device's next `external_waiting` at
+/// once, not after the reuse window.
+#[tokio::test]
+async fn an_answer_forgets_the_device_board() {
+    let env = env().await;
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = format!("external:p1:e{i}");
+        pane.pane = "%9".into();
+        ids.push(
+            env.state
+                .collaboration
+                .create(
+                    pane,
+                    relay_console(),
+                    NewRequest {
+                        human_action: Some(crate::collaboration::HumanAction::Information),
+                        body: "outside".into(),
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let device = device_token(&env).await;
+    let waiting = |turn: &Value| turn["decision_hosts"][0]["external_waiting"].clone();
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(waiting(&turn), 2, "{turn}");
+    let (status, body) = env
+        .post(
+            &format!("/api/decisions/requests/{}", ids[0]),
+            TOKEN,
+            &json!({"answer": "done"}),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(waiting(&turn), 1, "{turn}");
+}
+
+/// An ordinary question whose free text names an external row (here
+/// `decision.needed`, "Can I proceed with <id>?", and the owner's answer)
+/// never shows the id to a reader other than the owner: the device queue,
+/// the device history and the public collaboration read all say
+/// `[external]`; the owner reads it as written.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // three readers and the owner
+async fn free_text_naming_an_external_row_reads_redacted_for_everyone_but_the_owner() {
+    use crate::collaboration::HumanAction;
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (sent, is_error) = env
+        .tool(
+            &token,
+            "ext_message",
+            json!({"engagement": engagement.id, "key": "m1", "body": "what branch?"}),
+        )
+        .await;
+    assert!(!is_error, "{sent}");
+    let external = sent["id"].as_str().unwrap().to_owned();
+    let question = env
+        .state
+        .collaboration
+        .create(
+            agent(None),
+            relay_console(),
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: "Ready to ship the parser.".into(),
+                decision: Some(crate::decision::Decision {
+                    needed: Some(format!("Can I proceed with {external}?")),
+                    ..crate::decision::Decision::default()
+                }),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let device = device_token(&env).await;
+    let (status, queue) = env.get("/api/decisions", &device).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    let text = queue.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("Can I proceed with [external]?"), "{text}");
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(owner
+        .to_string()
+        .contains(&format!("Can I proceed with {external}?")));
+    // The source read itself (what a Fleet host answers a device) is redacted.
+    let agents = env.state.store.snapshot().await;
+    let source = crate::decision_queue::read_pending_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        &agents,
+        50,
+        true,
+        crate::collaboration::ExternalCards::Hide,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(
+        text.contains(&question) && !text.contains(&external),
+        "{text}"
+    );
+
+    let (status, answered) = env
+        .post(
+            &format!("/api/decisions/requests/{question}"),
+            TOKEN,
+            &json!({"answer": format!("Yes, after {external}"), "approval": "approved"}),
+        )
+        .await;
+    assert!(status.is_success(), "{answered}");
+    let (status, history) = env.get("/api/decisions/history", &device).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let text = history.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("[external]"), "{text}");
+    // The caller sending the id itself changes nothing: the server's own
+    // fields (the answer naming it) are still redacted.
+    let (status, history) = env
+        .get(&format!("/api/decisions/history?probe={external}"), &device)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let text = history.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("[external]"), "{text}");
+    let source = crate::decision_queue::read_history_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        50,
+        true,
+        false,
+        true,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(
+        text.contains(&question) && !text.contains(&external),
+        "{text}"
+    );
+
+    let mut config = (*env.state.config).clone();
+    config.auth = crate::config::DashboardAuthMode::PublicRead;
+    let mut public_state = env.state.clone();
+    public_state.config = Arc::new(config);
+    let public = router(public_state);
+    // Anonymous, and with the external participant's own token: that token
+    // exempts only its `ext_*` results, never another route.
+    for bearer in [None, Some(token.as_str())] {
+        let mut request = Request::get("/api/collaboration?limit=100");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let response = public
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), 1 << 22)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains(&question), "{text}");
+        assert!(!text.contains(&external), "{bearer:?}: {text}");
+    }
+    // A value the handler decodes and reflects (the kind parser's error),
+    // sent percent-encoded: an external id reads back exactly as a made-up
+    // one of the same shape does.
+    let unknown = "xreq_0123456789abcdef_9_x";
+    let reflected = |id: &str| {
+        let encoded: String = id
+            .chars()
+            .map(|c| match c {
+                '_' => "%5F".to_owned(),
+                '-' => "%2D".to_owned(),
+                other => other.to_string(),
+            })
+            .collect();
+        let public = public.clone();
+        async move {
+            let response = public
+                .oneshot(
+                    Request::get(format!("/api/collaboration?kind={encoded}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = String::from_utf8(
+                to_bytes(response.into_body(), 1 << 22)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            (status, text)
+        }
+    };
+    let (status, text) = reflected(&external).await;
+    let (unknown_status, unknown_text) = reflected(unknown).await;
+    assert_eq!(status, unknown_status);
+    // Neither id reads back: both read as the placeholder.
+    assert!(!text.contains(&external), "{text}");
+    assert!(text.contains("[external]"), "{text}");
+    assert_eq!(text, unknown_text);
+}
+
+/// An external endpoint's identity (`external:<participant>:<engagement>`,
+/// the session id of an external participant's engagement) written into an
+/// ordinary question's body and `decision.needed`, and into a waiting
+/// agent's notification: a device's queue, its Home and Your turn, and the
+/// source read a Fleet host answers a device, never read either part; the
+/// owner reads every word.
+#[tokio::test]
+async fn an_external_endpoints_identity_reads_redacted_for_everyone_but_the_owner() {
+    use crate::collaboration::HumanAction;
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let identity = format!(
+        "{}{pid}:{}",
+        crate::collaboration::EXTERNAL_SESSION_PREFIX,
+        engagement.id
+    );
+    let question = env
+        .state
+        .collaboration
+        .create(
+            agent(None),
+            relay_console(),
+            NewRequest {
+                human_action: Some(HumanAction::Approval),
+                body: format!("Ask {identity} which branch."),
+                decision: Some(crate::decision::Decision {
+                    needed: Some(format!("Can I reply to {identity}?")),
+                    ..crate::decision::Decision::default()
+                }),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let mut waiting = crate::agent_locator::tests::agent("waits", None);
+    waiting.state = crate::event::AgentState::WaitingInput;
+    waiting.last_notification = Some(format!("Reply to {identity}?"));
+    env.state.store.hydrate(vec![waiting]).await;
+    let leaks = |text: &str| text.contains(&pid) || text.contains(&engagement.id);
+    let device = device_token(&env).await;
+    for path in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+        env.state.home_sources.forget_boards().await;
+        let (status, read) = env.get(path, &device).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {read}");
+        let text = read.to_string();
+        assert!(!leaks(&text), "{path}: {text}");
+    }
+    let (_, queue) = env.get("/api/decisions", &device).await;
+    let text = queue.to_string();
+    assert!(text.contains(&question), "{text}");
+    assert!(text.contains("Ask [external] which branch."), "{text}");
+    assert!(text.contains("Can I reply to [external]?"), "{text}");
+    let (status, owner) = env.get("/api/decisions", TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = owner.to_string();
+    assert!(
+        text.contains(&format!("Ask {identity} which branch.")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Reply to {identity}?")), "{text}");
+    let agents = env.state.store.snapshot().await;
+    let source = crate::decision_queue::read_pending_for(
+        &env.state.reviews,
+        &env.state.collaboration,
+        &agents,
+        50,
+        true,
+        crate::collaboration::ExternalCards::Hide,
+    )
+    .await;
+    let text = serde_json::to_string(&source).unwrap();
+    assert!(text.contains(&question) && !leaks(&text), "{text}");
+}
+
+/// A paired device's explicit approval decision is guarded at the write,
+/// like its plain answer: a card that is external by the time the reply
+/// commits (here, one the route never checked) reads as an unknown id and
+/// stays open.
+#[tokio::test]
+async fn a_device_approval_decision_never_closes_an_external_card() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/repo"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let card = receipt["approval_request_id"].as_str().unwrap().to_owned();
+    for decision in [ApprovalDecision::Approved, ApprovalDecision::Declined] {
+        let refused = env
+            .state
+            .collaboration
+            .reply_for_device(
+                &crate::dashboard::decisions::console_for_test(),
+                &card,
+                crate::collaboration::RequestStatus::Completed,
+                "Recorded.".into(),
+                None,
+                Some(OperatorApproval {
+                    decision,
+                    recorded_by: "device:phone".into(),
+                    credential: ApprovalCredential::PairedDevice,
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, crate::collaboration::CollaborationError::NotFound(id) if *id == card),
+            "{refused:?}"
+        );
+    }
+    // The route's own write path, past its visibility check (as when the
+    // card turned external after it): an approval decision from a device
+    // reads as an unknown id there too.
+    for decision in [ApprovalDecision::Approved, ApprovalDecision::Declined] {
+        let (status, body) = crate::dashboard::decisions::answer_local_for_test(
+            &env.state,
+            &card,
+            Some(OperatorApproval {
+                decision,
+                recorded_by: "device:phone".into(),
+                credential: ApprovalCredential::PairedDevice,
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let open = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &card)
+        .await
+        .unwrap();
+    assert!(!open.status.is_terminal(), "{open:?}");
+}
+
+/// Mark an awaiting assignment row `Sent` ahead of its dispatch, exactly as
+/// [`super::Relay::execute`] does before the mailbox write, and return it.
+fn mark_dispatching(env: &Env, outbound_id: &str) -> super::store::Row {
+    let row = env.state.outbound.get(outbound_id).unwrap().unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sending,
+            Some(&crate::collaboration::dispatch_row_id(&uuid, true)),
+            None,
+            1,
+        )
+        .unwrap());
+    row
+}
+
+/// A stop between the assignment's `Sent` mark and its mailbox write (or
+/// between the write and the mark's confirmation) never sends it twice: the
+/// row already reads `Sent`, which every build, the released one included,
+/// takes as handled, and the next approval sweep finishes it exactly once —
+/// dispatching it if the mailbox has no row, confirming the one it has
+/// otherwise — and fixes the engagement's inputs as the first send does.
+#[tokio::test]
+async fn an_assignment_interrupted_around_its_dispatch_is_sent_exactly_once() {
+    for already_dispatched in [false, true] {
+        let env = env().await;
+        let (pid, _) = env.participant("dots");
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+        let (status, receipt) = env.assign(&engagement.id, repo.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "awaiting_approval");
+        let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+        let awaiting = mark_dispatching(&env, &outbound_id);
+        if already_dispatched {
+            env.relay()
+                .dispatch_assignment(&awaiting, &engagement)
+                .await
+                .unwrap();
+        }
+        let events = || async {
+            env.state
+                .collaboration
+                .external_events(&super::endpoint(&engagement), 0, 10)
+                .await
+                .unwrap()
+                .events
+                .len()
+        };
+        assert_eq!(events().await, usize::from(already_dispatched));
+        // What a released build reads: a sent row, nothing left to send;
+        // this build reads it as on its way, not sent.
+        let stuck = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(stuck.state, State::Sending);
+        assert_eq!(
+            env.state.outbound.stored_state_for_test(&outbound_id),
+            "sent"
+        );
+        assert!(env
+            .state
+            .outbound
+            .in_state(State::AwaitingApproval)
+            .unwrap()
+            .is_empty());
+
+        env.relay().process_approvals().await;
+        env.relay().process_approvals().await;
+        assert_eq!(
+            events().await,
+            1,
+            "already dispatched: {already_dispatched}"
+        );
+        let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(row.state, State::Sent);
+        assert_eq!(row.note, None);
+        let request_id = row.request_id.unwrap();
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &request_id)
+            .await
+            .unwrap();
+        assert!(env.state.outbound.dispatching().unwrap().is_empty());
+        // The first send fixed the inputs: the same set now goes directly.
+        let (status, receipt) = env.assign(&engagement.id, repo).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "sent", "{receipt}");
+        assert_eq!(events().await, 2);
+    }
+}
+
+/// An approved assignment left pending around its dispatch, with its
+/// engagement, for the recovery tests below.
+async fn pending_assignment(env: &Env) -> (super::store::Row, Engagement) {
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+    let (status, receipt) = env.assign(&engagement.id, repo).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let row = mark_dispatching(env, receipt["outbound_id"].as_str().unwrap());
+    (row, engagement)
+}
+
+/// A mailbox outage during recovery never refuses an assignment that may
+/// already have shipped: a failed lookup (and a send that fails the same
+/// way) leaves the row pending, and a later pass with the mailbox back
+/// finishes it exactly once.
+#[tokio::test]
+async fn a_mailbox_outage_leaves_an_interrupted_assignment_pending() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    let mut down = env.relay();
+    down.collaboration = CollaborationStore::in_memory(CollaborationOptions {
+        enabled: false,
+        ..CollaborationOptions::default()
+    });
+    down.recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sending);
+    env.relay().process_approvals().await;
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.events.len(), 1);
+    let done = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!((done.state, done.note), (State::Sent, None));
+}
+
+/// Recovery reaches the uninterrupted send's outcome for a row the mailbox
+/// holds closed: committed already cancelled at the engagement's deadline,
+/// the row is refused (and nothing is remembered as approved), as the send
+/// itself would have been; closed after it was delivered (a revoke), it is
+/// a send that happened and is confirmed.
+#[tokio::test]
+async fn recovery_refuses_an_assignment_cancelled_at_its_commit_and_confirms_a_later_close() {
+    for (evidence, refused) in [
+        (crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE, true),
+        ("engagement revoked", false),
+    ] {
+        let env = env().await;
+        let (row, engagement) = pending_assignment(&env).await;
+        let id = env
+            .relay()
+            .dispatch_assignment(&row, &engagement)
+            .await
+            .unwrap();
+        env.state
+            .collaboration
+            .cancel_in_memory_for_test(&id, evidence)
+            .await;
+        env.relay().recover_dispatching().await;
+        let done = env.state.outbound.get(&row.id).unwrap().unwrap();
+        let approved = env
+            .state
+            .outbound
+            .payload_approved(&engagement.id, &row.payload.approval_hash())
+            .unwrap();
+        if refused {
+            assert_eq!(done.state, State::Refused, "{evidence}");
+            assert!(!approved);
+        } else {
+            assert_eq!((done.state, done.note), (State::Sent, None), "{evidence}");
+            assert!(approved);
+        }
+    }
+}
+
+/// The pending mark is cleared only with the approval bookkeeping, in one
+/// transaction: when recording the approved payload fails, the inputs are
+/// not fixed and the row is still pending (recoverable), never cleared with
+/// its bookkeeping lost.
+#[tokio::test]
+async fn a_failed_approval_record_leaves_the_assignment_pending_with_nothing_fixed() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    env.relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    env.state.outbound.break_approved_payloads_for_test();
+    env.relay().recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sending);
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A mailbox or storage outage is a pending send, never a refusal; only a
+/// definitive answer (the endpoint closed or expired, a bad request)
+/// refuses the row.
+#[test]
+fn only_a_definitive_mailbox_answer_refuses_a_send() {
+    use super::SendFailure;
+    use crate::collaboration::CollaborationError as E;
+    for transient in [
+        E::Disabled,
+        E::Unavailable("down".into()),
+        E::Persistence(std::io::Error::other("disk")),
+        E::UnsupportedSchema(99),
+    ] {
+        assert!(
+            matches!(SendFailure::from(transient), SendFailure::Pending(_)),
+            "transient"
+        );
+    }
+    for definitive in [
+        E::EndpointExpired("e".into()),
+        E::EndpointClosed("e".into()),
+        E::InvalidDispatch("bad".into()),
+    ] {
+        assert!(matches!(
+            SendFailure::from(definitive),
+            SendFailure::Refused(_)
+        ));
+    }
+}
+
+/// A row still on its way is not sent: it takes a slot of the engagement's
+/// concurrency budget at once (a new assignment past it is refused), and
+/// recovery rechecks the budget before it sends one again, refusing it as
+/// the uninterrupted send would when the others fill the budget.
+#[tokio::test]
+async fn a_sending_row_holds_a_budget_slot_and_recovery_rechecks_the_budget() {
+    let other = json!([{"kind": "repo", "url": "https://example.test/other"}]);
+    // Two sent and one on its way fill the budget of three.
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    for _ in 0..2 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    let (status, receipt) = env.assign(&engagement.id, other.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    mark_dispatching(&env, receipt["outbound_id"].as_str().unwrap());
+    let (status, reply) = env.assign(&engagement.id, json!([])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("budget"),
+        "{reply}"
+    );
+
+    // Approved before three others filled the budget, interrupted, then
+    // recovered: refused, nothing more sent.
+    drop(env);
+    let env = self::env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (status, receipt) = env.assign(&engagement.id, other).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let late = receipt["outbound_id"].as_str().unwrap().to_owned();
+    for _ in 0..3 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    mark_dispatching(&env, &late);
+    env.relay().recover_dispatching().await;
+    let row = env.state.outbound.get(&late).unwrap().unwrap();
+    assert_eq!(row.state, State::Refused, "{:?}", row.note);
+    assert!(row.note.unwrap_or_default().contains("budget"));
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(events.events.len(), 3);
+}
+
+/// Only a confirmed send is a prior send: two rows on their way on a fresh
+/// engagement do not count each other, so the first one recovery confirms
+/// fixes the engagement's inputs.
+#[tokio::test]
+async fn rows_on_their_way_are_no_prior_send_for_the_first_send_rules() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    for url in ["https://example.test/repo", "https://example.test/other"] {
+        let (status, receipt) = env
+            .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        mark_dispatching(&env, receipt["outbound_id"].as_str().unwrap());
+    }
+    assert!(!env.state.outbound.has_sent(&engagement.id).unwrap());
+    env.relay().recover_dispatching().await;
+    assert!(!env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A row on its way never reads as delivered: its receipt says it is
+/// queued and not delivered yet, with the state `sending`.
+#[tokio::test]
+async fn a_sending_rows_receipt_is_not_a_delivery() {
+    let env = env().await;
+    let (row, _) = pending_assignment(&env).await;
+    let row = env.state.outbound.get(&row.id).unwrap().unwrap();
+    let receipt = super::receipt_for(&row).unwrap();
+    assert_eq!(receipt["state"], "sending", "{receipt}");
+    let message = receipt["message"].as_str().unwrap();
+    assert!(!message.contains("sent to"), "{message}");
+    assert!(message.contains("not delivered"), "{message}");
+}
+
+/// A store read that fails while recovery counts the budget is no full
+/// budget: the row on its way stays pending (and is sent once the store
+/// reads again), never refused.
+#[tokio::test]
+async fn a_store_read_error_in_the_budget_count_leaves_the_row_pending() {
+    let env = env().await;
+    let (row, engagement) = pending_assignment(&env).await;
+    env.state.outbound.fail_recent_for_test();
+    env.relay().recover_dispatching().await;
+    let pending = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(pending.state, State::Sending, "{:?}", pending.note);
+    let events = env
+        .state
+        .collaboration
+        .external_events(&super::endpoint(&engagement), 0, 10)
+        .await
+        .unwrap();
+    assert!(events.events.is_empty());
+}
+
+/// A retry of a proposal whose row is on its way returns that row's
+/// receipt (`sending`) even when the engagement's budget is now full: only
+/// a new proposal meets the budget.
+#[tokio::test]
+async fn a_retry_of_a_sending_proposal_returns_its_receipt_past_a_full_budget() {
+    use crate::collaboration::{ExternalProposal, ExternalProposalKind, NewRequest, TaskContract};
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let dispatch = uuid::Uuid::new_v4().to_string();
+    let proposal = || ExternalProposal {
+        from: agent(None),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        kind: ExternalProposalKind::Assign {
+            recipient: "dots".into(),
+            request: Box::new(NewRequest {
+                dispatch_id: Some(dispatch.clone()),
+                body: "Check it".into(),
+                task_contract: Some(
+                    TaskContract::from_input(json!({
+                        "version": 1, "task_id": "t1", "objective": "Read notes",
+                        "acceptance_criteria": ["Quote line two"], "inputs": [],
+                    }))
+                    .unwrap(),
+                ),
+                ..NewRequest::default()
+            }),
+        },
+    };
+    let first = env.relay().propose_from_agent(proposal()).await.unwrap();
+    let outbound_id = first["outbound_id"].as_str().unwrap().to_owned();
+    // The budget of three fills while it waits; then it is approved and
+    // interrupted on its way (no sweep runs after).
+    for _ in 0..3 {
+        env.sent_assignment(&engagement.id).await;
+    }
+    mark_dispatching(&env, &outbound_id);
+    let retry = env.relay().propose_from_agent(proposal()).await.unwrap();
+    assert_eq!(retry["outbound_id"], outbound_id.as_str(), "{retry}");
+    assert_eq!(retry["state"], "sending", "{retry}");
+}
+
+/// An approved `@name` proposal opens its engagement once: a pass a stop
+/// interrupted after opening it (before binding the proposal) leaves one
+/// the next pass finds and binds, never a second; and a storage error while
+/// binding keeps the approved row pending, never refused.
+#[tokio::test]
+async fn an_approved_open_engagement_offer_opens_one_engagement_and_survives_a_storage_error() {
+    let open_offer = |env: &Env| {
+        let relay = env.relay();
+        async move {
+            relay
+                .propose_from_agent(ExternalProposal {
+                    from: agent(None),
+                    workspace_id: WS.into(),
+                    work_id: WORK.into(),
+                    kind: ExternalProposalKind::Assign {
+                        recipient: "dots".into(),
+                        request: Box::new(NewRequest {
+                            body: "Read notes".into(),
+                            task_contract: Some(
+                                crate::collaboration::TaskContract::from_input(json!({
+                                    "version": 1, "task_id": "t1", "objective": "Read notes",
+                                    "acceptance_criteria": ["Quote line two"], "inputs": [],
+                                }))
+                                .unwrap(),
+                            ),
+                            ..NewRequest::default()
+                        }),
+                    },
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // Interrupted after opening: the next pass binds the same engagement.
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let receipt = open_offer(&env).await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let key = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+    let first = env
+        .external
+        .open_engagement_once(
+            &key,
+            &pid,
+            "local",
+            WS,
+            WORK,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+            vec![Action::Converse, Action::TextResult],
+            InputLevel::Excerpts,
+            "interrupted pass",
+        )
+        .unwrap()
+        .unwrap();
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let opened: Vec<_> = env
+        .external
+        .engagements()
+        .into_iter()
+        .filter(|e| e.participant_id == pid)
+        .collect();
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!((row.state, row.engagement_id), (State::Sent, first.id));
+
+    // A storage error while binding: pending, not refused.
+    drop(env);
+    let env = self::env().await;
+    env.participant("dots");
+    let receipt = open_offer(&env).await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    env.state.outbound.break_outbound_for_test();
+    let outcome = env.relay().execute(&row, &super::Blocked::default()).await;
+    assert!(
+        matches!(outcome, Err(super::SendFailure::Pending(_))),
+        "{outcome:?}"
+    );
+}
+
+/// An approved answer whose mailbox write committed before a stop (no
+/// relayed record yet), on a request the participant has since finished:
+/// the retry is that same answer (the durable answer key is checked before
+/// the terminal check), so the row is sent, the relay records it, and the
+/// participant's view shows the answer. Never refused.
+#[tokio::test]
+async fn an_answer_committed_before_a_stop_is_recorded_after_the_request_finished() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    let receipt = env
+        .relay()
+        .propose(
+            &relay_console(),
+            &engagement,
+            "dots",
+            Payload::Answer {
+                request_id: id.clone(),
+                body: "use main".into(),
+                answers_seq: question_seq,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    // The mailbox write of an earlier pass committed; the stop came before
+    // the relay recorded it.
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    assert!(env.state.outbound.relayed(&outbound_id).unwrap().is_none());
+    // The participant finishes the request.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let generation = view["generation"].as_u64().unwrap();
+    let (submitted, is_error) = env
+        .tool(
+            &token,
+            "ext_submit",
+            json!({
+                "id": id, "attempt": attempt, "key": "s1", "status": "failed",
+                "generation": generation, "summary": "Stopped",
+                "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
+            }),
+        )
+        .await;
+    assert!(!is_error, "{submitted}");
+    // The approval sweep retries the answer.
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert!(env.state.outbound.relayed(&outbound_id).unwrap().is_some());
+    let (view, is_error) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    assert!(view["thread"].to_string().contains("use main"), "{view}");
+}
+
+/// An approved answer whose mailbox write committed before a stop, on an
+/// engagement that expired before the restart: the sweep finds the
+/// committed answer before any liveness check, records it as relayed and
+/// marks it sent. An approved answer that never committed is refused for
+/// the expired engagement as before.
+#[tokio::test]
+async fn an_answer_committed_before_a_stop_is_recorded_after_the_engagement_expired() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let latest_question = || async {
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &id)
+            .await
+            .unwrap()
+            .updates
+            .iter()
+            .rev()
+            .find(|u| u.question)
+            .map(|u| u.sequence)
+            .expect("a pending question")
+    };
+    let ask = |key: &'static str, body: &'static str, generation: u64| {
+        let (env, token, id, attempt) = (&env, token.clone(), id.clone(), attempt.clone());
+        async move {
+            let (_, is_error) = env
+                .tool(
+                    &token,
+                    "ext_update",
+                    json!({"id": id, "attempt": attempt, "generation": generation, "key": key, "body": body, "question": true}),
+                )
+                .await;
+            assert!(!is_error);
+        }
+    };
+    ask("q1", "which branch?", 0).await;
+    let first_question = latest_question().await;
+    let propose = |body: &'static str, answers_seq: u64| {
+        let (env, engagement, id) = (&env, engagement.clone(), id.clone());
+        async move {
+            env.relay()
+                .propose(
+                    &relay_console(),
+                    &engagement,
+                    "dots",
+                    Payload::Answer {
+                        request_id: id,
+                        body: body.into(),
+                        answers_seq,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let committed = propose("use main", first_question).await;
+    // The mailbox write of an earlier pass committed; the stop came before
+    // the relay recorded it.
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            first_question,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // A second question whose approved answer never reached the mailbox.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    ask("q2", "and the tag?", view["generation"].as_u64().unwrap()).await;
+    let second_question = latest_question().await;
+    assert_ne!(first_question, second_question);
+    let never = propose("v2", second_question).await;
+    // The engagement expires before the restart.
+    env.external.expire_engagement(&engagement.id, 7200);
+    for receipt in [&committed, &never] {
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+    }
+    let outbound = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let row = outbound(&committed);
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert!(env.state.outbound.relayed(&row.id).unwrap().is_some());
+    let row = outbound(&never);
+    assert_eq!(row.state, State::Refused, "{row:?}");
+    assert!(env.state.outbound.relayed(&row.id).unwrap().is_none());
+}
+
+/// The crash state a released build leaves: it wrote the approved
+/// assignment to the mailbox (as `dispatch-<uuid>`) before moving the row to
+/// `Sent`, so the row still awaits approval. After the upgrade, with the
+/// engagement expired meanwhile, the approval sweep finds the committed
+/// dispatch before any liveness, budget or terminal check and finishes the
+/// row as sent, sending nothing twice. A dispatch committed already
+/// cancelled at its deadline is refused, as the uninterrupted send is; one
+/// completed after delivery is a send that happened.
+#[tokio::test]
+async fn a_released_builds_interrupted_dispatch_is_finished_after_the_upgrade() {
+    for retired in [None, Some("completed"), Some("deadline")] {
+        let env = env().await;
+        let (pid, _) = env.participant("dots");
+        let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+        let repo = json!([{"kind": "repo", "url": "https://example.test/repo"}]);
+        let (status, receipt) = env.assign(&engagement.id, repo).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["state"], "awaiting_approval");
+        let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+        let awaiting = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        assert_eq!(awaiting.state, State::AwaitingApproval);
+        let current = env
+            .relay()
+            .dispatch_assignment(&awaiting, &engagement)
+            .await
+            .unwrap();
+        let uuid = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+        let legacy = crate::collaboration::dispatch_row_id(&uuid, false);
+        env.state
+            .collaboration
+            .rekey_for_test(&current, &legacy)
+            .await;
+        match retired {
+            Some("completed") => {
+                env.state
+                    .collaboration
+                    .cancel_in_memory_for_test(&legacy, "the participant finished it")
+                    .await;
+            }
+            Some(_) => {
+                env.state
+                    .collaboration
+                    .cancel_in_memory_for_test(
+                        &legacy,
+                        crate::collaboration::DISPATCH_AFTER_DEADLINE_EVIDENCE,
+                    )
+                    .await;
+            }
+            None => {}
+        }
+        // The engagement expires before the upgraded daemon's sweep.
+        env.external.expire_engagement(&engagement.id, 7200);
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+        if retired == Some("deadline") {
+            assert_eq!(row.state, State::Refused, "{row:?}");
+        } else {
+            assert_eq!(row.state, State::Sent, "{retired:?} {row:?}");
+            assert_eq!(row.request_id.as_deref(), Some(legacy.as_str()));
+            assert_eq!(
+                env.state.outbound.stored_state_for_test(&outbound_id),
+                "sent"
+            );
+        }
+        // Nothing was dispatched under the new shape.
+        let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+        assert!(matches!(
+            env.state.collaboration.peek_for(&agent(None), &fresh).await,
+            Err(crate::collaboration::CollaborationError::NotFound(_))
+        ));
+    }
+}
+
+/// The same released-build crash state for a direct send (no approval
+/// card): recovery finds the committed `dispatch-<uuid>` before checking
+/// the expired engagement and finishes the row as sent.
+#[tokio::test]
+async fn a_released_builds_interrupted_direct_send_is_finished_after_the_upgrade() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    let row = super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.clone(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(&agent(None)).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo {
+                url: "https://example.test/r".into(),
+            }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
+    };
+    env.state.outbound.insert(&row).unwrap();
+    let current = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    let legacy = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy)
+        .await;
+    env.external.expire_engagement(&engagement.id, 7200);
+    env.relay().recover_unlinked(&row).await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent, "{after:?}");
+    assert_eq!(after.request_id.as_deref(), Some(legacy.as_str()));
+}
+
+/// At the default budget of 3: two confirmed assignments, one a released
+/// build already dispatched (as `dispatch-<uuid>`) before marking its row
+/// sent, and a new approval proposed before it. The sweep reconciles the
+/// interrupted one first, so the new one is refused for the budget instead
+/// of making four open assignments.
+#[tokio::test]
+async fn an_interrupted_legacy_dispatch_holds_its_budget_slot_after_the_upgrade() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    assert_eq!(
+        engagement.max_concurrent,
+        crate::dashboard::external::DEFAULT_MAX_CONCURRENT
+    );
+    assert_eq!(engagement.max_concurrent, 3);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let awaiting = |url: &'static str| {
+        let (env, engagement) = (&env, engagement.clone());
+        async move {
+            let (status, receipt) = env
+                .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+            receipt
+        }
+    };
+    let new = awaiting("https://example.test/new").await;
+    let legacy = awaiting("https://example.test/legacy").await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    // The released build dispatched the legacy one after its approval and
+    // stopped before marking it sent.
+    let legacy_row = row_of(&legacy);
+    let current = env
+        .relay()
+        .dispatch_assignment(&legacy_row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(legacy_row.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy_id)
+        .await;
+    // The new proposal is older, so an ordinary sweep reaches it first.
+    let new_row = row_of(&new);
+    env.state
+        .outbound
+        .set_created_at_for_test(&legacy_row.id, new_row.created_at + 10);
+    for receipt in [&legacy, &new] {
+        env.state
+            .collaboration
+            .reply_with_operator_approval(
+                &relay_console(),
+                receipt["approval_request_id"].as_str().unwrap(),
+                "Recorded.".into(),
+                OperatorApproval {
+                    decision: ApprovalDecision::Approved,
+                    recorded_by: "owner".into(),
+                    credential: ApprovalCredential::OperatorToken,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    env.relay().process_approvals().await;
+    let legacy_after = row_of(&legacy);
+    assert_eq!(legacy_after.state, State::Sent, "{legacy_after:?}");
+    assert_eq!(legacy_after.request_id.as_deref(), Some(legacy_id.as_str()));
+    let new_after = row_of(&new);
+    assert_eq!(new_after.state, State::Refused, "{new_after:?}");
+    assert!(
+        new_after.note.as_deref().unwrap_or("").contains("budget"),
+        "{new_after:?}"
+    );
+    let sent = env
+        .state
+        .outbound
+        .in_state(State::Sent)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.engagement_id == engagement.id)
+        .count();
+    assert_eq!(sent, 3);
+}
+
+/// A request found under an assignment's dispatch id that is not that
+/// assignment (another sender, recipient or payload) is never taken for its
+/// send: the row is refused with the reason and nothing is sent.
+#[tokio::test]
+async fn a_different_request_under_the_dispatch_id_is_never_taken_for_the_send() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/mine"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let (_, other) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/other"}]),
+        )
+        .await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let mine = row_of(&receipt);
+    // Another assignment's request, stored under this one's legacy id.
+    let stray = env
+        .relay()
+        .dispatch_assignment(&row_of(&other), &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(mine.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&stray, &legacy_id)
+        .await;
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let after = row_of(&receipt);
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    assert!(
+        after
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different request"),
+        "{after:?}"
+    );
+    let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(matches!(
+        env.state.collaboration.peek_for(&agent(None), &fresh).await,
+        Err(crate::collaboration::CollaborationError::NotFound(_))
+    ));
+}
+
+/// An assignment a pane proposed, as an approved row with no card yet.
+fn pane_assignment_row(
+    pid: &str,
+    engagement: &crate::dashboard::external::Engagement,
+    proposer: &Participant,
+    url: &str,
+) -> super::store::Row {
+    let at = time::OffsetDateTime::now_utc().unix_timestamp();
+    super::store::Row {
+        id: format!("xo_{}", uuid::Uuid::new_v4().simple()),
+        engagement_id: engagement.id.clone(),
+        participant_id: pid.to_owned(),
+        participant_name: "dots".into(),
+        proposer: serde_json::to_string(proposer).unwrap(),
+        workspace_id: WS.into(),
+        work_id: WORK.into(),
+        payload: Payload::Assignment {
+            objective: "do it".into(),
+            acceptance_criteria: vec!["done".into()],
+            basis_revision: None,
+            inputs: vec![Input::Repo { url: url.into() }],
+            brief: None,
+        },
+        state: State::AwaitingApproval,
+        approval_request_id: None,
+        request_id: None,
+        note: None,
+        created_at: at,
+        updated_at: at,
+        dispatch_id: None,
+        approval_reason: None,
+        card_body: None,
+    }
+}
+
+/// A pane's assignment whose dispatch id holds an unrelated request the
+/// pane is no party to (another agent's, to another participant): recovery
+/// reads it as the relay console, so it is refused with the reason instead
+/// of reading as a lookup failure that leaves the row pending forever.
+#[tokio::test]
+async fn an_unrelated_request_under_a_panes_dispatch_id_is_refused_not_left_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (other_pid, _) = env.participant("muse");
+    let other_engagement = env.engage(&other_pid, "local", WORK, InputLevel::Excerpts);
+    let mine = pane_assignment_row(&pid, &engagement, &agent(None), "https://example.test/mine");
+    env.state.outbound.insert(&mine).unwrap();
+    let mut stranger = agent(None);
+    stranger.agent_session_id = "sess-stranger".into();
+    stranger.pane = "%9".into();
+    let theirs = pane_assignment_row(
+        &other_pid,
+        &other_engagement,
+        &stranger,
+        "https://example.test/theirs",
+    );
+    env.state.outbound.insert(&theirs).unwrap();
+    let stray = env
+        .relay()
+        .dispatch_assignment(&theirs, &other_engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(mine.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&stray, &legacy_id)
+        .await;
+    // The pane cannot read it (the old lookup identity).
+    assert!(matches!(
+        env.state
+            .collaboration
+            .peek_for(&agent(None), &legacy_id)
+            .await,
+        Err(crate::collaboration::CollaborationError::NotParticipant(_))
+    ));
+    env.relay().recover_unlinked(&mine).await;
+    let after = env.state.outbound.get(&mine.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Refused, "{after:?}");
+    assert!(
+        after
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different request"),
+        "{after:?}"
+    );
+    let fresh = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(matches!(
+        env.state
+            .collaboration
+            .peek_for(&relay_console(), &fresh)
+            .await,
+        Err(crate::collaboration::CollaborationError::NotFound(_))
+    ));
+}
+
+/// An approved row a released build already dispatched holds its budget
+/// slot even before (or without) the sweep's reconciliation: the budget
+/// count reads its committed dispatch, so a failed reconciliation never
+/// lets a new send past the budget.
+#[tokio::test]
+async fn an_unreconciled_committed_dispatch_counts_in_the_budget() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/legacy"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+    let current = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    env.state
+        .collaboration
+        .rekey_for_test(
+            &current,
+            &crate::collaboration::dispatch_row_id(&uuid, false),
+        )
+        .await;
+    // Not reconciled: the row is still awaiting, and still takes its slot.
+    let still = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(still.state, State::AwaitingApproval);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+    // Once it closes, the slot is free.
+    env.state
+        .collaboration
+        .cancel_in_memory_for_test(
+            &crate::collaboration::dispatch_row_id(&uuid, false),
+            "the participant finished it",
+        )
+        .await;
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+}
+
+/// An engagement can outlive the 30-day follow-up window: an assignment
+/// sent (and last touched) longer ago that is still open keeps its budget
+/// slot, and what still waits for the owner stays on Home's External group
+/// however old it is.
+#[tokio::test]
+async fn open_work_older_than_the_follow_up_window_still_counts() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let old = time::OffsetDateTime::now_utc().unix_timestamp() - 31 * 24 * 60 * 60;
+    let request_id = env.sent_assignment(&engagement.id).await;
+    let sent = env
+        .state
+        .outbound
+        .in_state(State::Sent)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.request_id.as_deref() == Some(request_id.as_str()))
+        .unwrap();
+    env.state.outbound.set_updated_at_for_test(&sent.id, old);
+    env.state.outbound.set_created_at_for_test(&sent.id, old);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(1));
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/waiting"}]),
+        )
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    let outbound_id = receipt["outbound_id"].as_str().unwrap();
+    env.state.outbound.set_updated_at_for_test(outbound_id, old);
+    env.state.outbound.set_created_at_for_test(outbound_id, old);
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["pending"][0]["id"], outbound_id, "{group}");
+    assert_eq!(group["count"], 1, "{group}");
+    // The participant asks on the old assignment: Home lists the question.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": request_id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": request_id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": request_id, "attempt": attempt, "generation": 0, "key": "q", "body": "Which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["questions"][0]["id"], request_id.as_str(), "{group}");
+    assert_eq!(group["count"], 2, "{group}");
+    // Closed, it frees the slot.
+    env.state
+        .collaboration
+        .cancel_in_memory_for_test(&request_id, "the participant finished it")
+        .await;
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+    // Closed and older than the window, it leaves Home.
+    let group = super::home_group(&env.state).await;
+    assert_eq!(group["count"], 1, "{group}");
+    assert_eq!(group["questions"], json!([]), "{group}");
+}
+
+/// A pane's assignment sent longer ago than the follow-up window and still
+/// open: the pane is still told about the participant's new updates.
+#[tokio::test]
+async fn an_assignment_older_than_the_follow_up_window_still_gets_its_notices() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let row = pane_assignment_row(&pid, &engagement, &agent(None), "https://example.test/old");
+    env.state.outbound.insert(&row).unwrap();
+    let id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    let old = time::OffsetDateTime::now_utc().unix_timestamp() - 31 * 24 * 60 * 60;
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&id),
+            None,
+            old
+        )
+        .unwrap());
+    env.state.outbound.set_updated_at_for_test(&row.id, old);
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            &token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "Which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    env.relay().process_follow_ups().await;
+    let inbox = env
+        .state
+        .collaboration
+        .list_for(
+            &agent(None),
+            crate::collaboration::RequestMailbox::Incoming,
+            crate::collaboration::MailboxScope::Caller,
+        )
+        .await
+        .unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|r| r.body.contains(&format!("[tend:{id}]"))),
+        "a notice for the pane"
+    );
+}
+
+/// A released build could commit an assignment's dispatch, fail to write
+/// the row's `Sent`, and then mark the row refused. The budget is counted
+/// from the mailbox, so that open assignment holds its slot whatever the
+/// row says; the sweep then reconciles the row to sent (under the legacy
+/// id) and refuses the new approval for the budget.
+#[tokio::test]
+async fn a_released_builds_refused_row_with_a_committed_dispatch_holds_its_slot() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    assert_eq!(engagement.max_concurrent, 3);
+    env.sent_assignment(&engagement.id).await;
+    env.sent_assignment(&engagement.id).await;
+    let awaiting = |url: &'static str| {
+        let (env, engagement) = (&env, engagement.clone());
+        async move {
+            let (_, receipt) = env
+                .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+                .await;
+            assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+            receipt
+        }
+    };
+    let legacy = awaiting("https://example.test/legacy").await;
+    let new = awaiting("https://example.test/new").await;
+    let row_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let legacy_row = row_of(&legacy);
+    let current = env
+        .relay()
+        .dispatch_assignment(&legacy_row, &engagement)
+        .await
+        .unwrap();
+    let uuid = uuid::Uuid::parse_str(legacy_row.id.trim_start_matches("xo_")).unwrap();
+    let legacy_id = crate::collaboration::dispatch_row_id(&uuid, false);
+    env.state
+        .collaboration
+        .rekey_for_test(&current, &legacy_id)
+        .await;
+    // The released build's write of `Sent` failed; it marked the row refused.
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &legacy_row.id,
+            State::AwaitingApproval,
+            State::Refused,
+            None,
+            Some("storage error"),
+            legacy_row.created_at,
+        )
+        .unwrap());
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+    env.decide(
+        new["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let legacy_after = row_of(&legacy);
+    assert_eq!(legacy_after.state, State::Sent, "{legacy_after:?}");
+    assert_eq!(legacy_after.request_id.as_deref(), Some(legacy_id.as_str()));
+    let new_after = row_of(&new);
+    assert_eq!(new_after.state, State::Refused, "{new_after:?}");
+    assert!(
+        new_after.note.as_deref().unwrap_or("").contains("budget"),
+        "{new_after:?}"
+    );
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(3));
+}
+
+/// A row whose payload no longer decodes still holds its slot: a sent one
+/// through the mailbox's open request, one on its way by its id alone.
+#[tokio::test]
+async fn a_row_whose_payload_does_not_decode_still_holds_its_slot() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let request_id = env.sent_assignment(&engagement.id).await;
+    let sent = env.state.outbound.by_request(&request_id).unwrap().unwrap();
+    env.state.outbound.corrupt_payload_for_test(&sent.id);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(1));
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/on-its-way"}]),
+        )
+        .await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap();
+    let minted = crate::collaboration::dispatch_row_id(
+        &uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap(),
+        true,
+    );
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            outbound_id,
+            State::AwaitingApproval,
+            State::Sending,
+            Some(&minted),
+            None,
+            0,
+        )
+        .unwrap());
+    env.state.outbound.corrupt_payload_for_test(outbound_id);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(2));
+}
+
+/// A delivered assignment whose confirmation failed, finished by the
+/// participant while still on its way, and whose sender then followed its
+/// slot to a successor: recovery matches it against the sender it was
+/// dispatched by and records it sent, never refused.
+#[tokio::test]
+async fn a_rebound_sender_still_matches_its_dispatch_in_recovery() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let row = pane_assignment_row(
+        &pid,
+        &engagement,
+        &agent(None),
+        "https://example.test/rebound",
+    );
+    env.state.outbound.insert(&row).unwrap();
+    let uuid = uuid::Uuid::parse_str(row.id.trim_start_matches("xo_")).unwrap();
+    let minted = crate::collaboration::dispatch_row_id(&uuid, true);
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sending,
+            Some(&minted),
+            None,
+            row.created_at,
+        )
+        .unwrap());
+    let id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    // The confirmation failed: the row is still on its way. The
+    // participant finishes the assignment.
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(&token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (view, _) = env
+        .tool(&token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let generation = view["generation"].as_u64().unwrap();
+    let (submitted, is_error) = env
+        .tool(
+            &token,
+            "ext_submit",
+            json!({
+                "id": id, "attempt": attempt, "key": "s1", "status": "failed",
+                "generation": generation, "summary": "Could not finish",
+                "report": {"attempt_id": attempt, "criteria": [{"criterion": 0, "outcome": "fail"}]},
+            }),
+        )
+        .await;
+    assert!(!is_error, "{submitted}");
+    // The sender's slot moved to a successor session.
+    let mut successor = agent(None);
+    successor.agent_session_id = "sess-successor".into();
+    successor.pane = "%4".into();
+    let rebound = env
+        .state
+        .collaboration
+        .rebind_sender(&id, &agent(None), successor.clone())
+        .await
+        .unwrap()
+        .expect("the owed reply follows the slot");
+    assert!(rebound.from.same_session(&successor));
+    // Only the sender it was dispatched by matches: not another session.
+    let (_, request, _) = super::assignment_request(&row).unwrap();
+    let to = super::endpoint(&engagement);
+    let mut stranger = agent(None);
+    stranger.agent_session_id = "sess-stranger".into();
+    assert!(
+        !crate::collaboration::CollaborationStore::is_external_dispatch_of(
+            &rebound, &stranger, &to, &request
+        )
+    );
+    assert!(
+        crate::collaboration::CollaborationStore::is_external_dispatch_of(
+            &rebound,
+            &agent(None),
+            &to,
+            &request
+        )
+    );
+    env.relay().recover_dispatching().await;
+    let after = env.state.outbound.get(&row.id).unwrap().unwrap();
+    assert_eq!(after.state, State::Sent, "{after:?}");
+    assert_eq!(after.request_id.as_deref(), Some(id.as_str()));
+}
+
+/// A sent assignment the participant asked a question on: its id and the
+/// question's sequence.
+async fn asked_assignment(
+    env: &Env,
+    token: &str,
+    engagement: &crate::dashboard::external::Engagement,
+) -> (String, u64) {
+    let id = env.sent_assignment(&engagement.id).await;
+    let (view, _) = env
+        .tool(token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    let attempt = view["attempt"]["id"].as_str().unwrap().to_owned();
+    env.tool(token, "ext_claim", json!({"id": id, "key": "c"}))
+        .await;
+    let (_, is_error) = env
+        .tool(
+            token,
+            "ext_update",
+            json!({"id": id, "attempt": attempt, "generation": 0, "key": "q", "body": "which branch?", "question": true}),
+        )
+        .await;
+    assert!(!is_error);
+    let question_seq = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap()
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.question)
+        .map(|u| u.sequence)
+        .expect("a pending question");
+    (id, question_seq)
+}
+
+/// The requester answers in a participant's view of `id`.
+async fn requester_answers(env: &Env, token: &str, id: &str) -> Vec<String> {
+    let (view, is_error) = env
+        .tool(token, "ext_get_assignment", json!({"id": id}))
+        .await;
+    assert!(!is_error, "{view}");
+    view["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["from"] == "requester")
+        .map(|item| item["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Propose the owner's answer `body` to question `answers_seq` on `id`.
+async fn propose_answer(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    id: &str,
+    answers_seq: u64,
+    body: &str,
+) -> Value {
+    env.relay()
+        .propose(
+            &relay_console(),
+            engagement,
+            "dots",
+            Payload::Answer {
+                request_id: id.to_owned(),
+                body: body.into(),
+                answers_seq,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+/// A released build could commit the owner's answer to the mailbox, fail
+/// to record it as relayed, and mark the row refused. The participant is
+/// served answers from the relay record only, so the sweep restores it from
+/// the mailbox's durable answer key and marks the row sent.
+#[tokio::test]
+async fn a_released_builds_refused_answer_is_restored_from_the_mailbox() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &outbound_id,
+            State::AwaitingApproval,
+            State::Refused,
+            None,
+            Some("storage error"),
+            0,
+        )
+        .unwrap());
+    assert!(requester_answers(&env, &token, &id).await.is_empty());
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert_eq!(row.state, State::Sent, "{row:?}");
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// Two identical answer proposals (different rows: answers carry no dedupe
+/// key) are one mailbox answer and one relay record, shown once; a record a
+/// released build wrote for a duplicate (no identity, its sequence aged
+/// out) is recognised by its row's payload and shown once too.
+#[tokio::test]
+async fn an_answer_proposed_twice_is_relayed_and_shown_once() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    assert_ne!(first["outbound_id"], second["outbound_id"]);
+    for receipt in [&first, &second] {
+        env.decide(
+            receipt["approval_request_id"].as_str().unwrap(),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        let row = env
+            .state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, State::Sent, "{row:?}");
+    }
+    assert!(env
+        .state
+        .outbound
+        .relayed(second["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .is_none());
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+    // A released build's record for the duplicate row, without the
+    // identity and without a mailbox sequence.
+    env.state.outbound.insert_released_relayed_for_test(
+        second["outbound_id"].as_str().unwrap(),
+        &id,
+        None,
+        "use main",
+    );
+    assert_eq!(env.state.outbound.relayed_answers(&id).unwrap().len(), 1);
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// A store a released build wrote (no answer identity on its relay
+/// records, two records for one answer) gains the identity on open: the
+/// first record takes its row's `answers_seq`, the duplicate stays empty and
+/// is still recognised, so the answer is served once.
+#[tokio::test]
+async fn the_relay_identity_is_added_to_a_released_store_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbound.sqlite");
+    let request_id = "xdispatch-00000000-0000-0000-0000-000000000001-x";
+    let rows: Vec<String> = (0..2)
+        .map(|_| format!("xo_{}", uuid::Uuid::new_v4().simple()))
+        .collect();
+    {
+        let store = super::store::Store::open(&path).unwrap();
+        for id in &rows {
+            store
+                .insert(&super::store::Row {
+                    id: id.clone(),
+                    engagement_id: "e1".into(),
+                    participant_id: "p1".into(),
+                    participant_name: "dots".into(),
+                    proposer: serde_json::to_string(&relay_console()).unwrap(),
+                    workspace_id: WS.into(),
+                    work_id: WORK.into(),
+                    payload: Payload::Answer {
+                        request_id: request_id.into(),
+                        body: "use main".into(),
+                        answers_seq: 4,
+                    },
+                    state: State::Sent,
+                    approval_request_id: None,
+                    request_id: Some(request_id.into()),
+                    note: None,
+                    created_at: 1,
+                    updated_at: 1,
+                    dispatch_id: None,
+                    approval_reason: None,
+                    card_body: None,
+                })
+                .unwrap();
+        }
+        store.downgrade_relayed_for_test();
+        store.insert_released_relayed_for_test(&rows[0], request_id, Some(5), "use main");
+        store.insert_released_relayed_for_test(&rows[1], request_id, None, "use main");
+    }
+    let store = super::store::Store::open(&path).unwrap();
+    let answers = store.relayed_answers(request_id).unwrap();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].sequence, Some(5));
+    assert_eq!(answers[0].answers_seq, Some(4));
+    assert!(store.relayed_answer_to(request_id, 4).unwrap().is_some());
+    assert_eq!(store.stored_answers_seq_for_test(&rows[0]), Some(4));
+    assert_eq!(store.stored_answers_seq_for_test(&rows[1]), None);
+}
+
+/// Two approvals on one engagement, the first one's budget read failing:
+/// nothing new goes out for that engagement in this sweep (the second is
+/// held too, never sent past a budget that could not be told); the next
+/// sweep sends both.
+#[tokio::test]
+async fn a_pending_budget_read_holds_the_engagements_later_sends_in_the_sweep() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let mut receipts = Vec::new();
+    for url in ["https://example.test/one", "https://example.test/two"] {
+        let (_, receipt) = env
+            .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+            .await;
+        assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+        env.state
+            .collaboration
+            .reply_with_operator_approval(
+                &relay_console(),
+                receipt["approval_request_id"].as_str().unwrap(),
+                "Recorded.".into(),
+                OperatorApproval {
+                    decision: ApprovalDecision::Approved,
+                    recorded_by: "owner".into(),
+                    credential: ApprovalCredential::OperatorToken,
+                },
+            )
+            .await
+            .unwrap();
+        receipts.push(receipt);
+    }
+    let states = |env: &Env| {
+        receipts
+            .iter()
+            .map(|receipt| {
+                env.state
+                    .outbound
+                    .get(receipt["outbound_id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .state
+            })
+            .collect::<Vec<_>>()
+    };
+    env.state.outbound.fail_budget_reads_for_test(1);
+    env.relay().process_approvals().await;
+    assert_eq!(
+        states(&env),
+        [State::AwaitingApproval, State::AwaitingApproval]
+    );
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+    env.relay().process_approvals().await;
+    assert_eq!(states(&env), [State::Sent, State::Sent]);
+}
+
+/// The participant's projection itself serves one answer per mailbox answer
+/// identity, whatever records it is handed.
+#[tokio::test]
+async fn the_projection_shows_one_answer_per_identity() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = env.sent_assignment(&engagement.id).await;
+    let row = env.state.outbound.by_request(&id).unwrap().unwrap();
+    let request = env
+        .state
+        .collaboration
+        .peek_for(&relay_console(), &id)
+        .await
+        .unwrap();
+    let answer = |sequence| super::store::RelayedAnswer {
+        sequence,
+        body: "use main".into(),
+        answers_seq: Some(4),
+    };
+    let view = super::tools::projection(
+        &row,
+        &engagement,
+        &request,
+        &[answer(Some(5)), answer(None)],
+    );
+    let answers = view["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["from"] == "requester")
+        .count();
+    assert_eq!(answers, 1, "{view}");
+}
+
+/// Two different approved answers to one question: the first goes out; the
+/// second is refused with the reason, never taken for delivered (also by a
+/// later sweep's reconciliation), and the participant sees only the first.
+#[tokio::test]
+async fn a_different_answer_to_an_answered_question_is_refused_not_sent() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use dev").await;
+    let state_of = |receipt: &Value| {
+        env.state
+            .outbound
+            .get(receipt["outbound_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    env.decide(
+        first["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    assert_eq!(state_of(&first).state, State::Sent);
+    env.decide(
+        second["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let refused = state_of(&second);
+    assert_eq!(refused.state, State::Refused, "{refused:?}");
+    assert!(
+        refused
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("different answer"),
+        "{refused:?}"
+    );
+    env.relay().process_approvals().await;
+    assert_eq!(state_of(&second).state, State::Refused);
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// A store failure while recovering one row (linking its approval card)
+/// holds the engagement for the rest of the sweep: a later approved row on
+/// it waits too; the next sweep carries out both.
+#[tokio::test]
+async fn a_store_failure_in_recovery_holds_the_engagements_later_sends() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, approved) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/approved"}]),
+        )
+        .await;
+    assert_eq!(approved["state"], "awaiting_approval", "{approved}");
+    env.state
+        .collaboration
+        .reply_with_operator_approval(
+            &relay_console(),
+            approved["approval_request_id"].as_str().unwrap(),
+            "Recorded.".into(),
+            OperatorApproval {
+                decision: ApprovalDecision::Approved,
+                recorded_by: "owner".into(),
+                credential: ApprovalCredential::OperatorToken,
+            },
+        )
+        .await
+        .unwrap();
+    let approved_id = approved["outbound_id"].as_str().unwrap().to_owned();
+    // A row interrupted before its card was linked, older than the other.
+    let mut unlinked = pane_assignment_row(
+        &pid,
+        &engagement,
+        &agent(None),
+        "https://example.test/unlinked",
+    );
+    unlinked.card_body = Some("Send to external participant @dots?".into());
+    unlinked.created_at = 1;
+    env.state.outbound.insert(&unlinked).unwrap();
+    env.state.outbound.fail_set_approval_for_test();
+    env.relay().process_approvals().await;
+    let row = |id: &str| env.state.outbound.get(id).unwrap().unwrap();
+    assert!(row(&unlinked.id).approval_request_id.is_none());
+    assert_eq!(row(&approved_id).state, State::AwaitingApproval);
+    env.relay().process_approvals().await;
+    assert!(row(&unlinked.id).approval_request_id.is_some());
+    assert_eq!(row(&approved_id).state, State::Sent);
+}
+
+/// An unbound `@name` row whose engagement an interrupted pass already
+/// opened: once bound, it is checked against the sweep's held engagements
+/// before anything is sent.
+#[tokio::test]
+async fn an_unbound_row_bound_to_a_held_engagement_waits() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let receipt = env
+        .relay()
+        .propose_from_agent(ExternalProposal {
+            from: agent(None),
+            workspace_id: WS.into(),
+            work_id: WORK.into(),
+            kind: ExternalProposalKind::Assign {
+                recipient: "dots".into(),
+                request: Box::new(NewRequest {
+                    body: "Read notes".into(),
+                    task_contract: Some(
+                        crate::collaboration::TaskContract::from_input(json!({
+                            "version": 1, "task_id": "t1", "objective": "Read notes",
+                            "acceptance_criteria": ["Quote line two"], "inputs": [],
+                        }))
+                        .unwrap(),
+                    ),
+                    ..NewRequest::default()
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    let outbound_id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let key = uuid::Uuid::parse_str(outbound_id.trim_start_matches("xo_")).unwrap();
+    let opened = env
+        .external
+        .open_engagement_once(
+            &key,
+            &pid,
+            "local",
+            WS,
+            WORK,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+            vec![Action::Converse, Action::TextResult],
+            InputLevel::Excerpts,
+            "interrupted pass",
+        )
+        .unwrap()
+        .unwrap();
+    let row = env.state.outbound.get(&outbound_id).unwrap().unwrap();
+    assert!(row.engagement_id.is_empty());
+    let mut blocked = super::Blocked::default();
+    blocked.block(&opened.id);
+    let outcome = env.relay().execute(&row, &blocked).await;
+    assert!(
+        matches!(outcome, Err(super::SendFailure::Pending(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(env.relay().open_assignments(&opened.id).await, Ok(0));
+}
+
+/// Approve `receipt`'s card as the owner, without running a sweep.
+async fn approve_only(env: &Env, receipt: &Value) {
+    env.state
+        .collaboration
+        .reply_with_operator_approval(
+            &relay_console(),
+            receipt["approval_request_id"].as_str().unwrap(),
+            "Recorded.".into(),
+            OperatorApproval {
+                decision: ApprovalDecision::Approved,
+                recorded_by: "owner".into(),
+                credential: ApprovalCredential::OperatorToken,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A proposed and approved assignment on `engagement` (no sweep yet).
+async fn approved_assignment(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    url: &str,
+) -> String {
+    let (_, receipt) = env
+        .assign(&engagement.id, json!([{"kind": "repo", "url": url}]))
+        .await;
+    assert_eq!(receipt["state"], "awaiting_approval", "{receipt}");
+    approve_only(env, &receipt).await;
+    receipt["outbound_id"].as_str().unwrap().to_owned()
+}
+
+/// A row whose payload no longer decodes is not dropped from the sweep's
+/// read: it holds its engagement, so another approved row there waits.
+#[tokio::test]
+async fn an_undecodable_row_holds_its_engagement_in_the_sweep() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let broken = approved_assignment(&env, &engagement, "https://example.test/broken").await;
+    let waiting = approved_assignment(&env, &engagement, "https://example.test/waiting").await;
+    env.state.outbound.corrupt_payload_for_test(&broken);
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&waiting).unwrap().unwrap();
+    assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+}
+
+/// An approved row whose stored proposer cannot be read is left pending
+/// (never refused), and its engagement held for the sweep.
+#[tokio::test]
+async fn an_unreadable_proposer_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let unreadable = approved_assignment(&env, &engagement, "https://example.test/one").await;
+    let waiting = approved_assignment(&env, &engagement, "https://example.test/two").await;
+    env.state.outbound.corrupt_proposer_for_test(&unreadable);
+    env.relay().process_approvals().await;
+    let row = |id: &str| env.state.outbound.get(id).unwrap().unwrap();
+    assert_eq!(
+        row(&unreadable).state,
+        State::AwaitingApproval,
+        "{:?}",
+        row(&unreadable)
+    );
+    assert_eq!(row(&waiting).state, State::AwaitingApproval);
+    assert_eq!(env.relay().open_assignments(&engagement.id).await, Ok(0));
+}
+
+/// A released build wrote `Sent` before fixing the first send's inputs and
+/// remembering the approved payload; a stop in between left both undone.
+/// The sweep finishes them, idempotently.
+#[tokio::test]
+async fn a_released_builds_sent_row_gets_its_approval_bookkeeping() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (_, receipt) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/first"}]),
+        )
+        .await;
+    let row = env
+        .state
+        .outbound
+        .get(receipt["outbound_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let request_id = env
+        .relay()
+        .dispatch_assignment(&row, &engagement)
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&request_id),
+            None,
+            row.created_at,
+        )
+        .unwrap());
+    let hash = row.payload.approval_hash();
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+    assert!(!env
+        .state
+        .outbound
+        .payload_approved(&engagement.id, &hash)
+        .unwrap());
+    let keys: Vec<String> = row.payload.inputs().iter().map(Input::key).collect();
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        let mut fixed = env.state.outbound.fixed_inputs(&engagement.id).unwrap();
+        fixed.sort();
+        assert_eq!(fixed, keys);
+        assert!(env
+            .state
+            .outbound
+            .payload_approved(&engagement.id, &hash)
+            .unwrap());
+    }
+}
+
+/// The participant consumed the event of the owner answer's commit while it
+/// could not read the answer (the relay record was not written). Restoring
+/// the record announces a new `Updated` event, so polling from its cursor
+/// leads it to the answer.
+#[tokio::test]
+async fn a_restored_answer_is_announced_to_a_polling_participant() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    env.state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    // The participant polls through the commit's event and reads nothing.
+    let (feed, is_error) = env.tool(&token, "ext_events", json!({"after": 0})).await;
+    assert!(!is_error, "{feed}");
+    let cursor = feed["next_after"].as_u64().unwrap();
+    assert!(requester_answers(&env, &token, &id).await.is_empty());
+    env.decide(
+        receipt["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    let (feed, is_error) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert!(!is_error, "{feed}");
+    let events = feed["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["kind"] == "updated" && event["request_id"] == id.as_str()),
+        "{feed}"
+    );
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+}
+
+/// An assignment with `inputs` a released build dispatched and marked sent
+/// at `at` without its approval bookkeeping (no fixed set, no hash).
+async fn released_sent_assignment(
+    env: &Env,
+    engagement: &crate::dashboard::external::Engagement,
+    inputs: Value,
+    at: i64,
+) -> String {
+    let (_, receipt) = env.assign(&engagement.id, inputs).await;
+    let id = receipt["outbound_id"].as_str().unwrap().to_owned();
+    let row = env.state.outbound.get(&id).unwrap().unwrap();
+    let request_id = env
+        .relay()
+        .dispatch_assignment(&row, engagement)
+        .await
+        .unwrap();
+    assert!(env
+        .state
+        .outbound
+        .transition(
+            &row.id,
+            State::AwaitingApproval,
+            State::Sent,
+            Some(&request_id),
+            None,
+            at,
+        )
+        .unwrap());
+    id
+}
+
+/// Two sent rows a released build left without a fixed set, sent in the
+/// same second: which was first is not known, so the repaired set is only
+/// the inputs both share, never the wider one.
+#[tokio::test]
+async fn an_ambiguous_first_send_repairs_to_the_shared_inputs() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let a = json!({"kind": "repo", "url": "https://example.test/a"});
+    let b = json!({"kind": "repo", "url": "https://example.test/b"});
+    let at = super::now_unix();
+    released_sent_assignment(&env, &engagement, json!([a.clone(), b]), at).await;
+    let only_a = released_sent_assignment(&env, &engagement, json!([a]), at).await;
+    let keys: Vec<String> = env
+        .state
+        .outbound
+        .get(&only_a)
+        .unwrap()
+        .unwrap()
+        .payload
+        .inputs()
+        .iter()
+        .map(Input::key)
+        .collect();
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        assert_eq!(
+            env.state.outbound.fixed_inputs(&engagement.id).unwrap(),
+            keys
+        );
+    }
+}
+
+/// A sent row that does not decode holds its engagement's repair: the rest
+/// could share wider inputs than the real first send.
+#[tokio::test]
+async fn an_undecodable_sent_row_holds_the_fixed_set_repair() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let at = super::now_unix();
+    let broken = released_sent_assignment(
+        &env,
+        &engagement,
+        json!([{"kind": "repo", "url": "https://example.test/a"}]),
+        at,
+    )
+    .await;
+    released_sent_assignment(
+        &env,
+        &engagement,
+        json!([{"kind": "repo", "url": "https://example.test/b"}]),
+        at,
+    )
+    .await;
+    env.state.outbound.corrupt_payload_for_test(&broken);
+    env.relay().process_approvals().await;
+    assert!(env
+        .state
+        .outbound
+        .fixed_inputs(&engagement.id)
+        .unwrap()
+        .is_empty());
+}
+
+/// A set fixed empty on purpose is marked as set: a repair never widens it.
+#[tokio::test]
+async fn an_empty_fixed_set_is_never_widened() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let store = &env.state.outbound;
+    store.fix_inputs(&engagement.id, &[], 1).unwrap();
+    store
+        .repair_sent_bookkeeping(
+            &engagement.id,
+            &["repo:https://example.test/a".into()],
+            &[],
+            2,
+        )
+        .unwrap();
+    store
+        .fix_inputs(&engagement.id, &["repo:https://example.test/b".into()], 3)
+        .unwrap();
+    assert!(store.fixed_inputs(&engagement.id).unwrap().is_empty());
+}
+
+/// An approved assignment on an engagement whose stored permissions hold
+/// one this build cannot read (results not among the readable ones) is
+/// left pending and its engagement held, never refused: only a permission
+/// read as a denial refuses.
+#[tokio::test]
+async fn an_unreadable_permission_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let first = approved_assignment(&env, &engagement, "https://example.test/first").await;
+    let second = approved_assignment(&env, &engagement, "https://example.test/second").await;
+    env.state.external.set_unreadable_authority_for_test(
+        &engagement.id,
+        vec![Action::Converse],
+        false,
+    );
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        for id in [&first, &second] {
+            let row = env.state.outbound.get(id).unwrap().unwrap();
+            assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+        }
+    }
+}
+
+/// The same for an input level this build cannot read: the readable
+/// permissions allow the send, but what it may carry is not known.
+#[tokio::test]
+async fn an_unreadable_input_level_leaves_approved_work_pending() {
+    let env = env().await;
+    let (pid, _) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let id = approved_assignment(&env, &engagement, "https://example.test/first").await;
+    env.state.external.set_unreadable_authority_for_test(
+        &engagement.id,
+        vec![Action::Converse, Action::TextResult, Action::Patch],
+        true,
+    );
+    env.relay().process_approvals().await;
+    let row = env.state.outbound.get(&id).unwrap().unwrap();
+    assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+    let (status, body) = env
+        .assign(
+            &engagement.id,
+            json!([{"kind": "repo", "url": "https://example.test/next"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+/// A relay record whose body is missing is a storage error, not an empty
+/// answer: a later answer to that question is left pending (not refused as
+/// a conflict) and the engagement's later sends in the sweep wait.
+#[tokio::test]
+async fn a_relay_record_without_its_body_leaves_the_answer_pending() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let first = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    env.decide(
+        first["approval_request_id"].as_str().unwrap(),
+        ApprovalDecision::Approved,
+    )
+    .await;
+    env.state.outbound.null_relayed_body_for_test(&id);
+    let second = propose_answer(&env, &engagement, &id, question_seq, "use dev").await;
+    approve_only(&env, &second).await;
+    let later = approved_assignment(&env, &engagement, "https://example.test/later").await;
+    // Swept after the answer (rows created in one second sort by id).
+    env.state
+        .outbound
+        .set_created_at_for_test(&later, super::now_unix() + 60);
+    for _ in 0..2 {
+        env.relay().process_approvals().await;
+        for row_id in [second["outbound_id"].as_str().unwrap(), later.as_str()] {
+            let row = env.state.outbound.get(row_id).unwrap().unwrap();
+            assert_eq!(row.state, State::AwaitingApproval, "{row:?}");
+        }
+    }
+}
+
+/// The daemon stopped after a restored answer's relay record was written
+/// (its announcement marked owed) and before the event was published. The
+/// next sweep publishes it, so a participant that consumed the commit's
+/// event finds the answer; once published it is not announced again.
+#[tokio::test]
+async fn an_owed_announcement_is_published_after_a_crash() {
+    let env = env().await;
+    let (pid, token) = env.participant("dots");
+    let engagement = env.engage(&pid, "local", WORK, InputLevel::Excerpts);
+    let (id, question_seq) = asked_assignment(&env, &token, &engagement).await;
+    let receipt = propose_answer(&env, &engagement, &id, question_seq, "use main").await;
+    let updated = env
+        .state
+        .collaboration
+        .external_owner_answer(
+            &relay_console(),
+            &super::endpoint(&engagement),
+            &id,
+            "use main".into(),
+            question_seq,
+            super::engagement_deadline(&engagement),
+        )
+        .await
+        .unwrap();
+    let (feed, is_error) = env.tool(&token, "ext_events", json!({"after": 0})).await;
+    assert!(!is_error, "{feed}");
+    let cursor = feed["next_after"].as_u64().unwrap();
+    let appended = updated
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u.answers == Some(question_seq))
+        .map(|u| u.sequence);
+    env.state
+        .outbound
+        .set_relayed(
+            receipt["outbound_id"].as_str().unwrap(),
+            &id,
+            question_seq,
+            appended,
+            "use main",
+            true,
+        )
+        .unwrap();
+    let updates_after = |feed: &Value| {
+        feed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "updated" && event["request_id"] == id.as_str())
+            .count()
+    };
+    env.relay().process_approvals().await;
+    let (feed, _) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert_eq!(updates_after(&feed), 1, "{feed}");
+    assert_eq!(requester_answers(&env, &token, &id).await, ["use main"]);
+    env.relay().process_approvals().await;
+    let (feed, _) = env
+        .tool(&token, "ext_events", json!({"after": cursor}))
+        .await;
+    assert_eq!(updates_after(&feed), 1, "{feed}");
+}
+
+/// The operator's snooze saves as its baseline a sample of the same read it
+/// was checked against, never the board kept for devices: a question that
+/// came after that kept board, and that the operator saw when snoozing,
+/// does not wake the snooze on the next fresh read. No external
+/// participants are involved.
+#[tokio::test]
+async fn an_owner_snooze_never_takes_its_baseline_from_a_kept_device_board() {
+    let env = env().await;
+    let ask = |session: &str, body: &str| {
+        let mut pane = relay_console();
+        pane.console = false;
+        pane.agent_session_id = session.into();
+        pane.pane = "%9".into();
+        (
+            pane,
+            NewRequest {
+                human_action: Some(crate::collaboration::HumanAction::Choice),
+                expects_reply: true,
+                body: body.into(),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-a", "First?");
+    let first = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    // A device reads Home: its board is kept for the reuse window.
+    let device = device_token(&env).await;
+    let (status, turn) = env.get("/api/decisions/turn", &device).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    // A new ordinary question, which the operator sees before snoozing.
+    let (from, request) = ask("sess-b", "Second?");
+    let second = env
+        .state
+        .collaboration
+        .create(from, relay_console(), request)
+        .await
+        .unwrap()
+        .id;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    assert!(owner.to_string().contains(&second), "{owner}");
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let (status, receipts) = env
+        .post(
+            "/api/decisions/triage",
+            TOKEN,
+            &json!({"cards": [card["triage"]], "action": "snooze_project"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert!(receipts[0].get("error").is_none(), "{receipts}");
+    // The next fresh read: nothing new since the operator snoozed.
+    env.state.home_sources.forget_boards().await;
+    let (_, owner) = env.get("/api/decisions/turn", TOKEN).await;
+    let snoozed = crate::home_board::cards(&owner, "deferred")
+        .find(|card| card["request_id"] == first)
+        .unwrap_or_else(|| panic!("woken: {owner}"));
+    assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    let (_, turn) = env.get("/api/decisions/turn", &device).await;
+    assert!(crate::home_board::cards(&turn, "deferred").any(|c| c["request_id"] == first));
 }

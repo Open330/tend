@@ -355,6 +355,46 @@ consumer selects them. Window capture parallelism and payload sizes are also
 bounded. Prompt text is sent over stdin, never interpolated into a remote shell
 command, and is not included in manager audit logs.
 
+Decision queue reads (Home, `/api/decisions`, push, the app) are shared
+rather than repeated. For a remote host, the manager answers a page from the last
+read of it over the connection (`if_unchanged` token, in-flight joins, and the
+reuse window). Any mailbox revision, agent transition, changed snapshot, or
+write command on that host ends that reuse. A page that holds the whole queue,
+with nothing cut and every source read, also answers any other page that it
+fits. When the queue is short, the limit-100 and limit-500 polls share one read.
+A page that was cut answers only its own limit. On the local host, reads that
+queue up behind each other share one daemon read per page under the same rule.
+Every read they share starts after all of them asked. A command queued between
+reads keeps them apart, so a read never misses a write that was queued ahead of it.
+The relay passes the `if_unchanged` token on to its own daemon, which still
+reads the queue fresh under the operator's scope and leaves it out of the IPC
+reply only when its token is exactly the one sent. A daemon without this
+answers in full, and the relay compares the token itself.
+
+The dashboard's push sender is the one unattended reader. Each of its reads
+asks every host for the alert page (limit 500) and the badge's board page
+(limit 100), so at a fixed 15 s a quiet day costs 5,760 reads of each page
+per host, even when only a few new requests arrive. The sender now backs off
+while it is idle. A read counts as quiet when every host was read in
+full, it saw the same queue, badges and registrations as the read before,
+nothing was sent, and nothing is owed: no alert pending, no badge
+unaccepted, and no APNs back-off running. Each quiet read in a row doubles the wait
+(15 s, 30 s, 60 s), and the wait never goes past 60 s. A quiet day drops to
+about 1,440 reads of each page. Any other read goes straight back to 15 s:
+a change, a send, an unreadable or partial host, or a new registration. So
+do these change signals:
+a local agent starting or stopping a wait, erring or going idle; a local
+mailbox change; and a Fleet update that carries a mailbox revision, a
+resync, a host state change, or a change in which agents wait. A
+signal brings the next read to at most 15 s after the last one began, never
+sooner. The sender never reads more often than it did at the fixed 15 s.
+Changes that send no signal reach a phone within 60 s instead of 15 s. These
+include a review filed on any host, and a pane title or a working agent's
+progress, which change a host's snapshot but not Your turn.
+Interactive reads (Home, `/api/decisions`, the apps) are not paced and keep
+the reuse rules above. Neither are failures: an unreadable host is read
+again every 15 s.
+
 Mutating requests are never retried automatically. A result distinguishes text
 delivery from Enter submission so callers do not duplicate a prompt after a
 partial acknowledgement.

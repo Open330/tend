@@ -17,8 +17,11 @@
 //! - [`apns`]: the HTTP/2 client and the ES256 provider token.
 //! - [`payload`]: payloads, the `ref`, the collapse id, the canonical line.
 //! - [`tracker`]: when to notify whom, as a pure state machine.
+//! - [`pace`]: when to read next: [`TICK`], backing off while nothing
+//!   changes and nothing is owed, back at once on a change or a signal.
 mod apns;
 mod key;
+mod pace;
 mod payload;
 #[cfg(test)]
 mod tests;
@@ -32,7 +35,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often the queue is read while anyone is registered.
+/// How often the queue is read while anyone is registered and something
+/// changes; an idle sender waits up to [`pace::IDLE_MAX`].
 pub(in crate::dashboard) const TICK: Duration = Duration::from_secs(15);
 /// The queue limit the sender reads with, as Your turn's sources do.
 const QUEUE_LIMIT: usize = 500;
@@ -169,6 +173,8 @@ pub(in crate::dashboard) struct Push {
     /// Environments Apple refused the provider token for, until restart.
     disabled: Mutex<BTreeSet<Environment>>,
     tracker: Mutex<tracker::Tracker>,
+    /// When the sender reads next ([`pace`]).
+    pace: Mutex<pace::Pace>,
     origin: Instant,
 }
 
@@ -189,6 +195,7 @@ impl Push {
             allow_content: false,
             disabled: Mutex::default(),
             tracker: Mutex::default(),
+            pace: Mutex::default(),
             origin: Instant::now(),
         })
     }
@@ -201,6 +208,7 @@ impl Push {
             allow_content,
             disabled: Mutex::default(),
             tracker: Mutex::default(),
+            pace: Mutex::default(),
             origin: Instant::now(),
         })
     }
@@ -292,6 +300,23 @@ impl Push {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn pace(&self) -> std::sync::MutexGuard<'_, pace::Pace> {
+        self.pace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The wait from the start of the last read to the next.
+    pub(in crate::dashboard) fn delay(&self) -> Duration {
+        self.pace().delay()
+    }
+
+    /// A change that may move Your turn: the next read is due within a
+    /// [`TICK`] of the last.
+    fn signal(&self) {
+        self.pace().signal();
+    }
+
     fn now(&self) -> Duration {
         self.origin.elapsed()
     }
@@ -320,14 +345,31 @@ impl Push {
         let Some(sender) = &self.sender else {
             return;
         };
+        // Nobody to send to reads nothing; the first registration is then
+        // read within a tick.
         if !state.devices.has_push() {
+            self.pace().observe(None);
             return;
         }
         let rows = self.targets(state);
         if rows.is_empty() {
+            self.pace().observe(None);
             return;
         }
-        let sections = super::decisions::queue_sections(state, QUEUE_LIMIT).await;
+        // Pushes go only to paired devices, which never get an external
+        // participant's card: the queue is read as a device's (without
+        // them, at the source where the host can, stripped otherwise), so
+        // they make no alert, badge, body or sender label.
+        let (mut sections, _) =
+            super::decisions::device_queue_sections(state, QUEUE_LIMIT, false).await;
+        sections
+            .iter_mut()
+            .for_each(super::external_work::strip_external_from_section);
+        // And no text in them names an external row (by the id's shape;
+        // each Fleet host redacts its own at the source too).
+        for section in &mut sections {
+            crate::collaboration::redact::redact_value(section);
+        }
         let reads: Vec<tracker::HostRead> = sections.iter().map(host_read).collect();
         // Consent is read again here, after the queue: a registration that
         // changed meanwhile is the one sent to.
@@ -342,7 +384,11 @@ impl Push {
                 content: row.content,
             })
             .collect();
-        let board = super::home::board_from_queue(state, &sections).await;
+        // The same board device Home builds, so a badge counts exactly the
+        // Your Turn items device Home shows.
+        let board = super::home::device_raw_board(state, super::home::DEFAULT_LIMIT, false)
+            .await
+            .0;
         let mut by_scope = HashMap::new();
         let mut badges = BTreeMap::new();
         for device in state
@@ -357,9 +403,13 @@ impl Push {
             let badge = if let Some(badge) = by_scope.get(&key) {
                 *badge
             } else {
+                // Every snooze evaluated (and a wake saved) on the
+                // operator's board first, as device Home does; then the
+                // device's view, which records nothing.
+                super::home::evaluate_snoozes(state, super::home::DEFAULT_LIMIT, &actor).await;
                 let scoped = state
                     .home_sources
-                    .operator_board(board.clone(), &actor, !operate, None)
+                    .device_view(board.clone(), &actor, !operate, None)
                     .await;
                 let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
                 let badge = usize::try_from(count).unwrap_or(usize::MAX);
@@ -368,12 +418,17 @@ impl Push {
             };
             badges.insert(device.id, (operate, badge));
         }
+        // Every host read whole: the pace may back off only on such reads,
+        // so an unreadable or partial host is read again each tick.
+        let whole = reads.iter().all(|read| read.readable && read.complete);
+        let seen_badges = badges.clone();
         let sends = {
             let mut tracker = self.tracker();
             tracker.observe(now, &reads, &targets);
             tracker.observe_badges(badges);
             tracker.plan(now, &targets, self.allow_content)
         };
+        let sent = !sends.is_empty();
         for send in sends {
             // Each request is built only now, after every earlier send has
             // been answered: a registration removed, moved, refreshed or
@@ -386,6 +441,12 @@ impl Push {
             let result = self.settle(state, &planned, outcome).await;
             self.tracker().record(now, &planned.send, result);
         }
+        let settled = whole && !sent && self.tracker().settled(now, &targets);
+        self.pace().observe(settled.then_some(pace::Observation {
+            reads,
+            badges: seen_badges,
+            targets,
+        }));
     }
 
     /// The request for `send`, built from the registration as it is now,
@@ -632,8 +693,10 @@ impl Drop for Worker {
 #[cfg(test)]
 static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Tick [`Push`] every [`TICK`] while it is on, until the returned
-/// [`Worker`] is dropped. `None` when push is off.
+/// Tick [`Push`] while it is on, until the returned [`Worker`] is dropped:
+/// every [`TICK`], or up to [`pace::IDLE_MAX`] apart while nothing changes,
+/// back within a [`TICK`] of the last read on a change signal
+/// ([`pace::Signals`]). `None` when push is off.
 pub(in crate::dashboard) fn spawn(state: AppState) -> Option<Worker> {
     if !state.push.enabled() {
         return None;
@@ -650,12 +713,24 @@ pub(in crate::dashboard) fn spawn(state: AppState) -> Option<Worker> {
             RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Running
         };
-        let mut interval = tokio::time::interval(TICK);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut signals = pace::Signals::new(&state);
+        let mut last = tokio::time::Instant::now();
+        let mut due = last;
         loop {
-            interval.tick().await;
-            let push = state.push.clone();
-            push.tick(&state).await;
+            tokio::select! {
+                () = tokio::time::sleep_until(due) => {
+                    // Paced from when the read began, as the fixed
+                    // interval was.
+                    last = tokio::time::Instant::now();
+                    let push = state.push.clone();
+                    push.tick(&state).await;
+                    due = last + push.delay();
+                }
+                () = signals.next() => {
+                    state.push.signal();
+                    due = pace::due_after_signal(due, last);
+                }
+            }
         }
     })))
 }

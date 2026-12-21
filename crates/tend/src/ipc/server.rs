@@ -63,7 +63,8 @@ impl Server {
             reviews: self
                 .reviews
                 .clone()
-                .with_work_store(self.work_store.clone()),
+                .with_work_store(self.work_store.clone())
+                .with_agents(self.store.clone()),
             #[cfg(feature = "dashboard")]
             home_state: self.home_state.clone(),
             work_store: self.work_store.clone(),

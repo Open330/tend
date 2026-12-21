@@ -2091,6 +2091,7 @@ fn the_service_prunes_old_evidence_as_upkeep() {
 fn test_agent(pane: &str, sid: &str, kind: AgentKind, state: tend::event::AgentState) -> Agent {
     let at = time::macros::datetime!(2026-10-15 12:00:00 UTC);
     Agent {
+        public_omit: None,
         ask_origin: None,
         tmux_socket: None,
         tmux_session: None,

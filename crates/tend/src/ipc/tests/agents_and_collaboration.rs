@@ -2833,6 +2833,89 @@ async fn expiry_summary_falls_back_to_filtered_operation_and_preserves_errors() 
 }
 
 #[tokio::test]
+async fn quiet_group_expiry_round_trips_the_previewed_recipient_key_over_ipc() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("quiet-group.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "peer", AgentKind::ClaudeCode).await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let client = Client::new(socket);
+    let context = client
+        .collaboration_context(&pane_origin("%1"))
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        let mut row = mailbox
+            .create(
+                context.current.clone(),
+                context.peers[0].clone(),
+                collaboration::NewRequest {
+                    kind: collaboration::RequestKind::Notice,
+                    expects_reply: false,
+                    body: "quiet".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        row.created_at -= time::Duration::days(2);
+        rows.push(row);
+    }
+    mailbox.put_rows_for_test(&rows).await;
+    let preview = client
+        .collaboration_expire_summary(86_400, true, true, None)
+        .await
+        .unwrap();
+    let key = preview.requests[0].recipient_key.clone().unwrap();
+    assert!(!key.contains("peer"));
+    let ids = vec![rows[0].id.clone(), rows[1].id.clone()];
+    assert!(client
+        .collaboration_expire_quiet_group(86_400, "rcpt-bogus", &ids)
+        .await
+        .is_err());
+    let done = client
+        .collaboration_expire_quiet_group(86_400, &key, &ids)
+        .await
+        .unwrap();
+    assert_eq!(done.total, 2);
+    assert!(done.requests.iter().all(|s| s.recipient_key.is_none()));
+    let untouched = mailbox.row_for_test(&rows[2].id).await.unwrap();
+    assert_eq!(untouched.status, collaboration::RequestStatus::Queued);
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn quiet_group_expiry_fails_closed_on_a_daemon_without_the_operation() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("quiet-group-old.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap() != 0 {
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                request["kind"], "hello",
+                "no mutation may reach an old daemon"
+            );
+            reader.get_mut().write_all(b"{\"ok\":true,\"protocol\":6,\"capabilities\":[\"collaboration_expire_filtered_v2\",\"collaboration_expire_summary_v1\"]}\n").await.unwrap();
+            line.clear();
+        }
+    });
+    let error = Client::new(socket)
+        .collaboration_expire_quiet_group(86_400, "rcpt-0", &["quiet-notice".to_string()])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("quiet group expiry"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_session_pin_reaches_that_session_or_nothing() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("session-pin.sock");
@@ -2876,6 +2959,186 @@ async fn a_session_pin_reaches_that_session_or_nothing() {
         .unwrap();
     assert_eq!(sent.to.agent_session_id, "s-new");
     assert!(sent.to_slot.is_none(), "a session pin records no slot");
+    let _ = stop.send(());
+    serving.await.unwrap();
+}
+
+/// A paired device's peek and answer over IPC: every free-text field that
+/// is one of tend's external wake prompts reads the placeholder (as well as
+/// external ids being redacted), the answer's echo included.
+#[tokio::test]
+async fn device_peek_and_reply_hide_external_wake_text() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("device-wake.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    let backend: SharedBackend =
+        CountingPaneBackend::new(HostKind::Tmux, vec![collaboration_test_pane("%1", "0")]);
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store)
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket.clone());
+    let origin = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let context = client.collaboration_context(&origin).await.unwrap();
+    let wake = "[tend] a question from an external participant: which repo?";
+    assert!(crate::collaboration::external_wake_prompt(wake));
+    let request = mailbox
+        .create(
+            context.peers[0].clone(),
+            context.current.clone(),
+            collaboration::NewRequest {
+                body: wake.into(),
+                kind: collaboration::RequestKind::Question,
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let placeholder = crate::collaboration::redact::PLACEHOLDER;
+    let peek = client
+        .collaboration_peek_for_device(&origin, &request.id)
+        .await
+        .unwrap();
+    assert_eq!(peek.body, placeholder);
+    // An endpoint's generated id glued to an external row's id, in either
+    // order, and three in one word: none is left in a device's peek.
+    let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+    let participant = &identity["external:".len()..identity.rfind(':').unwrap()];
+    let engagement = &identity[identity.rfind(':').unwrap() + 1..];
+    let row = "xreq_18f16a13f0f4cec8_6_x";
+    let glued = mailbox
+        .create(
+            context.peers[0].clone(),
+            context.current.clone(),
+            collaboration::NewRequest {
+                body: format!(
+                    "see {participant}-{row} and {row}-{engagement} and {participant}-{row}-{engagement}"
+                ),
+                kind: collaboration::RequestKind::Question,
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let peek = client
+        .collaboration_peek_for_device(&origin, &glued.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        peek.body,
+        format!("see {placeholder} and {placeholder} and {placeholder}")
+    );
+    let replied = raw_call(
+        &socket,
+        &serde_json::json!({
+            "protocol": crate::ipc::PROTOCOL_VERSION,
+            "kind": "collaboration_reply",
+            "origin": origin,
+            "request_id": request.id,
+            "status": "completed",
+            "body": "[tend] reply for an external participant: use main",
+            "artifacts": [],
+            "device": true,
+        }),
+    )
+    .await;
+    assert_eq!(replied["ok"], true, "{replied}");
+    let text = replied["collaboration_request"].to_string();
+    assert!(!text.contains("external participant"), "{replied}");
+    assert_eq!(replied["collaboration_request"]["body"], placeholder);
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Only the operator console reads the decision queue and history whole.
+/// Any other IPC caller (an agent's pane) reads them as a paired device
+/// does, whatever it asks for: a review summary naming an external row
+/// reads generic, external cards stay out, and no card carries its
+/// operator-only legacy revision. The console's ordinary read keeps the
+/// operator's words.
+#[tokio::test]
+async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-scope.sock");
+    let store = Store::shared();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let (stop, serving) = wait_test_server(&socket, &store, &mailbox).await;
+    let call = |request: serde_json::Value| {
+        let socket = socket.clone();
+        async move {
+            let mut full = serde_json::json!({"protocol": PROTOCOL_VERSION});
+            full.as_object_mut()
+                .unwrap()
+                .extend(request.as_object().unwrap().clone());
+            let reply = raw_call(&socket, &full).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply
+        }
+    };
+    let hidden = "Merged after xreq_18e7f3fc81ee47e8_36_x";
+    call(serde_json::json!({"kind": "review_create", "review": {
+        "target": {"kind": "session", "session_id": "s1"},
+        "summary": hidden,
+        "requested_by": {"kind": "agent"},
+    }}))
+    .await;
+    let console = serde_json::json!({"pane": "", "console": true});
+    let pane = serde_json::json!({"pane": "%1", "console": false});
+    let owner = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+        "origin": console}))
+    .await;
+    let owner = owner.to_string();
+    assert!(
+        owner.contains(hidden) && owner.contains("legacy_revision"),
+        "{owner}"
+    );
+    // The operator's ordinary read (`decision_ordinary_v1`) is in the
+    // operator's words; asked by anyone else, it is the device's.
+    assert!(crate::ipc::protocol::CAPABILITIES
+        .contains(&crate::decision_queue::DECISION_ORDINARY_CAPABILITY));
+    let ordinary = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+        "origin": console, "external": "ordinary"}))
+    .await
+    .to_string();
+    assert!(
+        ordinary.contains(hidden) && ordinary.contains("legacy_revision"),
+        "{ordinary}"
+    );
+    for external in ["include", "only", "hide", "ordinary"] {
+        let read = call(serde_json::json!({"kind": "decision_queue", "limit": 10,
+            "origin": pane, "external": external}))
+        .await;
+        let text = read.to_string();
+        assert!(!text.contains("xreq_"), "{external}: {text}");
+        assert!(!text.contains("legacy_revision"), "{external}: {text}");
+        assert!(text.contains("card_keys"), "{external}: {text}");
+    }
+    call(
+        serde_json::json!({"kind": "review_record", "disposition": "accepted",
+        "review": {"target": {"kind": "session", "session_id": "s2"}, "summary": hidden,
+                   "idempotency_key": "decided:1", "requested_by": {"kind": "agent"}}}),
+    )
+    .await;
+    let owner = call(serde_json::json!({"kind": "decision_history", "limit": 10,
+        "origin": console}))
+    .await;
+    assert!(owner.to_string().contains(hidden), "{owner}");
+    let history = call(serde_json::json!({"kind": "decision_history", "limit": 10,
+        "origin": pane}))
+    .await;
+    assert!(!history.to_string().contains("xreq_"), "{history}");
     let _ = stop.send(());
     serving.await.unwrap();
 }

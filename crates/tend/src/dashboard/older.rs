@@ -24,6 +24,8 @@ use crate::fleet::{
     FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode,
     FLEET_DECISION_OLDER_CAPABILITY,
 };
+// The surface a paired device's Older is recorded under.
+use crate::collaboration_audit::DEVICE_SURFACE;
 use crate::fleet_decisions::{local_alias, FLEET_WRITE_TIMEOUT};
 
 use super::{decisions, home, server::AppState};
@@ -37,6 +39,13 @@ pub(crate) struct Operator<'a> {
     pub actor: &'a str,
     pub credential: &'a str,
     pub surface: &'a str,
+}
+
+impl Operator<'_> {
+    /// A paired device (the route marks it with the `ios` surface).
+    fn device(&self) -> bool {
+        self.surface == DEVICE_SURFACE
+    }
 }
 
 static PREVIEW_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
@@ -132,7 +141,11 @@ pub(super) async fn handler(
         decide_only,
         actor: &actor,
         credential: &credential.to_string(),
-        surface: if device.is_some() { "ios" } else { "web" },
+        surface: if device.is_some() {
+            DEVICE_SURFACE
+        } else {
+            "web"
+        },
     };
     match run(&state, &operator, request).await {
         Ok(outcome) => Json(outcome).into_response(),
@@ -170,8 +183,7 @@ pub(crate) async fn run(
         return Ok(Outcome::new(Vec::new()));
     }
     if let Request::PreviewStale { cards } = request {
-        let board =
-            home::scoped_board(state, 100, operator.profile, operator.decide_only, None).await;
+        let board = turn_board(state, operator).await;
         let selection = stale_selection(&board, cards)?;
         return run_with_board(
             state,
@@ -185,6 +197,22 @@ pub(crate) async fn run(
         .await;
     }
     run_with_board(state, operator, request, None, None).await
+}
+
+/// The Your turn board an Older preview picks from: a paired device's own
+/// (without external cards, which it can never preview, see or close; the
+/// signed preview then covers only what it showed), else the operator's.
+async fn turn_board(state: &AppState, operator: &Operator<'_>) -> Value {
+    if operator.device() {
+        home::evaluate_snoozes(state, 100, operator.profile).await;
+        let (raw, _) = home::device_raw_board(state, 100, false).await;
+        state
+            .home_sources
+            .device_view(raw, operator.profile, operator.decide_only, None)
+            .await
+    } else {
+        home::scoped_board(state, 100, operator.profile, operator.decide_only, None).await
+    }
 }
 
 fn stale_selection(
@@ -273,9 +301,7 @@ async fn run_with_board(
             let board = if let Some(board) = board {
                 board
             } else {
-                fetched =
-                    home::scoped_board(state, 100, operator.profile, operator.decide_only, None)
-                        .await;
+                fetched = turn_board(state, operator).await;
                 &fetched
             };
             let groups = preview_groups(board, selection, &local)?
@@ -339,7 +365,7 @@ async fn run_with_board(
     .await;
     let mut outcome = Outcome::new(replies);
     if confirmation.is_some() {
-        *state.home_sources.last_board.lock().await = None;
+        state.home_sources.forget_boards().await;
         decisions::audit(state.decision_audit.as_ref(), json!({
             "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
             "by": operator.actor, "action": "close_older", "surface": operator.surface, "outcome": outcome,
@@ -491,7 +517,7 @@ async fn confirm_on_host(
     prior.clone()
 }
 
-async fn on_host(
+pub(super) async fn on_host(
     state: &AppState,
     local: bool,
     host: Option<&FleetHostSnapshot>,
@@ -541,7 +567,11 @@ async fn on_host(
     {
         return failure("host does not allow Bulk Older over Fleet");
     }
-    match fleet
+    // A host that does not classify its own text for a paired device
+    // (`fleet_decision_external_filter_v1`) gives such a preview only
+    // generic titles: it would send a stored wake summary as it is.
+    let generic_titles = action.surface == DEVICE_SURFACE && !decisions::filters_external(host);
+    let receipts = match fleet
         .execute(
             host.alias.clone(),
             FleetOperation::DecisionOlder {
@@ -560,7 +590,29 @@ async fn on_host(
             ),
         Ok(_) => failure("host refused the request"),
         Err(error) => failure(&error),
+    };
+    if generic_titles {
+        generic_receipt_titles(receipts)
+    } else {
+        receipts
     }
+}
+
+/// `receipts` with each title generic: a result's
+/// ([`crate::review::GENERIC_SUMMARY`]) or a question's
+/// ([`crate::collaboration::older::GENERIC_QUESTION_TITLE`]).
+fn generic_receipt_titles(mut receipts: Vec<Receipt>) -> Vec<Receipt> {
+    for receipt in &mut receipts {
+        if let Some(title) = receipt.title.as_mut() {
+            title.clear();
+            title.push_str(if receipt.item.kind == Kind::Result {
+                crate::review::GENERIC_SUMMARY
+            } else {
+                crate::collaboration::older::GENERIC_QUESTION_TITLE
+            });
+        }
+    }
+    receipts
 }
 
 fn exact_receipts(action: &OnHost, receipts: &[Receipt]) -> bool {

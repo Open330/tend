@@ -1889,7 +1889,13 @@ async fn call_tool_inner(
             };
             Ok(
                 match client
-                    .fleet_execute(host, &tend::FleetOperation::Capture { pane: target })
+                    .fleet_execute(
+                        host,
+                        &tend::FleetOperation::Capture {
+                            pane: target,
+                            device: false,
+                        },
+                    )
                     .await
                 {
                     Ok(result) => match result.capture {
@@ -3009,7 +3015,23 @@ pub(crate) async fn preview_peer(
             client
                 .collaboration_preview_recipient(origin, &target)
                 .await
-                .map(|recipient| crate::mailbox_handlers::recipient_label(&recipient))
+                .map(|recipient| {
+                    let label = crate::mailbox_handlers::recipient_label(&recipient);
+                    if recipient.console
+                        || recipient.is_external()
+                        || recipient.launch_purpose != tend::collaboration::LaunchPurpose::Primary
+                    {
+                        return label;
+                    }
+                    let route = if args["user_authorized"] == true {
+                        "primary, waits for the next turn boundary"
+                    } else if kind == RequestKind::Review {
+                        "protected primary, review routing depends on recipient settings"
+                    } else {
+                        "protected primary, explicit acceptance required"
+                    };
+                    format!("{label} ({route})")
+                })
                 .map_err(|error| error.to_string())
         }
     };
@@ -3090,8 +3112,11 @@ async fn send_peer_call(
             Ok(sent) => return Ok(sent),
             // Only an explicit refusal proves nothing was stored. After a
             // lost or garbled response the request may exist, and a second
-            // send would duplicate the work.
-            Err(tend::ipc::RuntimeError::Daemon(_)) if pane_selector.is_some() => {}
+            // send would duplicate the work. A parent/thread refusal is not
+            // about the slot: it would repeat word for word on the pane, so
+            // it goes back to the caller after one send.
+            Err(tend::ipc::RuntimeError::Daemon(message))
+                if pane_selector.is_some() && !refuses_parent(&message) => {}
             Err(error) => return Err(error),
         }
     }
@@ -3099,6 +3124,62 @@ async fn send_peer_call(
     client
         .collaboration_send_view(origin, selector, request, view)
         .await
+}
+
+/// A daemon refusal of a peer send that comes from the caller's stale view
+/// of its room, not from a transient fault: resending the same call fails
+/// the same way, so the caller should re-read the room once instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerSendRefusal {
+    /// The target names no peer, or several, in the caller's room.
+    StaleTarget,
+    /// `parent_request_id`/`thread_id` do not fit this pair and room.
+    StaleParent,
+}
+
+/// Classify a daemon refusal by `CollaborationError`'s stable wording.
+/// Anything else (transport, launch, policy) stays unclassified.
+fn classify_peer_send_refusal(message: &str) -> Option<PeerSendRefusal> {
+    if message.contains("parent collaboration request")
+        || (message.contains("conflicts with parent") && message.contains("thread"))
+    {
+        return Some(PeerSendRefusal::StaleParent);
+    }
+    let target_refusal = message.contains("target ")
+        && (message.contains("is not a peer") || message.contains("is ambiguous"));
+    (target_refusal || message.contains("no peer is available"))
+        .then_some(PeerSendRefusal::StaleTarget)
+}
+
+fn refuses_parent(message: &str) -> bool {
+    classify_peer_send_refusal(message) == Some(PeerSendRefusal::StaleParent)
+}
+
+/// The single next step for a refusal a stale room view caused. It names
+/// only the caller's own room listing, never another room's peers.
+const REFRESH_ROOM_FOR_TARGET: &str = "No request was created. Refresh this room once \
+(tend_guide topic=room, or `tend peers` from a shell) and call again with a target from that \
+listing. Do not resend the same target; if the refreshed room still lacks it, report that \
+instead of retrying.";
+const REFRESH_ROOM_FOR_PARENT: &str = "No request was created. parent_request_id must be a \
+request between you and this recipient in this room. Refresh this room once (tend_guide \
+topic=room, or `tend peers` from a shell), then pass a parent you sent or received from that \
+recipient, or omit parent_request_id (and thread_id) for a new thread. Do not resend unchanged.";
+
+fn peer_send_error_result(error: &tend::ipc::RuntimeError) -> Value {
+    let hint = match error {
+        tend::ipc::RuntimeError::Daemon(message) => classify_peer_send_refusal(message),
+        _ => None,
+    };
+    match hint {
+        Some(PeerSendRefusal::StaleTarget) => error_result(&format!(
+            "call_peer send failed: {error}. {REFRESH_ROOM_FOR_TARGET}"
+        )),
+        Some(PeerSendRefusal::StaleParent) => error_result(&format!(
+            "call_peer send failed: {error}. {REFRESH_ROOM_FOR_PARENT}"
+        )),
+        None => error_result(&format!("call_peer send failed: {error}")),
+    }
 }
 
 async fn queue_for_worker_launch(
@@ -3437,9 +3518,9 @@ pub(crate) async fn call_peer(
                             saved_before_start = Some(saved);
                         }
                         Ok(saved) => {
-                            return json_result(&crate::collaboration_output::mutation_receipt(
-                                &saved,
-                            ))
+                            let mut receipt = crate::collaboration_output::mutation_receipt(&saved);
+                            annotate_launch_closure(&mut receipt, &saved);
+                            return json_result(&receipt);
                         }
                         Err(receipt) => return receipt,
                     }
@@ -3482,12 +3563,16 @@ pub(crate) async fn call_peer(
                         if let Some(saved) = saved_before_start {
                             let closed =
                                 phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
-                            return json_result(&json!({
+                            let mut value = json!({
                                 "accepted":true, "sent":false, "delivery_state":if closed {"expired"} else {"held"},
                                 "request_id":saved.id, "dispatch_id":saved.dispatch_id,
                                 "launch_id":ticket.launch_id, "phase":phase, "detail":error,
                                 "next_step":"The request is saved. Inspect this launch and use tend_wait with the original request ID."
-                            }));
+                            });
+                            if let Some(record) = launch.as_ref().filter(|_| closed) {
+                                saved_launch_closed(&mut value, &saved.id, record);
+                            }
+                            return json_result(&value);
                         }
                         if let Some(record) = launch.as_ref().filter(|record| {
                             !context_bound
@@ -3506,10 +3591,21 @@ pub(crate) async fn call_peer(
                             ).await;
                         }
                         let failed = phase == Some(tend::collaboration::WorkerSpawnPhase::Failed);
-                        return json_result(&json!({
+                        let mut value = json!({
                             "sent":false, "reason":if failed { "worker_spawn_failed" } else { "launch_pending" }, "launch_id":ticket.launch_id,
                             "phase":phase, "error":error, "next_step":if failed { "Reservation closed; correct the reported failure and retry." } else { "Reconcile or explicitly release this launch before creating another worker." },
-                        }));
+                        });
+                        if let Some(detail) = launch
+                            .as_ref()
+                            .filter(|_| failed)
+                            .and_then(|record| record.detail.as_deref())
+                        {
+                            value["close_reason"] = json!(
+                                tend::collaboration::WorkerLaunchCloseReason::classify(detail)
+                            );
+                            value["close_detail"] = json!(detail);
+                        }
+                        return json_result(&value);
                     }
                 }
             }
@@ -3652,7 +3748,7 @@ pub(crate) async fn call_peer(
         .await
         {
             Ok(request) => request,
-            Err(error) => return error_result(&format!("call_peer send failed: {error}")),
+            Err(error) => return peer_send_error_result(&error),
         }
     };
     let peer_pending = tend::collaboration::is_pending_session(&sent.to.agent_session_id);
@@ -4291,6 +4387,8 @@ async fn await_fleet_collaboration_reply(
         let operation = tend::FleetOperation::CollaborationGet {
             pane: pane.clone(),
             request_id: request_id.to_string(),
+            peek: false,
+            device: false,
         };
         let result =
             match tokio::time::timeout_at(deadline, client.fleet_execute(host, &operation)).await {
@@ -4634,8 +4732,11 @@ fn select_peer(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
+        // Decided from the room context this call already read; nothing is
+        // sent and no other recipient is substituted.
         [] => Err(format!(
-            "no eligible peer matches {target:?}; use auto, a provider, @alias, role:<name>, or pane id"
+            "no eligible peer matches {target:?} in this room; use auto, a provider, @alias, \
+             role:<name>, or pane id. {REFRESH_ROOM_FOR_TARGET}"
         )),
         [peer] => Ok(Some(PeerSelection::registered(
             (*peer).clone(),
@@ -6151,8 +6252,69 @@ fn request_ack(request: &CollaborationRequest) -> Value {
     value
 }
 
+/// The shared outcome projection already carries a pre-delivery launch
+/// closure (escaped detail, verify-before-resend step, diagnostics stage).
 fn request_outcome(request: &CollaborationRequest) -> Value {
     crate::collaboration_output::outcome(request)
+}
+
+/// The launch that held a saved request closed while this call was starting
+/// it. Its daemon-side expiry carries the same reason; report it now so the
+/// caller does not wait on a request that can no longer be delivered.
+fn saved_launch_closed(
+    value: &mut Value,
+    request_id: &str,
+    record: &tend::collaboration::WorkerSpawnView,
+) {
+    let closure = tend::collaboration::WorkerLaunchClosure::from_view(record, request_id);
+    put_launch_closure(
+        value,
+        crate::collaboration_output::launch_closure_value(&closure),
+    );
+}
+
+/// Tell a pre-delivery worker launch closure apart from an ordinary expiry on
+/// a bare mutation receipt. `delivery_state` stays `expired` for
+/// compatibility; the closure adds the precise reason and a recovery step
+/// that never resends on its own.
+fn annotate_launch_closure(value: &mut Value, request: &CollaborationRequest) {
+    if let Some(closure) = crate::collaboration_output::launch_closure(request) {
+        put_launch_closure(value, closure);
+    }
+}
+
+fn put_launch_closure(value: &mut Value, closure: Value) {
+    value["closure_reason"] = json!(crate::collaboration_output::LAUNCH_CLOSURE_REASON);
+    value["next_step"] = closure["next_action"].clone();
+    value["worker_launch_closure"] = closure;
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_launch_closure_keeps_the_shared_escaped_projection() {
+    let request =
+        crate::collaboration_output::launch_closed_fixture("worker exited\u{1b}[2J early");
+    let shared = crate::collaboration_output::launch_closure(&request).unwrap();
+    let outcome = request_outcome(&request);
+    assert_eq!(outcome, crate::collaboration_output::outcome(&request));
+    let mut receipt = crate::collaboration_output::mutation_receipt(&request);
+    annotate_launch_closure(&mut receipt, &request);
+    for value in [&outcome, &receipt] {
+        assert_eq!(value["worker_launch_closure"], shared);
+        assert_eq!(value["next_step"], shared["next_action"]);
+        assert_eq!(
+            value["closure_reason"],
+            crate::collaboration_output::LAUNCH_CLOSURE_REASON
+        );
+        let detail = value["worker_launch_closure"]["detail"].as_str().unwrap();
+        assert!(!detail.contains('\u{1b}') && detail.contains("\\x1b"));
+        let next = value["next_step"].as_str().unwrap();
+        assert!(next.contains("does not retry automatically") && next.contains("verify"));
+    }
+    assert_eq!(
+        outcome["delivery_diagnostics"]["next_action"],
+        shared["next_action"]
+    );
 }
 
 fn report_view(request: &CollaborationRequest, args: &Value) -> Value {
@@ -8047,6 +8209,136 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["role:reviewer", "pane:%2"]);
     }
 
+    /// The classifier reads the daemon's own error wording, so a reworded
+    /// `CollaborationError` fails here instead of silently losing the hint.
+    #[test]
+    fn stale_room_refusals_are_classified_from_the_daemon_wording() {
+        use tend::collaboration::CollaborationError as E;
+        for error in [
+            E::UnknownTarget("@gone".into()),
+            E::AmbiguousTarget("role:reviewer".into()),
+            E::NoPeer,
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                Some(PeerSendRefusal::StaleTarget),
+                "{error}"
+            );
+        }
+        for error in [
+            E::ParentNotFound("req-1".into()),
+            E::InvalidParentScope("req-1".into()),
+            E::ThreadMismatch {
+                thread_id: "t-1".into(),
+                parent_request_id: "req-1".into(),
+                parent_thread_id: "t-2".into(),
+            },
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                Some(PeerSendRefusal::StaleParent),
+                "{error}"
+            );
+        }
+        for error in [
+            E::Disabled,
+            E::NotFound("req-1".into()),
+            E::WorkerLaunch("refused".into()),
+            E::DispatchConflict("d-1".into()),
+        ] {
+            assert_eq!(
+                classify_peer_send_refusal(&error.to_string()),
+                None,
+                "{error}"
+            );
+        }
+    }
+
+    /// A stale target or parent tells the caller to refresh its room once;
+    /// a transport fault keeps its plain error (the request may exist).
+    #[test]
+    fn a_stale_room_refusal_says_refresh_once_instead_of_retry() {
+        use tend::collaboration::CollaborationError as E;
+        use tend::ipc::RuntimeError;
+        let text = |error: RuntimeError| {
+            let result = peer_send_error_result(&error);
+            assert_eq!(result["isError"], true);
+            result["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let target = text(RuntimeError::Daemon(
+            E::UnknownTarget("@gone".into()).to_string(),
+        ));
+        assert!(target.contains("topic=room") && target.contains("tend peers"));
+        assert!(target.contains("Do not resend the same target"));
+        let parent = text(RuntimeError::Daemon(
+            E::InvalidParentScope("req-1".into()).to_string(),
+        ));
+        assert!(parent.contains("topic=room") && parent.contains("omit parent_request_id"));
+        let lost = text(RuntimeError::Disconnected);
+        assert!(!lost.contains("topic=room"), "{lost}");
+    }
+
+    /// A parent/thread refusal is about the request, not the slot: sending
+    /// it again by pane would fail the same way, so it is sent exactly once.
+    #[tokio::test]
+    async fn a_parent_refusal_is_not_resent_by_pane() {
+        let origin = CollaborationOrigin {
+            exact_session: false,
+            pane: "%1".into(),
+            socket: None,
+            console: false,
+            agent_session_id: None,
+        };
+        let request = NewRequest {
+            body: "follow-up".into(),
+            parent_request_id: Some("req-other-room".into()),
+            ..NewRequest::default()
+        };
+        let (_dir, socket, seen) = scripted_send_daemon(&[
+            (
+                "@reviewer",
+                Some(
+                    r#"{"ok":false,"error":"parent collaboration request req-other-room does not involve this participant pair and room"}"#,
+                ),
+            ),
+            (
+                "pane:%2",
+                Some(r#"{"ok":false,"error":"must not be reached"}"#),
+            ),
+        ]);
+        let error = send_peer_call(
+            &Client::new(socket),
+            &origin,
+            "@reviewer",
+            true,
+            Some("pane:%2"),
+            &request,
+            tend::collaboration::CollaborationReadView::Full,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(*seen.lock().unwrap(), ["@reviewer"]);
+        assert!(peer_send_error_result(&error)["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("omit parent_request_id"));
+    }
+
+    /// An unknown explicit alias is refused before any send, with the
+    /// refresh-once hint, and never names this room's other peers or
+    /// substitutes one of them.
+    #[test]
+    fn an_unknown_alias_is_refused_locally_with_a_refresh_hint() {
+        let current = peer_participant(AgentKind::ClaudeCode, "%1", AgentState::Idle);
+        let mut other = peer_participant(AgentKind::Codex, "%2", AgentState::Idle);
+        other.alias = Some("alice".into());
+        let room = peer_room(current, vec![other]);
+        let error = select_peer(&room, "@bob").unwrap_err();
+        assert!(error.contains("Refresh this room once"), "{error}");
+        assert!(!error.contains("alice") && !error.contains("%2"), "{error}");
+        assert_eq!(select_peer(&room, "@alice").unwrap().unwrap().pane, "%2");
+    }
+
     #[tokio::test]
     async fn a_lost_launch_queue_receipt_preserves_the_id_and_never_falls_back_to_the_pane() {
         let (_dir, socket, seen) = scripted_send_daemon(&[("launch:abc", None)]);
@@ -8222,6 +8514,22 @@ mod tests {
         .await
         .unwrap();
         assert!(delegated.ends_with("/%2"), "{delegated}");
+        for (flag, hint) in [
+            ("user_authorized", "next turn boundary"),
+            ("context_bound", "explicit acceptance required"),
+        ] {
+            let preview = preview_peer(
+                &client,
+                &json!({"target":"%3","intent":"task","execute":true,(flag):true}),
+                &tend::config::Config::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                preview.contains("/%3") && preview.contains(hint),
+                "{preview}"
+            );
+        }
         assert!(client
             .collaboration_list(&origin, RequestMailbox::Sent)
             .await

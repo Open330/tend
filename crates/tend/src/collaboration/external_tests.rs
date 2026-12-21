@@ -2853,3 +2853,908 @@ async fn an_external_dispatch_refuses_side_effects_on_other_requests() {
         Err(CollaborationError::InvalidDispatch(_))
     ));
 }
+
+/// A reader who is not the operator asks with `hide_external`: no row an
+/// external participant is part of (a dispatch to one, their message, an
+/// outbound approval card) is counted or paged, in memory or in SQLite.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one store per row kind, both backends
+async fn hide_external_leaves_out_every_external_row_in_memory_and_sqlite() {
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = if durable {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join("hide.sqlite3")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
+        let owner = pane("%1", "owner");
+        let endpoint = Participant::external("dots", "eng-1");
+        let console = Participant::console(owner.room.clone());
+        store
+            .create(
+                owner.clone(),
+                pane("%2", "worker"),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .external_dispatch(owner.clone(), endpoint.clone(), dispatch_input(), None)
+            .await
+            .unwrap();
+        store
+            .external_message(
+                &endpoint,
+                console.clone(),
+                "a question",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut outbound = pane("%9", EXTERNAL_OUTBOUND_SESSION);
+        outbound.launch_purpose = LaunchPurpose::Primary;
+        store
+            .create(
+                outbound,
+                console.clone(),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "approve outbound".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // A progress notice as stored before notices came from the external
+        // room: from the dashboard's own console. Its body is the durable
+        // mark. An ordinary console notice stays.
+        let dashboard = Participant::console(RoomId {
+            host: "web".into(),
+            socket: None,
+            window_id: "dashboard".into(),
+        });
+        for body in [
+            "[tend:req_0123456789abcdef_4] @muse (external participant) posted 1 new update(s) on your assignment, latest #3.",
+            "Deployed to staging.",
+        ] {
+            store
+                .create(
+                    dashboard.clone(),
+                    pane("%2", "worker"),
+                    NewRequest {
+                        kind: RequestKind::Notice,
+                        body: body.into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // An agent's own notice that happens to read like one stays: only a
+        // console's is a progress notice, in SQLite as in memory.
+        store
+            .create(
+                pane("%2", "worker"),
+                owner.clone(),
+                NewRequest {
+                    kind: RequestKind::Notice,
+                    body: "[tend:req_x] @me (external participant) posted 1 new update(s)".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let read = |hide_external| {
+            let store = Arc::clone(&store);
+            let console = console.clone();
+            async move {
+                store
+                    .query_for(
+                        &console,
+                        RequestMailbox::All,
+                        MailboxScope::All,
+                        &CollaborationQuery {
+                            hide_external,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let all = read(false).await;
+        assert_eq!(all.total, 7, "durable={durable}");
+        let hidden = read(true).await;
+        assert_eq!(hidden.total, 3, "durable={durable}");
+        let mut bodies: Vec<_> = hidden.requests.iter().map(|r| r.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(
+            bodies,
+            [
+                "Deployed to staging.",
+                "[tend:req_x] @me (external participant) posted 1 new update(s)",
+                "ordinary"
+            ]
+        );
+        let text = serde_json::to_string(&hidden).unwrap();
+        assert!(
+            !text.contains("dots") && !text.contains("eng-1") && !text.contains("muse"),
+            "{text}"
+        );
+    }
+}
+
+/// A reader who is not the operator learns no external row's id through an
+/// ordinary row linked to it: a human escalation under an external
+/// assignment comes without its parent and thread, and a parent or thread
+/// filter on the assignment reads as on an unknown id. The operator keeps
+/// both. In memory and in SQLite.
+#[tokio::test]
+async fn hidden_external_rows_leave_no_links_or_filters_behind() {
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = if durable {
+            CollaborationStore::load(CollaborationOptions {
+                path: Some(dir.path().join("links.sqlite3")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        } else {
+            CollaborationStore::in_memory(CollaborationOptions::default())
+        };
+        let owner = pane("%1", "owner");
+        let console = Participant::console(owner.room.clone());
+        let assignment = store
+            .external_dispatch(
+                owner.clone(),
+                Participant::external("dots", "eng-1"),
+                dispatch_input(),
+                None,
+            )
+            .await
+            .unwrap();
+        let child = store
+            .create(
+                owner.clone(),
+                console.clone(),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "which repo for the outside work?".into(),
+                    expects_reply: true,
+                    human_action: Some(HumanAction::Choice),
+                    parent_request_id: Some(assignment.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            child.parent_request_id.as_deref(),
+            Some(assignment.id.as_str())
+        );
+        assert!(child.thread_id.is_some());
+        let read = |hide_external, parent: Option<String>, thread: Option<String>| {
+            let store = Arc::clone(&store);
+            let console = console.clone();
+            async move {
+                store
+                    .query_for(
+                        &console,
+                        RequestMailbox::All,
+                        MailboxScope::All,
+                        &CollaborationQuery {
+                            hide_external,
+                            parent_request_id: parent,
+                            thread_id: thread,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let hidden = read(true, None, None).await;
+        assert_eq!(hidden.total, 1, "durable={durable}");
+        assert_eq!(hidden.requests[0].id, child.id);
+        assert!(hidden.requests[0].parent_request_id.is_none());
+        assert!(hidden.requests[0].thread_id.is_none());
+        let text = serde_json::to_string(&hidden).unwrap();
+        assert!(!text.contains(&assignment.id), "{text}");
+        let unknown = read(true, Some("req_0123456789abcdef_9".into()), None).await;
+        let thread = child.thread_id.clone().unwrap();
+        assert_eq!(read(true, Some(assignment.id.clone()), None).await, unknown);
+        assert_eq!(read(true, None, Some(thread.clone())).await, unknown);
+        assert_eq!(
+            read(true, None, Some("thread-unknown".into())).await,
+            unknown
+        );
+        // The operator keeps the links and the filters.
+        let operator = read(false, Some(assignment.id.clone()), None).await;
+        assert_eq!(operator.requests.len(), 1);
+        assert_eq!(
+            operator.requests[0].parent_request_id.as_deref(),
+            Some(assignment.id.as_str())
+        );
+        assert_eq!(read(false, None, Some(thread)).await.total, 2);
+    }
+}
+
+/// Retention removes an external row, but its id stays known as external
+/// (a durable tombstone, across a reload): a review summary or title stored
+/// elsewhere that names it keeps reading redacted for anyone but the
+/// operator.
+#[tokio::test]
+async fn a_pruned_external_rows_id_stays_external() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    };
+    let store = CollaborationStore::load(options.clone()).await.unwrap();
+    let endpoint = Participant::external("dots", "eng-1");
+    let dispatched = store
+        .external_dispatch(
+            pane("%1", "owner"),
+            endpoint.clone(),
+            dispatch_input(),
+            None,
+        )
+        .await
+        .unwrap();
+    let attempt = dispatched.attempt.as_ref().unwrap().id.clone();
+    store
+        .external_claim(&endpoint, &dispatched.id, &attempt, None)
+        .await
+        .unwrap();
+    store
+        .external_cancel(&endpoint, &dispatched.id, None)
+        .await
+        .unwrap();
+    assert!(store.external_request_ids().await.contains(&dispatched.id));
+    let pruned = store
+        .prune_history(OffsetDateTime::now_utc() + time::Duration::days(3650))
+        .await
+        .unwrap();
+    assert!(pruned >= 1);
+    assert!(store.external_request_ids().await.contains(&dispatched.id));
+    drop(store);
+    let reloaded = CollaborationStore::load(options).await.unwrap();
+    let ids = reloaded.external_request_ids().await;
+    assert!(ids.contains(&dispatched.id), "{ids:?}");
+    // Its id has the external shape, so text naming it reads redacted by
+    // shape alone.
+    assert!(
+        super::external_id_shape(&dispatched.id),
+        "{}",
+        dispatched.id
+    );
+    let summary = format!("Looks good: {}", dispatched.id);
+    assert_eq!(
+        super::redact::redact_text(&summary).as_deref(),
+        Some("Looks good: [external]")
+    );
+}
+
+/// Rows an external participant is part of get external-shaped ids
+/// (`xreq_…`, `xdispatch-…-x`), ordinary rows keep theirs; a device's exact
+/// read never returns an external row (it reads as an unknown id of the
+/// same shape) and redacts what it returns by shape.
+#[tokio::test]
+async fn external_rows_get_external_ids_and_a_device_peek_redacts_by_shape() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let owner = pane("%1", "owner");
+    let ordinary = store
+        .create(
+            owner.clone(),
+            Participant::console(owner.room.clone()),
+            NewRequest {
+                body: "which branch?".into(),
+                human_action: Some(HumanAction::Choice),
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(ordinary.starts_with("req_"), "{ordinary}");
+    let external = store
+        .external_dispatch(
+            owner.clone(),
+            Participant::external("dots", "eng-1"),
+            dispatch_input(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(super::external_id_shape(&external), "{external}");
+    let message = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(owner.room.clone()),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        message.starts_with("xdispatch-") && message.ends_with("-x"),
+        "{message}"
+    );
+    store
+        .reply_as_operator(
+            &Participant::console(owner.room.clone()),
+            &ordinary,
+            RequestStatus::Completed,
+            format!("after {external}"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let reader = Participant::console(owner.room.clone());
+    let row = store.peek_for_device(&reader, &ordinary).await.unwrap();
+    let mut value = serde_json::to_value(&row).unwrap();
+    super::redact::redact_value(&mut value);
+    assert!(value.to_string().contains("after [external]"), "{value}");
+    let made_up = "xreq_0123456789abcdef_9_x";
+    let unknown = store
+        .peek_for_device(&reader, made_up)
+        .await
+        .unwrap_err()
+        .to_string()
+        .replace(made_up, "ID");
+    for id in [&external, &message] {
+        let refused = store
+            .peek_for_device(&reader, id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .replace(id.as_str(), "ID");
+        assert_eq!(refused, unknown);
+    }
+}
+
+/// A dispatch id names one row whatever its id's shape: a retry of an
+/// external dispatch committed before external ids had their own shape
+/// (stored as `dispatch-<uuid>`) finds that row instead of making a second.
+#[tokio::test]
+async fn a_retried_dispatch_finds_its_row_stored_under_the_legacy_shape() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let endpoint = Participant::external("dots", "eng-1");
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let mut input = dispatch_input();
+    input.dispatch_id = Some(uuid.clone());
+    let first = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(first.id, format!("xdispatch-{uuid}-x"));
+    let legacy = format!("dispatch-{uuid}");
+    store.rekey_for_test(&first.id, &legacy).await;
+    let retry = store
+        .external_dispatch(pane("%1", "owner"), endpoint.clone(), input.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(retry.id, legacy);
+    assert!(
+        store.row_for_test(&first.id).await.is_none(),
+        "no second row"
+    );
+    // A different body under the same dispatch id is a conflict naming
+    // the stored row.
+    input.body = "another body".into();
+    let conflict = store
+        .external_dispatch(pane("%1", "owner"), endpoint, input, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&conflict, CollaborationError::DispatchConflict(id) if *id == legacy),
+        "{conflict:?}"
+    );
+}
+
+/// External rows count on their own: minting external ids never advances
+/// the ordinary sequence, so ordinary ids show no gap for them.
+#[test]
+fn external_ids_take_their_own_counter() {
+    use std::sync::atomic::AtomicU64;
+    let ordinary = AtomicU64::new(1);
+    let external = AtomicU64::new(1);
+    let now = OffsetDateTime::now_utc();
+    let nanos = now.unix_timestamp_nanos();
+    let first = super::mint_request_id(now, false, &ordinary, &external);
+    for _ in 0..3 {
+        assert!(super::mint_request_id(now, true, &ordinary, &external).starts_with("xreq_"));
+    }
+    let second = super::mint_request_id(now, false, &ordinary, &external);
+    assert_eq!(first, format!("req_{nanos:x}_1"));
+    assert_eq!(second, format!("req_{nanos:x}_2"));
+    assert_eq!(
+        super::mint_request_id(now, true, &ordinary, &external),
+        format!("xreq_{nanos:x}_4_x")
+    );
+}
+
+/// For a reader other than the operator, a parent or thread filter of the
+/// external shape reads alike whether or not such a row exists, a legacy
+/// external row's (`req_…`) id reads as an unknown id does, and an ordinary
+/// row may not start a thread of the external shape.
+#[tokio::test]
+async fn filters_on_external_ids_read_as_on_unknown_ones() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let console = Participant::console(pane("%1", "owner").room);
+    let real = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            console.clone(),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    assert!(external_id_shape(&real), "{real}");
+    let legacy_row = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            console.clone(),
+            "and which branch?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let legacy = "req_00000000feedface_1".to_owned();
+    store.rekey_for_test(&legacy_row, &legacy).await;
+    let page_for = |thread: String| {
+        let store = &store;
+        let console = console.clone();
+        async move {
+            let query = CollaborationQuery {
+                thread_id: Some(thread),
+                hide_external: true,
+                ..CollaborationQuery::default()
+            };
+            let page = store
+                .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                .await
+                .unwrap();
+            (page.total, page.requests.len(), page.has_more)
+        }
+    };
+    let made_up = "xreq_0123456789abcdef_9_x".to_owned();
+    assert_eq!(page_for(real.clone()).await, page_for(made_up).await);
+    assert_eq!(
+        page_for(legacy.clone()).await,
+        page_for("req_00000000deadbeef_1".into()).await
+    );
+    // An ordinary row cannot claim a thread of the external shape.
+    let refused = store
+        .create(
+            pane("%1", "owner"),
+            pane("%2", "peer"),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "hi".into(),
+                thread_id: Some(real),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, CollaborationError::InvalidDispatch(_)),
+        "{refused:?}"
+    );
+}
+
+/// A paired device's waiting message and provider approval cards are
+/// classified by the text alone: a real external row's id and a made-up one
+/// of the same shape give the same generic message and the same omitted
+/// card; a legacy `req_…` id is not recognised (the documented residual).
+#[tokio::test]
+async fn device_text_naming_a_real_or_made_up_external_id_reads_alike() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let real = store
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(pane("%1", "owner").room),
+            "which repo?",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let made_up = "xreq_0123456789abcdef_9_x";
+    let card = |detail: String| crate::provider_approval::Card {
+        id: uuid::Uuid::nil(),
+        session_id: "s1".into(),
+        tool: "Bash".into(),
+        detail,
+    };
+    // Also inside a larger word and in any letter case.
+    for (template, upper) in [
+        ("tend msg wait ID", false),
+        ("reply to [tend:ID] now", false),
+        ("ID", false),
+        ("cat result-ID.json", false),
+        ("foo_ID", false),
+        ("tend msg wait ID", true),
+        ("see out-ID", true),
+    ] {
+        let case = |id: &str| {
+            if upper {
+                id.to_uppercase()
+            } else {
+                id.to_owned()
+            }
+        };
+        let named = template.replace("ID", &case(&real));
+        let guessed = template.replace("ID", &case(made_up));
+        assert!(super::stale_external_text(&named), "{named}");
+        assert!(super::stale_external_text(&guessed), "{guessed}");
+        assert!(crate::provider_approval::names_external(&card(named)));
+        assert!(crate::provider_approval::names_external(&card(guessed)));
+    }
+    assert!(!super::stale_external_text(
+        "tend msg wait req_0123456789abcdef_9"
+    ));
+    assert!(!crate::provider_approval::names_external(&card(
+        "tend msg wait req_0123456789abcdef_9".into()
+    )));
+}
+
+/// Links and filters read by shape alone. For a reader other than the
+/// operator, an ordinary escalation under an external dispatch of the new
+/// shape loses its link and a filter on that id finds nothing; under a
+/// dispatch stored before external ids had their own shape
+/// (`dispatch-<uuid>`) the dispatch itself stays hidden, but the link and a
+/// filter on it read exactly as for an ordinary parent (the documented
+/// residual: a legacy id may show).
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted mailbox covers new, legacy and ordinary parents
+async fn legacy_external_links_and_filters_read_as_ordinary_ones() {
+    let store = CollaborationStore::in_memory(CollaborationOptions::default());
+    let owner = pane("%1", "owner");
+    let console = Participant::console(owner.room.clone());
+    let endpoint = Participant::external("dots", "eng-1");
+    let escalate = |parent: String| {
+        let store = &store;
+        let owner = owner.clone();
+        let console = console.clone();
+        async move {
+            store
+                .create(
+                    owner,
+                    console,
+                    NewRequest {
+                        kind: RequestKind::Question,
+                        body: "which branch?".into(),
+                        expects_reply: true,
+                        human_action: Some(HumanAction::Information),
+                        parent_request_id: Some(parent),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let modern = store
+        .external_dispatch(owner.clone(), endpoint.clone(), dispatch_input(), None)
+        .await
+        .unwrap()
+        .id;
+    assert!(external_id_shape(&modern), "{modern}");
+    let legacy_row = store
+        .external_dispatch(owner.clone(), endpoint, dispatch_input(), None)
+        .await
+        .unwrap()
+        .id;
+    let legacy = format!("dispatch-{}", uuid::Uuid::new_v4());
+    store.rekey_for_test(&legacy_row, &legacy).await;
+    let ordinary = store
+        .create(
+            owner.clone(),
+            pane("%2", "peer"),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "ordinary".into(),
+                expects_reply: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    escalate(modern.clone()).await;
+    escalate(legacy.clone()).await;
+    escalate(ordinary.clone()).await;
+    let by_parent = |parent: String| {
+        let store = &store;
+        let console = console.clone();
+        async move {
+            let query = CollaborationQuery {
+                parent_request_id: Some(parent),
+                hide_external: true,
+                ..CollaborationQuery::default()
+            };
+            store
+                .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                .await
+                .unwrap()
+        }
+    };
+    let legacy_page = by_parent(legacy.clone()).await;
+    let ordinary_page = by_parent(ordinary.clone()).await;
+    assert_eq!(legacy_page.total, ordinary_page.total);
+    assert_eq!(legacy_page.total, 1);
+    assert_eq!(
+        legacy_page.requests[0].parent_request_id.as_deref(),
+        Some(legacy.as_str())
+    );
+    assert_eq!(
+        ordinary_page.requests[0].parent_request_id.as_deref(),
+        Some(ordinary.as_str())
+    );
+    // The legacy dispatch itself stays hidden.
+    let all = store
+        .query_for_offset(
+            &console,
+            RequestMailbox::All,
+            MailboxScope::All,
+            &CollaborationQuery {
+                hide_external: true,
+                ..CollaborationQuery::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(all
+        .requests
+        .iter()
+        .all(|r| r.id != legacy && r.id != modern));
+    // The new shape: no filter result and no link, real or made up.
+    let modern_page = by_parent(modern.clone()).await;
+    let made_up = by_parent("xdispatch-00000000-0000-0000-0000-000000000000-x".into()).await;
+    assert_eq!((modern_page.total, made_up.total), (0, 0));
+    assert!(all
+        .requests
+        .iter()
+        .all(|r| r.parent_request_id.as_deref() != Some(modern.as_str())));
+}
+
+/// For a reader who is not the operator, a search or an exact work /
+/// workspace filter never confirms a field the response masks: an ordinary
+/// row whose work id has the external shape is matched by neither a piece
+/// of that value nor the value itself, exactly as for a made-up one, in
+/// the stored (SQLite) and in-memory mailbox alike; the operator still
+/// finds it.
+#[tokio::test]
+async fn public_search_and_filters_never_confirm_a_masked_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = CollaborationStore::load(CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let memory = CollaborationStore::in_memory(CollaborationOptions::default());
+    let masked = "xreq_0123456789abcdef_9_x";
+    let made_up = "xreq_fedcba9876543210_9_x";
+    for store in [&stored, &memory] {
+        let owner = pane("%1", "owner");
+        let console = Participant::console(owner.room.clone());
+        store
+            .create(
+                owner,
+                pane("%2", "peer"),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    work_id: Some(masked.into()),
+                    workspace_id: Some("ws-visible".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let total = |query: CollaborationQuery| {
+            let console = console.clone();
+            async move {
+                let page = store
+                    .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                    .await
+                    .unwrap();
+                (page.total, page.requests.len(), page.has_more)
+            }
+        };
+        let public = |search: Option<&str>, work: Option<&str>| CollaborationQuery {
+            search: search.map(str::to_owned),
+            work_id: work.map(str::to_owned),
+            hide_external: true,
+            ..CollaborationQuery::default()
+        };
+        for (real, guess) in [
+            (Some("0123456789abcdef"), Some("fedcba9876543210")),
+            (Some(masked), Some(made_up)),
+        ] {
+            assert_eq!(
+                total(public(real, None)).await,
+                total(public(guess, None)).await
+            );
+            assert_eq!(total(public(real, None)).await.0, 0);
+        }
+        assert_eq!(total(public(None, Some(masked))).await.0, 0);
+        assert_eq!(
+            total(public(None, Some(masked))).await,
+            total(public(None, Some(made_up))).await
+        );
+        // The rest of the row is still found, and the operator finds all.
+        assert_eq!(total(public(Some("ws-visible"), None)).await.0, 1);
+        let operator = CollaborationQuery {
+            search: Some("0123456789abcdef".into()),
+            ..CollaborationQuery::default()
+        };
+        assert_eq!(total(operator).await.0, 1);
+        // An external endpoint's identity in a searched field is masked
+        // the same way: neither part of it finds the row for that reader.
+        store
+            .create(
+                pane("%3", "third"),
+                pane("%4", "fourth"),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    work_id: Some(
+                        crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        for part in [
+            "external_3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
+            "engagement_9b8a7c6d5e4f30211a2b3c4d5e6f7a8b",
+            // An id's digits alone: only the field's mask hides them.
+            "3f2a9c1e5b7d4f60a8e2c4b6d1f3a5c7",
+            "9b8a7c6d5e4f30211a2b3c4d5e6f7a8b",
+        ] {
+            assert_eq!(total(public(Some(part), None)).await.0, 0, "{part}");
+            assert_eq!(
+                total(public(Some(part), None)).await,
+                total(public(Some("zz9made"), None)).await
+            );
+            let operator = CollaborationQuery {
+                search: Some(part.into()),
+                ..CollaborationQuery::default()
+            };
+            assert_eq!(total(operator).await.0, 1, "{part}");
+        }
+    }
+}
+
+/// Every filter a reader who is not the operator sends is covered: a thread
+/// holding an external-shaped word anywhere (`review xreq_…`), a tmux
+/// session name or socket, a room, a window: each stored value of the shape
+/// is found neither by itself nor by a made-up one of the same shape (both
+/// match nothing), in the stored and in-memory mailbox alike, while the
+/// operator still finds it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted row per mailbox, every filter
+async fn every_public_filter_holding_the_external_shape_matches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let stored = CollaborationStore::load(CollaborationOptions {
+        path: Some(dir.path().join("mailbox.sqlite3")),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let memory = CollaborationStore::in_memory(CollaborationOptions::default());
+    let real = "xreq_0123456789abcdef_7_x";
+    let made_up = "xreq_fedcba9876543210_7_x";
+    for store in [&stored, &memory] {
+        let mut owner = pane("%1", "owner");
+        owner.tmux_session_name = Some(format!("build {real}"));
+        owner.socket = Some(format!("/tmp/{real}"));
+        owner.room.socket = Some(format!("/tmp/{real}"));
+        owner.window_name = Some(format!("w {real}"));
+        let console = Participant::console(pane("%1", "owner").room);
+        let mut peer = pane("%2", "peer");
+        peer.room = owner.room.clone();
+        store
+            .create(
+                owner.clone(),
+                peer,
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "ordinary".into(),
+                    expects_reply: true,
+                    thread_id: Some(format!("review {real}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let total = |query: CollaborationQuery| {
+            let console = console.clone();
+            async move {
+                let page = store
+                    .query_for_offset(&console, RequestMailbox::All, MailboxScope::All, &query, 0)
+                    .await
+                    .unwrap();
+                (page.total, page.requests.len(), page.has_more)
+            }
+        };
+        let queries = |token: &str, hide_external: bool| {
+            let base = CollaborationQuery {
+                hide_external,
+                ..CollaborationQuery::default()
+            };
+            vec![
+                CollaborationQuery {
+                    thread_id: Some(format!("review {token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    tmux_session_name: Some(format!("build {token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    tmux_socket: Some(format!("/tmp/{token}")),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    room: Some(RoomId {
+                        socket: Some(format!("/tmp/{token}")),
+                        ..owner.room.clone()
+                    }),
+                    ..base.clone()
+                },
+                CollaborationQuery {
+                    window: Some(format!("w {token}")),
+                    ..base
+                },
+            ]
+        };
+        for (named, guessed) in queries(real, true).into_iter().zip(queries(made_up, true)) {
+            let found = total(named.clone()).await;
+            assert_eq!(found, total(guessed).await, "{named:?}");
+            assert_eq!(found.0, 0, "{named:?}");
+        }
+        // The operator's thread filter finds it.
+        let mut operator = queries(real, false).remove(0);
+        operator.hide_external = false;
+        assert_eq!(total(operator).await.0, 1);
+    }
+}

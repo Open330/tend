@@ -181,6 +181,7 @@ pub async fn remote_episode(
             alias.to_owned(),
             FleetOperation::DecisionQueue {
                 limit: crate::decision_queue::MAX_QUEUE_LIMIT,
+                external: crate::collaboration::ExternalCards::Include,
             },
             FLEET_WRITE_TIMEOUT,
         )
@@ -215,6 +216,8 @@ pub struct Decider<'a> {
     pub actor: &'a str,
     /// One of `subject_check::SURFACES`.
     pub surface: &'a str,
+    /// A paired device's decision ([`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`]).
+    pub device: bool,
 }
 
 /// Keep `id` through `episode` on `alias`.
@@ -235,6 +238,7 @@ pub async fn keep_remote(
             actor: by.actor.to_owned(),
             surface: by.surface.to_owned(),
             controller: controller_name(hosts),
+            device: by.device,
         },
     };
     let result = fleet
@@ -294,6 +298,7 @@ pub async fn seen_remote(
             actor: by.actor.to_owned(),
             surface: by.surface.to_owned(),
             controller: controller_name(hosts),
+            device: by.device,
         },
     };
     let result = fleet
@@ -335,6 +340,7 @@ pub async fn close_remote(
             actor: by.actor.to_owned(),
             surface: by.surface.to_owned(),
             controller: controller_name(hosts),
+            device: by.device,
         },
     };
     let result = fleet

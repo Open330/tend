@@ -269,7 +269,13 @@ scope = "host"`이면 어떤 pane이든 닿으며, 서버 사이에 겹치는 id
 작업용으로 띄운 그 Work의 agent를 agent session 기준으로 세고, 오래 대기(24시간
 초과)·오류·역할 겹침 수를 보여줍니다. 읽기 전용이며, 호스트 전체를 대상으로 기본 dry-run이고 열린 작업이 있는
 worker는 건너뛰며 오류 worker는 `--error`일 때만 다루는 `tend workers prune`을
-안내합니다. `b`(또는 `M`)는 그
+안내합니다. 미리 확인한 워커만 정리하려면 미리보기에 표시된 전체 세션 ID를 복사해
+`tend workers prune --session-id ID`로 대상을 좁히세요. 여러 개를 선택할 때는
+`--session-id ID`를 반복하고 실행할 때도 그대로 두고 `--execute`를 추가합니다.
+ID가 하나라도 없거나 모호하면 정리를 시작하지 않습니다. 데몬은 선택한 워커의
+종료 가능 여부를 다시 확인합니다.
+
+`b`(또는 `M`)는 그
 agent의 메일함을 행동하기 전까지 읽기 전용으로 열고, `i`는 대기 중인 요청을 claim,
 `e`는 답장하며 둘 다 console이 아니라 그 agent로서 동작합니다. 어느 메일함에서든
 Sent 탭의 `x`는 이 console이 보냈고 아직 대기 중인 요청을 확인 뒤 철회합니다.
@@ -412,6 +418,84 @@ tracked agent를, session은 window index와 pane index가 낮은 순서의 agen
 하나의 결합 stream이므로 `Tab`, `m`, `i`, `e`가 비활성화됩니다.
 console이 발신자이므로 일반 shell pane에서 watch를 열어도 협업이 그대로
 동작합니다.
+
+### 오래 묵은 항목 정리하기
+
+아무도 처리하지 않은 review 결과와, 수신자가 claim만 하고 답하지 않은 요청은 눈에
+띄지 않게 쌓입니다. `tend review backlog`는 둘을 읽기 전용으로 보여 줍니다.
+
+```sh
+tend review backlog                    # 24h 넘은 것, 섹션마다 20줄
+tend review backlog --older-than 3d --limit 50
+tend review backlog --summaries        # 결과 summary 첫 줄도 표시
+tend review backlog --queued           # 아무도 claim하지 않은 요청도 표시
+tend review backlog --queued --plan    # 개수와 겹치지 않는 triage 묶음
+tend review backlog --json
+```
+
+각 줄에는 고정 id(`rv_…` 또는 `req_…`), 나이(review는 요청 시점부터, claim된
+요청은 claim 시점부터, queued 요청은 생성 시점부터), 그리고 `next:` 명령이
+붙습니다. 모두 읽기 전용이거나 미리보기입니다.
+
+| 줄 | 신호 | next |
+|---|---|---|
+| 결과 | 모두 | `tend review show`, 그다음 `accept\|return\|withdraw` |
+| 결과 | `session_not_tracked` | 세션이 사라졌는지 `tend status --all`로 확인 |
+| claim/queued | 모두 | `tend msg list --scope all --request-id` |
+| claim/queued | `interrupted` | `tend msg retire` 미리보기(`--execute`로 retire) |
+| claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all`로 pane 확인 |
+| queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` 미리보기 |
+| queued | `worker_launch_closed` | `tend workers`, 그다음 `tend review queue --filter questions --limit 500`의 recovery 항목; expire·재전송 금지 |
+
+신호 없는 살아 있는 수신자의 queued 요청에는 조회 단계만 붙습니다. 그 agent의 다음
+턴 경계에서 전달되기 때문입니다. 이 명령 자체는 아무것도 바꾸지 않습니다.
+
+대괄호 안의 신호는 믿을 수 있을 때만 표시합니다. `recipient_not_tracked`는
+수신자가 이 호스트의 pane agent인데 daemon의 agent 목록에 더 이상 없다는 뜻이고,
+`recipient_unregistered`는 요청이 아직 agent가 등록되지 않은 pane을 가리킨다는
+뜻이며, `interrupted`는 tend가 이 요청 자신의 시도를 중단으로 기록했다는
+뜻입니다(그것을 비추는 recovery 기록에는 붙지 않습니다). `quiet_notice`는 수신자의
+다음 사용자 턴을 기다리는 단방향 notice입니다. `worker_launch_closed`는 worker
+launch에 wake가 입력된(또는 입력 중이던) 뒤 아무도 claim하기 전에 그 launch가
+닫혀 tend가 붙잡아 둔 queued 요청의 P0 recovery입니다. 그 줄에서는 `interrupted`와
+`recipient_unregistered`를 대신합니다. 아직 등록을 기다리는 요청이 아니고, worker가
+wake를 읽었을 수도 있어 전달 여부가 불확실하기 때문입니다. expire하면 전달되지 않은
+것으로 잘못 기록되고 재전송하면 작업이 두 번 돌 수 있으므로, 다음 단계는 조회
+(`tend workers`, 해당 pane)와 `tend review queue --filter questions --limit 500`의
+recovery 결정뿐입니다(기본 페이지는 항목이 많으면 이를 빠뜨릴 수 있고, tend가 그
+recovery 항목을 이미 열었다면 줄의 안내에 그 id가 함께 나옵니다).
+`session_not_tracked`와
+`deadline_passed`는 review 결과에 붙습니다. Fleet으로 중계된 수신자와 external
+수신자는 판단하지 않고, daemon이 agent를 하나도 보여 주지 않으면 모두를 표시하는
+대신 liveness를 확인하지 않았다고 출력합니다. retire, expire, withdraw 전에
+`tend status --all`로 확인하세요.
+
+섹션마다 첫머리의 `by signal:` 줄이 신호별 줄 수를 셉니다(JSON은 `signal_counts`,
+비어 있으면 생략). 한 줄에 신호가 여럿일 수 있습니다. 읽은 줄만 세므로 `+`가 붙으면
+실제 수는 더 클 수 있습니다.
+
+`--plan`은 선택 사항입니다. 주면 텍스트 출력은 섹션 제목과 `by signal:` 개수만
+남기고 줄 목록 대신 `Batch preview`를 보여 주므로 같은 id가 두 번 나오지 않습니다.
+JSON은 모든 줄을 그대로 두고 `plan` 배열을 더합니다. `--plan`이 없으면 둘 다
+나오지 않고 JSON도 예전과 같습니다. 묶음은 서로 겹치지 않으며, 묶음마다 정확한
+id, 그 id 전부를 보는 `inspect:` 명령 하나, 항목별로 할 일을 적은 `then:` 줄이
+붙습니다. 신호가 여럿인 줄은 첫 묶음에만 들어갑니다. 결과는 `deadline_passed`,
+`session_not_tracked`, `waiting`, claim은 `interrupted`, `recipient_unregistered`,
+`recipient_not_tracked`, `waiting`, `--queued`면 queued는 `worker_launch_closed`(P0,
+맨 앞), `interrupted`, `recipient_unregistered`, `quiet_notice`,
+`recipient_not_tracked`, `waiting` 순입니다. `preview:`는 `interrupted` 묶음에만
+붙으며, `--execute` 없이는 아무것도 바꾸지 않는 `tend msg retire` 미리보기
+반복문입니다. 어떤 묶음도 accept, return, withdraw, decline, expire, 재전송, 삭제를
+하지 않습니다. queued expire는 줄마다의 `--dry-run` 미리보기로만 남고,
+`worker_launch_closed` 묶음은 조회만 제시합니다. 추적되지 않는 세션은 끝났다는
+증거가 아니라 확인할 대상으로만 표시합니다. `+`가 붙으면 묶음은 읽은 줄만 다룹니다.
+
+읽기는 제한됩니다. 열린 review 항목은 오래된 순 한 페이지, 요청은 섹션마다(claim,
+그리고 `--queued`면 queued) cutoff 이전에 생성된 것만 metadata 한 페이지로 읽으므로
+요청 본문과 전체 이력은 오가지 않습니다. 개수 뒤 `+`나 `… more: --limit N`은 더
+있다는 뜻입니다. 요청을 페이지로 읽지 못하는 오래된 daemon이면 전체 이력을 읽지
+않고 그 섹션을 unavailable로 표시합니다. JSON의 `queued` 키는 `--queued`일 때만
+나옵니다. 사람에게 온 질문은 계속 `tend review queue`에 있습니다.
 
 ## Preview
 

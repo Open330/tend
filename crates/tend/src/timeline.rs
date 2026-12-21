@@ -3356,6 +3356,7 @@ mod tests {
         last_activity_at: OffsetDateTime,
     ) -> Agent {
         Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,

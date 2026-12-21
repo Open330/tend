@@ -2698,6 +2698,7 @@ async fn decision_history_lists_tends_closures_only_when_asked() {
         subject_session: "a".into(),
         covers: Vec::new(),
         start: None,
+        external: false,
         closed: Some(SystemAskClosure {
             reason: SystemAskCloseReason::Stale,
             at: time::OffsetDateTime::now_utc(),
@@ -3165,6 +3166,7 @@ async fn a_result_on_a_work_with_checks_is_filed_only_once_tend_has_run_them() {
                 passed: Some(true),
                 tail: None,
                 verified: true,
+                external_output: None,
             }],
             ..Decision::default()
         }),
@@ -3220,6 +3222,7 @@ async fn a_result_on_a_work_with_checks_is_filed_only_once_tend_has_run_them() {
             passed: Some(true),
             tail: Some("built ok".into()),
             verified: true,
+            external_output: Some(false),
         }
     );
     assert!(matches!(
@@ -3412,6 +3415,7 @@ async fn pipeline_done_with_a_record_files_and_completes_in_one_call() {
                 passed: Some(true),
                 tail: None,
                 verified: true,
+                external_output: None,
             }],
             ..Decision::default()
         }),
@@ -3821,6 +3825,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             actor: "device:phone-1".into(),
             surface: "ios".into(),
             controller: "jiun-mbp".into(),
+            device: true,
         })
         .await
         .unwrap();
@@ -3831,6 +3836,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             actor: "web:owner@example.com".into(),
             surface: "web".into(),
             controller: "jiun-mbp".into(),
+            device: false,
         })
         .await
         .unwrap();
@@ -3857,6 +3863,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             controller: "jiun-mbp".into(),
             actor: "device:phone-1".into(),
             surface: "ios".into(),
+            device: true,
         })
     );
     assert_eq!(
@@ -3865,6 +3872,7 @@ async fn fleet_keep_and_close_record_the_person_and_their_controller() {
             controller: "jiun-mbp".into(),
             actor: "web:owner@example.com".into(),
             surface: "web".into(),
+            device: false,
         })
     );
     tx.send(()).unwrap();
@@ -3925,6 +3933,7 @@ async fn keyed_decisions_use_kinds_an_older_daemon_refuses() {
             "yes",
             Some(0),
             &submission,
+            false,
         )
         .await;
     assert!(answer.is_err(), "{answer:?}");
@@ -4021,6 +4030,97 @@ async fn a_keyed_fleet_review_decision_is_checked_by_the_store() {
     assert_eq!(now.disposition.unwrap().submission.unwrap().key, K1);
     tx.send(()).unwrap();
     handle.await.unwrap();
+}
+
+/// A Fleet controller relays a paired device's Seen, Keep or Close all
+/// (`via_fleet.surface: "ios"`): this host reads an external participant's
+/// card as an id it does not have, with the same refusal; the operator's own
+/// surface still reaches it (and gets the card's own refusal).
+#[tokio::test]
+async fn a_relayed_device_decision_reads_an_external_card_as_unknown() {
+    use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant};
+    let (_, _, registry) = unanswerable_fixture().await;
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    mailbox.set_close_unanswerable(true);
+    let room = crate::collaboration::RoomId {
+        host: "tmux".into(),
+        socket: Some("default".into()),
+        window_id: "@1".into(),
+    };
+    let external = mailbox
+        .external_message(
+            &Participant::external("dots", "eng-1"),
+            Participant::console(room),
+            "a question",
+            ("ws".into(), "w1".into()),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let unknown = "req_0123456789abcdef_9".to_owned();
+    let reviews = crate::review::ReviewStore::in_memory();
+    // The device flag, not the surface label, says a paired device decided:
+    // the owner's own Close all can carry the label "ios".
+    let outcome = |id: &str, surface: &str, device: bool| {
+        let via = serde_json::json!({"controller": "mini", "actor": "device:phone",
+            "surface": surface, "device": device});
+        let origin = crate::decision_queue::operator_origin();
+        let bodies = [
+            serde_json::json!({"kind": "fleet_decision_seen", "request_id": id, "origin": origin,
+                "by_label": surface, "actor": "device:phone", "via_fleet": via}),
+            serde_json::json!({"kind": "fleet_decision_keep", "request_id": id, "episode": "e1",
+                "origin": origin, "via_fleet": via}),
+            serde_json::json!({"kind": "fleet_decision_close_unanswerable", "origin": origin,
+                "items": [{"request_id": id, "episode": "e1"}], "by_label": surface,
+                "actor": "device:phone", "via_fleet": via}),
+        ];
+        let (reviews, mailbox, registry) = (&reviews, &mailbox, &registry);
+        let id = id.to_owned();
+        async move {
+            let mut out = Vec::new();
+            for body in bodies {
+                let body: RequestBody = serde_json::from_value(body).unwrap();
+                let (_, response) = Box::pin(crate::ipc::review::decision_response(
+                    reviews, mailbox, registry, body,
+                ))
+                .await;
+                out.push(serde_json::to_string(&response).unwrap().replace(&id, "ID"));
+            }
+            out
+        }
+    };
+    let device_unknown = outcome(&unknown, "ios", true).await;
+    assert!(
+        device_unknown[0].contains("not found"),
+        "{device_unknown:?}"
+    );
+    assert!(
+        device_unknown[1].contains("not found"),
+        "{device_unknown:?}"
+    );
+    assert!(
+        device_unknown[2].contains("no such request"),
+        "{device_unknown:?}"
+    );
+    assert_eq!(outcome(&external, "ios", true).await, device_unknown);
+    let operator = outcome(&external, "web", false).await;
+    let operator_unknown = outcome(&unknown, "web", false).await;
+    for (seen, unseen) in operator.iter().zip(&operator_unknown) {
+        assert_ne!(seen, unseen, "the operator still reaches the card");
+    }
+    // The owner labelled "ios" without the device flag keeps real outcomes.
+    let labelled = outcome(&external, "ios", false).await;
+    let labelled_unknown = outcome(&unknown, "ios", false).await;
+    for (seen, unseen) in labelled.iter().zip(&labelled_unknown) {
+        assert_ne!(
+            seen, unseen,
+            "the owner labelled ios still reaches the card"
+        );
+    }
+    let row = mailbox.row_for_test(&external).await.unwrap();
+    assert!(row.needs_human_response() && row.seen.is_none());
 }
 
 #[tokio::test]
@@ -4280,5 +4380,183 @@ async fn accepting_a_tasks_newest_result_over_ipc_closes_the_task() {
         WorkStage::Done
     );
     let _ = tx.send(());
+    handle.await.unwrap();
+}
+
+/// Tend for Mac records Looks Good and Send Back through `review_record`
+/// with a summary it derived itself (a first line, a sentence, a cut line,
+/// a line built around one) and no flag: tendd classifies the summary
+/// against the agent rows' whole stored text, so a summary taken from an
+/// external wake is stored flagged and a device reads it generic; an
+/// ordinary summary is stored as is.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one daemon round trip: wake, ordinary and untraced summaries
+async fn a_recorded_summary_derived_from_a_wake_is_classified_by_tendd() {
+    use crate::review::{ActorKind, DispositionKind, NewReview, ReviewActor, ReviewTarget};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-review-wake.sock");
+    let store = Store::shared();
+    let server = Server::new(sock.clone(), store.clone());
+    let (tx, rx) = broadcast::channel(1);
+    let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&sock).await;
+    let client = Client::new(sock);
+    let wake = format!(
+        "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    );
+    let agent = AgentId {
+        kind: AgentKind::Codex,
+        session_id: "review-wake".into(),
+        surface: None,
+        pane: Some("%7".into()),
+        tmux_socket: Some("/nonexistent/review-wake/default".into()),
+        cwd: None,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: agent.clone(),
+            prompt: wake.clone(),
+            at: now,
+        })
+        .await;
+    let record = |key: &str, summary: &str| NewReview {
+        target: ReviewTarget::Session {
+            provider: Some("codex".into()),
+            session_id: "review-wake".into(),
+        },
+        summary: summary.into(),
+        anchor: None,
+        idempotency_key: Some(format!("home:{key}")),
+        requested_by: ReviewActor {
+            kind: ActorKind::User,
+            label: Some("mac".into()),
+        },
+        decision: None,
+    };
+    for (key, summary) in [
+        ("first-line", "[tend] Update on your delegated work"),
+        ("cut", "[tend] Update on your deleg…"),
+        (
+            "built",
+            "codex · mini: [tend] Update on your delegated work",
+        ),
+    ] {
+        let item = client
+            .review_record(&record(key, summary), DispositionKind::Accepted, None)
+            .await
+            .unwrap();
+        assert!(!crate::collaboration::stale_external_text(summary));
+        assert_eq!(
+            item.summary_external,
+            Some(crate::review::SummaryExternal::External),
+            "{summary}"
+        );
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+        assert_eq!(device.summary_external, None);
+    }
+    // A summary traced to an ordinary agent text is stored as is; one
+    // tendd cannot trace to any agent text it sees is unknown, which a
+    // device reads generic too.
+    let ordinary = AgentId {
+        session_id: "review-plain".into(),
+        pane: Some("%8".into()),
+        ..agent.clone()
+    };
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: ordinary,
+            prompt: "port the parser\nand its tests".into(),
+            at: now,
+        })
+        .await;
+    let plain = client
+        .review_record(
+            &record("plain", "port the parser"),
+            DispositionKind::Returned,
+            Some("more tests"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        plain.summary_external,
+        Some(crate::review::SummaryExternal::Ordinary)
+    );
+    // A text holding a wake below an ordinary first line: a summary taken
+    // from it is external, though that line alone reads as ordinary.
+    store
+        .apply(&AgentEvent::PromptSubmitted {
+            id: AgentId {
+                session_id: "review-embedded".into(),
+                pane: Some("%9".into()),
+                ..agent.clone()
+            },
+            prompt: format!("checked the build\n{wake}"),
+            at: now,
+        })
+        .await;
+    let embedded = client
+        .review_record(
+            &record("embedded", "checked the build"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        embedded.summary_external,
+        Some(crate::review::SummaryExternal::External)
+    );
+    // Strong evidence only: an unrelated short text, a text inside the
+    // summary, or a piece of a text never makes a summary ordinary.
+    for (session, pane, prompt) in [
+        ("review-a", "%9", "a"),
+        ("review-notes", "%10", "release notes"),
+    ] {
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: AgentId {
+                    session_id: session.into(),
+                    pane: Some(pane.into()),
+                    ..agent.clone()
+                },
+                prompt: prompt.into(),
+                at: now,
+            })
+            .await;
+    }
+    let piece = client
+        .review_record(
+            &record("piece", "port the"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        piece.summary_external,
+        Some(crate::review::SummaryExternal::Unknown)
+    );
+    let untraced = client
+        .review_record(
+            &record("untraced", "Ship the release notes"),
+            DispositionKind::Accepted,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        untraced.summary_external,
+        Some(crate::review::SummaryExternal::Unknown)
+    );
+    let mut device = untraced.clone();
+    device.hide_external_summary();
+    assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+    assert_eq!(untraced.summary, "Ship the release notes");
+    tx.send(()).unwrap();
     handle.await.unwrap();
 }

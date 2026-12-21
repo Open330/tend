@@ -28,6 +28,8 @@ use tend::review::{
 };
 use time::OffsetDateTime;
 
+mod backlog;
+
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     #[command(subcommand)]
@@ -337,6 +339,12 @@ enum Action {
     /// itself (peer recovery, replies for a gone sender), oldest first in
     /// each.
     Queue(QueueArgs),
+    /// Read-only triage of what has sat too long: open review results and
+    /// requests a recipient claimed but never answered, oldest first, each
+    /// with its id, age, the commands that act on it and, where this host
+    /// can tell, a missing-recipient signal. Bounded and body-free; changes
+    /// nothing.
+    Backlog(backlog::BacklogArgs),
     /// What was decided: review dispositions, answered human requests and
     /// the items tend closed itself, newest first, with their notes,
     /// answers and reasons.
@@ -610,6 +618,7 @@ pub(crate) async fn run(args: Args, client: &Client) -> Result<()> {
             Ok(())
         }
         Action::Queue(args) => show_queue(client, args).await,
+        Action::Backlog(args) => backlog::run(client, args).await,
         Action::History {
             limit,
             json,
@@ -2107,6 +2116,7 @@ mod tests {
             seen: None,
             waiting_on_you: None,
             source_wait_since: None,
+            card_keys: None,
             request_id: "rq_1".into(),
             action: None,
             body: "Merge #12?\nmore".into(),
@@ -2125,6 +2135,7 @@ mod tests {
             generation: None,
             updates: Vec::new(),
             system: false,
+            external: false,
             unanswerable: None,
         };
         let queue = PendingQueue {

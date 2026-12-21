@@ -594,6 +594,14 @@ final class AppModel {
         visibleBoard?.fyi ?? hosts.flatMap(PendingDecision.fyi).filter { !seenHeld.contains($0.id) }
     }
 
+    /// External participants' items waiting on every host: a count only.
+    /// This app never receives those cards; they are decided on the web or
+    /// Mac.
+    var externalWaiting: Int {
+        if let board = visibleBoard { return board.decisionHosts.reduce(0) { $0 + $1.externalWaiting } }
+        return hosts.reduce(0) { $0 + $1.externalWaiting }
+    }
+
     /// FYI's number: tendd's on the board, else what is listed.
     var fyiCount: Int { visibleBoard?.fyiCount ?? fyi.count }
 

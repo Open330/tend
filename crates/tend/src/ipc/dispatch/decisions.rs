@@ -4,6 +4,44 @@
 
 use super::*;
 
+/// What leaving a queue out costs on the wire: the token and the flag that
+/// replace it.
+fn unchanged_extras(token: &str) -> usize {
+    const TOKEN_KEY: &str = r#","decision_queue_token":""#;
+    const UNCHANGED: &str = r#"","decision_queue_unchanged":true"#;
+    TOKEN_KEY.len() + token.len() + UNCHANGED.len()
+}
+
+/// A conditional `decision_queue` read (`if_unchanged`): stamp the validator
+/// of the queue this read just served, and leave the queue out only when it
+/// is exactly the one the caller holds. Nothing is cached: the queue was read
+/// fresh, under the caller's own scope. A plain read is left as it was.
+///
+/// A queue no bigger than the token and flag that would replace it (an
+/// empty one, say) is sent plain, with no extras: a conditional reply could
+/// only grow the line. Callers already accept a full reply to a conditional
+/// read (older daemons send one) and recompute the token from it.
+fn conditional_queue(mut response: Response, if_unchanged: Option<&str>) -> Response {
+    let Some(if_unchanged) = if_unchanged else {
+        return response;
+    };
+    let Some(queue) = response.decision_queue.as_deref() else {
+        return response;
+    };
+    let Some((queue_len, token)) = crate::decision_queue::sized_queue_token(queue) else {
+        return response;
+    };
+    if r#","decision_queue":"#.len() + queue_len <= unchanged_extras(&token) {
+        return response;
+    }
+    if token == if_unchanged {
+        response.decision_queue = None;
+        response.decision_queue_unchanged = true;
+    }
+    response.decision_queue_token = Some(token);
+    response
+}
+
 /// The ledger entry an operator's decision call leaves: a read of every
 /// room's human requests is recorded as `decision_queue`/`decision_history`
 /// with the widened-listing shape (and coalesced by the ledger while it
@@ -11,7 +49,7 @@ use super::*;
 /// operation.
 fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     match body {
-        RequestBody::DecisionQueue { origin, limit }
+        RequestBody::DecisionQueue { origin, limit, .. }
         | RequestBody::DecisionHistory { origin, limit, .. } => origin
             .as_ref()
             .filter(|origin| origin.console)
@@ -155,7 +193,7 @@ pub(super) async fn older(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::set(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -260,7 +298,7 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::outside::batch(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -281,7 +319,7 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => match Box::pin(crate::dashboard::dismiss_seen::run(
-                    state, "owner", false, request,
+                    state, "owner", false, false, request,
                 ))
                 .await
                 {
@@ -338,7 +376,9 @@ pub(super) async fn handle(
             }
             match &ctx.home_state {
                 Some(state) => {
-                    match crate::dashboard::home::set_later(state, "owner", request, false).await {
+                    match crate::dashboard::home::set_later(state, "owner", request, false, false)
+                        .await
+                    {
                         Ok(()) => Response::ok(),
                         Err(error) => Response::err(error),
                     }
@@ -347,10 +387,13 @@ pub(super) async fn handle(
             }
         }
 
-        RequestBody::ReviewSubmissionCheck { check } => {
+        RequestBody::ReviewSubmissionCheck { check, device } => {
             *kind = "review_submission_check";
-            match Box::pin(check.read(reviews)).await {
-                Ok(receipt) => {
+            match Box::pin(check.read_for(reviews, device)).await {
+                Ok(mut receipt) => {
+                    if device {
+                        crate::collaboration::redact::redact_value(&mut receipt);
+                    }
                     let mut response = Response::ok();
                     response.review_submission_check = Some(Box::new(receipt));
                     response
@@ -496,6 +539,10 @@ pub(super) async fn handle(
         | RequestBody::DecisionCloseUnanswerable { .. }
         | RequestBody::DecisionDecline { .. }) => {
             let audit = decision_audit(&body);
+            let if_unchanged = match &body {
+                RequestBody::DecisionQueue { if_unchanged, .. } => if_unchanged.clone(),
+                _ => None,
+            };
             let (name, response) = Box::pin(super::review::decision_response(
                 reviews,
                 collaboration,
@@ -521,7 +568,8 @@ pub(super) async fn handle(
                     &response,
                 ));
             }
-            response
+            // After the audit, which records the read the same either way.
+            conditional_queue(response, if_unchanged.as_deref())
         }
         body @ (RequestBody::DecisionKeepOnHost { .. }
         | RequestBody::DecisionSeenOnHost { .. }
@@ -602,6 +650,58 @@ async fn review_dispose(
         ),
         Err(error) => Response::err(error.to_string()),
     }
+}
+
+/// A paired device's capture of one exact pane, taken here and returned as
+/// sanitized text with this host's external row ids redacted from this
+/// daemon's own store. The caller supplies only which pane, never text, so
+/// the answer tells it nothing about which words are external ids beyond
+/// what that pane shows. Not to a caller that is a known agent row (an
+/// agent never reads for a device).
+pub(super) async fn device_capture(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    pane: crate::topology::PaneKey,
+) -> Response {
+    if caller_is_agent(ctx, conn).await {
+        return Response::err("an agent does not read for a device");
+    }
+    let host = pane.window.session.endpoint.host;
+    let Some(backend) = ctx
+        .backends
+        .iter()
+        .find(|backend| backend.kind() == host)
+        .cloned()
+    else {
+        return Response::err(format!("{host} backend is unavailable"));
+    };
+    let key = pane.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        let listed = backend
+            .list_panes()
+            .iter()
+            .any(|info| crate::topology::PaneKey::from_pane(backend.kind(), info) == key);
+        listed.then(|| {
+            backend.capture_pane_on(Some(&key.window.session.endpoint.socket), &key.pane_id)
+        })
+    })
+    .await;
+    let text = match captured {
+        Ok(Some(text)) => text,
+        Ok(None) => return Response::err("exact pane target is stale or no longer exists"),
+        Err(_) => return Response::err("capture task panicked"),
+    };
+    Response::with_capture(text.map(device_capture_text))
+}
+
+/// A device's capture text: sanitized, every external id redacted on the
+/// whole text, and only then bounded to its newest bytes. Bounded first,
+/// the cut could leave part of a generated id glued to the letters before
+/// it, which no rule reads as one.
+fn device_capture_text(raw: String) -> String {
+    let clean = crate::fleet::sanitize_terminal_text(&raw);
+    let redacted = crate::collaboration::redact::redact_text(&clean).unwrap_or(clean);
+    crate::fleet::sanitize_capture_text(redacted)
 }
 
 pub(super) async fn resolve_permission(
@@ -799,6 +899,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
         let by = crate::fleet_decisions::Decider {
             actor: &actor,
             surface,
+            device: false,
         };
         return match crate::fleet_decisions::seen_remote(fleet, &hosts, alias, request_id, &by)
             .await
@@ -813,6 +914,7 @@ async fn send_on_host(ctx: &ServerCtx, host: &str, body: RequestBody) -> Respons
     let by = crate::fleet_decisions::Decider {
         actor: &actor,
         surface: "cli",
+        device: false,
     };
     let (close, request_id, episode) = match body {
         RequestBody::DecisionKeepOnHost {
@@ -939,4 +1041,181 @@ async fn caller_is_agent(ctx: &ServerCtx, conn: &mut Conn) -> bool {
         Box::pin(super::work_ops::declarer(ctx, conn)).await,
         crate::work_verify::Declarer::Agent { .. }
     )
+}
+
+#[cfg(test)]
+mod capture_tests {
+    /// A device's capture is redacted on the whole text before it is
+    /// bounded: the front cut would otherwise keep only an id's last hex
+    /// digits, which no rule reads as one.
+    #[test]
+    fn a_devices_capture_is_redacted_before_it_is_bounded() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let raw = format!(
+            "my{id} {}",
+            "w".repeat(crate::fleet::FLEET_MAX_CAPTURE_BYTES - 21)
+        );
+        let text = super::device_capture_text(raw);
+        assert!(text.len() <= crate::fleet::FLEET_MAX_CAPTURE_BYTES);
+        assert!(!text.contains(&id[id.len() - 12..]), "{}", &text[..40]);
+        assert!(text.ends_with("www"));
+    }
+}
+
+#[cfg(test)]
+mod conditional_queue_tests {
+    use super::{conditional_queue, RequestBody, Response};
+    use crate::decision_queue::{assemble_queue, queue_token};
+
+    fn served(queue: &crate::decision_queue::PendingQueue) -> Response {
+        Response {
+            decision_queue: Some(Box::new(queue.clone())),
+            ..Response::ok()
+        }
+    }
+
+    fn wire(response: &Response) -> usize {
+        serde_json::to_vec(response).unwrap().len()
+    }
+
+    /// A queue with real items, as a person with open reviews would have.
+    fn populated(reviews: usize) -> crate::decision_queue::PendingQueue {
+        use crate::review::{ActorKind, ReviewActor, ReviewItem, ReviewTarget};
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000);
+        let items = (0..reviews)
+            .map(|n| ReviewItem {
+                id: format!("rv_{n:032}"),
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: format!("session-{n}"),
+                },
+                generation: 1,
+                verification: None,
+                patch_incomplete: None,
+                summary: format!("Review the change to the decision queue wire, part {n}"),
+                anchor: None,
+                idempotency_key: None,
+                requested_at: at,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+                disposition: None,
+                work_close: None,
+                bound_by_launch: None,
+                summary_external: None,
+                card_keys: None,
+            })
+            .collect();
+        let queue = assemble_queue(&[], &[], items, 100);
+        assert_eq!(queue.items.len(), reviews, "the reviews are queued");
+        queue
+    }
+
+    #[test]
+    fn the_token_is_the_one_queue_token_mints() {
+        for queue in [assemble_queue(&[], &[], Vec::new(), 100), populated(3)] {
+            let (len, token) =
+                crate::decision_queue::sized_queue_token(&queue).expect("serializable");
+            assert_eq!(Some(token), queue_token(&queue));
+            assert_eq!(len, serde_json::to_vec(&queue).unwrap().len());
+        }
+    }
+
+    #[test]
+    fn only_the_exact_fresh_queue_is_left_out() {
+        let queue = populated(5);
+        let token = queue_token(&queue).expect("a token");
+        let full_bytes = wire(&served(&queue));
+
+        // Unchanged: only the token, a fraction of the full reply.
+        let same = conditional_queue(served(&queue), Some(&token));
+        assert!(same.decision_queue.is_none() && same.decision_queue_unchanged);
+        assert_eq!(same.decision_queue_token.as_deref(), Some(token.as_str()));
+        let compact = wire(&same);
+        assert!(
+            compact < 200 && compact * 4 < full_bytes,
+            "{compact} vs {full_bytes}"
+        );
+
+        // Changed: the whole fresh queue with its new token.
+        let mut changed = queue.clone();
+        changed.unavailable.push("reviews".into());
+        let fresh = conditional_queue(served(&changed), Some(&token));
+        assert!(!fresh.decision_queue_unchanged);
+        assert_eq!(fresh.decision_queue.as_deref(), Some(&changed));
+        assert_eq!(fresh.decision_queue_token, queue_token(&changed));
+
+        // A stale or foreign validator never earns "unchanged".
+        for stale in ["dq1:00000000000000000000000000000000", "", "garbage"] {
+            let reply = conditional_queue(served(&queue), Some(stale));
+            assert!(!reply.decision_queue_unchanged);
+            assert_eq!(reply.decision_queue.as_deref(), Some(&queue));
+            assert_eq!(reply.decision_queue_token.as_deref(), Some(token.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_queue_smaller_than_its_validator_is_sent_plain() {
+        let empty = assemble_queue(&[], &[], Vec::new(), 100);
+        let token = queue_token(&empty).expect("a token");
+        let plain = serde_json::to_value(served(&empty)).unwrap();
+        // Matching, stale or none: the reply is the plain one, never larger.
+        for held in [Some(token.as_str()), Some("dq1:other"), None] {
+            let reply = conditional_queue(served(&empty), held);
+            assert_eq!(serde_json::to_value(&reply).unwrap(), plain, "{held:?}");
+            assert!(wire(&reply) <= wire(&served(&empty)));
+        }
+        // The caller's fallback still sees it as unchanged: the token of
+        // the queue it received is the one it held.
+        let reply = conditional_queue(served(&empty), Some(&token));
+        let got = reply.decision_queue.as_deref().expect("sent in full");
+        let relayed =
+            crate::fleet::FleetCommandResult::decision_queue_since(got.clone(), Some(&token));
+        assert!(relayed.decision_queue_unchanged && relayed.decision_queue.is_none());
+    }
+
+    #[test]
+    fn plain_reads_and_failures_are_untouched() {
+        let queue = assemble_queue(&[], &[], Vec::new(), 100);
+        let token = queue_token(&queue).expect("a token");
+        // No validator: byte-identical to what older clients decode.
+        let plain = conditional_queue(served(&queue), None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::to_value(served(&queue)).unwrap()
+        );
+        // A failed read never claims "unchanged".
+        let failed = conditional_queue(Response::err("denied"), Some(&token));
+        assert!(!failed.decision_queue_unchanged && failed.decision_queue_token.is_none());
+    }
+
+    #[test]
+    fn the_validator_is_optional_on_the_wire() {
+        let old: RequestBody = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "limit": 10,
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            RequestBody::DecisionQueue {
+                if_unchanged: None,
+                ..
+            }
+        ));
+        let new: RequestBody = serde_json::from_value(serde_json::json!({
+            "kind": "decision_queue", "limit": 10, "if_unchanged": "dq1:ab",
+        }))
+        .unwrap();
+        assert!(matches!(
+            new,
+            RequestBody::DecisionQueue { if_unchanged: Some(ref t), .. } if t == "dq1:ab"
+        ));
+        // A plain reply adds nothing an older client has not seen.
+        let reply = serde_json::to_value(Response::ok()).unwrap();
+        assert!(reply.get("decision_queue_token").is_none());
+        assert!(reply.get("decision_queue_unchanged").is_none());
+    }
 }

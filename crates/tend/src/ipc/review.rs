@@ -68,6 +68,40 @@ fn operator_only(
         .then_some(crate::collaboration::CollaborationError::ScopeDenied)
 }
 
+/// `decision_queue` for `origin`. The whole queue is the operator
+/// console's alone; any other caller reads it as a paired device does
+/// (external cards out, their text and ids hidden) and without
+/// operator-only fields.
+async fn scoped_queue(
+    reviews: &ReviewStore,
+    collaboration: &crate::collaboration::CollaborationStore,
+    store: &super::SharedStore,
+    limit: usize,
+    origin: Option<crate::collaboration::CollaborationOrigin>,
+    external: crate::collaboration::ExternalCards,
+) -> crate::decision_queue::PendingQueue {
+    let operator = operator_only(origin.as_ref()).is_none();
+    let external = if operator {
+        external
+    } else {
+        crate::collaboration::ExternalCards::Hide
+    };
+    let agents = store.decision_agents().await;
+    let mut queue = crate::decision_queue::read_pending_for(
+        reviews,
+        collaboration,
+        &agents,
+        limit,
+        operator,
+        external,
+    )
+    .await;
+    if !operator {
+        queue.strip_operator_fields();
+    }
+    queue
+}
+
 /// Serve `decision_queue` and `decision_history`. A source that cannot be
 /// read is named in `unavailable` rather than failing the whole read, so
 /// the person still sees what the other sources hold.
@@ -78,17 +112,13 @@ pub(super) async fn decision_response(
     body: RequestBody,
 ) -> (&'static str, Response) {
     match body {
-        RequestBody::DecisionQueue { limit, origin } => {
-            let operator = operator_only(origin.as_ref()).is_none();
-            let agents = store.decision_agents().await;
-            let queue = crate::decision_queue::read_pending(
-                reviews,
-                collaboration,
-                &agents,
-                limit,
-                operator,
-            )
-            .await;
+        RequestBody::DecisionQueue {
+            limit,
+            origin,
+            external,
+            ..
+        } => {
+            let queue = scoped_queue(reviews, collaboration, store, limit, origin, external).await;
             (
                 "decision_queue",
                 Response {
@@ -101,14 +131,17 @@ pub(super) async fn decision_response(
             limit,
             origin,
             include_closures,
+            hide_external,
         } => {
             let operator = operator_only(origin.as_ref()).is_none();
-            let history = crate::decision_queue::read_history(
+            // As the queue: only the operator console reads it unhidden.
+            let history = crate::decision_queue::read_history_for(
                 reviews,
                 collaboration,
                 limit,
                 operator,
                 include_closures,
+                hide_external || !operator,
             )
             .await;
             (
@@ -143,13 +176,18 @@ pub(super) async fn decision_response(
             origin,
             by_label,
             actor,
+            via_fleet,
             ..
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return ("decision_seen", Response::err(refused.to_string()));
             }
             let surface = by_label.as_deref().unwrap_or("cli");
-            let response = match collaboration.mark_seen(&request_id, surface, actor).await {
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
+            let response = match collaboration
+                .mark_seen_as(&request_id, surface, actor, device)
+                .await
+            {
                 Ok(seen) => Response {
                     decision_seen: Some(Box::new(seen)),
                     ..Response::ok()
@@ -207,12 +245,16 @@ async fn subject_response(
             request_id,
             episode,
             origin,
-            ..
+            via_fleet,
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return ("decision_keep", Response::err(refused.to_string()));
             }
-            let response = match collaboration.keep_unanswerable(&request_id, &episode).await {
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
+            let response = match collaboration
+                .keep_unanswerable_as(&request_id, &episode, device)
+                .await
+            {
                 Ok(kept) => Response {
                     decision_keep: Some(Box::new(kept)),
                     ..Response::ok()
@@ -226,7 +268,7 @@ async fn subject_response(
             origin,
             by_label,
             actor,
-            ..
+            via_fleet,
         } => {
             if let Some(refused) = operator_only(origin.as_ref()) {
                 return (
@@ -235,8 +277,9 @@ async fn subject_response(
                 );
             }
             let surface = by_label.as_deref().unwrap_or("cli");
+            let device = crate::collaboration_audit::FleetVia::from_device(via_fleet.as_ref());
             let response = match collaboration
-                .close_unanswerable(&items, store, surface, actor)
+                .close_unanswerable_as(&items, store, surface, actor, device)
                 .await
             {
                 Ok(outcome) => Response {

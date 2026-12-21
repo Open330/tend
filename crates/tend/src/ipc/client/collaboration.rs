@@ -808,7 +808,28 @@ impl Client {
         report: Option<&collaboration::TaskReport>,
         view: collaboration::CollaborationReadView,
     ) -> Result<CollaborationRequest, RuntimeError> {
-        let req = serde_json::json!({
+        self.collaboration_reply_report_view_as(
+            origin, request_id, status, body, artifacts, report, view, false,
+        )
+        .await
+    }
+
+    /// As [`Self::collaboration_reply_report_view`]; with `device`, a
+    /// paired device's answer relayed by a Fleet controller, which the
+    /// daemon refuses on an external row as on an unknown id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn collaboration_reply_report_view_as(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        status: RequestStatus,
+        body: &str,
+        artifacts: &[String],
+        report: Option<&collaboration::TaskReport>,
+        view: collaboration::CollaborationReadView,
+        device: bool,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION, "view": view,
             "kind": if report.is_some() {"collaboration_reply_contract"} else {"collaboration_reply"},
             "report": report,
@@ -818,6 +839,9 @@ impl Client {
             "body": body,
             "artifacts": artifacts,
         });
+        if device {
+            req["device"] = serde_json::Value::Bool(true);
+        }
         let resp = self.call_checked(&req).await?;
         let mut request = serde_json::from_value(resp["collaboration_request"].clone())
             .map_err(RuntimeError::Json)?;
@@ -828,6 +852,7 @@ impl Client {
     /// A person's answer through the operator console, checked against
     /// `generation` and recorded under `submission` in the reply's own
     /// transaction (`decision_submission_v1`).
+    #[allow(clippy::too_many_arguments)] // the answer, its checks and the device flag
     pub async fn collaboration_reply_as_operator(
         &self,
         origin: &CollaborationOrigin,
@@ -836,8 +861,9 @@ impl Client {
         body: &str,
         generation: Option<u64>,
         submission: &crate::decision::Submission,
+        device: bool,
     ) -> Result<CollaborationRequest, RuntimeError> {
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "collaboration_reply_submitted",
             "origin": origin,
@@ -847,6 +873,9 @@ impl Client {
             "generation": generation,
             "submission": submission,
         });
+        if device {
+            req["device"] = serde_json::Value::Bool(true);
+        }
         let resp = self.call_checked(&req).await?;
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
@@ -895,6 +924,26 @@ impl Client {
             collaboration::CollaborationReadView::Full,
         )
         .await
+    }
+
+    /// A paired device's exact read relayed over Fleet
+    /// ([`crate::ipc::RequestBody::CollaborationPeek`] `device`): an
+    /// external row reads as an unknown id, anything else comes back
+    /// redacted by the daemon.
+    pub async fn collaboration_peek_for_device(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_peek",
+            "origin": origin,
+            "request_id": request_id,
+            "device": true,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
     pub async fn collaboration_peek_view(
@@ -1099,6 +1148,31 @@ impl Client {
         }
         let response = self.call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_expire_summary",
             "older_than_secs":older_than_secs,"dry_run":dry_run,"quiet_only":quiet_only,"request_id":request_id})).await?;
+        serde_json::from_value(response["collaboration_expire_summary"].clone())
+            .map_err(RuntimeError::Json)
+    }
+
+    /// Expire exactly `request_ids` (1-100 queued quiet notices), all or
+    /// nothing, while their recipient still has `recipient_key` from a prior
+    /// summary. Fails closed: never falls back to a broader operation.
+    pub async fn collaboration_expire_quiet_group(
+        &self,
+        older_than_secs: u64,
+        recipient_key: &str,
+        request_ids: &[String],
+    ) -> Result<collaboration::ExpireSummary, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == crate::ipc::QUIET_GROUP_EXPIRE_CAPABILITY)
+        {
+            return Err(RuntimeError::Daemon(
+                "daemon lacks quiet group expiry; upgrade tendd before cleanup".into(),
+            ));
+        }
+        let response = self.call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_expire_quiet_group",
+            "older_than_secs":older_than_secs,"recipient_key":recipient_key,"request_ids":request_ids})).await?;
         serde_json::from_value(response["collaboration_expire_summary"].clone())
             .map_err(RuntimeError::Json)
     }

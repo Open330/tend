@@ -1,7 +1,8 @@
 //! Daemon-owned recovery records. No synthetic agent reply or automatic execution.
 use super::{
-    addresses, next_request_id, CollaborationError, CollaborationReply, CollaborationRequest,
-    CollaborationStore, HumanAction, Participant, RequestKind, RequestStatus, WorkMode,
+    addresses, spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE, CollaborationError,
+    CollaborationReply, CollaborationRequest, CollaborationStore, HumanAction, Participant,
+    RequestKind, RequestStatus, WorkMode,
 };
 use crate::{Agent, AgentKind, AgentState};
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,22 @@ fn missing_binding_reason(
             .as_ref()
             .is_some_and(|i| i.active && i.reason == "binding_unavailable"))
     .then_some("binding_unavailable")
+}
+
+/// The request was handed to a worker launch (a wake typed, or part-way) and
+/// was never claimed, and that launch is durably closed: in `closed` this
+/// pass, or already held for it (a historical or pruned launch record does
+/// not end an open episode while the row still waits on it).
+fn launch_closed_after_wake(
+    request: &CollaborationRequest,
+    closed: &std::collections::HashSet<String>,
+) -> Option<&'static str> {
+    let launch = super::spawn_coordination::delivered_unclaimed_launch(request)?;
+    (closed.contains(launch)
+        || request.interruption.as_ref().is_some_and(|info| {
+            info.active && info.request_id == request.id && info.reason == LAUNCH_CLOSED_AFTER_WAKE
+        }))
+    .then_some(LAUNCH_CLOSED_AFTER_WAKE)
 }
 
 /// The recipient claimed this request, was reminded at a Stop boundary to
@@ -276,6 +293,14 @@ pub(super) fn recovery_body(
             "Tend could not deliver request {request_id} to recipient {session}: the recipient is idle, but no wake reached it and it never claimed the request.\nThe request has not started. Tend refused to type into that pane (for example, an unresolved stop recorded for the pane) or the terminal write failed. Open this exact recipient's pane, or have it claim {request_id} with tend_inbox; Tend clears this item once the request is delivered or claimed. Choose: fix the pane and wait, hand the work off, or stop this attempt. Do not resend the request."
         );
     }
+    if current_reason == LAUNCH_CLOSED_AFTER_WAKE {
+        let launch = session
+            .strip_prefix(super::PENDING_LAUNCH_PREFIX)
+            .unwrap_or(session);
+        return format!(
+            "Tend started delivering request {request_id} to worker launch {launch}, but that launch closed (for example, the observed worker process exited) before any agent claimed the request.\nDelivery is uncertain: a wake was typed or part-way into the worker's pane, so the worker may or may not have read it, and nothing claimed or completed it. Tend did not expire, resend, or rebind the request. Choose: wait while you inspect the launch (`tend workers`) and its pane; retry by retiring {request_id} (`tend msg retire`) and sending one new request with a new dispatch_id (reusing this dispatch_id returns this request); hand the work to a worker you have checked; or stop this attempt. Your answer records a decision; it does not restart, cancel, or spend automatically."
+        );
+    }
     let observation = if current_reason == "binding_unavailable" {
         "cannot verify the recipient binding; delivery and execution are uncertain, and process exit is not established"
     } else {
@@ -338,6 +363,8 @@ impl CollaborationStore {
         agents: &[Agent],
     ) -> Result<(), CollaborationError> {
         self.ensure_enabled()?;
+        // Before the transaction lock: the launch lock is ordered first.
+        let closed_launches = self.closed_launches_after_delivery().await;
         let _transaction = self.transaction_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         // With `wake = "never"` nothing is ever typed, so waiting is expected.
@@ -349,23 +376,31 @@ impl CollaborationStore {
         let mut missing = self.missing_recipients.lock().await;
         missing.retain(|id, _| snapshot.get(id).is_some_and(|r| !r.status.is_terminal()));
         let mut changed = Vec::new();
-        // Open managed recovery items by (room, recipient session): a new
-        // interruption of a session that already has one joins it.
-        let mut open_by_subject: std::collections::HashMap<(String, String), String> = snapshot
-            .values()
-            .filter(|r| r.needs_human_response())
-            .filter(|r| {
-                super::system_asks::system_ask_kind(r)
-                    == Some(super::system_asks::SystemAskKind::Recovery)
-            })
-            .filter_map(|r| {
-                let state = r.system_ask.as_ref()?;
-                Some((
-                    (subject_room(&r.to.room), state.subject_session.clone()),
-                    r.id.clone(),
-                ))
-            })
-            .collect();
+        // Open managed recovery items by (room, recipient session, whether
+        // they are about external work): a new interruption of a session
+        // that already has one of the same visibility joins it, so an
+        // ordinary item never comes to wrap an external row (nor an
+        // external one an ordinary row) after its id was minted.
+        let mut open_by_subject: std::collections::HashMap<(String, String, bool), String> =
+            snapshot
+                .values()
+                .filter(|r| r.needs_human_response())
+                .filter(|r| {
+                    super::system_asks::system_ask_kind(r)
+                        == Some(super::system_asks::SystemAskKind::Recovery)
+                })
+                .filter_map(|r| {
+                    let state = r.system_ask.as_ref()?;
+                    Some((
+                        (
+                            subject_room(&r.to.room),
+                            state.subject_session.clone(),
+                            state.external || super::external_id_shape(&r.id),
+                        ),
+                        r.id.clone(),
+                    ))
+                })
+                .collect();
         for original in snapshot.values().filter(|r| {
             !r.to.console
                 && !r.to.is_external()
@@ -375,6 +410,12 @@ impl CollaborationStore {
         }) {
             let agent = exact_agent(&original.to, agents);
             let missing_reason = missing_binding_reason(original, agent, &mut missing, now);
+            // A wake reached (or was being typed into) a worker launch that
+            // closed before anyone claimed the request. Delivery is
+            // uncertain, so it is neither expired as undelivered nor
+            // rebound; the episode holds while the row stays so, even after
+            // the closed launch record itself is pruned.
+            let launch_closed = launch_closed_after_wake(original, &closed_launches);
             // A fresh worker may still be at a startup/trust dialog. Track
             // approvals only after this request was actually handed over.
             let handed_over = original.notified_at.is_some()
@@ -384,6 +425,7 @@ impl CollaborationStore {
                 .filter(|reason| {
                     !matches!(*reason, "approval_required" | "input_required") || handed_over
                 })
+                .or(launch_closed)
                 .or(missing_reason)
                 .or_else(|| reply_overdue(original, agent, snapshot.values(), now))
                 .or_else(|| {
@@ -413,6 +455,9 @@ impl CollaborationStore {
                         reason_since: Some(now),
                     });
                 }
+                // Decided before any id is minted: an item about an
+                // external participant's work gets an external id.
+                let external = super::involves_external(&parent);
                 let info = parent.interruption.as_mut().expect("initialized");
                 // The condition is back: any healthy stretch is over.
                 info.healthy_since = None;
@@ -501,12 +546,13 @@ impl CollaborationStore {
                     let key = (
                         subject_room(&parent.from.room),
                         parent.to.agent_session_id.clone(),
+                        external,
                     );
                     if let Some(existing) = open_by_subject.get(&key) {
                         // Same recipient, same room: one item covers both.
                         info.action_request_id = Some(existing.clone());
                     } else {
-                        let id = next_request_id(now);
+                        let id = super::request_id_for(now, external);
                         info.action_request_id = Some(id.clone());
                         open_by_subject.insert(key, id.clone());
                         changed.push(recovery_action(&parent, id, now, current_reason));
@@ -557,6 +603,11 @@ impl CollaborationStore {
                         .interruption
                         .as_ref()
                         .is_some_and(|i| i.reason == "binding_unavailable"))
+                // Claimed, rebound or otherwise moved on from the closed launch.
+                || parent
+                    .interruption
+                    .as_ref()
+                    .is_some_and(|i| i.reason == LAUNCH_CLOSED_AFTER_WAKE)
             {
                 if let Some(info) = &mut parent.interruption {
                     info.active = false;

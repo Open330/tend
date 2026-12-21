@@ -69,6 +69,48 @@ fn execution_state(request: &CollaborationRequest) -> Option<&'static str> {
     })
 }
 
+fn has_turn_offer(request: &CollaborationRequest) -> bool {
+    request.turn_offer.as_ref().is_some_and(|offer| {
+        offer.first_offer_at.is_some()
+            || offer.last_stop_offer_at.is_some()
+            || offer.last_prompt_offer_at.is_some()
+    })
+}
+
+pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> &'static str {
+    if has_turn_offer(request) {
+        "The primary hook recorded an offer. A claim is still pending. Do not resend it."
+    } else {
+        "Waiting for the primary's turn to end or its next prompt. Do not resend it."
+    }
+}
+
+/// Queued for a non-Worker pane whose agent has not registered a session
+/// (`pending-pane:`/`pending-launch:` placeholder). Such a recipient has no
+/// session hook yet, so a primary turn boundary or a by-ID acceptance cannot
+/// happen until registration. Workers keep their ordinary wake stages.
+pub(crate) fn awaits_registration(request: &CollaborationRequest) -> bool {
+    request.status == RequestStatus::Queued
+        && !request.to.console
+        && !request.to.is_external()
+        && !request.to.accepts_peer_work()
+        && tend::collaboration::is_pending_session(&request.to.agent_session_id)
+}
+
+/// Recovery marked this original `worker_launch_closed`: a wake was typed or
+/// part-way into a worker launch that then closed before anyone claimed it.
+pub(crate) fn launch_closed_after_wake(request: &CollaborationRequest) -> bool {
+    request.peer_interrupted()
+        && request
+            .interruption
+            .as_ref()
+            .is_some_and(|info| info.reason == "worker_launch_closed")
+}
+
+pub(crate) const LAUNCH_CLOSED_AFTER_WAKE_HINT: &str = "The worker launch closed after delivery began and before any claim; delivery is uncertain. Inspect the work (pane output, branch, files) for this request ID before any retry, and continue through its recovery request. Never blindly resend.";
+
+pub(crate) const REGISTRATION_HINT: &str = "The addressed pane's agent has not registered a session yet; delivery waits for that registration, not for a primary turn. Check the pane. This does not show the process is gone. Do not resend it.";
+
 pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
     let mut value = mutation_receipt(request);
     value["from"] = endpoint(&request.from);
@@ -98,10 +140,15 @@ pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
         value["next_step"] = json!(request.review_handoff_instruction());
     } else if request.status == RequestStatus::Queued && request.protected_review.is_some() {
         value["route"] = json!("review_notice");
+    } else if launch_closed_after_wake(request) {
+        value["deferred"] = json!("worker_launch_closed");
+        value["next_step"] = json!(LAUNCH_CLOSED_AFTER_WAKE_HINT);
+    } else if awaits_registration(request) {
+        value["deferred"] = json!("awaiting_registration");
+        value["next_step"] = json!(REGISTRATION_HINT);
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
         value["deferred"] = json!("awaiting_primary_turn");
-        value["next_step"] =
-            json!("The recipient hook can offer this request at its next turn. Do not resend it.");
+        value["next_step"] = json!(primary_turn_hint(request));
     } else if request.status == RequestStatus::Queued
         && !request.bypasses_primary_protection()
         && !request.to.accepts_peer_work()
@@ -185,6 +232,8 @@ fn delivery_stage(
             "operator_approval_pending",
             "Have the operator answer the linked approval in Your turn on the destination host. Keep this original request ID; do not resend it or create another approval.",
         )
+    } else if launch_closed_after_wake(request) {
+        ("recovery_pending", LAUNCH_CLOSED_AFTER_WAKE_HINT)
     } else if request.peer_interrupted() {
         ("recovery_pending", "Check the interruption and continue through its linked recovery request. Keep this request ID.")
     } else if request.status == RequestStatus::Queued && request.review_held() {
@@ -197,11 +246,10 @@ fn delivery_stage(
             "review_notice",
             "Wait for by-id acceptance. The notice carries only the acceptance command.",
         )
+    } else if awaits_registration(request) {
+        ("awaiting_registration", REGISTRATION_HINT)
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
-        (
-            "awaiting_primary_turn",
-            "The recipient hook can offer this request at its next turn. Do not resend it.",
-        )
+        ("awaiting_primary_turn", primary_turn_hint(request))
     } else if request.status == RequestStatus::Queued
         && !request.bypasses_primary_protection()
         && !request.to.accepts_peer_work()
@@ -217,13 +265,7 @@ fn delivery_stage(
         ("claim_recorded", "Wait for the result on this request ID.")
     } else if request.wake_prompt_observed_at.is_some() {
         ("wake_prompt_observed", "The provider reported the wake prompt. Wait for the recipient to claim this request ID.")
-    } else if request.notified_at.is_some()
-        || request.turn_offer.as_ref().is_some_and(|offer| {
-            offer.first_offer_at.is_some()
-                || offer.last_stop_offer_at.is_some()
-                || offer.last_prompt_offer_at.is_some()
-        })
-    {
+    } else if request.notified_at.is_some() || has_turn_offer(request) {
         (
             "wake_or_offer_recorded",
             "A wake or hook offer is recorded; receipt is unconfirmed. Keep this request ID.",
@@ -295,6 +337,33 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
     {
         value["recovery_request_id"] = json!(recovery_id);
     }
+    if let Some(closure) = launch_closure(request) {
+        value["stage"] = json!("closed_before_delivery");
+        value["next_action"] = closure["next_action"].clone();
+        value["closure_reason"] = json!(LAUNCH_CLOSURE_REASON);
+    }
+    value
+}
+
+pub(crate) const LAUNCH_CLOSURE_REASON: &str = "worker_launch_closed_before_delivery";
+const LAUNCH_CLOSURE_VERIFY: &str = "Tend does not retry automatically. Before sending a new request, verify that no prior work for this request already landed.";
+
+/// A request expired because its reserved worker launch closed before any
+/// agent received it, projected with terminal-safe text and a recovery step
+/// that never resends on its own. `None` for every other request.
+pub(crate) fn launch_closure(request: &CollaborationRequest) -> Option<Value> {
+    Some(launch_closure_value(&request.worker_launch_closure()?))
+}
+
+/// Project one launch closure with terminal-safe text and the shared
+/// verify-before-resend recovery step.
+pub(crate) fn launch_closure_value(closure: &tend::collaboration::WorkerLaunchClosure) -> Value {
+    let mut value = json!(closure);
+    value["detail"] = json!(sanitize_terminal(&closure.detail));
+    value["next_action"] = json!(format!(
+        "{} {LAUNCH_CLOSURE_VERIFY}",
+        sanitize_terminal(&closure.next_action)
+    ));
     value
 }
 
@@ -346,6 +415,16 @@ pub(crate) fn outcome(request: &CollaborationRequest) -> Value {
     }
     if request.peer_interrupted() {
         value["reason"] = json!("peer_interrupted");
+    }
+    if launch_closed_after_wake(request) {
+        value["delivery_uncertain"] = json!(true);
+        value["next_step"] = json!(LAUNCH_CLOSED_AFTER_WAKE_HINT);
+    }
+    if let Some(closure) = launch_closure(request) {
+        value["reason"] = json!(LAUNCH_CLOSURE_REASON);
+        value["closure_reason"] = json!(LAUNCH_CLOSURE_REASON);
+        value["next_step"] = closure["next_action"].clone();
+        value["worker_launch_closure"] = closure;
     }
     value
 }
@@ -572,6 +651,26 @@ pub(crate) fn fixture() -> CollaborationRequest {
     .unwrap()
 }
 
+/// The observed live row: expired, still bound to its `pending-launch:` id
+/// and a pane, with Tend's console closure marker as its last update.
+#[cfg(test)]
+pub(crate) fn launch_closed_fixture(detail: &str) -> CollaborationRequest {
+    let mut request = fixture();
+    request.status = RequestStatus::Expired;
+    request.to.agent_session_id = "pending-launch:0b6f6c1e-4f1a-4c39-9d43-7f1e2a9c5b10".into();
+    request.to.pane = "rmux:%243".into();
+    request.updates.push(
+        serde_json::from_value(json!({
+            "sequence": 1,
+            "author": Participant::console(request.from.room.clone()),
+            "body": format!("Tend closed the request before terminal delivery: {detail}"),
+            "at": "2026-12-16T00:00:00Z",
+        }))
+        .unwrap(),
+    );
+    request
+}
+
 #[cfg(all(test, unix))]
 pub(crate) fn mock_collaboration_responses(
     socket: &std::path::Path,
@@ -613,6 +712,43 @@ mod tests {
     use super::*;
     use tend::collaboration::{CollaborationReply, CollaborationUpdate};
     use time::OffsetDateTime;
+
+    #[test]
+    fn launch_closure_reaches_outcome_and_exact_diagnostics_without_resend() {
+        let request = launch_closed_fixture("worker exited\u{1b}[2J before registering");
+        let outcome = outcome(&request);
+        assert_eq!(
+            outcome["delivery_state"], "expired",
+            "compatible state is kept"
+        );
+        assert_eq!(outcome["reason"], LAUNCH_CLOSURE_REASON);
+        assert_eq!(outcome["closure_reason"], LAUNCH_CLOSURE_REASON);
+        let closure = &outcome["worker_launch_closure"];
+        assert_eq!(closure["delivered"], false);
+        assert_eq!(closure["resubmitted"], false);
+        assert!(!closure["detail"].as_str().unwrap().contains('\u{1b}'));
+        let next = outcome["next_step"].as_str().unwrap();
+        assert!(next.contains("does not retry automatically") && next.contains("verify"));
+        assert!(
+            !next.contains(&request.body),
+            "never echoes the request body"
+        );
+        let diagnostics = &outcome["delivery_diagnostics"];
+        assert_eq!(diagnostics["stage"], "closed_before_delivery");
+        assert_eq!(diagnostics["closure_reason"], LAUNCH_CLOSURE_REASON);
+        assert_eq!(diagnostics["next_action"], outcome["next_step"]);
+        assert!(!outcome.to_string().contains("original instructions"));
+    }
+
+    #[test]
+    fn ordinary_expiry_keeps_the_plain_closed_stage() {
+        let mut request = fixture();
+        request.status = RequestStatus::Expired;
+        let outcome = outcome(&request);
+        assert!(outcome.get("worker_launch_closure").is_none());
+        assert!(outcome.get("closure_reason").is_none());
+        assert_eq!(outcome["delivery_diagnostics"]["stage"], "closed");
+    }
 
     #[test]
     fn an_external_participants_text_is_labelled_untrusted() {
@@ -657,6 +793,50 @@ mod tests {
         }
         // A pane-to-pane request carries no external label.
         assert!(message(&fixture(), true).get("external").is_none());
+    }
+
+    #[test]
+    fn launch_closed_after_wake_says_delivery_uncertain_not_awaiting_registration() {
+        let mut request = fixture();
+        request.status = RequestStatus::Queued;
+        request.to.agent_session_id = "pending-launch:l1".into();
+        request.interruption = Some(tend::collaboration::PeerInterruption {
+            request_id: request.id.clone(),
+            reason: "worker_launch_closed".into(),
+            active: true,
+            observed_at: OffsetDateTime::UNIX_EPOCH,
+            reset_at: None,
+            action_request_id: Some("human-choice".into()),
+            decision: None,
+            healthy_since: None,
+            reason_since: None,
+        });
+        let observed = outcome(&request);
+        assert_eq!(observed["reason"], "peer_interrupted");
+        assert_eq!(observed["deferred"], "worker_launch_closed");
+        assert_eq!(observed["delivery_uncertain"], true);
+        assert_eq!(observed["next_step"], LAUNCH_CLOSED_AFTER_WAKE_HINT);
+        let diagnostics = &observed["delivery_diagnostics"];
+        assert_eq!(diagnostics["stage"], "recovery_pending");
+        assert_eq!(diagnostics["next_action"], LAUNCH_CLOSED_AFTER_WAKE_HINT);
+        assert_eq!(diagnostics["recovery_request_id"], "human-choice");
+        assert!(diagnostics.get("closure_reason").is_none());
+        for text in [&observed["next_step"], &diagnostics["next_action"]] {
+            let text = text.as_str().unwrap();
+            assert!(text.contains("launch closed"), "{text}");
+            assert!(text.contains("delivery is uncertain"), "{text}");
+            assert!(text.contains("Inspect the work"), "{text}");
+            assert!(text.contains("Never blindly resend"), "{text}");
+        }
+        // Another interruption reason keeps the generic recovery wording.
+        request.interruption.as_mut().unwrap().reason = "stopped".into();
+        let other = outcome(&request);
+        assert_ne!(other["deferred"], "worker_launch_closed");
+        assert!(other.get("delivery_uncertain").is_none());
+        // Inactive (recovered) interruption is not reported as one.
+        request.interruption.as_mut().unwrap().reason = "worker_launch_closed".into();
+        request.interruption.as_mut().unwrap().active = false;
+        assert!(!launch_closed_after_wake(&request));
     }
 
     #[test]
@@ -825,11 +1005,77 @@ mod tests {
         let queued = outcome(&request);
         assert_eq!(queued["delivery_state"], "queued");
         assert_eq!(queued["deferred"], "awaiting_primary_turn");
+        assert!(queued["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("next prompt"));
+        request
+            .turn_offer
+            .get_or_insert_default()
+            .last_stop_offer_at = Some(OffsetDateTime::UNIX_EPOCH);
+        let offered = outcome(&request);
+        assert!(offered["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("claim is still pending"));
+        assert_eq!(
+            offered["delivery_diagnostics"]["next_action"],
+            offered["next_step"]
+        );
 
         request.status = RequestStatus::Claimed;
         let claimed = outcome(&request);
         assert_eq!(claimed["delivery_state"], "claimed");
         assert!(claimed.get("deferred").is_none());
+    }
+
+    #[test]
+    fn unregistered_recipient_reads_awaiting_registration_not_primary_turn() {
+        use tend::collaboration::LaunchPurpose;
+        let mut request = fixture();
+        request.status = RequestStatus::Queued;
+        request.from.console = false;
+        request.to.launch_purpose = LaunchPurpose::Primary;
+        request.user_authorized = true;
+        request.to.agent_session_id = "pending-pane:default:%9".into();
+
+        let queued = outcome(&request);
+        assert_eq!(queued["delivery_state"], "queued");
+        assert_eq!(queued["deferred"], "awaiting_registration");
+        let step = queued["next_step"].as_str().unwrap();
+        assert!(step.contains("not registered a session"), "{step}");
+        assert!(step.contains("does not show the process is gone"), "{step}");
+        assert_eq!(
+            queued["delivery_diagnostics"]["stage"],
+            "awaiting_registration"
+        );
+        // Unauthorized: still registration first, not protected-primary acceptance.
+        request.user_authorized = false;
+        assert_eq!(outcome(&request)["deferred"], "awaiting_registration");
+
+        // A launch placeholder is the same wait.
+        request.to.agent_session_id = "pending-launch:l1".into();
+        assert_eq!(outcome(&request)["deferred"], "awaiting_registration");
+
+        // Workers keep their ordinary wake stages.
+        request.to.launch_purpose = LaunchPurpose::Worker;
+        let worker = outcome(&request);
+        assert!(worker.get("deferred").is_none());
+        assert_ne!(
+            worker["delivery_diagnostics"]["stage"],
+            "awaiting_registration"
+        );
+
+        // Once the session registers, the primary-turn deferral applies again.
+        request.to.launch_purpose = LaunchPurpose::Primary;
+        request.user_authorized = true;
+        request.to.agent_session_id = "registered-session".into();
+        assert_eq!(outcome(&request)["deferred"], "awaiting_primary_turn");
+
+        // A claim ends the wait.
+        request.to.agent_session_id = "pending-pane:default:%9".into();
+        request.status = RequestStatus::Claimed;
+        assert!(outcome(&request).get("deferred").is_none());
     }
 
     #[test]

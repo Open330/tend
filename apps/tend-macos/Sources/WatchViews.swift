@@ -1017,7 +1017,7 @@ struct FleetPaneInspector: View {
         if prompt.hasPrefix("[tend] Claimed;") {
             return String(localized: "A collaboration request is waiting for this agent.")
         }
-        if prompt.hasPrefix("[tend:req_") {
+        if prompt.hasPrefix("[tend:req_") || prompt.hasPrefix("[tend:xreq_") {
             if prompt.contains("Completed reply") {
                 return String(localized: "A collaborator reply is ready for this agent.")
             }

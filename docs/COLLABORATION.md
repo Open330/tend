@@ -70,6 +70,40 @@ and claim to reply. The first hook-offer timestamp survives retries for new
 records. Older rows contribute the timestamps they still retain. A transport
 marker alone cannot establish when the model first saw a request.
 
+The same slow claims are also grouped by retained evidence: the recipient
+state recorded at send, and whether a wake or offer was recorded within five
+minutes. These groups are hints for where to look, not proven causes:
+
+- *recorded Working at send, no wake/offer by 5m*: consistent with Tend
+  holding the wake for the worker's turn boundary (it types on the Idle
+  transition, or with `hook_transport = "primary"` offers at Stop), but the
+  worker may have gone idle, stopped or missed a marker in between.
+- *wake/offer recorded by 5m, claimed later*: transport was attempted.
+  Whether the model saw it is not recorded. It could be an unsubmitted wake,
+  a discarded offer or a long turn.
+- *recorded Idle at send, no wake/offer by 5m*: candidates include input
+  readiness, a drain, a claim block or the hook-offer backoff, or a state
+  change right after send. Inspect the request.
+- *send-time state not retained*: any other recorded state, or a request
+  that followed its recipient to another session after send.
+
+The recorded state is the addressee snapshot from send time (for a pending
+pane, from when its agent registered); it does not describe the minutes after,
+and older or retried rows may lack markers. To look at one request, run
+`tend msg list --scope all --request-id REQUEST --full` and compare its
+`notified_at`, `turn_offer` and claim times with the recipient's pane
+(`tend status`). These are read-only steps; do not re-send or cancel a request
+on the bucket alone. The JSON keeps its field names (`busy_at_send`,
+`transport_unacted`, `idle_without_transport`, `unknown`) for compatibility.
+Older daemons do not report the split, and `tend doctor` then prints none.
+
+A busy worker is reached at its next safe turn boundary, never earlier:
+tendd rescans on every transition to `Idle` and types the wake then, and the
+hook transport offers queued requests at Stop. A Worker's mid-turn tool hooks
+are not used to deliver work, since that would redirect a running task.
+Shortening a busy-at-send wait therefore means a shorter turn or another idle
+worker, not a different transport.
+
 For one request, `tend msg list --request-id ID` shows its current stage,
 the next action, and any linked recovery request. The compact JSON and wait
 outcome expose these as `delivery_diagnostics`. Wake attempts and hook offers
@@ -103,6 +137,41 @@ pane ID closes the reservation as Failed; `worker_spawn_failed` permits a retry
 after correcting the error. Missing replies or partial creation remain uncertain.
 Failed records expire after seven days on load/acquisition; uncertain records and
 purpose-grant history are not automatically removed.
+
+A request saved for a launch before its worker could take it is expired when
+that launch closes first, for example when the fenced worker process is
+observed to exit. `delivery_state` stays `expired`, but exact MCP outcomes
+(`tend_wait`, `tend_inbox view=report`, and the `tend_call_peer` result) add
+`closure_reason="worker_launch_closed_before_delivery"`, a
+`worker_launch_closure` object (`launch_id`, `reason`, `detail`, `closed_at`,
+`delivered=false`, `resubmitted=false`, `next_action`), and set
+`delivery_diagnostics.stage` to `closed_before_delivery`. `reason` is one of
+`process_exited`, `create_rejected`, `failed_before_begin`,
+`reservation_expired`, `released`, `moved`, `became_ineligible`, `drained`,
+`binding_refused` or `other`. An ordinary expiry, or a request that was
+already claimed, never carries these fields. No agent received the request
+and Tend never resends it. Repeating the call with the same `dispatch_id`
+returns the closed request rather than a second one; after fixing the cause,
+send one new request with a new `dispatch_id`. A `worker_spawn_failed` result
+without a saved request also reports `close_reason` and `close_detail`.
+
+A saved request whose delivery had already begun (a wake was typed, so
+`notified_at` is set, or a direct wake was part-way) but that nobody claimed
+is not expired when its launch closes: the wake may have reached the worker,
+so "never delivered" would be false. The peer recovery pass instead holds it
+as an interrupted request with reason `worker_launch_closed`, through the same
+path as any other interruption: the sending agent's wait returns first, and
+without an acknowledgment for two minutes (or at once when the sender cannot
+act) the person gets one recovery item per launch. The row stays queued,
+addressed to the same launch, and is never resent or rebound automatically
+(rebinding refuses a delivered row). The item asks the person to inspect the
+launch (`tend workers`) and choose: wait, retry by retiring the request
+(`tend msg retire`) and sending one new request with a new `dispatch_id`, hand
+the work to a checked worker, or stop. Detection reads the in-memory launch
+records only while such a row is not yet held, so it covers rows from before a
+restart; once held, the episode lasts while the row still waits on that
+launch, even after the closed launch record is pruned. It ends when the row is
+claimed, rebound, retired or otherwise finished.
 Pane marks alone never establish worker purpose. A consumed grant
 cannot bootstrap another conversation in the same CLI (including `/new`).
 
@@ -176,7 +245,13 @@ on what the claim returns, so a lost hook response or a request cancelled in
 between is never executed from stale text. A request is offered through
 `Stop` at most three times, five minutes apart, so an agent that ignores it
 cannot loop its own turn; after that, and for quiet notices or
-`wake = "never"`, only a turn the user starts carries it. Offer attempts are
+`wake = "never"`, only a turn the user starts carries it. Offers share a
+per-response size budget and go out oldest first. A request that does not fit
+in full waits for a later boundary. For a Worker, its compact id (no body; the
+claim returns the full request) is still offered in that response if the
+remaining bytes fit, so a reply reminder that took part of the budget does not
+hold the queue behind it for a whole turn. If even the compact id does not fit,
+the queue stops there in order. Offer attempts are
 recorded on the request (`turn_offer`); they are attempts, not proof of
 delivery. A primary that is idle with no turn coming keeps the request queued
 until then.
@@ -437,6 +512,23 @@ worker. Then use `tend delegate codex "Review the change"` to delegate the
 request. `tend peer` remains available. Use exact pane IDs, role selectors and
 project/task/role paths for advanced targeting. The send resolves the target
 again against the live room.
+
+When a preview names a protected primary, check whether it needs explicit
+acceptance or will wait for a turn boundary. For an authorized delivery, the
+receipt distinguishes waiting for the next prompt or end of turn from a hook
+offer still awaiting a claim. Keep the same request ID in either case.
+
+`tend doctor -v` reports weekly delivery times separately for workers and
+user-authorized requests to primary sessions. The latter shows claims over
+five minutes, requests still queued past five minutes and the median and 95th
+percentile of recorded send-to-claim times. Only requests expecting a reply
+are included.
+
+`tend doctor` separately reports agent requests still awaiting a reply more
+than 24 hours after a claim. It includes tasks sent by the operator, excludes
+human decisions and reports active interruptions separately. Inspect a sample
+with `tend msg list --request-id REQUEST --full` and check existing work before
+considering a handoff. The check leaves the request open.
 
 ## Quiet progress and actionable notifications
 

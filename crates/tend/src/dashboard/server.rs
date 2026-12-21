@@ -65,9 +65,7 @@ use crate::timeline::{
     TimelineRange, TimelineTotals,
 };
 use crate::tmux::scanner::{self, PaneCache, PaneSummary, ScanError};
-use crate::work::{
-    self, ExecutionIdentity, WorkIdentity, WorkMetadataPatch, WorkRecord, WorkSnapshot,
-};
+use crate::work::{self, ExecutionIdentity, WorkIdentity, WorkMetadataPatch, WorkRecord};
 use crate::work_control::{self, WorkUpError, WorkUpRequest};
 
 /// SSE keep-alive ping interval. Picked long enough to be invisible
@@ -198,6 +196,12 @@ pub struct AppState {
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
+    /// The redaction middleware's read and write slots
+    /// ([`REDACTION_SLOTS`], [`WRITE_SLOTS`]); a test swaps in its own.
+    pub(super) redaction_slots: (
+        &'static tokio::sync::Semaphore,
+        &'static tokio::sync::Semaphore,
+    ),
 }
 
 #[derive(Clone, Default)]
@@ -241,6 +245,7 @@ impl AppState {
     ) -> Self {
         let metrics = store.metrics();
         Self {
+            redaction_slots: (&REDACTION_SLOTS, &WRITE_SLOTS),
             store,
             collaboration: CollaborationStore::in_memory(CollaborationOptions::default()),
             sharing: super::sharing::Sharing::new(config.sharing.clone()),
@@ -350,7 +355,9 @@ impl AppState {
 
     #[must_use]
     pub fn with_reviews(mut self, reviews: crate::review::ReviewStore) -> Self {
-        self.reviews = reviews;
+        // Summaries are classified against this daemon's agent rows, as
+        // tendd attaches them ([`crate::review::ReviewStore::with_agents`]).
+        self.reviews = reviews.with_agents(self.store.clone());
         self
     }
 
@@ -380,6 +387,18 @@ impl AppState {
     #[must_use]
     pub fn with_stats_config(mut self, stats_config: StatsConfig) -> Self {
         self.stats_config = stats_config;
+        self
+    }
+
+    /// Redaction slots of the test's own (see [`Self::redaction_slots`]).
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn with_redaction_slots(
+        mut self,
+        reads: &'static tokio::sync::Semaphore,
+        writes: &'static tokio::sync::Semaphore,
+    ) -> Self {
+        self.redaction_slots = (reads, writes);
         self
     }
 
@@ -499,6 +518,7 @@ pub fn router(state: AppState) -> Router {
             "/api/tasks/{workspace}/{work}/cleanup",
             post(super::task_finish::cleanup),
         )
+        .layer(middleware::from_fn(admit_write_middleware))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(write_auth_layer);
     // Operator-only reads. Pane output can hold secrets the redacted read
@@ -563,6 +583,7 @@ pub fn router(state: AppState) -> Router {
             "/api/decisions/close-unanswerable",
             post(super::decisions::close_unanswerable_handler),
         )
+        .layer(middleware::from_fn(admit_write_middleware))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -581,6 +602,11 @@ pub fn router(state: AppState) -> Router {
         // Remote MCP and its OAuth endpoints: none unless `remote_mcp`.
         .merge(super::remote_mcp::routes(&state))
         .with_state(state.clone())
+        // Inside compression, so it reads the JSON as written.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            external_redaction_middleware,
+        ))
         // JSON compresses 4–13× (`/api/home` 584 KB → 141 KB gzipped), and
         // only a CDN in front of tendd would otherwise do it: LAN and
         // loopback clients got raw bytes. The default predicate leaves the
@@ -889,6 +915,39 @@ async fn read_auth_middleware(
     Ok(next.run(req).await)
 }
 
+/// A read that carries agent records (`/api/agents`, `/api/fleet`'s host
+/// snapshots, `/api/works`' run panes): for anyone but the operator, an
+/// agent's `last_prompt` is left out when it is one of tend's external wake
+/// prompts ([`crate::collaboration::omit_external_wake`]), with no marker.
+/// The operator's response is serialized as before. The event stream
+/// redacts its own frames (`events_handler`), and a device's routes their
+/// own rows.
+///
+/// Any string in them that names an external row's id (an agent's
+/// `pending_command` after a reply wake, `tend msg wait <id>`) is left out
+/// too ([`crate::collaboration::omit_external_mentions`], by the external
+/// shape alone).
+fn agent_records_json<T: Serialize>(state: &AppState, headers: &HeaderMap, value: &T) -> Response {
+    if dashboard_details_authorized(state, headers) {
+        return Json(value).into_response();
+    }
+    match serde_json::to_value(value) {
+        Ok(mut value) => {
+            // Another Fleet host's agents as that host classifies them, or
+            // without free text ([`crate::fleet::public_remote_agents`]).
+            crate::fleet::public_remote_agents(&mut value);
+            crate::collaboration::omit_external_wake(&mut value);
+            crate::collaboration::omit_external_mentions(&mut value);
+            Json(value).into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// Control authentication. This layer always wraps mutation routes. A
 /// missing configured token means control is intentionally unavailable
 /// (`auth = "none"`), never anonymously writable.
@@ -1166,6 +1225,10 @@ async fn collaboration_handler(
         }
     };
     query.search_bodies = dashboard_details_authorized(&state, &headers);
+    // Only the operator reads rows an external participant is part of: a
+    // `public_read` visitor, a viewer or a paired device never gets their
+    // participant or engagement ids, nor a page slot or total for them.
+    query.hide_external = !query.search_bodies;
     // All-scope reads are explicitly operator-only in CollaborationStore.
     // The dashboard is the operator surface; the room value is immaterial at
     // this scope but keeps the authority marker a normal console participant.
@@ -1209,6 +1272,7 @@ async fn collaboration_handler(
                 serde_json::to_value(request).expect("collaboration request serializes");
             if !details_included {
                 redact_collaboration_details(&mut value);
+                scrub_external_ids(&mut value);
             }
             value
         })
@@ -1275,6 +1339,7 @@ fn collaboration_query_from_http(
         .map_err(|error| format!("invalid room; expected a JSON RoomId: {error}"))?;
     Ok((
         CollaborationQuery {
+            hide_external: false,
             human_only: false,
             max_bytes: None,
             until_exclusive: false,
@@ -1367,7 +1432,9 @@ fn parse_collaboration_cursor(raw: &str) -> Result<CollaborationCursor, String> 
         .ok_or_else(|| "invalid collaboration cursor".to_string())?;
     if id.is_empty()
         || id.len() > COLLABORATION_CURSOR_ID_MAX_BYTES
-        || !id.starts_with("req_")
+        || !["req_", "xreq_", "dispatch-", "xdispatch-"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -1392,10 +1459,436 @@ fn dashboard_details_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     ) && operator_auth(state, headers).is_some()
 }
 
+/// Whether `bytes` may hold an external-shaped id or the cut-off end of
+/// one ([`crate::collaboration::redact`]): a quick look before parsing,
+/// never narrower than the redactor. It matches in any letter case (the
+/// redactor finds `XREQ_…` too) and takes any JSON `\u` escape as a
+/// possible one (a letter of an id may be written escaped), so only bytes
+/// the redactor would leave alone skip it.
+fn may_name_external(bytes: &[u8]) -> bool {
+    let has = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    };
+    has(b"xreq_")
+        || has(b"xdispatch-")
+        || has(b"_x")
+        || has(b"-x")
+        || has(b"external_")
+        || has(b"engagement_")
+        || has(b"\\u")
+}
+
+/// Whether `bytes` may hold one of tend's external wake prompts
+/// ([`crate::collaboration::external_wake_prompt`]): a quick look before
+/// parsing, never narrower than the classifier. Every wake it knows starts
+/// with `[tend`, names "external assignments have a new question" or holds
+/// the external notice mark ([`crate::collaboration::holds_external_wake`]);
+/// a check's outcome or a test's evidence (a `tail`: flagged, or never
+/// classified as a released build stored it) is one; a JSON `\u` escape is
+/// taken as a possible one (a letter may be written escaped).
+fn may_hold_external_wake(bytes: &[u8]) -> bool {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    has(b"[tend")
+        || has(b"external assignments have a new question")
+        || has(crate::collaboration::EXTERNAL_NOTICE_MARK.as_bytes())
+        || has(b"\"external_output\"")
+        || has(b"\"tail\"")
+        || has(b"\\u")
+}
+
+/// Marks a response that is an authorized `ext_*` tool result: an external
+/// participant's own projection (or a linked device acting as it), scoped by
+/// the tool to that participant's engagements and needing their ids. The one
+/// response a non-operator gets without the redactor.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct ScopedExternalResult;
+
+/// Marks a JSON response its handler already projected for the reader who
+/// is not the operator ([`projected_json`]): the redactor's pass, run on the
+/// handler's own value, so the middleware sends it without reading it back.
+/// A paired device's decision queue and history, which combine every host's
+/// page (each bounded on its own), so their total has no bound the
+/// middleware's [`REDACTION_RESPONSE_LIMIT`] could hold.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct ProjectedAtSource;
+
+/// The redactor's pass over a JSON value for a reader who is not the
+/// operator: the operator's unkeyed digests taken out, any string that is
+/// one of tend's external wake prompts classified whole, then every
+/// external id redacted ([`redact_through`] runs exactly this).
+pub(in crate::dashboard) fn project_for_reader(value: &mut serde_json::Value) {
+    strip_legacy_revisions(value);
+    strip_agent_copied(value);
+    crate::collaboration::hide_external_wake_value(value);
+    crate::collaboration::redact::redact_value(value);
+}
+
+/// `value` projected for a reader who is not the operator
+/// ([`project_for_reader`]) and marked so the middleware sends it as it is
+/// ([`ProjectedAtSource`]).
+pub(in crate::dashboard) fn projected_json(mut value: serde_json::Value) -> Response {
+    project_for_reader(&mut value);
+    let mut response = Json(value).into_response();
+    response.extensions_mut().insert(ProjectedAtSource);
+    response
+}
+
+/// The most of a non-operator's request body read before the route runs:
+/// the routes' own body limit (a sized or chunked body alike). A larger one
+/// is refused, as every route behind the middleware would refuse it.
+const ECHO_BODY_LIMIT: usize = CONTROL_BODY_LIMIT_BYTES;
+
+/// The most of a JSON response read back for redaction. A larger one is
+/// refused rather than sent unredacted.
+const REDACTION_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// How many responses are held for redaction at once, so memory stays
+/// bounded across concurrent readers ([`REDACTION_RESPONSE_LIMIT`] each).
+static REDACTION_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
+
+/// How many authenticated requests that may write (any method but `GET`,
+/// `HEAD`, `OPTIONS`) a non-operator may have in flight at once, each
+/// admitted once its credential is checked and its body read, before its
+/// handler runs ([`WriteAdmission`]), and holding its slot through the
+/// redaction of its answer. Apart from [`REDACTION_SLOTS`], so a few slow
+/// reads never turn a write away, and larger, because a write's handler
+/// holds its slot for its whole run (a Fleet round trip, a device's
+/// capture). A write's answer is a JSON body its handler already built in
+/// memory; holding it for redaction adds at most a parsed copy.
+static WRITE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(64));
+
+/// The most of the answer to a write no route admitted read back for
+/// redaction without a slot: as much as such a request's own body. The
+/// unauthenticated writes (pairing, OAuth, sign-out) answer far less.
+const UNADMITTED_RESPONSE_LIMIT: usize = ECHO_BODY_LIMIT;
+
+/// How long a non-operator's request body may take to arrive (it is read
+/// whole, up to [`ECHO_BODY_LIMIT`], before anything else).
+const BODY_INTAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A non-operator's write, waiting to be admitted to a [`WRITE_SLOTS`]
+/// slot. The redaction middleware attaches it after the body is read; the
+/// route's own authentication admits it ([`admit_write_middleware`] inside
+/// each authenticated route group, or the handler itself once it has
+/// checked the caller, as `/mcp` does), so a request without a valid
+/// credential never takes a slot. The slot then covers the answer's
+/// redaction too.
+#[derive(Clone)]
+pub(in crate::dashboard) struct WriteAdmission {
+    slots: &'static tokio::sync::Semaphore,
+    held: Arc<std::sync::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>>,
+}
+
+impl WriteAdmission {
+    /// Take the slot (once; again is a no-op), or an empty 503 with none
+    /// free: the handler must then not run.
+    pub(in crate::dashboard) fn admit(&self) -> Result<(), StatusCode> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(redaction_slot(self.slots)?);
+        }
+        Ok(())
+    }
+
+    fn take(&self) -> Option<tokio::sync::SemaphorePermit<'static>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Admit a write ([`WriteAdmission`]) that reached this layer, i.e. passed
+/// the route group's authentication: an empty 503 instead of the handler
+/// when no slot is free.
+pub(in crate::dashboard) async fn admit_write_middleware(
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(admission) = req.extensions().get::<WriteAdmission>() {
+        if let Err(busy) = admission.admit() {
+            return busy.into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Marks a request the dashboard sends itself through its own router (a
+/// remote MCP tool calling a route) under a write already admitted: it
+/// takes no slot of its own, for admission or for its answer's redaction.
+/// Set only in process; no HTTP request carries it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::dashboard) struct AdmittedInProcess;
+
+/// A slot to hold a response for redaction, or, with none free, an empty
+/// 503 at once: no reader waits in a queue behind the others.
+fn redaction_slot(
+    slots: &tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, StatusCode> {
+    slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// For any reader but the operator (a paired device or remote MCP client, a
+/// viewer, a `public_read` visitor, auth-off mode), every JSON response
+/// passes through the one external-id redactor
+/// ([`crate::collaboration::redact`]): any string naming one of this host's
+/// external rows (whole, or cut off at a line's edge) reads `[external]`.
+/// The backstop under every per-field rule. Exempt: the operator, and an
+/// authorized `ext_*` tool result ([`ScopedExternalResult`]). The redactor
+/// reads ids by their shape alone (`xreq_…`, `xdispatch-…`), never which
+/// rows exist, and the slot and size bound are chosen without regard to
+/// the store or the caller's input: a value the caller sent comes back the
+/// same whether or not it names a row.
+///
+/// A middleware rather than a JSON responder in every handler: the
+/// non-operator surface spans dozens of handlers across modules (devices,
+/// decisions, Home, remote MCP, sharing, the read API), and a missed one
+/// would leak; here no route can opt out by accident. It is bounded: a
+/// request body is read up to the routes' own limit ([`ECHO_BODY_LIMIT`]),
+/// a response only when it is JSON, at most [`REDACTION_RESPONSE_LIMIT`],
+/// with at most a few held at once ([`REDACTION_SLOTS`]; with none free
+/// the answer is an empty 503 at once, never a queue); a request that may
+/// write is admitted before its handler runs, at most [`WRITE_SLOTS`] at
+/// once, and otherwise turned away before it changes anything. Event streams (not
+/// JSON) are never touched; they scrub each frame themselves.
+/// `"legacy_revision"` as it appears in a JSON answer.
+const LEGACY_REVISION_KEY: &str = "\"legacy_revision\"";
+
+fn memchr_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Remove what every question's entry (a queue's, an answer's or a
+/// closure's in history, a card's on Home: each carries the asker's
+/// `from_session_id`) copies from the agent that asked
+/// ([`crate::decision_queue::AGENT_COPIED_FIELDS`]).
+fn strip_agent_copied(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if fields.contains_key("from_session_id") {
+                for field in crate::decision_queue::AGENT_COPIED_FIELDS {
+                    fields.remove(field);
+                }
+            }
+            fields.values_mut().for_each(strip_agent_copied);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_agent_copied),
+        _ => {}
+    }
+}
+
+/// Remove every queue card's [`crate::decision_queue::CardKeys::legacy_revision`].
+fn strip_legacy_revisions(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            if let Some(keys) = fields
+                .get_mut("card_keys")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                keys.remove(crate::decision_queue::LEGACY_REVISION_FIELD);
+                // A unit's other revision (the operator's on a device's
+                // copy, the device's on the operator's): read before any
+                // answer, never part of one.
+                keys.remove("owner_revision");
+                keys.remove("device_revision");
+                keys.remove("external_part");
+            }
+            fields.values_mut().for_each(strip_legacy_revisions);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_legacy_revisions),
+        _ => {}
+    }
+}
+
+async fn external_redaction_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let (reads, writes) = state.redaction_slots;
+    redact_through(&state, reads, writes, req, next).await
+}
+
+/// [`external_redaction_middleware`] over `reads` and `writes`. The body
+/// is read first (bounded in size and time). A request that may change
+/// something (any method but `GET`, `HEAD` and `OPTIONS`) then carries a
+/// [`WriteAdmission`] for `writes`, taken only once the route has
+/// authenticated it and before its handler runs; with none free it is
+/// answered with an empty 503 without running: an overload never follows a
+/// write that took effect. Any other answer takes a `reads` slot only once
+/// it has something to redact (an empty 503 then has changed nothing).
+async fn redact_through(
+    state: &AppState,
+    reads: &'static tokio::sync::Semaphore,
+    writes: &'static tokio::sync::Semaphore,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if dashboard_details_authorized(state, req.headers()) {
+        return next.run(req).await;
+    }
+    let in_process = req.extensions().get::<AdmittedInProcess>().is_some();
+    let safe = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let (mut request_parts, request_body) = req.into_parts();
+    // Sized or chunked alike: a body within the routes' limit is read
+    // whole (and handed on as read); a larger one is refused here, as
+    // every route would refuse it, and one that does not arrive in time
+    // too. Nothing is held while it arrives.
+    let sent_body = match tokio::time::timeout(
+        BODY_INTAKE_TIMEOUT,
+        axum::body::to_bytes(request_body, ECHO_BODY_LIMIT),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let admission = (!safe && !in_process).then(|| WriteAdmission {
+        slots: writes,
+        held: Arc::new(std::sync::Mutex::new(None)),
+    });
+    if let Some(admission) = &admission {
+        request_parts.extensions.insert(admission.clone());
+    }
+    let response = next
+        .run(Request::from_parts(request_parts, Body::from(sent_body)))
+        .await;
+    if response
+        .extensions()
+        .get::<ScopedExternalResult>()
+        .is_some()
+    {
+        return response;
+    }
+    // Projected by its handler already: nothing left to read back.
+    if response.extensions().get::<ProjectedAtSource>().is_some() {
+        return response;
+    }
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !json {
+        return response;
+    }
+    // The admitted write's own slot; an in-process request under one needs
+    // none. A write no route admitted (no credential, or a route that checks
+    // its caller in the handler) is never turned away after it ran: its
+    // answer is read without a slot, but only up to the request body's own
+    // bound. A read takes a read slot now. None of this depends on the
+    // store or on what the caller sent.
+    let (_slot, limit) = match admission.as_ref().and_then(WriteAdmission::take) {
+        Some(held) => (Some(held), REDACTION_RESPONSE_LIMIT),
+        None if in_process => (None, REDACTION_RESPONSE_LIMIT),
+        None if !safe => (None, UNADMITTED_RESPONSE_LIMIT),
+        None => match redaction_slot(reads) {
+            Ok(held) => (Some(held), REDACTION_RESPONSE_LIMIT),
+            Err(busy) => return busy.into_response(),
+        },
+    };
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Nothing shaped like an external id, nor like the end of one: sent as
+    // it is. The test reads the answer alone.
+    let legacy = memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes());
+    if !legacy && !may_name_external(&bytes) && !may_hold_external_wake(&bytes) {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let out = if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        // A queue card's unkeyed digest of its stored text is the
+        // operator's alone; any string that is one of tend's external wake
+        // prompts, in any response (a decision write's echoed review,
+        // answer, receipt...), classified whole before ids are redacted
+        // inside it.
+        project_for_reader(&mut value);
+        let Ok(out) = serde_json::to_vec(&value) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        out
+    } else {
+        // Not JSON after all: no id may pass in it either.
+        let text = String::from_utf8_lossy(&bytes);
+        if crate::collaboration::holds_external_wake(&text) {
+            return Response::from_parts(
+                {
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts
+                },
+                Body::from(crate::collaboration::redact::PLACEHOLDER),
+            );
+        }
+        crate::collaboration::redact::redact_text(&text)
+            .unwrap_or_else(|| text.into_owned())
+            .into_bytes()
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(out))
+}
+
+/// Replace every value of the external shape in a row a reader who is not
+/// the operator gets, whatever field holds it (`parent_request_id`,
+/// `thread_id`, `withdrew_reply_wakes`, `system_ask.covers`,
+/// `superseded_by`, a sender follow's item, ...), by [`PLACEHOLDER`] in
+/// place (an array keeps the element). It reads the value alone, never
+/// which rows exist, so a real external id and a made-up one of the same
+/// shape read alike; an id of a row made before external ids had their own
+/// shape (`req_…`, `dispatch-…`) reads as any ordinary id does. The row's
+/// own `id` is never one (external rows are not returned).
+///
+/// [`PLACEHOLDER`]: crate::collaboration::redact::PLACEHOLDER
+fn scrub_external_ids(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            // An external endpoint's identity too (`external:<participant>:…`).
+            if crate::collaboration::external_shape_at(text).is_some()
+                || crate::collaboration::redact::names_external_session(text)
+            {
+                crate::collaboration::redact::PLACEHOLDER.clone_into(text);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_external_ids(item);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                scrub_external_ids(field);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn redact_collaboration_details(request: &mut serde_json::Value) {
     let Some(request) = request.as_object_mut() else {
         return;
     };
+    // Every free-text field left (`decision.needed`, `recommendation`,
+    // options, ...) that is one of tend's external wake prompts, whole, as a
+    // device's queue reads it.
+    for field in request.values_mut() {
+        crate::collaboration::hide_external_wake_value(field);
+    }
     for field in ["body", "provenance", "paths", "artifacts", "links"] {
         request.remove(field);
     }
@@ -1431,10 +1924,11 @@ struct AgentsResponse {
     agents: Vec<Agent>,
 }
 
-async fn agents_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(AgentsResponse {
+async fn agents_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let response = AgentsResponse {
         agents: state.store.snapshot().await,
-    })
+    };
+    agent_records_json(&state, &headers, &response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1442,7 +1936,11 @@ struct FleetQuery {
     selector: Option<String>,
 }
 
-async fn fleet_handler(State(state): State<AppState>, Query(query): Query<FleetQuery>) -> Response {
+async fn fleet_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FleetQuery>,
+) -> Response {
     let Some(fleet) = &state.fleet else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1461,7 +1959,8 @@ async fn fleet_handler(State(state): State<AppState>, Query(query): Query<FleetQ
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
         }
     };
-    Json(fleet.store.snapshot_selected(selector.as_ref()).await).into_response()
+    let snapshot = fleet.store.snapshot_selected(selector.as_ref()).await;
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1567,7 +2066,7 @@ async fn panes_handler(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
-async fn works_handler(State(state): State<AppState>) -> Json<WorkSnapshot> {
+async fn works_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let scan = state.refresh_pane_scan().await;
     let agents = state.store.snapshot().await;
     let mut work_store = state.work_store.lock().await;
@@ -1581,12 +2080,8 @@ async fn works_handler(State(state): State<AppState>) -> Json<WorkSnapshot> {
     }
     let records = work_store.records();
     drop(work_store);
-    Json(work::build_snapshot(
-        &scan.panes,
-        &agents,
-        &records,
-        scan.fetched_at,
-    ))
+    let snapshot = work::build_snapshot(&scan.panes, &agents, &records, scan.fetched_at);
+    agent_records_json(&state, &headers, &snapshot)
 }
 
 #[derive(Debug, Serialize)]
@@ -2517,6 +3012,8 @@ fn pane_output_tail(clean: &str, lines: usize) -> String {
         while !text.is_char_boundary(cut) {
             cut += 1;
         }
+        // Never cut inside an external id.
+        let cut = crate::collaboration::redact::shape_safe_start(&text, cut);
         text.drain(..cut);
     }
     text
@@ -3291,9 +3788,17 @@ async fn agents_by_state_cached(state: &AppState) -> (BTreeMap<String, u64>, u64
 /// then subscribe — would *miss* such a transition entirely.
 async fn events_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = state.store.subscribe();
     let snapshot = state.store.snapshot().await;
+    // Anyone but the operator reads no external wake prompt, in the
+    // snapshot or a transition.
+    let redact = !dashboard_details_authorized(&state, &headers);
+    let mut snapshot = serde_json::to_value(&snapshot).unwrap_or_default();
+    if redact {
+        redact_event_frame(&mut snapshot);
+    }
 
     // Construct the `SubscriberGuard` *first* so the connect bump and
     // matching disconnect bump are owned by the same RAII handle —
@@ -3318,7 +3823,7 @@ async fn events_handler(
                 "sse.transition_broadcast",
             );
         }
-        map_transition_recv_to_sse(res)
+        map_transition_recv_to_sse(res, redact)
     });
 
     // `SubscriberGuard` decrements on stream drop — handles browser
@@ -3343,18 +3848,39 @@ async fn events_handler(
     Sse::new(combined).keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
 }
 
+/// An `/api/events` frame (the snapshot or a transition) as anyone but the
+/// operator reads it, the same as a JSON response through
+/// [`external_redaction_middleware`] (which an event stream never passes):
+/// an agent's `last_prompt` that is a wake prompt left out, a field naming
+/// an external row left out, then any other string that is one of tend's
+/// external wake prompts (`last_response`, a recap...) reading `[external]`
+/// and any external id redacted.
+fn redact_event_frame(value: &mut serde_json::Value) {
+    crate::collaboration::omit_external_wake(value);
+    crate::collaboration::omit_external_mentions(value);
+    crate::collaboration::hide_external_wake_value(value);
+    crate::collaboration::redact::redact_value(value);
+}
+
 /// Map a single `BroadcastStream` poll result into the SSE event emitted on
 /// the wire. Extracted from [`events_handler`] so tests can drive both
 /// branches — `Ok(Transition)` and `Err(Lagged)` — without spinning up a
 /// full HTTP roundtrip and without duplicating the encoding rules.
 pub(crate) fn map_transition_recv_to_sse(
     res: Result<Transition, BroadcastStreamRecvError>,
+    redact: bool,
 ) -> SseEvent {
     match res {
-        Ok(t) => SseEvent::default()
-            .event("transition")
-            .json_data(&t)
-            .unwrap_or_else(|_| SseEvent::default().event("transition").data("{}")),
+        Ok(t) => {
+            let mut value = serde_json::to_value(&t).unwrap_or_default();
+            if redact {
+                redact_event_frame(&mut value);
+            }
+            SseEvent::default()
+                .event("transition")
+                .json_data(&value)
+                .unwrap_or_else(|_| SseEvent::default().event("transition").data("{}"))
+        }
         Err(BroadcastStreamRecvError::Lagged(n)) => {
             SseEvent::default().event("lagged").data(n.to_string())
         }
@@ -3416,6 +3942,57 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// The owner's next page starts after its last row whatever that row's
+    /// id shape: `req_`, `xreq_`, `dispatch-` and `xdispatch-` cursors read
+    /// back; anything else is refused.
+    #[test]
+    fn a_cursor_reads_back_for_every_row_id_shape() {
+        let uuid = "2843585f-9b23-40c9-8b7d-f129aadf6974";
+        for id in [
+            "req_18e7f3fc81ee47e8_36".to_owned(),
+            "xreq_18e7f3fc81ee47e8_36_x".to_owned(),
+            format!("dispatch-{uuid}"),
+            format!("xdispatch-{uuid}-x"),
+        ] {
+            let cursor = super::parse_collaboration_cursor(&format!("1700000000000000000:{id}"))
+                .unwrap_or_else(|error| panic!("{id}: {error}"));
+            assert_eq!(cursor.id, id);
+        }
+        assert!(super::parse_collaboration_cursor("1700000000000000000:yreq_1_2").is_err());
+    }
+
+    /// A link or field of the external shape reads as the placeholder in
+    /// place, real or made up alike; a legacy (`req_…`) id, stored external
+    /// row or not, reads as any ordinary id does: the scrub never asks which
+    /// rows exist.
+    #[test]
+    fn a_stored_external_link_and_a_same_shape_miss_read_alike() {
+        let mut value = serde_json::json!({
+            "thread_id": "xreq_00000000feedface_2_x",
+            "parent_request_id": "xreq_0123456789abcdef_9_x",
+            "superseded_by": "req_00000000feedface_1",
+            "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
+            "system_ask": {"covers": ["xdispatch-2843585f-x", "xreq_0123456789abcdef_8_x", "req_1_2"]},
+            "to_session": crate::collaboration::redact::SAMPLE_IDENTITY,
+            "from_session": "external review",
+            "flag": "external:true",
+        });
+        super::scrub_external_ids(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "thread_id": "[external]",
+                "parent_request_id": "[external]",
+                "superseded_by": "req_00000000feedface_1",
+                "run_id": "dispatch-2843585f-9b23-40c9-8b7d-f129aadf6974",
+                "system_ask": {"covers": ["[external]", "[external]", "req_1_2"]},
+                "to_session": "[external]",
+                "from_session": "external review",
+                "flag": "external:true",
+            })
+        );
+    }
+
     #[test]
     fn recovery_decisions_and_progress_are_redacted() {
         let mut value = serde_json::json!({"interruption":{"reason":"error","decision":{"body":"private choice"}},"updates":[{"sequence":1,"body":"private progress"}]});
@@ -3424,6 +4001,306 @@ mod tests {
         assert!(value["updates"][0].get("body").is_none());
         assert_eq!(value["updates"][0]["sequence"], 1);
         assert_eq!(value["interruption"]["reason"], "error");
+    }
+
+    /// Redaction reads only the shape of what it sees: a `public_read`
+    /// visitor asking for a terminal session named by the start of an
+    /// external row's id gets the same answer as for a made-up piece of the
+    /// same shape, the echoed id read as `[external]` in both.
+    #[tokio::test]
+    async fn an_echo_reads_the_same_for_a_real_and_a_made_up_external_id() {
+        use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let app = router(public_read_state("tok").with_collaboration(mailbox));
+        let fragment = external[..12].to_owned();
+        // A made-up piece of the same shape.
+        let random = format!("{}{}", &external[..10], "0".repeat(2));
+        assert_ne!(fragment, random);
+        let mut answers = Vec::new();
+        for id in [&fragment, &random] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/terminal-sessions/{id}/capture"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8_lossy(&body).replace(id.as_str(), "ID");
+            answers.push((status, text));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert!(answers[0].1.contains("[external]"), "{:?}", answers[0]);
+        assert!(!answers[0].1.contains("ID"), "{:?}", answers[0]);
+    }
+
+    /// The quick look before redaction is never narrower than the
+    /// redactor: an id in capitals, inside a larger word, is redacted in a
+    /// public route's echo, and the look itself takes every letter case and
+    /// a JSON escape.
+    #[tokio::test]
+    async fn an_uppercase_external_id_inside_a_word_is_redacted_on_a_public_route() {
+        assert!(may_name_external(b"RESULT-XREQ_0123456789ABCDEF_9_X"));
+        assert!(may_name_external(b"Xdispatch-1F2E"));
+        assert!(may_name_external(br#"{"a":"\u0078req_1_2_x"}"#));
+        assert!(may_name_external(
+            format!(
+                "{{\"a\":\"Ask {}\"}}",
+                crate::collaboration::redact::SAMPLE_IDENTITY.to_ascii_uppercase()
+            )
+            .as_bytes()
+        ));
+        assert!(may_name_external(
+            b"ENGAGEMENT_9B8A7C6D5E4F30211A2B3C4D5E6F7A8B"
+        ));
+        assert!(!may_name_external(br#"{"a":"plain text"}"#));
+        let app = router(public_read_state("tok"));
+        let id = "RESULT-XREQ_0123456789ABCDEF_9_X";
+        let response = app
+            .oneshot(
+                Request::get(format!("/api/terminal-sessions/{id}/capture"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("XREQ_"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("xreq_"), "{text}");
+        assert!(text.contains("RESULT-[external]"), "{text}");
+    }
+
+    /// Every non-operator JSON response passes the one wake rule too: any
+    /// string that is one of tend's external wake prompts reads
+    /// `[external]` whatever route returns it (a decision write's echo
+    /// included), and the quick look before parsing is never narrower than
+    /// the classifier. The operator reads it as it is.
+    #[tokio::test]
+    async fn any_non_operator_response_hides_an_external_wake_prompt() {
+        let wake = "[tend] Notice from console: @muse (external participant) posted an update";
+        assert!(may_hold_external_wake(wake.as_bytes()));
+        assert!(may_hold_external_wake(br#"{"a":"\u005btend] x"}"#));
+        assert!(may_hold_external_wake(
+            b"3 external assignments have a new question"
+        ));
+        assert!(!may_hold_external_wake(br#"{"a":"plain text"}"#));
+        assert!(may_hold_external_wake(
+            format!(
+                r#"{{"a":"ok @muse{}x"}}"#,
+                crate::collaboration::EXTERNAL_NOTICE_MARK
+            )
+            .as_bytes()
+        ));
+        assert!(may_hold_external_wake(br#"{"x":1,"external_output":true}"#));
+        // A check as a released build stored it: no flag, never classified.
+        assert!(may_hold_external_wake(
+            br#"{"command":"cargo test","tail":"9 passed"}"#
+        ));
+        let state = public_read_state("tok");
+        let app = Router::new()
+            .route(
+                "/echo",
+                axum::routing::get(move || async move {
+                    axum::Json(json!({"review": {"note": wake}, "plain": "kept"}))
+                }),
+            )
+            .route(
+                "/legacy",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"check": {"command": "cargo test", "tail": "9 passed"}, "plain": "kept"}))
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                external_redaction_middleware,
+            ));
+        for (auth, hidden) in [(None, true), (Some("Bearer tok"), false)] {
+            let mut request = Request::get("/echo");
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["plain"], "kept");
+            if hidden {
+                assert_eq!(value["review"]["note"], "[external]", "{value}");
+            } else {
+                assert_eq!(value["review"]["note"], wake, "{value}");
+            }
+            let mut request = Request::get("/legacy");
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["plain"], "kept");
+            let tail = if hidden { "[external]" } else { "9 passed" };
+            assert_eq!(value["check"]["tail"], tail, "{value}");
+        }
+    }
+
+    /// The slot and the size bound are chosen without regard to what the
+    /// caller sent: with read slots exhausted, a read naming an external id
+    /// gets the same empty 503 as one naming a made-up id; an unadmitted
+    /// write whose answer passes the 64 KiB bound fails alike for both.
+    #[tokio::test]
+    async fn slots_and_bounds_do_not_depend_on_what_the_caller_sent() {
+        use crate::collaboration::{CollaborationOptions, CollaborationStore, Participant, RoomId};
+        static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = mailbox
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let made_up = "xreq_0123456789abcdef_9_x".to_owned();
+        let state = public_read_state("tok")
+            .with_collaboration(mailbox)
+            .with_redaction_slots(&NONE_FREE, &NONE_FREE);
+        let big = || async { axum::Json(serde_json::json!({"pad": "x".repeat(70 * 1024)})) };
+        let app = axum::Router::new()
+            .route("/r", axum::routing::get(big).post(big))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                |State(state): State<AppState>, req: Request<Body>, next: Next| async move {
+                    let (reads, writes) = state.redaction_slots;
+                    super::redact_through(&state, reads, writes, req, next).await
+                },
+            ));
+        for id in [&external, &made_up] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/r?probe={id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{id}");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post("/r")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::json!({ "id": id }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "{id}");
+        }
+    }
+
+    /// With no write slot free, a non-operator's write is turned away with
+    /// an empty 503 before its handler runs; a read (it changes nothing)
+    /// still runs on its own read slot. The operator is never held.
+    #[tokio::test]
+    async fn a_write_without_a_redaction_slot_never_reaches_its_handler() {
+        static NONE_FREE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ran);
+        let handler = move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(serde_json::json!({"ok": true}))
+            }
+        };
+        let state = fresh_state();
+        let app = axum::Router::new()
+            .route("/w", axum::routing::post(handler.clone()).get(handler))
+            // As inside an authenticated route group.
+            .layer(axum::middleware::from_fn(super::admit_write_middleware))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                |State(state): State<AppState>, req: Request<Body>, next: Next| async move {
+                    super::redact_through(&state, &READS, &NONE_FREE, req, next).await
+                },
+            ));
+        let response = app
+            .clone()
+            .oneshot(Request::post("/w").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty(), "{body:?}");
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let response = app
+            .oneshot(Request::get("/w").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// With every redaction slot held, the next reader is not queued: it
+    /// gets an empty 503 at once, and a slot freed is taken again.
+    #[tokio::test]
+    async fn a_full_set_of_redaction_slots_fails_closed_at_once_with_an_empty_503() {
+        let slots = tokio::sync::Semaphore::new(2);
+        let first = super::redaction_slot(&slots).unwrap();
+        let _second = super::redaction_slot(&slots).unwrap();
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+            super::redaction_slot(&slots)
+        })
+        .await
+        .expect("never waits for a slot");
+        let Err(busy) = busy else {
+            panic!("no slot is free")
+        };
+        assert_eq!(busy, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(busy.into_response().into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "{body:?}");
+        drop(first);
+        assert!(super::redaction_slot(&slots).is_ok());
     }
 
     use super::*;
@@ -3796,6 +4673,109 @@ mod tests {
         }
     }
 
+    /// Tend for Mac builds Home cards from remote Fleet agents too and
+    /// records a Looks Good with its local tendd: a summary derived from a
+    /// remote agent's external wake is classified against the Fleet store's
+    /// remote rows; one traced to nothing tendd sees is unknown. Both read
+    /// generic on a device; the owner reads the summary as stored.
+    #[tokio::test]
+    async fn a_summary_from_a_remote_agents_wake_is_classified_against_the_fleet() {
+        use crate::event::{AgentEvent, AgentId, AgentKind};
+        use crate::review::{
+            ActorKind, DispositionKind, NewReview, ReviewActor, ReviewStore, ReviewTarget,
+            SummaryExternal,
+        };
+        let wake = format!(
+            "[tend] Update on your delegated work\n@muse{}1 new update(s) on your assignment.",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        // The remote host's agent row, as its relay reported it.
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        for (session, prompt) in [
+            ("remote-wake", wake.as_str()),
+            ("remote-plain", "port the parser"),
+        ] {
+            remote_rows
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: session.into(),
+                        surface: None,
+                        pane: Some(format!("%{}", session.len())),
+                        cwd: None,
+                    },
+                    prompt: prompt.into(),
+                    at: now,
+                })
+                .await;
+        }
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents: remote_rows.snapshot().await,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // The recording daemon has no local agent with that text.
+        let reviews = ReviewStore::in_memory().with_agents(crate::state::Store::shared());
+        let record = |key: &str, summary: &str| NewReview {
+            target: ReviewTarget::Session {
+                provider: Some("codex".into()),
+                session_id: "remote-wake".into(),
+            },
+            summary: summary.into(),
+            anchor: None,
+            idempotency_key: Some(format!("home:{key}")),
+            requested_by: ReviewActor {
+                kind: ActorKind::User,
+                label: Some("mac".into()),
+            },
+            decision: None,
+        };
+        let before = reviews
+            .record(
+                record("before", "[tend] Update on your delegated work"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        // Not seen anywhere yet: unknown, generic on a device all the same.
+        assert_eq!(before.summary_external, Some(SummaryExternal::Unknown));
+        reviews.attach_fleet(fleet);
+        let item = reviews
+            .record(
+                record("after", "[tend] Update on your delegated work"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(item.summary_external, Some(SummaryExternal::External));
+        assert_eq!(item.summary, "[tend] Update on your delegated work");
+        let mut device = item.clone();
+        device.hide_external_summary();
+        assert_eq!(device.summary, crate::review::GENERIC_HOME_SUMMARY);
+        let plain = reviews
+            .record(
+                record("plain", "port the parser"),
+                DispositionKind::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain.summary_external, Some(SummaryExternal::Ordinary));
+    }
+
     #[tokio::test]
     async fn fleet_endpoint_reads_cache_and_applies_label_selector() {
         let store = Arc::new(crate::fleet::FleetStore::new());
@@ -4006,7 +4986,7 @@ mod tests {
         assert!(!report.to_string().contains("private"));
         assert!(!report.to_string().contains(&q.id));
         let scoped = crate::dashboard::home::scoped_board(&state, 100, "owner", true, None).await;
-        let device = crate::dashboard::devices::turn_board(&scoped);
+        let device = crate::dashboard::devices::turn_board(&scoped, true);
         let waiting = crate::home_board::cards(&device, "waiting_on_you")
             .next()
             .unwrap();
@@ -4056,6 +5036,3370 @@ mod tests {
         }
         drop(app);
         assert!(commands.recv().await.is_none());
+    }
+
+    /// A paired device's Older never previews, shows or closes an external
+    /// participant's card: its preview picks from the device board, and the
+    /// host is asked only about ordinary cards. The operator's preview still
+    /// lists both.
+    #[tokio::test]
+    async fn a_device_older_preview_never_names_an_external_card() {
+        use crate::collaboration::older::{Outcome, Receipt, Status};
+        use crate::fleet::{
+            FleetCommandResult, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
+        };
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.node_id = Some(crate::NodeId::generate());
+        host.mode = HostAccessMode::Control;
+        // A relay that says it filters but sends the external card anyway:
+        // the dashboard still strips it. (One that does not say so is not
+        // read for a device at all.)
+        host.capabilities = vec![
+            FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            FLEET_DECISION_OLDER_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        store.upsert_host(host).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => {
+                        let question = |id: &str, from: &str| {
+                            json!({
+                                "kind": "human_request", "request_id": id, "generation": 1,
+                                "body": format!("Old question {id}"), "from_session_id": from,
+                                "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                            })
+                        };
+                        let items = vec![
+                            question("plain", "agent"),
+                            question("ext", "external:p1:e1"),
+                        ];
+                        FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": items})).unwrap(),
+                        )
+                    }
+                    FleetOperation::DecisionOlder { action } => {
+                        log.lock()
+                            .unwrap()
+                            .push(action.items.iter().map(|i| i.id.clone()).collect());
+                        FleetCommandResult::decision_older(
+                            action
+                                .items
+                                .into_iter()
+                                .map(|item| Receipt {
+                                    item,
+                                    title: None,
+                                    reason: None,
+                                    status: Status::Eligible,
+                                })
+                                .collect(),
+                        )
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let preview = json!({"action": "preview"});
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/older",
+            &as_device,
+            Some(preview.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert!(!body.to_string().contains("ext"), "{body}");
+        let _: Outcome = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            asked.lock().unwrap().clone(),
+            vec![vec!["plain".to_owned()]]
+        );
+        let as_owner = [
+            (header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}")),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/older",
+            &as_owner,
+            Some(preview),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut ids = asked.lock().unwrap().last().cloned().unwrap();
+        ids.sort();
+        assert_eq!(ids, ["ext", "plain"]);
+    }
+
+    /// A paired device's Older titles from a Fleet host that does not
+    /// classify its own text for a device are generic (it would send a
+    /// stored wake summary as it is); a host that does sends them already
+    /// classified, and the operator reads them as sent.
+    #[tokio::test]
+    async fn a_device_older_title_from_an_unclassifying_host_is_generic() {
+        use crate::collaboration::older::{Fence, Kind, OnHost, Receipt, Status};
+        use crate::fleet::{
+            FleetCommandResult, HostAccessMode, FLEET_DECISION_OLDER_CAPABILITY,
+            FLEET_DECISION_QUEUE_CAPABILITY,
+        };
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let host = |alias: &str, filters: bool| {
+            let mut host = fleet_host(alias, "test");
+            host.node_id = Some(crate::NodeId::generate());
+            host.mode = HostAccessMode::Control;
+            host.capabilities = vec![
+                FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                FLEET_DECISION_OLDER_CAPABILITY.into(),
+            ];
+            if filters {
+                host.capabilities.extend([
+                    crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                    crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+                ]);
+            }
+            host
+        };
+        let (old, new) = (host("old", false), host("new", true));
+        store.upsert_host(old.clone()).await;
+        store.upsert_host(new.clone()).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let FleetOperation::DecisionOlder { action } = command.operation else {
+                    panic!("unexpected {:?}", command.operation);
+                };
+                let receipts = action
+                    .items
+                    .into_iter()
+                    .map(|item| Receipt {
+                        title: Some(format!("[tend] external assignment wake for {}", item.id)),
+                        item,
+                        reason: None,
+                        status: Status::Eligible,
+                    })
+                    .collect();
+                let _ = command
+                    .reply
+                    .send(Ok(FleetCommandResult::decision_older(receipts)));
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet));
+        let action = |host: &crate::fleet::FleetHostSnapshot, surface: &str| OnHost {
+            node_id: host.node_id.clone(),
+            items: vec![
+                Fence {
+                    id: "rv_1".into(),
+                    kind: Kind::Result,
+                    generation: 1,
+                },
+                Fence {
+                    id: "q_1".into(),
+                    kind: Kind::Question,
+                    generation: 1,
+                },
+            ],
+            confirm: false,
+            actor: "person".into(),
+            surface: surface.into(),
+        };
+        let titles = |receipts: Vec<Receipt>| {
+            receipts
+                .into_iter()
+                .map(|receipt| receipt.title.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let device =
+            super::super::older::on_host(&state, false, Some(&old), action(&old, "ios")).await;
+        assert_eq!(
+            titles(device),
+            [
+                crate::review::GENERIC_SUMMARY,
+                crate::collaboration::older::GENERIC_QUESTION_TITLE
+            ]
+        );
+        let operator =
+            super::super::older::on_host(&state, false, Some(&old), action(&old, "web")).await;
+        assert!(titles(operator)[0].contains("rv_1"));
+        let classified =
+            super::super::older::on_host(&state, false, Some(&new), action(&new, "ios")).await;
+        assert!(titles(classified)[1].contains("q_1"));
+    }
+
+    /// A paired device's Dismiss seen reads the device board: its preview
+    /// and dismissal never name an external card, and undoing a batch that
+    /// also hid an external card restores and names only the ordinary one;
+    /// the external card's mark (and stored title) stays with the operator.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, end to end
+    async fn a_device_dismiss_seen_never_names_or_restores_an_external_card() {
+        use crate::fleet::{HostAccessMode, FLEET_DECISION_QUEUE_CAPABILITY};
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.node_id = Some(crate::NodeId::generate());
+        host.mode = HostAccessMode::Control;
+        // Says it filters but sends the external card anyway: stripped here.
+        host.capabilities = vec![
+            FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        store.upsert_host(host).await;
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => {
+                        let question = |id: &str, from: &str, body: &str| {
+                            json!({
+                                "kind": "human_request", "request_id": id, "generation": 1,
+                                "body": body, "from_session_id": from,
+                                "from_pane": "%1", "created_at": "2020-01-01T00:00:00Z"
+                            })
+                        };
+                        let items = vec![
+                            question("plain", "agent", "Ordinary old question"),
+                            question("ext", "external:p1:e1", "Secret outside title"),
+                        ];
+                        crate::fleet::FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": items})).unwrap(),
+                        )
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let as_owner = [
+            (header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}")),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let call = |headers: &'static str, body: Value| {
+            let app = app.clone();
+            let headers: Vec<(header::HeaderName, String)> = if headers == "device" {
+                as_device.to_vec()
+            } else {
+                as_owner.to_vec()
+            };
+            async move {
+                let response =
+                    matrix_call(&app, "POST", "/api/home/dismiss-seen", &headers, Some(body)).await;
+                let status = response.status();
+                (status, body_json(response).await)
+            }
+        };
+
+        // The operator's preview offers both; the external card's id is what
+        // a device must never see.
+        let (status, owner_preview) = call("owner", json!({"action": "preview"})).await;
+        assert_eq!(status, StatusCode::OK, "{owner_preview}");
+        let cards: Vec<&Value> = owner_preview["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["kind"] == "card")
+            .collect();
+        assert_eq!(cards.len(), 2, "{owner_preview}");
+        let external_id = cards
+            .iter()
+            .find(|item| item["title"] == "Secret outside title")
+            .and_then(|item| item["id"].as_str())
+            .unwrap()
+            .to_owned();
+        let leaks = |body: &Value| {
+            let text = body.to_string();
+            text.contains("Secret outside") || text.contains(&external_id)
+        };
+        let targets: Vec<Value> = cards
+            .iter()
+            .map(|item| json!({"kind": "card", "id": item["id"], "revision": item["revision"]}))
+            .collect();
+
+        // The device's preview offers only the ordinary card.
+        let (status, preview) = call("device", json!({"action": "preview"})).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert!(!leaks(&preview), "{preview}");
+        assert!(
+            preview.to_string().contains("Ordinary old question"),
+            "{preview}"
+        );
+
+        // The operator dismisses both in one batch.
+        let (status, dismissed) =
+            call("owner", json!({"action": "dismiss", "targets": targets})).await;
+        assert_eq!(status, StatusCode::OK, "{dismissed}");
+        assert_eq!(dismissed["dismissed"], 2, "{dismissed}");
+        let batch = dismissed["batch"].as_str().unwrap().to_owned();
+
+        // A device naming the external card (now dismissed by the operator)
+        // is answered exactly as for a card that does not exist.
+        let external = targets
+            .iter()
+            .find(|target| target["id"] == external_id.as_str())
+            .unwrap()
+            .clone();
+        let unknown_id = "0".repeat(external_id.len());
+        let mut unknown = external.clone();
+        unknown["id"] = json!(unknown_id);
+        let (status, named) = call(
+            "device",
+            json!({"action": "dismiss", "targets": [external]}),
+        )
+        .await;
+        let (unknown_status, unknown_named) =
+            call("device", json!({"action": "dismiss", "targets": [unknown]})).await;
+        assert_eq!(status, unknown_status, "{named} vs {unknown_named}");
+        assert_eq!(
+            named.to_string().replace(&external_id, "ID"),
+            unknown_named.to_string().replace(&unknown_id, "ID")
+        );
+        assert!(!named.to_string().contains("already dismissed"), "{named}");
+
+        // The device's undo of that batch restores and names only the
+        // ordinary card.
+        let (status, undone) = call("device", json!({"action": "undo", "batch": batch})).await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        assert!(!leaks(&undone), "{undone}");
+        assert_eq!(undone["restored"], 1, "{undone}");
+
+        // The external card is still hidden for the operator, whose own undo
+        // brings it back.
+        let (status, undone) = call("owner", json!({"action": "undo", "batch": batch})).await;
+        assert_eq!(status, StatusCode::OK, "{undone}");
+        assert_eq!(undone["restored"], 1, "{undone}");
+        assert!(
+            undone.to_string().contains("Secret outside title"),
+            "{undone}"
+        );
+    }
+
+    /// A paired device's answer, Seen, Keep and Close all on an external
+    /// participant's card on a Fleet host read exactly as on an id that host
+    /// does not have, which the host says in its own words (an error the
+    /// relay passes on). A host whose relay does not advertise
+    /// `fleet_device_decisions_v2` is sent nothing for a device and answers
+    /// every id alike. A host whose snapshot still advertises it but whose
+    /// relay no longer does (the Fleet manager refuses the device's command
+    /// at dispatch) answers every id alike too. Reads go out without
+    /// acknowledging, and the owner's Close all labelled `ios` goes out as
+    /// the owner's.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one matrix, three hosts
+    async fn a_device_decision_on_a_remote_external_card_reads_as_an_unknown_id() {
+        use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
+        use crate::collaboration::Participant;
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
+        let scratch = CollaborationStore::in_memory(CollaborationOptions::default());
+        let endpoint = Participant::external("dots", "eng-1");
+        let console = Participant::console(RoomId {
+            host: "tmux".into(),
+            socket: None,
+            window_id: "@1".into(),
+        });
+        let external = scratch
+            .external_message(
+                &endpoint,
+                console,
+                "a question",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap();
+        let external_id = external.id.clone();
+        // Progress notices to an agent about an external participant's
+        // update: from the external room, and as stored before, from the
+        // dashboard's own console. Known, they would read "not addressed to
+        // you".
+        let mut cards = vec![external.clone()];
+        let worker: Participant = serde_json::from_value(json!({
+            "launch_purpose": "worker", "agent_kind": "claude_code", "agent_session_id": "w",
+            "pane": "%42", "socket": "default",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap();
+        for room in [
+            RoomId {
+                host: crate::collaboration::EXTERNAL_ROOM_HOST.into(),
+                socket: None,
+                window_id: "notices".into(),
+            },
+            RoomId {
+                host: "web".into(),
+                socket: None,
+                window_id: "dashboard".into(),
+            },
+        ] {
+            cards.push(
+                scratch
+                    .create(
+                        Participant::console(room),
+                        worker.clone(),
+                        crate::collaboration::NewRequest {
+                            kind: crate::collaboration::RequestKind::Notice,
+                            body: format!(
+                                "[tend:{external_id}] @dots (external participant) posted 1 new update(s) on your assignment, latest #2."
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        // An ordinary question to the console: a device may answer it, but
+        // a relay that reconnected older between the read and the (unkeyed)
+        // write is refused it at dispatch, which reads as an unknown id.
+        let plain = scratch
+            .create(
+                worker.clone(),
+                Participant::console(RoomId {
+                    host: "tmux".into(),
+                    socket: Some("default".into()),
+                    window_id: "@1".into(),
+                }),
+                crate::collaboration::NewRequest {
+                    kind: crate::collaboration::RequestKind::Question,
+                    body: "which branch?".into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(plain.to.console);
+        cards.push(plain.clone());
+        let ids: Vec<String> = cards.iter().map(|card| card.id.clone()).collect();
+        let plain_id = plain.id.clone();
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        for alias in ["mini", "old", "stale"] {
+            let mut host = fleet_host(alias, "test");
+            host.node_id = Some(crate::NodeId::generate());
+            host.mode = HostAccessMode::Control;
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_SEEN_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_UNANSWERABLE_CAPABILITY.into(),
+                crate::fleet::FLEET_CLOSE_UNANSWERABLE_CAPABILITY.into(),
+            ];
+            if alias != "old" {
+                host.capabilities
+                    .push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into());
+            }
+            store.upsert_host(host).await;
+        }
+        let (fleet, mut commands) = FleetRuntime::new(store);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&sent);
+        tokio::spawn(async move {
+            // The holding daemon: an id it does not have, or an external
+            // card asked about for a device, is "request not found".
+            let missing = |what: &str, id: &str| Err(format!("{what}: request not found: {id}"));
+            while let Some(command) = commands.recv().await {
+                log.lock()
+                    .unwrap()
+                    .push(format!("{} {:?}", command.host, command.operation));
+                if command.host == "stale" {
+                    // What the Fleet manager answers at dispatch when the
+                    // relay it holds does not take a device's decisions.
+                    let _ = command.reply.send(Err(format!(
+                        "{}: host 'stale' does not take a paired device's decisions",
+                        crate::fleet::DEVICE_DECISION_REFUSED
+                    )));
+                    continue;
+                }
+                let result = match command.operation {
+                    FleetOperation::CollaborationGet {
+                        request_id,
+                        peek,
+                        device,
+                        ..
+                    } => {
+                        // A device's read acknowledges nothing; the owner
+                        // reads as before.
+                        assert_eq!(peek, device, "{request_id}");
+                        match cards.iter().find(|card| card.id == request_id) {
+                            Some(card) => {
+                                Ok(FleetCommandResult::collaboration_request(card.clone()))
+                            }
+                            None => missing("reading collaboration request", &request_id),
+                        }
+                    }
+                    FleetOperation::DecisionSeen { seen } => {
+                        missing("marking the FYI seen", &seen.id)
+                    }
+                    FleetOperation::DecisionKeep { keep } => {
+                        missing("keeping the question", &keep.id)
+                    }
+                    FleetOperation::DecisionCloseUnanswerable { close } => Ok(
+                        FleetCommandResult::decision_close_unanswerable(CloseOutcome {
+                            closed: Vec::new(),
+                            skipped: close
+                                .items
+                                .iter()
+                                .map(|item| SkippedClose {
+                                    request_id: item.request_id.clone(),
+                                    reason: "no such request".into(),
+                                })
+                                .collect(),
+                        }),
+                    ),
+                    FleetOperation::CollaborationReply {
+                        request_id, device, ..
+                    } if request_id == plain.id => {
+                        if device {
+                            Err(format!(
+                                "{}: host 'mini' does not take a paired device's decisions",
+                                crate::fleet::DEVICE_DECISION_REFUSED
+                            ))
+                        } else {
+                            Ok(FleetCommandResult::collaboration_request(plain.clone()))
+                        }
+                    }
+                    other => panic!("a device decision went further: {other:?}"),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(fleet)));
+        let device = matrix_device(&app, Some("operate")).await;
+        let as_device = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let call = |path: String, body: Value, id: String| {
+            let app = app.clone();
+            let as_device = as_device.clone();
+            async move {
+                let response = matrix_call(&app, "POST", &path, &as_device, Some(body)).await;
+                let status = response.status();
+                (
+                    status,
+                    body_json(response).await.to_string().replace(&id, "ID"),
+                )
+            }
+        };
+        let calls = |id: &str, host: &str| {
+            vec![
+                (
+                    format!("/api/decisions/requests/{id}"),
+                    json!({"answer": "use main", "host": host}),
+                ),
+                (
+                    "/api/decisions/seen".to_owned(),
+                    json!({"request_id": id, "host": host}),
+                ),
+                (
+                    "/api/decisions/keep".to_owned(),
+                    json!({"request_id": id, "episode": "e1", "host": host}),
+                ),
+                (
+                    "/api/decisions/close-unanswerable".to_owned(),
+                    json!({"items": [{"request_id": id, "episode": "e1"}], "host": host}),
+                ),
+            ]
+        };
+        let mut answers = BTreeMap::<&str, Vec<_>>::new();
+        for host in ["mini", "old", "stale"] {
+            for id in &ids {
+                // Each id against a made-up one of its own shape.
+                let unknown = if crate::collaboration::external_id_shape(id) {
+                    "xreq_0123456789abcdef_9_x"
+                } else {
+                    "req_0123456789abcdef_9"
+                }
+                .to_owned();
+                for ((path, body), (unknown_path, unknown_body)) in
+                    calls(id, host).into_iter().zip(calls(&unknown, host))
+                {
+                    let named = call(path.clone(), body, id.clone()).await;
+                    let not_there = call(unknown_path, unknown_body, unknown.clone()).await;
+                    assert_eq!(named, not_there, "{host} {path} {id}");
+                    if *id == external_id {
+                        answers
+                            .entry(host)
+                            .or_default()
+                            .push((named.0, named.1.replace(host, "HOST")));
+                    }
+                }
+            }
+        }
+        // The refused host reads exactly as an id the capable host lacks.
+        assert_eq!(answers["stale"], answers["mini"]);
+        assert_eq!(answers["old"], answers["mini"]);
+        let devices = sent.lock().unwrap().clone();
+        assert!(devices.iter().any(|line| line.starts_with("stale ")));
+        assert!(
+            devices
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationReply")),
+            "the plain answer reached the write: {devices:?}"
+        );
+        assert!(
+            !devices.iter().any(|line| line.starts_with("old ")),
+            "nothing goes to a host without the capability: {devices:?}"
+        );
+        for line in devices
+            .iter()
+            .filter(|line| !line.contains("CollaborationGet"))
+        {
+            assert!(line.contains("device: true"), "{line}");
+        }
+
+        // The owner's Close all labelled `ios` carries no device flag.
+        let as_owner = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/close-unanswerable",
+            &as_owner,
+            Some(
+                json!({"items": [{"request_id": external_id, "episode": "e1"}],
+                "host": "mini", "by_label": "ios"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let owner = sent.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            owner.starts_with("mini DecisionCloseUnanswerable"),
+            "{owner}"
+        );
+        assert!(owner.contains("device: false"), "{owner}");
+
+        // The owner's answer reads as before (acknowledging, not a
+        // device's) and writes as the owner's.
+        let before = sent.lock().unwrap().len();
+        let response = matrix_call(
+            &app,
+            "POST",
+            &format!("/api/decisions/requests/{plain_id}"),
+            &as_owner,
+            Some(json!({"answer": "main", "host": "mini"})),
+        )
+        .await;
+        let status = response.status();
+        assert_eq!(status, StatusCode::OK, "{}", body_json(response).await);
+        let owner = sent.lock().unwrap()[before..].to_vec();
+        assert!(
+            owner
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationGet")
+                    && line.contains("peek: false")
+                    && line.contains("device: false")),
+            "{owner:?}"
+        );
+        assert!(
+            owner
+                .iter()
+                .any(|line| line.starts_with("mini CollaborationReply")
+                    && line.contains("device: false")),
+            "{owner:?}"
+        );
+    }
+
+    /// The operator's Home board reads a filtering Fleet host once for
+    /// which ordinary cards it holds (without external cards, so they take
+    /// no page slot), its plain queue for the operator's words, and once
+    /// for its external cards (whose cut or failure it reports apart), and
+    /// it never waits for a device board being built.
+    #[tokio::test]
+    async fn the_operator_board_reads_only_its_own_queue() {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<ExternalCards>::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { external, .. } => {
+                        log.lock().unwrap().push(external);
+                        FleetCommandResult::decision_queue(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        )
+                    }
+                    other => {
+                        let _ = command.reply.send(Err(format!("unexpected {other:?}")));
+                        continue;
+                    }
+                };
+                let _ = command.reply.send(Ok(result));
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime));
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(board.get("snooze_sample").is_some());
+        let reads = asked.lock().unwrap().clone();
+        assert!(!reads.is_empty());
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|read| **read == ExternalCards::Hide)
+                .count(),
+            1,
+            "{reads:?}"
+        );
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|read| **read == ExternalCards::Only)
+                .count(),
+            1,
+            "{reads:?}"
+        );
+
+        // A device board build in flight (its cache lock held) is not
+        // waited for.
+        state.home_sources.forget_boards().await;
+        let building = state.home_sources.last_device_board.lock().await;
+        let board = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT),
+        )
+        .await
+        .expect("the owner's board waited for a device board build");
+        assert!(board.get("snooze_sample").is_some());
+        drop(building);
+    }
+
+    /// A filtering Fleet host holding 500 external participants' questions,
+    /// all older than one ordinary question, read through a fake relay that
+    /// logs each queue read's filter. With `ordinary`, the relay reads the
+    /// operator's page without external cards at the source
+    /// ([`crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY`]). Returns the
+    /// state, its router, the log and the ordinary question's id.
+    async fn external_backlog_fixture(
+        ordinary: bool,
+    ) -> (
+        AppState,
+        Router,
+        Arc<std::sync::Mutex<Vec<crate::collaboration::ExternalCards>>>,
+        String,
+    ) {
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        if ordinary {
+            host.capabilities
+                .push(crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY.into());
+        }
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        for n in 0..crate::decision_queue::MAX_QUEUE_LIMIT {
+            ask_on(&remote, "external:p1:e1", &format!("Outside {n}?")).await;
+        }
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reads = Arc::clone(&log);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        reads.lock().unwrap().push(external);
+                        Ok(FleetCommandResult::decision_queue(
+                            crate::decision_queue::read_pending_for(
+                                &reviews,
+                                &store,
+                                &[],
+                                limit,
+                                true,
+                                external,
+                            )
+                            .await,
+                        ))
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        (state, app, log, asked)
+    }
+
+    /// Whether `board`'s snooze sample holds an event of host `new`'s
+    /// project `ws`.
+    fn sample_holds_ws(board: &Value) -> bool {
+        board["snooze_sample"]["projects"]
+            .as_object()
+            .is_some_and(|projects| {
+                projects
+                    .iter()
+                    .any(|(key, sample)| key.contains("ws") && sample.to_string().len() > 2)
+            })
+    }
+
+    /// 500 older external questions on a Fleet host that reads the
+    /// operator's ordinary cards at the source never keep its one ordinary
+    /// question off the operator's Home or out of the snooze sample: the
+    /// ordinary cards come from one read without external cards, never from
+    /// a page they fill, and a snooze of its project holds.
+    #[tokio::test]
+    async fn external_backlog_never_displaces_an_ordinary_card_on_a_host_that_reads_ordinary() {
+        use crate::collaboration::ExternalCards;
+        let (state, app, log, asked) = external_backlog_fixture(true).await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert!(
+            crate::home_board::cards(&owner, "needs_you")
+                .any(|card| card["entry"]["request_id"] == asked.as_str()),
+            "{owner}"
+        );
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(sample_holds_ws(&board), "{}", board["snooze_sample"]);
+        // One ordinary read per board, never the plain read nor a larger one.
+        let reads = log.lock().unwrap().clone();
+        assert!(reads.contains(&ExternalCards::Ordinary), "{reads:?}");
+        assert!(!reads.contains(&ExternalCards::Include), "{reads:?}");
+        // The snooze holds on the next read.
+        owner_snooze(&app, &owner, &asked).await;
+        let after = owner_get(&app, "/api/home").await;
+        still_snoozed(&after, &asked);
+    }
+
+    /// The same host without the ordinary read keeps the plain read, read
+    /// again larger up to its bound, and never gets the unknown filter: its
+    /// external backlog can still keep the ordinary card off (the documented
+    /// limit of an older host).
+    #[tokio::test]
+    async fn a_host_without_the_ordinary_read_keeps_the_plain_read() {
+        use crate::collaboration::ExternalCards;
+        let (state, app, log, asked) = external_backlog_fixture(false).await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert!(
+            !crate::home_board::cards(&owner, "needs_you")
+                .any(|card| card["entry"]["request_id"] == asked.as_str()),
+            "{owner}"
+        );
+        let board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(!sample_holds_ws(&board), "{}", board["snooze_sample"]);
+        let reads = log.lock().unwrap().clone();
+        assert!(reads.contains(&ExternalCards::Include), "{reads:?}");
+        assert!(!reads.contains(&ExternalCards::Ordinary), "{reads:?}");
+    }
+
+    /// One filtering Fleet host, `new`, read through a fake relay: its
+    /// device-filtered reads time out while the returned flag is set; the
+    /// operator's whole reads always work. Returns the state, its router,
+    /// the host's store and the flag.
+    async fn owner_snooze_fleet_fixture() -> (
+        AppState,
+        Router,
+        Arc<CollaborationStore>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        fleet_fixture_failing(false).await
+    }
+
+    /// [`owner_snooze_fleet_fixture`]; with `plain`, the flag times out the
+    /// operator's plain and external-only reads instead, the
+    /// device-filtered one always working.
+    async fn fleet_fixture_failing(
+        plain: bool,
+    ) -> (
+        AppState,
+        Router,
+        Arc<CollaborationStore>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let timing_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::clone(&timing_out);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        if (external == ExternalCards::Hide) != plain
+                            && failing.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            Err("timed out".to_owned())
+                        } else {
+                            Ok(FleetCommandResult::decision_queue(
+                                crate::decision_queue::read_pending_for(
+                                    &reviews,
+                                    &store,
+                                    &[],
+                                    limit,
+                                    true,
+                                    external,
+                                )
+                                .await,
+                            ))
+                        }
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        (state, app, remote, timing_out)
+    }
+
+    /// `hosts` filtering Fleet hosts answering from one store of
+    /// `questions` ordinary questions of 15 KiB (each host's page within
+    /// its own byte budget), and the same questions answered for history.
+    /// Each read is built once per limit and filter and answered from that
+    /// copy, so many hosts answer in time.
+    async fn full_hosts(hosts: usize, questions: usize) -> (Router, Vec<String>) {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        for n in 0..hosts {
+            let mut host = fleet_host(&format!("h{n}"), "dev");
+            host.mode = HostAccessMode::Control;
+            host.state = FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+            ];
+            fleet.upsert_host(host).await;
+        }
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let body = "q".repeat(15 * 1024);
+        let mut ids = Vec::new();
+        for n in 0..questions {
+            ids.push(ask_on(&remote, &format!("sess-{n}"), &body).await);
+        }
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        let reads: Arc<
+            tokio::sync::Mutex<HashMap<(usize, String), crate::decision_queue::PendingQueue>>,
+        > = Arc::default();
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            let read = |limit: usize, external: ExternalCards| {
+                let (reads, store, reviews) =
+                    (Arc::clone(&reads), Arc::clone(&store), reviews.clone());
+                async move {
+                    let key = (limit, format!("{external:?}"));
+                    if let Some(queue) = reads.lock().await.get(&key) {
+                        return queue.clone();
+                    }
+                    let queue = crate::decision_queue::read_pending_for(
+                        &reviews,
+                        &store,
+                        &[],
+                        limit,
+                        true,
+                        external,
+                    )
+                    .await;
+                    reads.lock().await.insert(key, queue.clone());
+                    queue
+                }
+            };
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => Ok(
+                        FleetCommandResult::decision_queue(read(limit, external).await),
+                    ),
+                    FleetOperation::DecisionHistory { limit, .. } => {
+                        let queue = read(limit, ExternalCards::Hide).await;
+                        let items: Vec<Value> = queue
+                            .items
+                            .iter()
+                            .map(|item| {
+                                let mut item = serde_json::to_value(item).unwrap();
+                                item["kind"] = json!("human_answer");
+                                item["status"] = json!("completed");
+                                item["answer"] = json!("a".repeat(64));
+                                item["answered_at"] = json!("2026-01-01T00:00:00Z");
+                                item
+                            })
+                            .collect();
+                        Ok(FleetCommandResult::decision_history(
+                            serde_json::from_value(
+                                json!({"items": items, "truncated": queue.truncated}),
+                            )
+                            .unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        (router(state), ids)
+    }
+
+    /// Twelve Fleet hosts of 100 questions of 15 KiB each: a paired
+    /// device's Home and Your turn combine every host's cards past the
+    /// redactor's read-back limit, and answer 200, projected for it.
+    #[tokio::test]
+    async fn a_devices_home_and_turn_past_the_read_back_limit_answer() {
+        let (app, _) = full_hosts(12, 100).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        for path in ["/api/device/home", "/api/decisions/turn"] {
+            let response = matrix_call(&app, "GET", path, &phone, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                bytes.len() > REDACTION_RESPONSE_LIMIT,
+                "{path}: {}",
+                bytes.len()
+            );
+            assert!(
+                !memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes()),
+                "{path}"
+            );
+        }
+    }
+
+    /// Five hosts of 240 ([`full_hosts`]): each host's page fits its own budget, all five
+    /// together are past the redactor's read-back limit (about 18 MB). A
+    /// paired device's queue and history answer 200 with every host whole
+    /// and not `truncated`, projected for it (no legacy digest); the
+    /// operator's queue holds them all, as before.
+    #[tokio::test]
+    async fn a_devices_combined_pages_past_the_read_back_limit_answer_whole() {
+        let (app, ids) = full_hosts(5, 240).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        for path in [
+            "/api/decisions?limit=500",
+            "/api/decisions/history?limit=500",
+        ] {
+            let response = matrix_call(&app, "GET", path, &phone, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                bytes.len() > REDACTION_RESPONSE_LIMIT,
+                "{path}: {}",
+                bytes.len()
+            );
+            assert!(
+                !memchr_contains(&bytes, LEGACY_REVISION_KEY.as_bytes()),
+                "{path}"
+            );
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            let list = if path.contains("history") {
+                "history"
+            } else {
+                "queue"
+            };
+            let hosts = answer["hosts"].as_array().unwrap();
+            for n in 0..5 {
+                let alias = format!("h{n}");
+                let host = hosts
+                    .iter()
+                    .find(|host| host["alias"] == alias.as_str())
+                    .unwrap_or_else(|| panic!("{path} {alias}"));
+                let section = &host[list];
+                assert_eq!(section["truncated"], false, "{path} {alias}");
+                assert_eq!(
+                    section["items"].as_array().unwrap().len(),
+                    240,
+                    "{path} {alias}"
+                );
+            }
+        }
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(&app, "GET", "/api/decisions?limit=500", &bearer, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(ids.iter().all(|id| text.contains(id.as_str())));
+    }
+
+    /// Reviews whose tend-run check was classified ordinary
+    /// (`external_output: false`), filling most of a page's byte budget: a
+    /// paired device's queue and history (each projected for sizing, then
+    /// projected whole as the response) show every tail as it is, with the
+    /// operator's count and `truncated`, and keep the `false` that makes a
+    /// second pass read the tail as classified. The same check with no flag
+    /// (a released build's record) is withheld on both.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_devices_ordinary_check_tails_survive_every_projection() {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+        use crate::work_verify::{CheckOutcome, Verification};
+        let count = 400;
+        let tail = "ok line\n".repeat(8000 / 8);
+        let page_of = |flag: Option<bool>| {
+            let tail = tail.clone();
+            async move {
+                let state = state_with_token(MATRIX_TOKEN)
+                    .with_reviews(crate::review::ReviewStore::in_memory());
+                for n in 0..count {
+                    let check = CheckOutcome {
+                        command: "cargo test".into(),
+                        name: None,
+                        passed: true,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        tail: tail.clone(),
+                        external_output: flag,
+                    };
+                    state
+                        .reviews
+                        .create_verified(
+                            NewReview {
+                                target: ReviewTarget::Session {
+                                    provider: None,
+                                    session_id: format!("s{n}"),
+                                },
+                                summary: "check".into(),
+                                anchor: None,
+                                idempotency_key: None,
+                                requested_by: ReviewActor {
+                                    kind: ActorKind::Agent,
+                                    label: None,
+                                },
+                                decision: None,
+                            },
+                            Some(Verification::new(vec![check])),
+                        )
+                        .await
+                        .unwrap();
+                }
+                router(state)
+            }
+        };
+        let section = |answer: &Value, list: &str| -> (usize, bool, Vec<String>) {
+            let host = &answer["hosts"].as_array().unwrap()[0][list];
+            let items = host["items"].as_array().unwrap();
+            let tails = items
+                .iter()
+                .flat_map(|item| {
+                    item.pointer("/verification/checks")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .map(|check| check["tail"].as_str().unwrap().to_owned())
+                .collect();
+            (items.len(), host["truncated"] == true, tails)
+        };
+        for (flag, shown) in [(Some(false), true), (None, false)] {
+            let app = page_of(flag).await;
+            let device = matrix_device(&app, Some("operate")).await;
+            let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+            let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+            for (path, list) in [
+                ("/api/decisions?limit=500", "queue"),
+                ("/api/decisions/history?limit=500", "history"),
+            ] {
+                let read = |auth: &[(header::HeaderName, String)]| {
+                    let (app, auth) = (app.clone(), auth.to_vec());
+                    async move {
+                        let response = matrix_call(&app, "GET", path, &auth, None).await;
+                        assert_eq!(response.status(), StatusCode::OK, "{path}");
+                        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        (
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                            bytes.len(),
+                        )
+                    }
+                };
+                let ((owner, _), (phone_answer, phone_len)) =
+                    (read(&bearer).await, read(&phone).await);
+                if shown && list == "queue" {
+                    // Within a tenth of the page's byte budget.
+                    let budget = crate::decision_queue::MAX_QUEUE_BYTES;
+                    assert!(phone_len > budget * 9 / 10, "{phone_len}");
+                }
+                let (owner_n, owner_cut, owner_tails) = section(&owner, list);
+                let (n, cut, tails) = section(&phone_answer, list);
+                assert_eq!((n, cut), (owner_n, owner_cut), "{path} {flag:?}");
+                assert!(owner_tails.iter().all(|t| *t == tail), "{path}");
+                if list == "queue" {
+                    assert_eq!((n, cut), (count, false), "{path} {flag:?}");
+                }
+                assert_eq!(tails.len(), n, "{path} {flag:?}");
+                let expected = if shown {
+                    tail.as_str()
+                } else {
+                    crate::collaboration::redact::PLACEHOLDER
+                };
+                assert!(tails.iter().all(|t| t == expected), "{path} {flag:?}");
+            }
+        }
+    }
+
+    /// An ordinary question on the fixture's Fleet host, in project `ws`.
+    async fn ask_on(store: &CollaborationStore, session: &str, body: &str) -> String {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let console = super::super::external_work::relay_console;
+        let mut from = console();
+        from.console = false;
+        from.agent_session_id = session.into();
+        from.pane = "%7".into();
+        store
+            .create(
+                from,
+                console(),
+                NewRequest {
+                    human_action: Some(HumanAction::Choice),
+                    expects_reply: true,
+                    body: body.into(),
+                    workspace_id: Some("ws".into()),
+                    work_id: Some("w1".into()),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn owner_get(app: &Router, uri: &str) -> Value {
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(app, "GET", uri, &bearer, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        body_json(response).await
+    }
+
+    /// Snooze the project of request `id` from an operator read of `board`.
+    async fn owner_snooze(app: &Router, board: &Value, id: &str) {
+        let card = crate::home_board::cards(board, "needs_you")
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{board}"))
+            .clone();
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/triage",
+            &bearer,
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+    }
+
+    fn still_snoozed(board: &Value, id: &str) {
+        let snoozed = crate::home_board::cards(board, "deferred")
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("woken: {board}"));
+        assert!(snoozed.get("snooze_wake").is_none(), "{snoozed}");
+    }
+
+    /// The snooze of request `id`'s card on `board`: its wake reason, or
+    /// `None` while it is still snoozed.
+    fn wake_of(board: &Value, id: &str) -> Option<String> {
+        ["needs_you", "deferred"]
+            .into_iter()
+            .flat_map(|lane| crate::home_board::cards(board, lane))
+            .find(|card| card["entry"]["request_id"] == id || card["request_id"] == id)
+            .unwrap_or_else(|| panic!("{board}"))
+            .pointer("/snooze_wake/reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    async fn local_review(state: &AppState) {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewTarget};
+        state
+            .reviews
+            .create(NewReview {
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: "s".into(),
+                },
+                summary: "check".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// 99 questions in project `ws` on this host and two reviews: both
+    /// pages are cut at 100 cards. The operator snoozes `ws`; a new
+    /// question arrives (on both pages: questions come before reviews). A
+    /// paired device's read, before any operator read, wakes the snooze:
+    /// it is evaluated on the operator's board, whoever reads.
+    #[tokio::test]
+    async fn a_devices_read_wakes_a_snooze_on_a_cut_page() {
+        let (state, app, _, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&state.collaboration, "sess-0", "Question 0?").await;
+        for n in 1..99 {
+            ask_on(
+                &state.collaboration,
+                &format!("sess-{n}"),
+                &format!("Question {n}?"),
+            )
+            .await;
+        }
+        local_review(&state).await;
+        local_review(&state).await;
+        let owner = owner_get(&app, "/api/home").await;
+        owner_snooze(&app, &owner, &first).await;
+        ask_on(&state.collaboration, "sess-new", "A new question?").await;
+        state.home_sources.forget_boards().await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(wake_of(&device, &first).as_deref(), Some("your_turn"));
+    }
+
+    /// The Fleet host's device read fails while the operator's works: a
+    /// paired device snoozes project `ws` from its board, which holds none
+    /// of that host's cards. The snooze takes its baseline from the
+    /// operator's board, so the operator's next read, nothing changed,
+    /// leaves it snoozed.
+    #[tokio::test]
+    async fn a_devices_snooze_takes_the_operators_baseline() {
+        let (state, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
+        ask_on(&remote, "sess-r", "Remote?").await;
+        let local = ask_on(&state.collaboration, "sess-l", "Local?").await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let shown = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&shown, "needs_you")
+            .find(|card| card["entry"]["request_id"] == local.as_str())
+            .unwrap_or_else(|| panic!("{shown}"))
+            .clone();
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(wake_of(&owner, &local), None);
+    }
+
+    /// A Fleet host's project holds one question. The operator's reads of
+    /// that host fail while the device's works: the device snoozes the
+    /// project from its own page and the snooze is saved with an empty
+    /// baseline (never refused). Once the operator's read sees the question
+    /// again it is an addition to that baseline and, by main's rule, wakes
+    /// the snooze on every board.
+    #[tokio::test]
+    async fn a_device_snoozes_a_project_the_operators_read_missed() {
+        let (state, app, remote, timing_out) = fleet_fixture_failing(true).await;
+        let asked = ask_on(&remote, "sess-r", "Remote?").await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let shown = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&shown, "needs_you")
+            .find(|card| card["entry"]["request_id"] == asked.as_str())
+            .unwrap_or_else(|| panic!("{shown}"))
+            .clone();
+        let baseline =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        assert!(
+            !baseline.to_string().contains(asked.as_str()),
+            "the operator's read sees the question: {baseline}"
+        );
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+        timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(wake_of(&owner, &asked).as_deref(), Some("your_turn"));
+        state.home_sources.forget_boards().await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(wake_of(&device, &asked).as_deref(), Some("your_turn"));
+    }
+
+    /// 260 questions of 16 KiB in project `ws` whose bodies a device reads
+    /// as `[external]`: a device's page of 300 holds them all, the
+    /// operator's is cut on its bytes. The operator snoozes `ws` from its
+    /// own page; a device's read of the same page size, nothing changed,
+    /// leaves the snooze as it is.
+    #[tokio::test]
+    async fn a_devices_whole_page_never_wakes_an_owner_snooze_cut_by_bytes() {
+        let (state, _, _, _) = owner_snooze_fleet_fixture().await;
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        let first = ask_on(&state.collaboration, "sess-0", &body).await;
+        for n in 1..260 {
+            ask_on(&state.collaboration, &format!("sess-{n}"), &body).await;
+        }
+        // The operator's own page of 300, snoozed there (an HTTP body this
+        // large is past the test client's limit).
+        let raw = crate::dashboard::home::board(&state, 300).await;
+        let owner = state
+            .home_sources
+            .operator_board(raw.clone(), "owner", false, None)
+            .await;
+        assert_eq!(owner["decision_hosts"][0]["truncated"], true);
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap()
+            .clone();
+        let receipts = state
+            .home_sources
+            .snooze(
+                &owner,
+                "owner",
+                vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+                &raw,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+        state.home_sources.forget_boards().await;
+        let device =
+            crate::dashboard::home::device_board_source(&state, 300, "owner", false, None).await;
+        assert_eq!(wake_of(&device, &first), None);
+        let shown = device["decision_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["local"] == true)
+            .cloned()
+            .unwrap();
+        assert_eq!(shown["truncated"], false, "{shown}");
+    }
+
+    /// No cache cleared: a device's board is kept with only the first
+    /// question, a second ordinary question arrives, the operator reads a
+    /// page of 99 and snoozes the project, then reads the default page
+    /// within the reuse window. The operator's sample is its own read,
+    /// never the kept device board, so the second question does not read
+    /// as removed and the snooze does not wake.
+    #[tokio::test]
+    async fn an_owner_read_never_borrows_a_kept_device_sample() {
+        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&remote, "sess-a", "First?").await;
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            true,
+            None,
+        )
+        .await;
+        assert!(device.to_string().contains(&first), "{device}");
+        let second = ask_on(&remote, "sess-b", "Second?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        assert!(owner.to_string().contains(&second), "{owner}");
+        owner_snooze(&app, &owner, &first).await;
+        still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &first);
+    }
+
+    /// A Fleet host's read for a device (without external cards) times out
+    /// while the operator's plain read of it succeeds: the operator's board
+    /// is its own read's, equal to the board before the failure (cards,
+    /// coverage), and nothing wakes; a device's board does not cover that
+    /// host. With the read working again the snooze holds. Nothing
+    /// external is involved.
+    #[tokio::test]
+    async fn a_failed_fleet_membership_read_is_not_covered_and_never_wakes_a_snooze() {
+        let (state, app, remote, timing_out) = owner_snooze_fleet_fixture().await;
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        owner_snooze(&app, &owner, &asked).await;
+        let host = |board: &Value| {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == "new")
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let before = owner_get(&app, "/api/home?limit=98").await;
+        timing_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = owner_get(&app, "/api/home?limit=98").await;
+        // The operator's board is its own read's: the device's read failing
+        // changes neither its cards nor its coverage.
+        assert_eq!(host(&failed), host(&before));
+        assert_eq!(failed["lanes"], before["lanes"]);
+        assert!(
+            host(&failed)["unavailable"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{failed}"
+        );
+        assert!(!failed.to_string().contains("snooze_wake"), "{failed}");
+        still_snoozed(&failed, &asked);
+        // A device's board is its own read's: that host is not covered.
+        let (device, _) = crate::dashboard::home::device_raw_board(&state, 98, false).await;
+        assert!(
+            host(&device)["unavailable"]
+                .as_array()
+                .is_some_and(|unavailable| !unavailable.is_empty()),
+            "{device}"
+        );
+        timing_out.store(false, std::sync::atomic::Ordering::SeqCst);
+        still_snoozed(&owner_get(&app, "/api/home?limit=97").await, &asked);
+        still_snoozed(&owner_get(&app, "/api/decisions/turn").await, &asked);
+    }
+
+    /// A filtering Fleet host's ordinary question naming an external row's
+    /// id: the read that decides the board's cards gives it in a device's
+    /// words (the id redacted), and the operator's board still reads it in
+    /// the operator's own words, from its plain read of the same card; a
+    /// device never reads the id.
+    #[tokio::test]
+    async fn the_operator_reads_a_filtering_hosts_card_in_its_own_words() {
+        let (state, app, remote, _) = owner_snooze_fleet_fixture().await;
+        let named = "Can I proceed with xreq_18e7f3fc81ee47e8_36_x?";
+        let asked = ask_on(&remote, "sess-a", named).await;
+        let owner = owner_get(&app, "/api/home").await;
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == asked.as_str())
+            .unwrap_or_else(|| panic!("{owner}"))
+            .clone();
+        assert!(
+            card.to_string().contains("xreq_18e7f3fc81ee47e8_36_x"),
+            "{card}"
+        );
+        assert!(card.get("device_view").is_none(), "{card}");
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(shown.to_string().contains(asked.as_str()), "{shown}");
+        assert!(
+            !shown.to_string().contains("xreq_18e7f3fc81ee47e8_36_x"),
+            "{shown}"
+        );
+    }
+
+    /// The operator's external cards are cut or cannot be read: its board
+    /// says so for that host (`external_truncated`, `external_unavailable`,
+    /// and its counts are partial), apart from what its ordinary cards
+    /// covered, which a snooze compares; a device's copy shows neither.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two setups, each read from both boards
+    async fn the_operator_board_says_when_its_external_cards_are_incomplete() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let host = |board: &Value, alias: &str| -> Value {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == alias || (alias.is_empty() && host["local"] == true))
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        // 100 external questions on this host and no ordinary card: whole;
+        // a 101st: cut.
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let outside = |n: usize| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                let mut from = console();
+                from.console = false;
+                from.agent_session_id = format!("external:p1:e{n}");
+                from.pane = "%7".into();
+                collaboration
+                    .create(
+                        from,
+                        console(),
+                        NewRequest {
+                            human_action: Some(HumanAction::Choice),
+                            expects_reply: true,
+                            body: format!("Outside {n}?"),
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        for n in 0..100 {
+            outside(n).await;
+        }
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_collaboration(Arc::clone(&collaboration))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let whole = owner_get(&app, "/api/home").await;
+        assert!(
+            host(&whole, "").get("external_truncated").is_none(),
+            "{whole}"
+        );
+        assert_eq!(
+            whole["counts"]["coverage"], "complete",
+            "{}",
+            whole["decision_hosts"]
+        );
+        outside(100).await;
+        state.home_sources.forget_boards().await;
+        let owner = owner_get(&app, "/api/home").await;
+        let here = host(&owner, "");
+        assert_eq!(here["external_truncated"], true, "{here}");
+        assert_ne!(here["truncated"], true, "{here}");
+        assert_eq!(
+            owner["counts"]["coverage"], "partial",
+            "{}",
+            owner["counts"]
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(!shown.to_string().contains("external_truncated"), "{shown}");
+        assert!(
+            !shown.to_string().contains("external_unavailable"),
+            "{shown}"
+        );
+
+        // A Fleet host whose filtered read works and whose plain and
+        // external-only reads fail.
+        let (state, app, remote, failing) = fleet_fixture_failing(true).await;
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let owner = owner_get(&app, "/api/home?limit=99").await;
+        assert_eq!(
+            owner["counts"]["coverage"], "complete",
+            "{}",
+            owner["decision_hosts"]
+        );
+        owner_snooze(&app, &owner, &asked).await;
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = owner_get(&app, "/api/home?limit=98").await;
+        let new = host(&failed, "new");
+        assert!(
+            new["external_unavailable"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.is_empty()),
+            "{new}"
+        );
+        // The operator's own read failed: its ordinary cards are not
+        // covered either, as on main.
+        assert!(
+            new["unavailable"]
+                .as_array()
+                .is_some_and(|reasons| !reasons.is_empty()),
+            "{new}"
+        );
+        assert_eq!(
+            failed["counts"]["coverage"], "partial",
+            "{}",
+            failed["counts"]
+        );
+        // Not covered, so its card is not counted as removed: nothing wakes,
+        // and with the read working again the snooze holds.
+        assert!(!failed.to_string().contains("snooze_wake"), "{failed}");
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(
+            !shown.to_string().contains("external_unavailable"),
+            "{shown}"
+        );
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.home_sources.forget_boards().await;
+        still_snoozed(&owner_get(&app, "/api/home?limit=97").await, &asked);
+    }
+
+    /// A filtering Fleet host's question changes between the device's read
+    /// and the operator's plain read: the two generations are never mixed.
+    /// The operator's board shows its own read's generation (words and
+    /// keys), as on main; a device's board shows its read's.
+    #[tokio::test]
+    async fn a_card_changed_between_two_fleet_reads_is_never_mixed() {
+        for keyed in [true, false] {
+            card_changed_between_fleet_reads(keyed).await;
+        }
+    }
+
+    /// [`a_card_changed_between_two_fleet_reads_is_never_mixed`]; without
+    /// `keyed`, neither read carries keys (no install key on that host).
+    async fn card_changed_between_fleet_reads(keyed: bool) {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asked = ask_on(&remote, "sess-a", "Merge it?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        let mut queue = crate::decision_queue::read_pending_for(
+                            &reviews,
+                            &store,
+                            &[],
+                            limit,
+                            true,
+                            external,
+                        )
+                        .await;
+                        let mut value = serde_json::to_value(&queue).unwrap();
+                        for item in value["items"].as_array_mut().unwrap() {
+                            if !keyed {
+                                item.as_object_mut().unwrap().remove("card_keys");
+                            }
+                            // The plain read sees the question's next
+                            // generation.
+                            if external == ExternalCards::Include {
+                                item["body"] = json!("Merge it now, or rebase first?");
+                                if keyed {
+                                    item["card_keys"]["revision"] = json!("next-generation");
+                                }
+                            }
+                        }
+                        queue = serde_json::from_value(value).unwrap();
+                        Ok(FleetCommandResult::decision_queue(queue))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let card = |board: &Value| -> Value {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| {
+                    card["entry"]["request_id"] == asked.as_str()
+                        || card["request_id"] == asked.as_str()
+                })
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let owner = card(&owner_get(&app, "/api/home").await);
+        state.home_sources.forget_boards().await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = card(&home_as(&app, &device).await);
+        // The operator's board is its own read's generation, as on main;
+        // the device's is its own read's. Neither mixes the two.
+        assert!(
+            owner.to_string().contains("rebase first"),
+            "{keyed}: {owner}"
+        );
+        assert!(
+            !shown.to_string().contains("rebase first"),
+            "{keyed}: {shown}"
+        );
+        if keyed {
+            assert_ne!(owner["later_revision"], shown["later_revision"]);
+        }
+    }
+
+    /// 500 older external questions ahead of 100 ordinary ones on this
+    /// host: external cards take no slot of the page that decides which
+    /// ordinary cards the board holds, so a paired device's Home holds all
+    /// 100, the push sender's badge counts 100, and the operator's board
+    /// holds the same 100 beside its external cards.
+    #[tokio::test]
+    async fn external_cards_never_push_ordinary_cards_off_the_board() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let ask = |session: String, body: String| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                let mut from = console();
+                from.console = false;
+                from.agent_session_id = session;
+                from.pane = "%7".into();
+                collaboration
+                    .create(
+                        from,
+                        console(),
+                        NewRequest {
+                            human_action: Some(HumanAction::Choice),
+                            expects_reply: true,
+                            body,
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        for n in 0..500 {
+            ask(format!("external:p1:e{n}"), format!("Outside {n}?")).await;
+        }
+        let mut ordinary = Vec::new();
+        for n in 0..100 {
+            ordinary.push(ask(format!("sess-{n}"), format!("Merge {n}?")).await);
+        }
+        let state = state_with_token(MATRIX_TOKEN).with_collaboration(Arc::clone(&collaboration));
+        let app = router(state.clone());
+        let held = |board: &Value| -> usize {
+            ordinary
+                .iter()
+                .filter(|id| {
+                    crate::home_board::cards(board, "needs_you").any(|card| {
+                        card["entry"]["request_id"] == id.as_str()
+                            || card["request_id"] == id.as_str()
+                    })
+                })
+                .count()
+        };
+        let device = matrix_device(&app, Some("operate")).await;
+        let phone = [(header::AUTHORIZATION, format!("Bearer {device}"))];
+        let response = matrix_call(&app, "GET", "/api/decisions/turn", &phone, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let shown = body_json(response).await;
+        assert_eq!(held(&shown), 100, "{shown}");
+        assert_eq!(shown["counts"]["your_turn"], 100);
+        assert!(!shown.to_string().contains("Outside "), "{shown}");
+        // The push sender's badge: the board it counts.
+        let (badge, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert_eq!(held(&badge), 100);
+        assert_eq!(badge["counts"]["your_turn"], 100);
+        let owner = owner_get(&app, "/api/home").await;
+        assert_eq!(held(&owner), 100);
+        assert!(owner.to_string().contains("Outside "), "{owner}");
+    }
+
+    /// This host with one ordinary review in project `ws`, stored before
+    /// summaries were classified (no `summary_external`): a paired device
+    /// reads its summary generic, the operator reads it as stored. Returns
+    /// the router, a paired `operate` device's token and the review id.
+    async fn legacy_review_app() -> (Router, String, String) {
+        legacy_review_app_with(false).await
+    }
+
+    /// [`legacy_review_app`]; `no_key`: this install's key cannot be read.
+    async fn legacy_review_app_with(no_key: bool) -> (Router, String, String) {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
+        let reviews = ReviewStore::in_memory();
+        if no_key {
+            reviews.break_card_key().await;
+            assert!(reviews.card_key().await.is_none());
+        }
+        let id = reviews
+            .create(NewReview {
+                target: ReviewTarget::Work {
+                    workspace: "ws".into(),
+                    work: "w1".into(),
+                    alias: None,
+                    pipeline_generation: None,
+                },
+                summary: "Check the parser change".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        reviews.forget_summary_class(&id).await;
+        let app = router(state_with_token(MATRIX_TOKEN).with_reviews(reviews));
+        let device = matrix_device(&app, Some("operate")).await;
+        (app, device, id)
+    }
+
+    fn as_bearer(token: &str) -> [(header::HeaderName, String); 1] {
+        [(header::AUTHORIZATION, format!("Bearer {token}"))]
+    }
+
+    /// `/api/home` for the operator (`MATRIX_TOKEN`), `/api/device/home`
+    /// for a device.
+    async fn home_as(app: &Router, token: &str) -> Value {
+        let uri = if token == MATRIX_TOKEN {
+            "/api/home"
+        } else {
+            "/api/device/home"
+        };
+        let response = matrix_call(app, "GET", uri, &as_bearer(token), None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        body_json(response).await
+    }
+
+    fn review_card<'a>(board: &'a Value, lane: &str, id: &str) -> Option<&'a Value> {
+        // A device's board lists a card's entry fields on the card itself.
+        crate::home_board::cards(board, lane).find(|card| {
+            card["entry"]["id"] == id || (card["kind"] == "review" && card["id"] == id)
+        })
+    }
+
+    async fn snooze_review_as(app: &Router, token: &str, id: &str) {
+        let board = home_as(app, token).await;
+        let card = review_card(&board, "needs_you", id).unwrap_or_else(|| panic!("{board}"));
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(token),
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+    }
+
+    async fn later_review_as(app: &Router, token: &str, id: &str) {
+        let board = home_as(app, token).await;
+        let card = review_card(&board, "needs_you", id).unwrap_or_else(|| panic!("{board}"));
+        let response = matrix_call(
+            app,
+            "POST",
+            "/api/decisions/later",
+            &as_bearer(token),
+            Some(
+                json!({"id": card["authority"], "revision": card["later_revision"],
+                        "choice": "until_change"}),
+            ),
+        )
+        .await;
+        let status = response.status();
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            body_json(response).await
+        );
+    }
+
+    fn deferred_unwoken(board: &Value, id: &str) {
+        let card =
+            review_card(board, "deferred", id).unwrap_or_else(|| panic!("returned: {board}"));
+        assert!(card.get("snooze_wake").is_none(), "{card}");
+        assert!(review_card(board, "needs_you", id).is_none(), "{board}");
+    }
+
+    /// An ordinary review stored before summaries were classified reads
+    /// generic on a device, yet the operator's board and a device's board,
+    /// each built on its own, give it the same revision and snooze event
+    /// (the keyed ones its host attached from the review as stored): a
+    /// snooze on either side stays snoozed on the other.
+    #[tokio::test]
+    async fn a_legacy_review_snoozed_on_one_side_stays_snoozed_on_the_other() {
+        for (snoozer, reader) in [(true, false), (false, true)] {
+            let (app, device, id) = legacy_review_app().await;
+            let token = |operator: bool| {
+                if operator {
+                    MATRIX_TOKEN
+                } else {
+                    device.as_str()
+                }
+            };
+            let shown = home_as(&app, &device).await;
+            let card = review_card(&shown, "needs_you", &id).unwrap_or_else(|| panic!("{shown}"));
+            assert_eq!(card["summary"], "Result for review", "{card}");
+            let owner = home_as(&app, MATRIX_TOKEN).await;
+            let owner_card = review_card(&owner, "needs_you", &id).unwrap();
+            assert_eq!(owner_card["entry"]["summary"], "Check the parser change");
+            assert_eq!(card["later_revision"], owner_card["later_revision"]);
+            snooze_review_as(&app, token(snoozer), &id).await;
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+            deferred_unwoken(&home_as(&app, token(snoozer)).await, &id);
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+        }
+    }
+
+    /// A queue card's legacy revision (an unkeyed digest of its stored
+    /// text) reaches the operator only: every answer to a paired device
+    /// leaves it out, the device's queue and boards included.
+    #[tokio::test]
+    async fn a_device_never_reads_a_cards_legacy_revision() {
+        let (app, device, _) = legacy_review_app().await;
+        let owner = matrix_call(
+            &app,
+            "GET",
+            "/api/decisions",
+            &as_bearer(MATRIX_TOKEN),
+            None,
+        )
+        .await;
+        assert!(body_json(owner)
+            .await
+            .to_string()
+            .contains("legacy_revision"));
+        for uri in ["/api/decisions", "/api/device/home", "/api/decisions/turn"] {
+            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await.to_string();
+            assert!(body.contains("card_keys"), "{uri}: {body}");
+            assert!(!body.contains("legacy_revision"), "{uri}: {body}");
+        }
+    }
+
+    /// A work or agent unit carries the same keyed revision on the
+    /// operator's board and a device's, each built apart, and a device's
+    /// answer never carries the unit's legacy revision.
+    #[tokio::test]
+    async fn an_agent_unit_has_the_same_keys_on_both_boards() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-1".into(),
+            surface: None,
+            pane: Some("%4".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: "fix the toast".into(),
+                at,
+            })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id,
+                level: crate::event::NotificationLevel::NeedsInput,
+                message: "Which toast should I fix?".into(),
+                at,
+            })
+            .await;
+        let app = router(state);
+        let device_token = matrix_device(&app, Some("operate")).await;
+        let units = |board: &Value| -> Vec<Value> {
+            board["lanes"]
+                .as_object()
+                .into_iter()
+                .flat_map(|lanes| lanes.values())
+                .filter_map(|lane| lane["groups"].as_array())
+                .flatten()
+                .filter_map(|group| group["items"].as_array())
+                .flatten()
+                .filter(|card| card["id"] == "agent:this host:unit-1")
+                .cloned()
+                .collect()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let shown = home_as(&app, &device_token).await;
+        let (owner_units, device_units) = (units(&owner), units(&shown));
+        assert_eq!(owner_units.len(), 1, "{owner}");
+        assert_eq!(device_units.len(), 1, "{shown}");
+        let keyed = owner_units[0]["card_keys"]["revision"].as_str().unwrap();
+        assert_eq!(owner_units[0]["later_revision"], keyed);
+        assert_eq!(device_units[0]["later_revision"], keyed, "{shown}");
+        assert!(!shown.to_string().contains("legacy_revision"), "{shown}");
+    }
+
+    /// A Later mark saved before units carried keys moves only to the unit
+    /// it was saved for: a device's board takes a unit's legacy revision
+    /// and its keyed one from the same snapshot, never from an operator's
+    /// board kept from before the unit changed, so a mark on the old
+    /// question does not defer the replaced one.
+    #[tokio::test]
+    async fn a_legacy_later_mark_never_moves_to_a_changed_unit() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-3".into(),
+            surface: None,
+            pane: Some("%6".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let ask = |message: &str| AgentEvent::NotificationFired {
+            id: id.clone(),
+            level: crate::event::NotificationLevel::NeedsInput,
+            message: message.into(),
+            at,
+        };
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state.store.apply(&ask("Which toast should I fix?")).await;
+        // The operator's board, kept for two seconds, shows the old question.
+        let kept =
+            crate::dashboard::home::shared_board(&state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["id"] == "agent:this host:unit-3")
+                .cloned()
+        };
+        let old = unit(&kept, "needs_you").unwrap_or_else(|| panic!("{kept}"));
+        let legacy = old["card_keys"]["legacy_revision"].as_str().unwrap();
+        state
+            .home_sources
+            .later_for_test("owner", old["authority"].as_str().unwrap(), legacy)
+            .await;
+        state
+            .store
+            .apply(&ask("Which colour should the toast be?"))
+            .await;
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("operate")).await;
+        let shown = home_as(&app, &device).await;
+        assert!(unit(&shown, "deferred").is_none(), "{shown}");
+        let card = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(
+            card["focus"]["state_entered_at"],
+            old["focus"]["state_entered_at"]
+        );
+        // The unchanged unit would have stayed deferred: the mark holds.
+        state.home_sources.forget_boards().await;
+        let fresh =
+            crate::dashboard::home::shared_board(&state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let now = unit(&fresh, "needs_you").unwrap();
+        state
+            .home_sources
+            .later_for_test(
+                "owner",
+                now["authority"].as_str().unwrap(),
+                now["card_keys"]["legacy_revision"].as_str().unwrap(),
+            )
+            .await;
+        state.home_sources.forget_boards().await;
+        let shown = home_as(&app, &device).await;
+        assert!(unit(&shown, "deferred").is_some(), "{shown}");
+    }
+
+    /// A provider approval a device never gets (its input names an external
+    /// row) is an external part of the unit: the operator's revision covers
+    /// it and a device's never does, so a second such approval changes the
+    /// operator's revision only. A device's Later on the unit hides it on
+    /// devices only: the operator keeps the approval in Your turn.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the approval set up, then both boards over three reads
+    async fn a_hidden_provider_approval_is_the_operators_part_of_the_unit() {
+        use crate::collaboration::{Participant, RoomId};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::register;
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let id = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "approves".into(),
+            surface: None,
+            pane: Some("%41".into()),
+            tmux_socket: None,
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(2);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id: id.clone(),
+                level: NotificationLevel::NeedsChoice,
+                message: "Run cargo test?".into(),
+                at,
+            })
+            .await;
+        let _first = register(
+            id.clone(),
+            "Bash".into(),
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        let operate = matrix_device(&matrix.app, Some("operate")).await;
+        let unit = |board: &Value| {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| card["source"]["session_id"] == "approves")
+                .cloned()
+                .unwrap_or_else(|| panic!("{board}"))
+        };
+        let read = |token: String| {
+            let (app, sources) = (matrix.app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                unit(&home_as(&app, &token).await)
+            }
+        };
+        let (owner, shown) = (read(MATRIX_TOKEN.into()).await, read(operate.clone()).await);
+        assert!(!shown.to_string().contains(&external), "{shown}");
+        assert_ne!(shown["later_revision"], owner["later_revision"]);
+        assert_eq!(owner["has_provider_approval"], true, "{owner}");
+        // A device never learns that one is there.
+        assert!(shown.get("has_provider_approval").is_none(), "{shown}");
+        let _second = register(
+            id,
+            "Bash".into(),
+            json!({"command": format!("rm result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        let (after, now) = (read(MATRIX_TOKEN.into()).await, read(operate.clone()).await);
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        assert_eq!(now["later_revision"], shown["later_revision"]);
+        // A device's Later hides it on devices only.
+        let request = serde_json::from_value(json!({
+            "id": now["authority"], "revision": now["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(state, "owner", request, false, true)
+            .await
+            .unwrap();
+        state.home_sources.forget_boards().await;
+        let device = home_as(&matrix.app, &operate).await;
+        assert!(
+            crate::home_board::cards(&device, "needs_you")
+                .all(|card| card["source"]["session_id"] != "approves"),
+            "{device}"
+        );
+        state.home_sources.forget_boards().await;
+        let still = read(MATRIX_TOKEN.into()).await;
+        assert!(still.to_string().contains(&external), "{still}");
+    }
+
+    /// The first provider approval naming an external row appears on a
+    /// unit, then the last one goes: a device's revision of the unit, its
+    /// copy (no approval indicator) and a device's project snooze on it
+    /// never change, so the snooze never wakes. The operator's revision
+    /// changes both times, and the operator sees the approval while it is
+    /// there (the device's snooze hides the unit from the operator only
+    /// while it has no external part).
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // three states, both boards each
+    async fn the_first_and_last_hidden_approval_change_nothing_a_device_compares() {
+        use crate::collaboration::{Participant, RoomId};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::register;
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let id = crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: "approves-once".into(),
+            surface: None,
+            pane: Some("%42".into()),
+            tmux_socket: None,
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(2);
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state
+            .store
+            .apply(&AgentEvent::NotificationFired {
+                id: id.clone(),
+                level: NotificationLevel::NeedsInput,
+                message: "Which branch?".into(),
+                at,
+            })
+            .await;
+        let operate = matrix_device(&matrix.app, Some("operate")).await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["source"]["session_id"] == "approves-once")
+                .cloned()
+        };
+        let read = |token: String| {
+            let (app, sources) = (matrix.app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                home_as(&app, &token).await
+            }
+        };
+        let owner = unit(&read(MATRIX_TOKEN.into()).await, "needs_you").unwrap();
+        let shown = unit(&read(operate.clone()).await, "needs_you").unwrap();
+        assert_eq!(owner["later_revision"], shown["later_revision"]);
+        let response = matrix_call(
+            &matrix.app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(&operate),
+            Some(json!({"cards": [shown["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipts = body_json(response).await;
+        assert!(receipts[0].get("error").is_none(), "{receipts}");
+        // The device's snooze, on a unit with no external part, hides it
+        // on both boards; a device's copy never changes.
+        let device_unchanged = |board: &Value| {
+            let card = unit(board, "deferred").unwrap_or_else(|| panic!("{board}"));
+            assert_eq!(card["later_revision"], shown["later_revision"], "{card}");
+            assert!(card.get("snooze_wake").is_none(), "{card}");
+            assert!(card.get("has_provider_approval").is_none(), "{card}");
+            assert!(!card.to_string().contains(&external), "{card}");
+        };
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        assert!(unit(&board, "deferred").is_some(), "{board}");
+        let lease = register(
+            id,
+            "Bash".into(),
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        let with = unit(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_ne!(with["later_revision"], owner["later_revision"]);
+        assert_eq!(with["has_provider_approval"], true, "{with}");
+        assert!(with.to_string().contains(&external), "{with}");
+        drop(lease);
+        device_unchanged(&read(operate.clone()).await);
+        let board = read(MATRIX_TOKEN.into()).await;
+        let without = unit(&board, "deferred").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(without["later_revision"], owner["later_revision"]);
+        assert!(without.get("snooze_wake").is_none(), "{without}");
+    }
+
+    /// An ordinary helper waiting on an older Fleet host, which a device
+    /// reads without free text (so without the prompt that names its
+    /// parent): one board decides the units, so the device folds the helper
+    /// into its parent as the operator's board does, never a unit of its
+    /// own, and never shows the prompt.
+    #[tokio::test]
+    async fn an_older_hosts_waiting_helper_is_folded_on_a_device_too() {
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        for (session, pane) in [("lead", "%1"), ("helper", "%2")] {
+            remote_rows
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: session.into(),
+                        surface: None,
+                        pane: Some(pane.into()),
+                        cwd: None,
+                    },
+                    at: now,
+                })
+                .await;
+        }
+        let mut agents = remote_rows.snapshot().await;
+        let request = json!({"from": {"agent_session_id": "lead"}});
+        for agent in &mut agents {
+            if agent.session_id == "helper" {
+                agent.state = crate::AgentState::WaitingInput;
+                agent.last_prompt = Some(format!(
+                    "[tend] Claimed; secret review.\n--- peer request ---\n{request}\n--- end peer request ---"
+                ));
+            } else {
+                agent.state = crate::AgentState::Idle;
+            }
+        }
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // No relay answers: its queue read fails at once.
+        let (runtime, commands) = FleetRuntime::new(fleet);
+        drop(commands);
+        let app = router(
+            state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime)),
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let sessions = |board: &Value| -> Vec<(String, Vec<String>)> {
+            ["needs_you", "running", "finished"]
+                .into_iter()
+                .flat_map(|lane| {
+                    crate::home_board::cards(board, lane)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .filter(|card| card["source"]["kind"] == "agent")
+                .map(|card| {
+                    let helpers = card["helpers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|helper| helper["session_id"].as_str().map(str::to_owned))
+                        .collect();
+                    (
+                        card["source"]["session_id"].as_str().unwrap().to_owned(),
+                        helpers,
+                    )
+                })
+                .collect()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let shown = home_as(&app, &device).await;
+        let folded = vec![("lead".to_owned(), vec!["helper".to_owned()])];
+        assert_eq!(sessions(&owner), folded, "{owner}");
+        assert_eq!(sessions(&shown), folded, "{shown}");
+        assert!(!shown.to_string().contains("secret review"), "{shown}");
+    }
+
+    /// A waiting agent with a pending provider approval on an older Fleet
+    /// host (its relay cannot leave external cards out, so a device's board
+    /// never reads its queue), and the same host with its queue read
+    /// failing: the unit's revision is the same on the operator's board and
+    /// a device's, as no other host's approvals go into it on either.
+    #[tokio::test]
+    async fn an_older_hosts_provider_approval_keeps_one_revision_on_both_boards() {
+        for answers in [true, false] {
+            let remote_rows = crate::state::Store::shared();
+            let now = OffsetDateTime::now_utc();
+            remote_rows
+                .apply(&AgentEvent::Started {
+                    id: AgentId {
+                        tmux_socket: None,
+                        kind: AgentKind::Codex,
+                        session_id: "lead".into(),
+                        surface: None,
+                        pane: Some("%1".into()),
+                        cwd: None,
+                    },
+                    at: now,
+                })
+                .await;
+            let mut agents = remote_rows.snapshot().await;
+            agents[0].state = crate::AgentState::WaitingInput;
+            let mut host = fleet_host("mini", "test");
+            host.mode = crate::fleet::HostAccessMode::Control;
+            host.state = crate::fleet::FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into()];
+            host.remote = Some(crate::fleet::RemoteSnapshot {
+                revision: 1,
+                observed_at: now,
+                agents,
+                panes: Vec::new(),
+                sessions: Vec::new(),
+                backends: Vec::new(),
+                pipeline_runs: Vec::new(),
+                owned_tasks: Vec::new(),
+                projects: crate::home_board::ProjectObservation::default(),
+            });
+            let fleet = Arc::new(crate::fleet::FleetStore::new());
+            fleet.upsert_host(host).await;
+            let (runtime, mut commands) = FleetRuntime::new(fleet);
+            if answers {
+                let queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+                    "items": [{"kind": "agent_waiting", "session_id": "lead", "agent_kind": "codex",
+                        "pane": "%1", "state": "waiting_input", "since": now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                        "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                            "session_id": "lead", "tool": "Bash", "detail": "ls"}]}]
+                }))
+                .unwrap();
+                tokio::spawn(async move {
+                    while let Some(command) = commands.recv().await {
+                        let result = match command.operation {
+                            FleetOperation::DecisionQueue { .. } => Ok(
+                                crate::fleet::FleetCommandResult::decision_queue(queue.clone()),
+                            ),
+                            other => Err(format!("unexpected {other:?}")),
+                        };
+                        let _ = command.reply.send(result);
+                    }
+                });
+            } else {
+                drop(commands);
+            }
+            let state = state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime));
+            let app = router(state.clone());
+            let device = matrix_device(&app, Some("operate")).await;
+            let unit = |board: &Value| -> Value {
+                crate::home_board::cards(board, "needs_you")
+                    .find(|card| card["source"]["session_id"] == "lead")
+                    .unwrap_or_else(|| panic!("{board}"))
+                    .clone()
+            };
+            let owner = unit(&home_as(&app, MATRIX_TOKEN).await);
+            state.home_sources.forget_boards().await;
+            let shown = unit(&home_as(&app, &device).await);
+            assert!(owner["later_revision"].is_string(), "{owner}");
+            assert_eq!(
+                owner["later_revision"], shown["later_revision"],
+                "answers: {answers}"
+            );
+            if answers {
+                assert_eq!(owner["has_provider_approval"], true, "{owner}");
+            }
+        }
+    }
+
+    /// An idle agent on an older Fleet host that asked its person something
+    /// is Your Turn on a device's board too: the device reads the host's
+    /// rows without free text, but that the agent waits for a reply is kept
+    /// apart from the question, so it is not shown as finished.
+    #[tokio::test]
+    async fn an_older_hosts_asked_agent_is_your_turn_on_a_device() {
+        let remote_rows = crate::state::Store::shared();
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "asked".into(),
+            surface: None,
+            pane: Some("%7".into()),
+            cwd: None,
+        };
+        let now = OffsetDateTime::now_utc();
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: id.clone(),
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::Idle;
+        agents[0].awaiting_reply = Some(crate::state::AwaitingReply {
+            question: "Should I also fix the secret header?".into(),
+            since: now,
+        });
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        // No relay answers: its queue read fails at once.
+        let (runtime, commands) = FleetRuntime::new(fleet);
+        drop(commands);
+        let app = router(
+            state_with_token(MATRIX_TOKEN)
+                .with_reviews(crate::review::ReviewStore::in_memory())
+                .with_fleet(Some(runtime)),
+        );
+        let device = matrix_device(&app, Some("operate")).await;
+        let asked = |board: &Value| {
+            crate::home_board::cards(board, "needs_you")
+                .find(|card| card["source"]["session_id"] == "asked")
+                .cloned()
+        };
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let owner_card = asked(&owner).unwrap_or_else(|| panic!("{owner}"));
+        let shown = home_as(&app, &device).await;
+        let card = asked(&shown).unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(shown["counts"]["your_turn"], owner["counts"]["your_turn"]);
+        assert_eq!(card["later_revision"], owner_card["later_revision"]);
+        assert_eq!(card["headline"]["key"], "waits_for_answer", "{card}");
+        assert!(!shown.to_string().contains("secret header"), "{shown}");
+    }
+
+    /// An agent that replaces its question while it stays waiting for input
+    /// (a second notification, the same state since the same time) changes
+    /// its unit's keyed revision on both boards, so a snooze set before
+    /// wakes, as it did before units carried keys.
+    #[tokio::test]
+    async fn a_replaced_question_wakes_a_snoozed_agent_unit() {
+        let state =
+            state_with_token(MATRIX_TOKEN).with_reviews(crate::review::ReviewStore::in_memory());
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "unit-2".into(),
+            surface: None,
+            pane: Some("%5".into()),
+            cwd: Some("/w/tend".into()),
+        };
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let ask = |message: &str| AgentEvent::NotificationFired {
+            id: id.clone(),
+            level: crate::event::NotificationLevel::NeedsInput,
+            message: message.into(),
+            at,
+        };
+        state
+            .store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        state.store.apply(&ask("Which toast should I fix?")).await;
+        let (store, sources) = (state.store.clone(), state.home_sources.clone());
+        let app = router(state);
+        let device = matrix_device(&app, Some("operate")).await;
+        let unit = "agent:this host:unit-2";
+        let find = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["id"] == unit)
+                .cloned()
+        };
+        let before = home_as(&app, MATRIX_TOKEN).await;
+        let card = find(&before, "needs_you").unwrap_or_else(|| panic!("{before}"));
+        let shown_before = find(&home_as(&app, &device).await, "needs_you").unwrap();
+        let response = matrix_call(
+            &app,
+            "POST",
+            "/api/decisions/triage",
+            &as_bearer(MATRIX_TOKEN),
+            Some(json!({"cards": [card["triage"]], "action": "snooze_project"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let snoozed = home_as(&app, MATRIX_TOKEN).await;
+        assert!(find(&snoozed, "deferred").is_some(), "{snoozed}");
+        let entered = card["focus"]["state_entered_at"].clone();
+        store.apply(&ask("Which colour should the toast be?")).await;
+        // Not the boards kept for the last two seconds.
+        sources.forget_boards().await;
+        let owner = home_as(&app, MATRIX_TOKEN).await;
+        let woken = find(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+        assert_eq!(woken["focus"]["state"], "waiting_input");
+        assert_eq!(woken["focus"]["state_entered_at"], entered);
+        assert_ne!(woken["later_revision"], card["later_revision"]);
+        assert!(woken["snooze_wake"].is_object(), "{woken}");
+        let shown = find(&home_as(&app, &device).await, "needs_you").unwrap();
+        assert_ne!(shown["later_revision"], shown_before["later_revision"]);
+        assert_eq!(shown["later_revision"], woken["later_revision"]);
+    }
+
+    /// The same review deferred with Later on one side stays deferred on the
+    /// other: the mark holds the keyed revision both boards carry.
+    #[tokio::test]
+    async fn a_legacy_review_put_off_on_one_side_stays_put_off_on_the_other() {
+        for (marker, reader) in [(true, false), (false, true)] {
+            let (app, device, id) = legacy_review_app().await;
+            let token = |operator: bool| {
+                if operator {
+                    MATRIX_TOKEN
+                } else {
+                    device.as_str()
+                }
+            };
+            later_review_as(&app, token(marker), &id).await;
+            deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+            deferred_unwoken(&home_as(&app, token(marker)).await, &id);
+        }
+    }
+
+    /// This install's key cannot be read and an ordinary review stored
+    /// before summaries were classified reads generic on a device: its
+    /// cards still carry keys (this process's), so a Later mark or a
+    /// project snooze set on either board holds on the other, and on its
+    /// own, over repeated reads.
+    #[tokio::test]
+    async fn without_the_install_key_a_legacy_reviews_marks_hold_on_both_boards() {
+        for later in [true, false] {
+            for (marker, reader) in [(true, false), (false, true)] {
+                let (app, device, id) = legacy_review_app_with(true).await;
+                let token = |operator: bool| {
+                    if operator {
+                        MATRIX_TOKEN
+                    } else {
+                        device.as_str()
+                    }
+                };
+                let shown = home_as(&app, &device).await;
+                let card =
+                    review_card(&shown, "needs_you", &id).unwrap_or_else(|| panic!("{shown}"));
+                assert_eq!(card["summary"], "Result for review", "{card}");
+                if later {
+                    later_review_as(&app, token(marker), &id).await;
+                } else {
+                    snooze_review_as(&app, token(marker), &id).await;
+                }
+                for _ in 0..2 {
+                    deferred_unwoken(&home_as(&app, token(reader)).await, &id);
+                    deferred_unwoken(&home_as(&app, token(marker)).await, &id);
+                }
+            }
+        }
+    }
+
+    /// A waiting agent on an older Fleet host (a device's board never reads
+    /// its queue) with a provider approval whose input is an external wake:
+    /// the approval is the unit's external part though its details are not
+    /// actionable here, so a device's Later on the unit leaves it in the
+    /// operator's Your turn, the approval still marked.
+    #[tokio::test]
+    async fn a_remote_external_approval_survives_a_devices_later() {
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc();
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    tmux_socket: None,
+                    kind: AgentKind::Codex,
+                    session_id: "lead".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    cwd: None,
+                },
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::WaitingInput;
+        let mut host = fleet_host("mini", "test");
+        host.mode = crate::fleet::HostAccessMode::Control;
+        host.state = crate::fleet::FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into()];
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let wake = "[tend] a question from an external participant: which repo?";
+        let detail = json!({"command": "echo hi", "description": wake}).to_string();
+        let queue: crate::decision_queue::PendingQueue = serde_json::from_value(json!({
+            "items": [{"kind": "agent_waiting", "session_id": "lead", "agent_kind": "codex",
+                "pane": "%1", "state": "waiting_input", "since": now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "provider_approvals": [{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+                    "session_id": "lead", "tool": "Bash", "detail": detail}]}]
+        }))
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { .. } => Ok(
+                        crate::fleet::FleetCommandResult::decision_queue(queue.clone()),
+                    ),
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("operate")).await;
+        let unit = |board: &Value, lane: &str| {
+            crate::home_board::cards(board, lane)
+                .find(|card| card["source"]["session_id"] == "lead")
+                .cloned()
+        };
+        let read = |token: String| {
+            let (app, sources) = (app.clone(), state.home_sources.clone());
+            async move {
+                sources.forget_boards().await;
+                home_as(&app, &token).await
+            }
+        };
+        let shown = read(device.clone()).await;
+        let shown = unit(&shown, "needs_you").unwrap_or_else(|| panic!("{shown}"));
+        assert!(
+            !shown.to_string().contains("external participant"),
+            "{shown}"
+        );
+        let request = serde_json::from_value(json!({
+            "id": shown["authority"], "revision": shown["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, true)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let board = read(device.clone()).await;
+            assert!(unit(&board, "needs_you").is_none(), "{board}");
+            let owner = read(MATRIX_TOKEN.into()).await;
+            let own = unit(&owner, "needs_you").unwrap_or_else(|| panic!("{owner}"));
+            assert_eq!(own["has_provider_approval"], true, "{own}");
+        }
+    }
+
+    /// A Fleet host whose relay filters external cards, with one agent,
+    /// `lead`, waiting for input (its row `pending_command` when given):
+    /// its queue entry's provider approvals are whatever the returned cell
+    /// holds at each read. The state, router and cell.
+    async fn filtering_fleet_lead(
+        pending_command: Option<&str>,
+    ) -> (AppState, Router, Arc<std::sync::Mutex<Value>>) {
+        use crate::collaboration::ExternalCards;
+        let remote_rows = crate::state::Store::shared();
+        let now = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        remote_rows
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    tmux_socket: None,
+                    kind: AgentKind::Codex,
+                    session_id: "lead".into(),
+                    surface: None,
+                    pane: Some("%1".into()),
+                    cwd: None,
+                },
+                at: now,
+            })
+            .await;
+        let mut agents = remote_rows.snapshot().await;
+        agents[0].state = crate::AgentState::WaitingInput;
+        agents[0].pending_command = pending_command.map(str::to_owned);
+        // Its notification is the same text: a device's read of the wait
+        // words it generic when that names an external row.
+        agents[0].last_notification = pending_command.map(str::to_owned);
+        // Waiting since a minute after it started: a device's read of a
+        // wait it words generic says since the start instead.
+        let waited = now + time::Duration::minutes(1);
+        agents[0].state_entered_at = waited;
+        let relay_rows = agents.clone();
+        let mut host = fleet_host("new", "dev");
+        host.mode = crate::fleet::HostAccessMode::Control;
+        host.state = crate::fleet::FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        host.remote = Some(crate::fleet::RemoteSnapshot {
+            revision: 1,
+            observed_at: now,
+            agents,
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: crate::home_board::ProjectObservation::default(),
+        });
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        fleet.upsert_host(host).await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let approvals = Arc::new(std::sync::Mutex::new(json!([])));
+        let cell = Arc::clone(&approvals);
+        let since = waited
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { external, .. } => {
+                        let items = if external == ExternalCards::Only {
+                            json!([])
+                        } else {
+                            // `{"plain": .., "held": ..}`: the device's read
+                            // (`Hide`) was made before an approval came or went.
+                            let cards = cell.lock().unwrap().clone();
+                            let cards = match cards.get(if external == ExternalCards::Hide {
+                                "held"
+                            } else {
+                                "plain"
+                            }) {
+                                Some(read) => read.clone(),
+                                None => cards,
+                            };
+                            json!([{"kind": "agent_waiting", "session_id": "lead",
+                                "agent_kind": "codex", "pane": "%1", "state": "waiting_input",
+                                "since": since, "provider_approvals": cards}])
+                        };
+                        let mut queue: crate::decision_queue::PendingQueue =
+                            serde_json::from_value(json!({"items": items})).unwrap();
+                        // The relay's own device rewrite, as it reads it.
+                        if external == ExternalCards::Hide {
+                            crate::decision_queue::device_view(&mut queue, &relay_rows, &[]);
+                        }
+                        Ok(crate::fleet::FleetCommandResult::decision_queue(queue))
+                    }
+                    FleetOperation::DecisionHistory { .. } => {
+                        Ok(crate::fleet::FleetCommandResult::decision_history(
+                            serde_json::from_value(json!({"items": []})).unwrap(),
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_fleet(Some(runtime));
+        let app = router(state.clone());
+        (state, app, approvals)
+    }
+
+    /// `lead`'s unit in `lane` of `board`.
+    fn lead_card(board: &Value, lane: &str) -> Option<Value> {
+        crate::home_board::cards(board, lane)
+            .find(|card| card["source"]["session_id"] == "lead")
+            .cloned()
+    }
+
+    /// `token`'s Home, built afresh.
+    async fn fresh_home(state: &AppState, app: &Router, token: &str) -> Value {
+        state.home_sources.forget_boards().await;
+        home_as(app, token).await
+    }
+
+    /// A waiting agent on a Fleet host whose relay filters external cards
+    /// gets its first provider approval (an ordinary one) and nothing else
+    /// changes: the unit's revision changes on both boards, which both
+    /// show it, so the operator's Later on the unit wakes.
+    #[tokio::test]
+    async fn a_first_remote_approval_changes_a_units_revision() {
+        let (state, app, approvals) = filtering_fleet_lead(None).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(owner["later_revision"], shown["later_revision"]);
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        *approvals.lock().unwrap() = json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": "cargo test"}]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        let board = fresh_home(&state, &app, &device).await;
+        let now_shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(now_shown["has_provider_approval"], true, "{now_shown}");
+        assert_eq!(now_shown["later_revision"], after["later_revision"]);
+    }
+
+    /// A unit that already has an external part (its agent's row names an
+    /// external row, on a Fleet host whose relay filters) gets its first
+    /// provider approval, one naming an external row: the operator's Later
+    /// wakes (the operator's revision covers every approval it reads), and
+    /// a device's revision stays the same.
+    #[tokio::test]
+    async fn a_first_hidden_remote_approval_wakes_the_operators_later() {
+        let (state, app, approvals) =
+            filtering_fleet_lead(Some("tend msg wait xreq_0123456789abcdef_9_x")).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_ne!(owner["later_revision"], shown["later_revision"]);
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        let wake = "[tend] a question from an external participant: which repo?";
+        let detail = json!({"command": "echo hi", "description": wake}).to_string();
+        *approvals.lock().unwrap() = json!([{"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": detail}]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        let board = fresh_home(&state, &app, &device).await;
+        let now_shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(now_shown["later_revision"], shown["later_revision"]);
+        assert!(
+            now_shown.get("has_provider_approval").is_none(),
+            "{now_shown}"
+        );
+    }
+
+    /// An approval comes between the operator's read of a filtering Fleet
+    /// host and the device's (the device's read was made before it): the
+    /// wait is the same, the approvals are not, so the two reads are not
+    /// joined into one card with one read's approvals and the other's
+    /// wait, and the operator's Later on the unit wakes.
+    #[tokio::test]
+    async fn an_approval_between_the_two_reads_is_never_joined() {
+        let (state, app, approvals) = filtering_fleet_lead(None).await;
+        let device = matrix_device(&app, Some("operate")).await;
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let owner = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let request = serde_json::from_value(json!({
+            "id": owner["authority"], "revision": owner["later_revision"], "choice": "until_change",
+        }))
+        .unwrap();
+        super::super::home::set_later(&state, "owner", request, false, false)
+            .await
+            .unwrap();
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        assert!(lead_card(&board, "needs_you").is_none(), "{board}");
+        let card = json!({"id": "6f0d2c1e-8e44-4b5e-9a57-1f1f3c7b2a10",
+            "session_id": "lead", "tool": "Bash", "detail": "cargo test"});
+        *approvals.lock().unwrap() = json!({"plain": [card.clone()], "held": []});
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(after["has_provider_approval"], true, "{after}");
+        assert_ne!(after["later_revision"], owner["later_revision"]);
+        // The device's own board is its read: never the approval its read
+        // was made before, in any lane.
+        let board = fresh_home(&state, &app, &device).await;
+        for lane in ["needs_you", "deferred"] {
+            if let Some(shown) = lead_card(&board, lane) {
+                assert!(shown.get("has_provider_approval").is_none(), "{shown}");
+            }
+        }
+        // Its next read has the approval: it shows it, at the operator's
+        // revision.
+        *approvals.lock().unwrap() = json!([card]);
+        let board = fresh_home(&state, &app, MATRIX_TOKEN).await;
+        let after = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        let board = fresh_home(&state, &app, &device).await;
+        let shown = lead_card(&board, "needs_you").unwrap_or_else(|| panic!("{board}"));
+        assert_eq!(shown["has_provider_approval"], true, "{shown}");
+        assert_eq!(shown["later_revision"], after["later_revision"]);
+    }
+
+    /// A question that matched its asker's wait carries the moment of that
+    /// wait and the asker's socket ([`crate::decision_queue::AGENT_COPIED_FIELDS`]),
+    /// here for an external participant's wake answered back: a device's
+    /// queue and history never get either (its projection may have hidden
+    /// that wait), while the operator's queue keeps them as on main.
+    #[tokio::test]
+    async fn a_devices_queue_and_history_hold_nothing_copied_from_the_asker() {
+        use crate::collaboration::{NewRequest, RequestStatus};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asker = collaboration_participant("%1", "asker", "@1");
+        let console = Participant::console(asker.room.clone());
+        let waited = time::macros::datetime!(2026-12-14 00:00:00 UTC);
+        let wake = "[tend] a question from an external participant: which repo?";
+        let ask = || {
+            collaboration.create_from_pane(
+                asker.clone(),
+                console.clone(),
+                NewRequest {
+                    body: wake.into(),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(waited),
+            )
+        };
+        let open = ask().await.unwrap();
+        let answered = ask().await.unwrap();
+        collaboration
+            .reply(
+                &console,
+                &answered.id,
+                RequestStatus::Completed,
+                "tend".into(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_reviews(crate::review::ReviewStore::in_memory())
+            .with_collaboration(Arc::clone(&collaboration));
+        let app = router(state);
+        let device = matrix_device(&app, Some("operate")).await;
+        let copied = |body: &Value| {
+            ["source_wait_since", "from_socket"]
+                .iter()
+                .any(|field| body.to_string().contains(&format!("\"{field}\"")))
+        };
+        for (uri, id) in [
+            ("/api/decisions", &open.id),
+            ("/api/decisions/history", &answered.id),
+        ] {
+            let response = matrix_call(&app, "GET", uri, &as_bearer(&device), None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let body = body_json(response).await;
+            assert!(body.to_string().contains(id.as_str()), "{uri}: {body}");
+            assert!(!copied(&body), "{uri}: {body}");
+            let response = matrix_call(&app, "GET", uri, &as_bearer(MATRIX_TOKEN), None).await;
+            let body = body_json(response).await;
+            assert!(
+                body.to_string().contains("\"source_wait_since\""),
+                "{uri}: {body}"
+            );
+        }
+    }
+
+    /// A Fleet host's review diff holding a recorded external wake behind
+    /// its lines' `+`: the operator reads the diff as the host sent it; a
+    /// paired device reads that file's section as its `diff --git` line and
+    /// the placeholder (no content, no blob digest).
+    #[tokio::test]
+    async fn a_devices_review_diff_never_shows_a_recorded_wake() {
+        use crate::fleet::{FleetCommandResult, HostAccessMode};
+        use crate::review_evidence::{DiffStatus, DiffSummary, ReviewEvidenceDiff, CAPABILITY};
+        let store = Arc::new(crate::fleet::FleetStore::new());
+        let mut control = fleet_host("rtzr", "dev");
+        control.mode = HostAccessMode::Control;
+        control.capabilities.push(CAPABILITY.to_owned());
+        store.upsert_host(control).await;
+        let (runtime, mut commands) = FleetRuntime::new(store);
+        let app = router(state_with_token(MATRIX_TOKEN).with_fleet(Some(runtime)));
+        let device = matrix_device(&app, Some("operate")).await;
+        // A second file names an external id: the section stays, and the
+        // reader projection that follows redacts the id in it.
+        let named = format!(
+            "diff --git a/ok b/ok\n@@ -0,0 +1 @@\n+see {}\n",
+            crate::collaboration::redact::SAMPLE_IDENTITY
+        );
+        let diff = format!(
+            "diff --git a/log b/log\nindex 0000000..822cc2f\n--- a/log\n+++ b/log\n@@ -0,0 +1,3 @@\n+[tend] Update on your delegated work\n+muse says: the vendor list is private\n+@muse{}1 new update(s) on your assignment.\n{named}",
+            crate::collaboration::EXTERNAL_NOTICE_MARK
+        );
+        let sent = diff.clone();
+        let source = tokio::spawn(async move {
+            for _ in 0..2 {
+                let command = commands.recv().await.unwrap();
+                let FleetOperation::ReviewEvidenceDiff { review_id } = command.operation else {
+                    panic!("unexpected operation");
+                };
+                let evidence = ReviewEvidenceDiff {
+                    review_id,
+                    host: "local".into(),
+                    evidence: DiffStatus::Available {
+                        patch_digest: Some("d".repeat(64)),
+                        base_revision: "a".repeat(40),
+                        revision: "b".repeat(40),
+                        checkout_name: None,
+                        summary: DiffSummary::default(),
+                        files: Vec::new(),
+                        files_omitted: 0,
+                        private_paths_omitted: 0,
+                        diff: sent.clone(),
+                        truncated: false,
+                    },
+                };
+                command
+                    .reply
+                    .send(Ok(FleetCommandResult::review_evidence_diff(evidence)))
+                    .unwrap();
+            }
+        });
+        let uri = "/api/decisions/reviews/rv_fixture/evidence?host=rtzr";
+        let owner =
+            body_json(matrix_call(&app, "GET", uri, &as_bearer(MATRIX_TOKEN), None).await).await;
+        assert_eq!(owner["diff"], diff.as_str(), "{owner}");
+        let shown = body_json(matrix_call(&app, "GET", uri, &as_bearer(&device), None).await).await;
+        let text = shown["diff"].as_str().unwrap_or_else(|| panic!("{shown}"));
+        let filtered = crate::review_evidence::device_diff(&diff, false);
+        assert_eq!(
+            filtered,
+            format!("diff --git a/log b/log\n[external]\n{named}")
+        );
+        assert!(
+            text.starts_with("diff --git a/log b/log\n[external]\ndiff --git a/ok b/ok\n"),
+            "{text}"
+        );
+        assert_ne!(text, filtered, "the reader projection changed it");
+        assert!(
+            !text.contains(crate::collaboration::redact::SAMPLE_IDENTITY),
+            "{text}"
+        );
+        // The tree id and patch digest, which would confirm the hidden
+        // content, read on a device as a digest of the diff it receives,
+        // after both projections.
+        assert_eq!(owner["revision"], "b".repeat(40), "{owner}");
+        assert_eq!(owner["patch_digest"], "d".repeat(64), "{owner}");
+        let hash = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        };
+        assert_eq!(shown["revision"], hash.as_str(), "{shown}");
+        assert_eq!(shown["patch_digest"], hash.as_str(), "{shown}");
+        source.await.unwrap();
     }
 
     async fn older_fixture_relay(
@@ -4326,7 +8670,7 @@ mod tests {
                         }
                         Ok(result)
                     }
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         assert_eq!(command.host, "full");
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(
@@ -4568,7 +8912,7 @@ mod tests {
             while let Some(command) = commands.recv().await {
                 let liar = command.host == "liar";
                 let result = match command.operation {
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(&[], &[], Vec::new(), limit),
                         ))
@@ -4979,7 +9323,7 @@ mod tests {
         tokio::spawn(async move {
             while let Some(command) = commands.recv().await {
                 let result = match command.operation {
-                    FleetOperation::DecisionQueue { limit } => {
+                    FleetOperation::DecisionQueue { limit, .. } => {
                         Ok(FleetCommandResult::decision_queue(
                             crate::decision_queue::assemble_queue(&[], &[], Vec::new(), limit),
                         ))
@@ -5228,6 +9572,7 @@ mod tests {
                     submission: submission.clone(),
                     generation: None,
                 },
+                device: false,
             }),
             json!(FleetOperation::StartRecovery {
                 recovery: crate::collaboration::start_failed::StartRecovery {
@@ -5907,6 +10252,803 @@ mod tests {
         assert_eq!(reversed.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// `GET /api/collaboration` gives only the operator rows an external
+    /// participant is part of: a `public_read` visitor, a wrong token and a
+    /// paired device never see their participant or engagement ids, nor a
+    /// total that counts them.
+    #[tokio::test]
+    async fn collaboration_history_hides_external_rows_from_everyone_but_the_operator() {
+        use crate::collaboration::{NewRequest, Participant};
+        async fn seeded() -> Arc<CollaborationStore> {
+            let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+            seed_collaboration_requests(&collaboration).await;
+            let owner = collaboration_participant("%1", "implementer-session", "@7");
+            let endpoint = Participant::external("dots-participant", "eng-secret");
+            collaboration
+                .external_dispatch(
+                    owner.clone(),
+                    endpoint.clone(),
+                    NewRequest {
+                        kind: RequestKind::Task,
+                        body: "outside work".into(),
+                        expects_reply: true,
+                        task_contract: Some(crate::collaboration::TaskContract {
+                            version: 1,
+                            task_id: "T-1".into(),
+                            objective: "do it".into(),
+                            acceptance_criteria: vec!["done".into()],
+                            basis_revision: None,
+                            inputs: Vec::new(),
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            collaboration
+                .external_message(
+                    &endpoint,
+                    Participant::console(owner.room.clone()),
+                    "a question",
+                    ("webapp".into(), "ENG-7345".into()),
+                    uuid::Uuid::new_v4().to_string(),
+                    None,
+                )
+                .await
+                .unwrap();
+            collaboration
+        }
+        let get = |app: Router, auth: Option<String>| async move {
+            let mut builder = Request::builder().uri("/api/collaboration?limit=50");
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body_json(response).await
+        };
+        let hidden = |body: &Value| {
+            let text = body.to_string();
+            assert!(
+                !text.contains("dots-participant") && !text.contains("eng-secret"),
+                "{text}"
+            );
+            // The seed's five ordinary rows, and nothing for the two
+            // external ones.
+            assert_eq!(body["pagination"]["total"], 5, "{body}");
+        };
+
+        let public = router(public_read_state("secret").with_collaboration(seeded().await));
+        hidden(&get(public.clone(), None).await);
+        hidden(&get(public.clone(), Some("Bearer invalid".into())).await);
+        let owner = get(public, Some("Bearer secret".into())).await;
+        assert_eq!(owner["pagination"]["total"], 7, "{owner}");
+        assert!(owner.to_string().contains("eng-secret"), "{owner}");
+
+        let app = router(state_with_token(MATRIX_TOKEN).with_collaboration(seeded().await));
+        let device = matrix_device(&app, Some("operate")).await;
+        let response = matrix_call(
+            &app,
+            "GET",
+            "/api/collaboration?limit=50",
+            &[(header::AUTHORIZATION, format!("Bearer {device}"))],
+            None,
+        )
+        .await;
+        // A device credential is refused here today (401); if a device read
+        // is ever allowed, it gets the hidden view.
+        if response.status() == StatusCode::OK {
+            hidden(&body_json(response).await);
+        } else {
+            let status = response.status();
+            assert!(status.is_client_error(), "{status}");
+        }
+    }
+
+    /// A reader who is not the operator finds no external row's id in any
+    /// field of a row it gets (a link, a withdrawn wake, a system ask's
+    /// covers, a supersession), nor matches a row by one with `q`; the
+    /// operator keeps them all.
+    #[tokio::test]
+    async fn public_history_carries_no_external_id_in_any_field() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let owner = collaboration_participant("%1", "implementer-session", "@7");
+        let assignment = collaboration
+            .external_dispatch(
+                owner.clone(),
+                Participant::external("dots-participant", "eng-secret"),
+                NewRequest {
+                    kind: RequestKind::Task,
+                    body: "outside work".into(),
+                    expects_reply: true,
+                    task_contract: Some(crate::collaboration::TaskContract {
+                        version: 1,
+                        task_id: "T-1".into(),
+                        objective: "do it".into(),
+                        acceptance_criteria: vec!["done".into()],
+                        basis_revision: None,
+                        inputs: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let child = collaboration
+            .create(
+                owner.clone(),
+                Participant::console(owner.room.clone()),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    body: "which repo?".into(),
+                    expects_reply: true,
+                    human_action: Some(HumanAction::Choice),
+                    parent_request_id: Some(assignment.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut other = child.clone();
+        other.id = "req_0000000000000000_7".into();
+        other.parent_request_id = None;
+        other.thread_id = Some(other.id.clone());
+        other.withdrew_reply_wakes = vec![assignment.clone()];
+        other.superseded_by = Some(assignment.clone());
+        other.system_ask = Some(crate::collaboration::system_asks::SystemAskState {
+            subject_session: "lead-1".into(),
+            covers: vec![assignment.clone(), "req_0000000000000000_8".into()],
+            ..Default::default()
+        });
+        collaboration.put_rows_for_test(&[other]).await;
+        let app = router(public_read_state("secret").with_collaboration(collaboration));
+        let get = |uri: String, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get("/api/collaboration?limit=50".into(), None).await;
+        assert_eq!(public["pagination"]["total"], 2, "{public}");
+        let text = public.to_string();
+        assert!(!text.contains(&assignment), "{text}");
+        assert!(
+            text.contains("req_0000000000000000_8"),
+            "other ids stay: {text}"
+        );
+        let owner = get("/api/collaboration?limit=50".into(), Some("Bearer secret")).await;
+        assert!(owner.to_string().contains(&assignment), "{owner}");
+        // A search by the id reads as one for an unknown id.
+        let search = |id: &str, auth| get(format!("/api/collaboration?q={id}"), auth);
+        let named = search(&assignment, None).await;
+        let unknown = search("req_0123456789abcdef_9", None).await;
+        assert_eq!(named["pagination"], unknown["pagination"], "{named}");
+        assert_eq!(named["requests"], unknown["requests"]);
+        assert!(
+            search(&assignment, Some("Bearer secret")).await["pagination"]["total"]
+                .as_u64()
+                .is_some_and(|total| total > 0)
+        );
+    }
+
+    /// A device's Home board classifies an agent's `recap` and
+    /// `last_response` whole before it takes their first line: a full-format
+    /// wake whose external marker is below its first line never becomes the
+    /// device's headline; the operator's board reads it as before.
+    #[tokio::test]
+    async fn a_device_home_headline_never_takes_the_first_line_of_a_wake() {
+        let wake = "[tend] Update on your delegated work\n@muse (external participant) posted 1 new update(s) on your assignment.";
+        for field in ["recap", "last_response"] {
+            let mut agent = crate::agent_locator::tests::agent("echoing", None);
+            match field {
+                "recap" => agent.recap = Some(wake.into()),
+                _ => agent.last_response = Some(wake.into()),
+            }
+            agent.state = crate::AgentState::Idle;
+            agent.started_at = OffsetDateTime::now_utc();
+            agent.last_activity_at = OffsetDateTime::now_utc();
+            agent.state_entered_at = OffsetDateTime::now_utc();
+            let state = public_read_state("secret");
+            state.store.hydrate(vec![agent]).await;
+            let owner =
+                crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+            assert!(
+                owner.to_string().contains("Update on your delegated work"),
+                "{field}: {owner}"
+            );
+            let (device, _) = crate::dashboard::home::device_raw_board(
+                &state,
+                crate::dashboard::home::DEFAULT_LIMIT,
+                false,
+            )
+            .await;
+            let text = device.to_string();
+            assert!(text.contains("echoing"), "{field}: {device}");
+            assert!(
+                !text.contains("Update on your delegated work") && !text.contains("muse"),
+                "{field}: {device}"
+            );
+        }
+    }
+
+    /// An id-free external wake prompt echoed in an agent's other free
+    /// text (`last_response`, `recap`) reaches a public `/api/events`
+    /// reader neither in the snapshot nor in a transition, as the JSON
+    /// routes hide it; the operator's frames carry it.
+    #[tokio::test]
+    async fn event_frames_hide_an_external_wake_in_any_agent_field() {
+        let wake = "[tend] Notice from console: @muse (external participant) posted an update";
+        let mut agent = crate::agent_locator::tests::agent("echoing", None);
+        agent.last_response = Some(wake.into());
+        agent.recap = Some(wake.into());
+        agent.state = crate::AgentState::Working;
+        agent.started_at = OffsetDateTime::now_utc();
+        agent.last_activity_at = OffsetDateTime::now_utc();
+        agent.state_entered_at = OffsetDateTime::now_utc();
+        let state = public_read_state("secret");
+        state.store.hydrate(vec![agent.clone()]).await;
+        let app = router(state.clone());
+        for (auth, hidden) in [(None, true), (Some("Bearer secret"), false)] {
+            let mut builder = Request::builder().uri("/api/events");
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let mut body = response.into_body().into_data_stream();
+            let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let first = String::from_utf8_lossy(&first);
+            assert!(first.contains("echoing"), "{first}");
+            assert_eq!(!first.contains("@muse"), hidden, "{first}");
+        }
+        let transition = |redact: bool| {
+            let frame = map_transition_recv_to_sse(
+                Ok(Transition {
+                    from: crate::AgentState::Idle,
+                    to: crate::AgentState::Working,
+                    agent: Arc::new(agent.clone()),
+                }),
+                redact,
+            );
+            format!("{frame:?}")
+        };
+        assert!(!transition(true).contains("@muse"), "{}", transition(true));
+        assert!(transition(false).contains("@muse"));
+    }
+
+    /// An agent whose last prompt is tend's wake about an external
+    /// participant's work (here in the earlier wording, as a snapshot or
+    /// prompt history saved before an upgrade hydrates it) keeps it for the
+    /// operator, and every other reader's response leaves the field out:
+    /// `/api/agents` and `/api/events` in `public_read`, a device's fleet
+    /// rows and its Home board.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every route that embeds an agent record
+    async fn external_wake_prompts_reach_only_the_operator() {
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready. Read it with tend_wait or `tend msg wait dispatch-secret-1`.";
+        let mut agent = crate::agent_locator::tests::agent("woken", None);
+        agent.last_prompt = Some(wake.into());
+        agent.state = crate::AgentState::Working;
+        agent.started_at = OffsetDateTime::now_utc();
+        agent.last_activity_at = OffsetDateTime::now_utc();
+        agent.state_entered_at = OffsetDateTime::now_utc();
+        let state = public_read_state("secret");
+        state.store.hydrate(vec![agent.clone()]).await;
+        let app = router(state.clone());
+        let get = |uri: &'static str, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get("/api/agents", None).await;
+        assert!(public["agents"][0].get("last_prompt").is_none(), "{public}");
+        assert_eq!(public["agents"][0]["agent_session_id"], "woken", "{public}");
+        let owner = get("/api/agents", Some("Bearer secret")).await;
+        assert_eq!(owner["agents"][0]["last_prompt"], wake, "{owner}");
+
+        // Every other read that embeds an agent record: a Fleet host's
+        // snapshot and a Work run's pane.
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        let mut host = fleet_host("mini", "test");
+        host.remote = Some(
+            serde_json::from_value(json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": [serde_json::to_value(&agent).unwrap()],
+                "panes": [], "sessions": [], "backends": [],
+            }))
+            .unwrap(),
+        );
+        fleet.upsert_host(host).await;
+        let (runtime, _commands) = FleetRuntime::new(fleet);
+        let reads = state.clone().with_fleet(Some(runtime));
+        let mut worker = crate::work::tests::agent("%7", crate::AgentState::Working);
+        worker.last_prompt = Some(wake.into());
+        state.store.hydrate(vec![worker]).await;
+        reads
+            .pane_cache
+            .get_or_refresh(|| async {
+                crate::tmux::scanner::ScanResult {
+                    panes: vec![crate::work::tests::pane("%7", "@1", true)],
+                    errors: Vec::new(),
+                    fetched_at: OffsetDateTime::now_utc(),
+                }
+            })
+            .await;
+        let app = router(reads);
+        for (uri, at) in [
+            ("/api/fleet", "/hosts/0/remote/agents/0"),
+            ("/api/works", "/works/0/runs/0/panes/0/agent"),
+        ] {
+            let read = |auth: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder().uri(uri);
+                    if let Some(auth) = auth {
+                        builder = builder.header(header::AUTHORIZATION, auth);
+                    }
+                    let response = app
+                        .oneshot(builder.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                    body_json(response).await
+                }
+            };
+            let public = read(None).await;
+            let row = public
+                .pointer(at)
+                .unwrap_or_else(|| panic!("{uri}: {public}"));
+            assert!(row.get("last_prompt").is_none(), "{uri}: {row}");
+            assert!(!public.to_string().contains("secret-1"), "{uri}: {public}");
+            let owner = read(Some("Bearer secret")).await;
+            assert_eq!(owner.pointer(at).unwrap()["last_prompt"], wake, "{uri}");
+        }
+        state.store.hydrate(vec![agent.clone()]).await;
+
+        // The event stream's first frame (the snapshot).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&first);
+        assert!(
+            first.contains("woken") && !first.contains("secret-1"),
+            "{first}"
+        );
+
+        // A device's fleet rows and Home board.
+        let rows = crate::dashboard::devices::operate_cut_for_test(&json!({"hosts": [
+            {"alias": "here", "remote": {"agents": [serde_json::to_value(&agent).unwrap()]}}
+        ]}));
+        assert!(
+            rows["hosts"][0]["remote"]["agents"][0]
+                .get("last_prompt")
+                .is_none(),
+            "{rows}"
+        );
+        let mut noticed = agent.clone();
+        noticed.session_id = "noticed".into();
+        noticed.last_prompt = Some(
+            "[tend:req_notice_1] @muse (external participant) posted 1 new update(s) on your assignment, latest #4.".into(),
+        );
+        state.store.hydrate(vec![agent.clone(), noticed]).await;
+        let owner_board =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        // The owner's board titles it from the prompt as it always has; a
+        // device's never does.
+        assert!(owner_board.to_string().contains("muse"), "{owner_board}");
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let text = board.to_string();
+        assert!(
+            !text.contains("secret-1") && !text.contains("muse"),
+            "{board}"
+        );
+    }
+
+    /// Another Fleet host's agents, for a reader other than the operator: a
+    /// host that classifies its own (`fleet_agent_public_view_v1`) has the
+    /// fields each record lists inside itself left out (and a record that
+    /// carries no list loses all free text); a host that does not loses all
+    /// free text. Public
+    /// `/api/fleet`, the device Fleet and the device Home board alike; the
+    /// operator reads every field. Two synthetic hosts, no relay or tendd.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two hosts, three readers
+    async fn other_hosts_agents_reach_non_operators_only_as_those_hosts_classify_them() {
+        let secret = "tend msg wait dispatch-remote-secret";
+        let row = |session: &str, omit: Option<&[&str]>| {
+            let mut agent = crate::agent_locator::tests::agent(session, None);
+            agent.pending_command = Some(secret.into());
+            agent.ai_title = Some(format!("title naming dispatch-remote-secret for {session}"));
+            agent.last_response = Some(format!("plain response of {session}"));
+            agent.state = crate::AgentState::Working;
+            agent.public_omit = omit.map(|fields| fields.iter().map(|f| (*f).to_owned()).collect());
+            serde_json::to_value(&agent).unwrap()
+        };
+        let fleet = Arc::new(crate::fleet::FleetStore::new());
+        let remote = |agents: Vec<Value>| {
+            serde_json::from_value(json!({
+                "revision": 1, "observed_at": "2026-12-14T00:00:00Z",
+                "agents": agents, "panes": [], "sessions": [], "backends": [],
+            }))
+            .unwrap()
+        };
+        let mut capable = fleet_host("current", "test");
+        capable.capabilities = vec![crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY.into()];
+        capable.remote = Some(remote(vec![
+            row("listed", Some(&["pending_command", "ai_title"])),
+            row("unlisted", None),
+        ]));
+        let mut older = fleet_host("older", "test");
+        // An older relay sends no list, and a list it did send is ignored.
+        older.remote = Some(remote(vec![row("old", Some(&["pending_command"]))]));
+        fleet.upsert_host(capable).await;
+        fleet.upsert_host(older).await;
+        let (runtime, _commands) = FleetRuntime::new(fleet);
+        let state = public_read_state("secret").with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let read = |uri: &'static str, auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                body_json(response).await
+            }
+        };
+        let agent_of = |snapshot: &Value, host: &str, session: &str| {
+            snapshot["hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["alias"] == host)
+                .and_then(|h| h["remote"]["agents"].as_array())
+                .and_then(|agents| {
+                    agents
+                        .iter()
+                        .find(|a| a["agent_session_id"] == session)
+                        .cloned()
+                })
+                .unwrap_or_else(|| panic!("{host}/{session}: {snapshot}"))
+        };
+        let public = read("/api/fleet", None).await;
+        assert!(
+            !public.to_string().contains("dispatch-remote-secret"),
+            "{public}"
+        );
+        assert!(!public.to_string().contains("public_omit"), "{public}");
+        let listed = agent_of(&public, "current", "listed");
+        assert_eq!(
+            listed["last_response"], "plain response of listed",
+            "{listed}"
+        );
+        assert_eq!(listed["state"], "working");
+        for (host, session) in [("current", "unlisted"), ("older", "old")] {
+            let agent = agent_of(&public, host, session);
+            assert!(agent.get("last_response").is_none(), "{agent}");
+            assert_eq!(agent["state"], "working", "{agent}");
+        }
+        let owner = read("/api/fleet", Some("Bearer secret")).await;
+        let listed = agent_of(&owner, "current", "listed");
+        assert_eq!(listed["pending_command"], secret, "{listed}");
+        assert_eq!(agent_of(&owner, "older", "old")["pending_command"], secret);
+
+        // A device's Fleet and Home board.
+        let mut snapshot = serde_json::to_value(
+            state
+                .fleet
+                .as_ref()
+                .unwrap()
+                .store
+                .snapshot_selected(None)
+                .await,
+        )
+        .unwrap();
+        crate::fleet::public_remote_agents(&mut snapshot);
+        let rows = crate::dashboard::devices::operate_cut_for_test(&snapshot);
+        assert!(
+            !rows.to_string().contains("dispatch-remote-secret"),
+            "{rows}"
+        );
+        assert!(
+            rows.to_string().contains("plain response of listed"),
+            "{rows}"
+        );
+        assert!(
+            !rows.to_string().contains("plain response of old"),
+            "{rows}"
+        );
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert!(
+            !board.to_string().contains("dispatch-remote-secret"),
+            "{board}"
+        );
+    }
+
+    /// A paired device's review decision answers with the review as the
+    /// device may read it: this host's with a summary stored from an external
+    /// wake prompt (before the upgrade) read as a generic one, a Fleet host's
+    /// not at all (the receipt says how it ended). The operator's answer
+    /// carries the stored summary.
+    #[tokio::test]
+    async fn a_devices_review_decision_never_returns_a_stored_wake_summary() {
+        use crate::review::{ActorKind, NewReview, ReviewActor, ReviewStore, ReviewTarget};
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.";
+        let reviews = ReviewStore::in_memory();
+        // A legacy wake in each of the review decision's free-text fields.
+        let field_wake =
+            "[tend] Notice from console: @muse (external participant) posted an update";
+        let asks = crate::decision::Decision {
+            needed: Some(field_wake.into()),
+            options: vec![field_wake.into()],
+            recommendation: Some(field_wake.into()),
+            ..crate::decision::Decision::default()
+        };
+        let file = |session: &str, decision: Option<crate::decision::Decision>| {
+            let reviews = reviews.clone();
+            let session = session.to_owned();
+            async move {
+                reviews
+                    .create(NewReview {
+                        target: ReviewTarget::Session {
+                            provider: None,
+                            session_id: session,
+                        },
+                        summary: wake.into(),
+                        anchor: None,
+                        idempotency_key: None,
+                        requested_by: ReviewActor {
+                            kind: ActorKind::Agent,
+                            label: None,
+                        },
+                        decision,
+                    })
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let (for_device, for_owner) = (file("s1", None).await, file("s2", None).await);
+        let (asks_device, asks_owner) = (
+            file("s3", Some(asks.clone())).await,
+            file("s4", Some(asks)).await,
+        );
+        let state = state_with_token(MATRIX_TOKEN).with_reviews(reviews);
+        let app = router(state.clone());
+        let device = matrix_device(&app, Some("decide")).await;
+        let decide = |id: String, auth: String| {
+            let app = app.clone();
+            async move {
+                let headers = [(header::AUTHORIZATION, auth)];
+                let body = json!({"disposition": "accepted", "generation": 1,
+                    "submission": uuid::Uuid::new_v4().to_string()});
+                let response = matrix_call(
+                    &app,
+                    "POST",
+                    &format!("/api/decisions/reviews/{id}"),
+                    &headers,
+                    Some(body),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let answer = decide(for_device, format!("Bearer {device}")).await;
+        assert_eq!(
+            answer["review"]["summary"],
+            crate::review::GENERIC_SUMMARY,
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains("secret-1"), "{answer}");
+        let answer = decide(for_owner, format!("Bearer {MATRIX_TOKEN}")).await;
+        assert_eq!(answer["review"]["summary"], wake, "{answer}");
+        // The decision's needed, options and recommendation too: generic
+        // for the device, as stored for the operator.
+        let answer = decide(asks_device, format!("Bearer {device}")).await;
+        assert!(!answer.to_string().contains("@muse"), "{answer}");
+        assert_eq!(
+            answer["review"]["decision"]["needed"],
+            crate::collaboration::redact::PLACEHOLDER,
+            "{answer}"
+        );
+        let mut answer = decide(asks_owner, format!("Bearer {MATRIX_TOKEN}")).await;
+        assert_eq!(answer["review"]["decision"]["recommendation"], field_wake);
+        // The device's own shaping, apart from the response backstop.
+        crate::dashboard::decisions::device_review_body(&mut answer, false);
+        assert!(!answer.to_string().contains("@muse"), "{answer}");
+        assert!(!answer.to_string().contains("secret-1"), "{answer}");
+
+        // A Fleet host's review never goes back to a device.
+        let mut remote = json!({"review": {"id": "rv_1", "summary": "plain"},
+            "host": "mini", "receipt": {"state": "recorded"}});
+        crate::dashboard::decisions::device_review_body(&mut remote, true);
+        assert!(remote.get("review").is_none(), "{remote}");
+        assert_eq!(remote["receipt"]["state"], "recorded");
+    }
+
+    /// Any field of an agent record that names an external row's id (here
+    /// `pending_command`, as an agent following a reply wake runs `tend msg
+    /// wait <id>`) is left out for every reader but the operator:
+    /// `/api/agents`, the event stream's snapshot and transitions, a
+    /// device's Home agent lines. An ordinary id stays.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // every reader of an agent record
+    async fn no_agent_field_names_an_external_row_to_anyone_but_the_operator() {
+        use crate::collaboration::{HumanAction, NewRequest};
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let console = super::super::external_work::relay_console;
+        let mut outside = console();
+        outside.console = false;
+        outside.agent_session_id = "external:p1:e1".into();
+        outside.pane = "%7".into();
+        let ask = || NewRequest {
+            human_action: Some(HumanAction::Choice),
+            body: "Which repo?".into(),
+            ..NewRequest::default()
+        };
+        let external = collaboration
+            .create(outside, console(), ask())
+            .await
+            .unwrap()
+            .id;
+        let mut inside = console();
+        inside.console = false;
+        inside.agent_session_id = "sess-a".into();
+        inside.pane = "%8".into();
+        let ordinary = collaboration
+            .create(inside, console(), ask())
+            .await
+            .unwrap()
+            .id;
+        let row = |session: &str, command: String| {
+            let mut agent = crate::agent_locator::tests::agent(session, None);
+            agent.pending_command = Some(command);
+            agent.state = crate::AgentState::Working;
+            agent.started_at = OffsetDateTime::now_utc();
+            agent.last_activity_at = OffsetDateTime::now_utc();
+            agent.state_entered_at = OffsetDateTime::now_utc();
+            agent
+        };
+        let reading = row("reading", format!("tend msg wait {external}"));
+        let plain = row("plain", format!("tend msg wait {ordinary}"));
+        let state = public_read_state("secret").with_collaboration(Arc::clone(&collaboration));
+        state
+            .store
+            .hydrate(vec![reading.clone(), plain.clone()])
+            .await;
+        let app = router(state.clone());
+        let get = |auth: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut builder = Request::builder().uri("/api/agents");
+                if let Some(auth) = auth {
+                    builder = builder.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let public = get(None).await;
+        let text = public.to_string();
+        assert!(!text.contains(external.as_str()), "{public}");
+        assert!(
+            text.contains(&format!("tend msg wait {ordinary}")),
+            "{public}"
+        );
+        assert!(text.contains("reading"), "the agent itself stays: {public}");
+        let owner = get(Some("Bearer secret")).await.to_string();
+        assert!(
+            owner.contains(&format!("tend msg wait {external}")),
+            "{owner}"
+        );
+
+        // The event stream: its snapshot, and a transition.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&first);
+        assert!(
+            first.contains("reading") && !first.contains(external.as_str()),
+            "{first}"
+        );
+        let transition = Transition {
+            from: crate::AgentState::Idle,
+            to: crate::AgentState::Working,
+            agent: Arc::new(reading.clone()),
+        };
+        let frame = map_transition_recv_to_sse(Ok(transition), true);
+        let frame = format!("{frame:?}");
+        assert!(!frame.contains(external.as_str()), "{frame}");
+
+        // A device's Home agent lines.
+        let (board, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert!(!board.to_string().contains(external.as_str()), "{board}");
+    }
+
     #[tokio::test]
     async fn the_server_proof_answers_without_a_credential_only_where_a_token_exists() {
         let get = |app: Router, uri: String| async move {
@@ -6340,6 +11482,426 @@ mod tests {
         );
     }
 
+    /// A paired device's queue never shows a waiting agent's message, or a
+    /// provider approval card's input, that names one of this host's
+    /// external rows (`tend msg wait <id>`): the message reads as generic,
+    /// the card is left out, and the device cannot decide it by id. The
+    /// operator reads both as they are; an ordinary card still reaches the
+    /// device.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // two agents, two readers, the decision
+    async fn a_device_never_gets_or_decides_agent_text_naming_an_external_row() {
+        use crate::collaboration::{ExternalCards, Participant, RoomId};
+        use crate::decision_queue::{read_pending_for, PendingItem};
+        use crate::event::{AgentEvent, NotificationLevel};
+        use crate::provider_approval::{register, Choice};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let external = state
+            .collaboration
+            .external_message(
+                &Participant::external("dots", "eng-1"),
+                Participant::console(room),
+                "which repo?",
+                ("ws".into(), "w1".into()),
+                uuid::Uuid::new_v4().to_string(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        let agent = |session: &str, pane: &str| crate::AgentId {
+            kind: crate::AgentKind::ClaudeCode,
+            session_id: session.into(),
+            surface: None,
+            pane: Some(pane.into()),
+            tmux_socket: None,
+            cwd: None,
+        };
+        let (reading, plain) = (agent("reading-ext", "%31"), agent("plain-card", "%32"));
+        // A message shortened inside the id (240 characters): classified
+        // before it is cut, or its cut-off start is redacted.
+        let cut = agent("cut-ext", "%33");
+        let at = time::OffsetDateTime::now_utc();
+        for (id, message) in [
+            (&reading, format!("Run tend msg wait {external}?")),
+            (&plain, "Run cargo test?".to_owned()),
+            (&cut, format!("{} {external}", "a".repeat(228))),
+        ] {
+            state
+                .store
+                .apply(&AgentEvent::Started { id: id.clone(), at })
+                .await;
+            state
+                .store
+                .apply(&AgentEvent::NotificationFired {
+                    id: id.clone(),
+                    level: NotificationLevel::NeedsChoice,
+                    message,
+                    at,
+                })
+                .await;
+        }
+        let (secret_card, _secret_answer) = register(
+            reading.clone(),
+            "Bash".into(),
+            // The id inside a larger word (`result-<id>`) is found too.
+            json!({"command": format!("cat result-{external}.json")}).to_string(),
+        )
+        .unwrap();
+        let (plain_card, _plain_answer) = register(
+            plain.clone(),
+            "Bash".into(),
+            json!({"command": "cargo test"}).to_string(),
+        )
+        .unwrap();
+        let agents = state.store.snapshot().await;
+        let read = |external_cards| {
+            read_pending_for(
+                &state.reviews,
+                &state.collaboration,
+                &agents,
+                50,
+                true,
+                external_cards,
+            )
+        };
+        let waiting = |queue: &crate::decision_queue::PendingQueue, session: &str| {
+            queue
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    PendingItem::AgentWaiting(entry) if entry.session_id == session => {
+                        Some(entry.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{session}: {queue:?}"))
+        };
+        let device = read(ExternalCards::Hide).await;
+        let text = serde_json::to_string(&device).unwrap();
+        assert!(!text.contains(&external), "{text}");
+        let entry = waiting(&device, "reading-ext");
+        assert_eq!(
+            entry.message.as_deref(),
+            Some(crate::decision_queue::GENERIC_WAITING_MESSAGE)
+        );
+        assert!(entry.provider_approvals.is_empty(), "{entry:?}");
+        // Classified on the whole line, before it is shortened.
+        let entry = waiting(&device, "cut-ext");
+        assert_eq!(
+            entry.message.as_deref(),
+            Some(crate::decision_queue::GENERIC_WAITING_MESSAGE),
+            "{entry:?}"
+        );
+        let entry = waiting(&device, "plain-card");
+        assert_eq!(entry.message.as_deref(), Some("Run cargo test?"));
+        assert_eq!(entry.provider_approvals.len(), 1, "{entry:?}");
+        let operator = read(ExternalCards::Include).await;
+        let entry = waiting(&operator, "reading-ext");
+        assert!(entry.message.unwrap().contains(&external));
+        assert_eq!(entry.provider_approvals.len(), 1);
+
+        let app = &matrix.app;
+        let post = |principal, id: uuid::Uuid, session: &str| {
+            let headers = matrix
+                .credentials
+                .iter()
+                .find(|(who, _)| *who == principal)
+                .unwrap();
+            let path = format!("/api/decisions/provider-permissions/{id}");
+            let body = json!({"session_id": session, "choice": Choice::Deny});
+            async move { matrix_call(app, "POST", &path, &headers.1, Some(body)).await }
+        };
+        assert_eq!(
+            post(OperateDevice, secret_card.id(), "reading-ext")
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post(OperateDevice, plain_card.id(), "plain-card")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post(OperatorBearer, secret_card.id(), "reading-ext")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    /// A question kept from a legacy full-format external progress wake (its
+    /// marker below the first line, and past an update's 600-character cut)
+    /// reads generic on every device and public path that shows its text: the
+    /// device queue (which Home and pushes are built from), the device Home,
+    /// the device history and the public collaboration projection's
+    /// `decision.needed`; the operator reads it as stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one question, every reader
+    async fn a_legacy_external_wake_question_reads_generic_on_device_and_public_paths() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant, RoomId};
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let state = &matrix.state;
+        let app = &matrix.app;
+        let creds = |who: Principal| {
+            matrix
+                .credentials
+                .iter()
+                .find(|(principal, _)| *principal == who)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let wake = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).\n\n\
+                    [tend:dispatch-secret-1] @muse (external participant) posted an update: done";
+        let room = RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        };
+        let mut sender = Participant::console(room.clone());
+        sender.console = false;
+        sender.agent_kind = crate::AgentKind::Codex;
+        sender.agent_session_id = "asker".into();
+        sender.pane = "%1".into();
+        let question = state
+            .collaboration
+            .create(
+                sender.clone(),
+                Participant::console(room),
+                NewRequest {
+                    body: wake.into(),
+                    human_action: Some(HumanAction::Choice),
+                    decision: Some(
+                        serde_json::from_value(json!({"needed": wake, "options": ["a", "b"]}))
+                            .unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        let update = format!(
+            "[tend:req_18e7f3fc81ee47e8_2] Notice from console. {}\n\
+             [tend:dispatch-secret-1] @muse (external participant) posted an update: more",
+            "x".repeat(700)
+        );
+        state
+            .collaboration
+            .update_request(&sender, &question, update)
+            .await
+            .unwrap();
+        let leaks = |text: &str| text.contains("@muse") || text.contains("Notice from console");
+        let get = |who: Principal, path: &'static str| {
+            let headers = creds(who);
+            async move {
+                let response = matrix_call(app, "GET", path, &headers, None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                body_json(response).await.to_string()
+            }
+        };
+        for path in ["/api/decisions", "/api/device/home"] {
+            let text = get(OperateDevice, path).await;
+            assert!(!leaks(&text), "{path}: {text}");
+            assert!(
+                text.contains(&question) || path == "/api/device/home",
+                "{path}: {text}"
+            );
+        }
+        let owner = get(OperatorBearer, "/api/decisions").await;
+        assert!(owner.contains("@muse"), "{owner}");
+        let public = get(ViewerSession, "/api/collaboration").await;
+        assert!(!leaks(&public), "{public}");
+        assert!(
+            public.contains(crate::decision_queue::GENERIC_QUESTION_TEXT),
+            "{public}"
+        );
+        // Answered: the device's history reads it generic too.
+        let console = Participant::console(RoomId {
+            host: "tmux".into(),
+            socket: Some("default".into()),
+            window_id: "@1".into(),
+        });
+        state
+            .collaboration
+            .reply_as_operator(
+                &console,
+                &question,
+                crate::collaboration::RequestStatus::Completed,
+                "a".into(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let history = get(OperateDevice, "/api/decisions/history").await;
+        assert!(history.contains(&question), "{history}");
+        assert!(!leaks(&history), "{history}");
+        let owner = get(OperatorBearer, "/api/decisions/history").await;
+        assert!(owner.contains("@muse"), "{owner}");
+    }
+
+    /// One legacy external wake per free-text field (body, `decision.needed`,
+    /// `recommendation`, an option, an update past its listing cut, the
+    /// answer): the device queue, the device history, a device's
+    /// submission receipt and the public collaboration projection never
+    /// show it; the operator reads it as stored.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one row per field, every reader
+    async fn a_legacy_external_wake_in_any_free_text_field_never_reaches_a_device_or_public_reader()
+    {
+        use crate::collaboration::{HumanAction, NewRequest, Participant, RequestStatus, RoomId};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Field {
+            Body,
+            Needed,
+            Recommendation,
+            Option,
+            Update,
+            Answer,
+        }
+        let wake = "[tend:req_18e7f3fc81ee47e8_1] Notice from console (dashboard).\n\n\
+                    [tend:dispatch-secret-1] @muse (external participant) posted an update: done";
+        let leaks = |text: &str| text.contains("@muse") || text.contains("Notice from console");
+        for field in [
+            Field::Body,
+            Field::Needed,
+            Field::Recommendation,
+            Field::Option,
+            Field::Update,
+            Field::Answer,
+        ] {
+            let matrix = home_matrix(DashboardAuthMode::Token).await;
+            let state = &matrix.state;
+            let app = &matrix.app;
+            let creds = |who: Principal| {
+                matrix
+                    .credentials
+                    .iter()
+                    .find(|(principal, _)| *principal == who)
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            let room = RoomId {
+                host: "tmux".into(),
+                socket: Some("default".into()),
+                window_id: "@1".into(),
+            };
+            let mut sender = Participant::console(room.clone());
+            sender.console = false;
+            sender.agent_kind = crate::AgentKind::Codex;
+            sender.agent_session_id = "asker".into();
+            sender.pane = "%1".into();
+            // An option is one line: the wake's marker line alone.
+            let text = |this: Field, plain: &str| match (this == field, this) {
+                (true, Field::Option) => wake.lines().last().unwrap().to_owned(),
+                (true, _) => wake.to_owned(),
+                (false, _) => plain.to_owned(),
+            };
+            let decision = json!({
+                "needed": text(Field::Needed, "Which one?"),
+                "options": ["first", text(Field::Option, "second")],
+                "recommendation": text(Field::Recommendation, "first"),
+            });
+            let question = state
+                .collaboration
+                .create(
+                    sender.clone(),
+                    Participant::console(room.clone()),
+                    NewRequest {
+                        body: text(Field::Body, "pick one"),
+                        human_action: Some(HumanAction::Choice),
+                        decision: Some(serde_json::from_value(decision).unwrap()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{field:?}: {error}"))
+                .id;
+            if field == Field::Update {
+                let update = format!(
+                    "[tend:req_18e7f3fc81ee47e8_2] Notice from console. {}\n\
+                     [tend:dispatch-secret-1] @muse (external participant) posted an update: more",
+                    "x".repeat(700)
+                );
+                state
+                    .collaboration
+                    .update_request(&sender, &question, update)
+                    .await
+                    .unwrap();
+            }
+            let get = |who: Principal, path: &'static str| {
+                let headers = creds(who);
+                async move {
+                    let response = matrix_call(app, "GET", path, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{path}");
+                    body_json(response).await.to_string()
+                }
+            };
+            if field != Field::Answer {
+                let device = get(OperateDevice, "/api/decisions").await;
+                assert!(device.contains(&question), "{field:?}: {device}");
+                assert!(!leaks(&device), "{field:?}: {device}");
+                // The operator's listing as before (an update cut at 600
+                // characters keeps only the wake's first line).
+                let owner = get(OperatorBearer, "/api/decisions").await;
+                assert!(leaks(&owner), "{field:?}: {owner}");
+            }
+            state
+                .collaboration
+                .reply_as_operator(
+                    &Participant::console(room),
+                    &question,
+                    RequestStatus::Completed,
+                    text(Field::Answer, "first"),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let history = get(OperateDevice, "/api/decisions/history").await;
+            assert!(history.contains(&question), "{field:?}: {history}");
+            assert!(!leaks(&history), "{field:?}: {history}");
+            let owner = get(OperatorBearer, "/api/decisions/history").await;
+            assert!(leaks(&owner), "{field:?}: {owner}");
+            let receipt = body_json(
+                matrix_call(
+                    app,
+                    "POST",
+                    "/api/decisions/submissions",
+                    &creds(OperateDevice),
+                    Some(json!({
+                        "kind": "request", "id": question,
+                        "submission": uuid::Uuid::new_v4().to_string(),
+                    })),
+                )
+                .await,
+            )
+            .await
+            .to_string();
+            assert!(
+                receipt.contains("answered_elsewhere"),
+                "{field:?}: {receipt}"
+            );
+            assert!(!leaks(&receipt), "{field:?}: {receipt}");
+            let public = get(ViewerSession, "/api/collaboration").await;
+            assert!(public.contains(&question), "{field:?}: {public}");
+            assert!(!leaks(&public), "{field:?}: {public}");
+        }
+    }
+
     /// Who asks, in the Home route matrix below.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Principal {
@@ -6609,6 +12171,461 @@ mod tests {
         }
     }
 
+    /// The device's own page assigns its cards: 300 local questions of
+    /// 16 KiB whose bodies a device reads `[external]`, each the console
+    /// person's. The operator's page is cut on the stored bodies; a
+    /// question only the device's page holds is in that person's Mine on a
+    /// device's board (its assignment comes from the device's page, never
+    /// the operator's).
+    #[tokio::test]
+    async fn a_device_only_card_is_in_its_assignees_mine() {
+        use crate::collaboration::{HumanAction, NewRequest, Participant};
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        cfg.login = Some(matrix_login());
+        cfg.login.as_mut().unwrap().owner_subject = Some("console-person".into());
+        let state = state_from(cfg);
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        for n in 0..300 {
+            state
+                .collaboration
+                .create(
+                    crate::collaboration::test_support::participant(
+                        &format!("%{n}"),
+                        &format!("sess-{n}"),
+                    ),
+                    Participant::operator_console(),
+                    NewRequest {
+                        body: body.clone(),
+                        human_action: Some(HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let sections = super::super::decisions::board_sections(&state, 300, false).await;
+        let owner_ids: std::collections::HashSet<String> = sections[0]["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["request_id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(owner_ids.len() < 300, "{}", owner_ids.len());
+        let person = sections[0]["queue"]["turn_people"]
+            .as_object()
+            .and_then(|people| people.values().next())
+            .and_then(|people| people[0].as_str())
+            .unwrap_or_else(|| panic!("{}", sections[0]["queue"]["turn_people"]))
+            .to_owned();
+        let board =
+            crate::dashboard::home::device_board_source(&state, 300, "owner", false, Some(&person))
+                .await;
+        let device_only: Vec<Value> = crate::home_board::cards(&board, "needs_you")
+            .filter(|card| {
+                card["entry"]["request_id"]
+                    .as_str()
+                    .is_some_and(|id| !owner_ids.contains(id))
+            })
+            .cloned()
+            .collect();
+        assert!(!device_only.is_empty(), "{board}");
+        assert!(
+            device_only.iter().all(|card| card["mine"] == true),
+            "{:?}",
+            device_only.first()
+        );
+    }
+
+    fn console_person_state() -> AppState {
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        cfg.login = Some(matrix_login());
+        cfg.login.as_mut().unwrap().owner_subject = Some("console-person".into());
+        state_from(cfg)
+    }
+
+    /// tendd's own item for a gone sender's reply to an assignment sent to
+    /// an external participant, assigned (a question to the console is its
+    /// person's): it stays in that person's Mine on the operator's Home,
+    /// its assignment coming from the external read; a device's page and
+    /// board are unchanged by it.
+    #[tokio::test]
+    async fn an_assigned_external_question_stays_in_the_operators_mine() {
+        let state = console_person_state();
+        let ordinary = ask_on(&state.collaboration, "sess-o", "Ordinary?").await;
+        let before = super::super::decisions::board_sections(&state, 100, false).await;
+        let mut from = super::super::external_work::relay_console();
+        from.console = false;
+        from.agent_session_id = "sess-gone".into();
+        from.pane = "%8".into();
+        let gone = state
+            .collaboration
+            .external_gone_sender_item_for_test(&from)
+            .await;
+        let sections = super::super::decisions::board_sections(&state, 100, false).await;
+        let owner = super::super::decisions::owner_sections(&sections);
+        // The console's person, as the ordinary question names them.
+        let people = &owner[0]["queue"]["turn_people"];
+        let person = people[format!("human_request:{ordinary}")][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{people}"))
+            .to_owned();
+        assert_eq!(
+            people[format!("human_request:{gone}")],
+            json!([person]),
+            "{people}"
+        );
+        state.home_sources.forget_boards().await;
+        let home = crate::dashboard::home::scoped_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            Some(&person),
+        )
+        .await;
+        let card = ["needs_you", "deferred", "waiting_on_you"]
+            .into_iter()
+            .flat_map(|lane| crate::home_board::cards(&home, lane))
+            .find(|card| card["entry"]["request_id"] == gone.as_str())
+            .unwrap_or_else(|| panic!("{home}"))
+            .clone();
+        assert_eq!(card["mine"], true, "{card}");
+        // A device's page and board never carry it.
+        let page = |sections: &[Value]| {
+            let (own, visible) = super::super::decisions::device_page_sections(sections);
+            let strip = |mut list: Vec<Value>| {
+                for section in &mut list {
+                    if let Some(items) = section["queue"]["items"].as_array_mut() {
+                        items.retain(|item| !super::super::external_work::is_external_item(item));
+                    }
+                }
+                list
+            };
+            (strip(own), visible)
+        };
+        assert_eq!(page(&before), page(&sections));
+        let device = crate::dashboard::home::device_board_source(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            "owner",
+            false,
+            Some(&person),
+        )
+        .await
+        .to_string();
+        assert!(!device.contains(gone.as_str()), "{device}");
+        assert!(!device.contains("external_turn_people"), "{device}");
+        let copy = super::super::decisions::device_sections(&sections);
+        assert!(copy[0].get("external_turn_people").is_none(), "{}", copy[0]);
+    }
+
+    /// Five external questions nobody can answer any more, on a page of
+    /// two: the operator's Home counts all five as `cant_answer` (the
+    /// external read's exact count added to the ordinary read's); a
+    /// device's board counts none of them.
+    #[tokio::test]
+    async fn every_unanswerable_external_question_is_counted_for_the_operator() {
+        let state = console_person_state();
+        let ordinary = ask_on(&state.collaboration, "sess-o", "Ordinary?").await;
+        state
+            .collaboration
+            .fold_for_test(
+                &ordinary,
+                crate::collaboration::subject_check::GoneCause::Ended,
+            )
+            .await;
+        for n in 0..5 {
+            let id = ask_on(
+                &state.collaboration,
+                &format!("external:p{n}:e{n}"),
+                "Outside?",
+            )
+            .await;
+            state
+                .collaboration
+                .fold_for_test(&id, crate::collaboration::subject_check::GoneCause::Ended)
+                .await;
+        }
+        let sections = super::super::decisions::board_sections(&state, 2, false).await;
+        let owner = super::super::decisions::owner_sections(&sections);
+        assert_eq!(owner[0]["queue"]["unanswerable_count"], 6, "{}", owner[0]);
+        let home = crate::dashboard::home::board(&state, 2).await;
+        assert_eq!(home["counts"]["cant_answer"], 6, "{}", home["counts"]);
+        let (own, visible) = super::super::decisions::device_page_sections(&sections);
+        assert_eq!(own[0]["queue"]["unanswerable_count"], 1, "{}", own[0]);
+        assert_eq!(visible[0]["queue"]["unanswerable_count"], 1);
+        let copy = super::super::decisions::device_sections(&sections);
+        assert_eq!(copy[0]["queue"]["unanswerable_count"], 1);
+        assert!(
+            copy[0].get("external_unanswerable_count").is_none(),
+            "{}",
+            copy[0]
+        );
+    }
+
+    /// Project `ws` snoozed on its only question; a second question arrives
+    /// there and no board is read. Returns the state and the snoozed
+    /// question's card as a device's board names it without deciding
+    /// anything (deferred there).
+    async fn snoozed_then_asked_again() -> (AppState, Value) {
+        let (state, _, _, _) = owner_snooze_fleet_fixture().await;
+        let first = ask_on(&state.collaboration, "sess-1", "First?").await;
+        // Old enough for Older and Stale.
+        state
+            .collaboration
+            .backdate_for_test(&first, time::Duration::days(8))
+            .await;
+        let raw =
+            crate::dashboard::home::board(&state, crate::dashboard::home::DEFAULT_LIMIT).await;
+        let owner = state
+            .home_sources
+            .operator_board(raw.clone(), "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&owner, "needs_you")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap()
+            .clone();
+        let receipts = state
+            .home_sources
+            .snooze(
+                &owner,
+                "owner",
+                vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+                &raw,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(receipts[0].error.is_none());
+        ask_on(&state.collaboration, "sess-2", "Second?").await;
+        state.home_sources.forget_boards().await;
+        let (raw, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        let view = state
+            .home_sources
+            .device_view(raw, "owner", false, None)
+            .await;
+        let card = crate::home_board::cards(&view, "deferred")
+            .find(|card| card["entry"]["request_id"] == first.as_str())
+            .unwrap_or_else(|| panic!("{view}"))
+            .clone();
+        (state, card)
+    }
+
+    /// [`snoozed_then_asked_again`]: a paired device acting on the snoozed
+    /// question, which the push for the new one shows woken, resolves it on
+    /// its board after the snooze is evaluated on the operator's board, as
+    /// Home would show it: woken, not deferred. Snoozing the project again:
+    #[tokio::test]
+    async fn a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let receipts = crate::dashboard::outside::batch(
+            &state,
+            "owner",
+            false,
+            true,
+            serde_json::from_value(json!({"cards": [card["triage"]], "action": "snooze_project"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].error.is_none(), "{receipts:?}");
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// previewing Dismiss seen: the woken question is an Older card there.
+    #[tokio::test]
+    async fn a_devices_dismiss_seen_reads_a_board_whose_snoozes_were_evaluated() {
+        let (state, _) = snoozed_then_asked_again().await;
+        let outcome = crate::dashboard::dismiss_seen::run(
+            &state,
+            "owner",
+            false,
+            true,
+            crate::home_board::dismiss::Request::Preview,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome
+                .eligible()
+                .iter()
+                .any(|target| target.kind == crate::home_board::dismiss::Kind::Card),
+            "{outcome:?}"
+        );
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// previewing Older from the Stale prompt.
+    #[tokio::test]
+    async fn a_devices_older_preview_reads_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let operator = crate::dashboard::older::Operator {
+            profile: "owner",
+            decide_only: false,
+            actor: "owner",
+            credential: "device:test",
+            surface: crate::collaboration_audit::DEVICE_SURFACE,
+        };
+        let preview = crate::dashboard::older::run(
+            &state,
+            &operator,
+            crate::collaboration::older::Request::PreviewStale {
+                cards: vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+            },
+        )
+        .await;
+        assert!(preview.is_ok(), "{preview:?}");
+    }
+
+    /// [`a_devices_write_resolves_on_a_board_whose_snoozes_were_evaluated`],
+    /// bringing the question back on demand (wait outside).
+    #[tokio::test]
+    async fn a_devices_wait_outside_resolves_on_a_board_whose_snoozes_were_evaluated() {
+        let (state, card) = snoozed_then_asked_again().await;
+        let found = crate::dashboard::outside::set(
+            &state,
+            "owner",
+            false,
+            true,
+            crate::collaboration::outside::Change {
+                authority: card["authority"].as_str().unwrap().to_owned(),
+                generation: 0,
+                waiting: None,
+            },
+        )
+        .await;
+        assert!(
+            !found
+                .as_ref()
+                .is_err_and(|error| error.contains("question changed")),
+            "{found:?}"
+        );
+    }
+
+    /// A filtering Fleet host whose read for a device is cut shorter than
+    /// the operator's plain read (one card of three, `truncated`): the
+    /// operator's board holds every card of its own read with that read's
+    /// coverage, as with no device read at all, and its external card once;
+    /// a device's board holds its own page, cut.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // a relay, then both boards and the sections
+    async fn a_shorter_device_read_never_changes_the_operators_board() {
+        use crate::collaboration::ExternalCards;
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let fleet = Arc::new(FleetStore::new());
+        let mut host = fleet_host("new", "dev");
+        host.mode = HostAccessMode::Control;
+        host.state = FleetHostState::Online;
+        host.node_id = Some(crate::fleet::NodeId::generate());
+        host.capabilities = vec![
+            crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+            crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+            crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+        ];
+        fleet.upsert_host(host).await;
+        let remote = CollaborationStore::in_memory(CollaborationOptions::default());
+        let mut asked = Vec::new();
+        for session in ["sess-a", "sess-b", "sess-c"] {
+            asked.push(ask_on(&remote, session, "Merge it?").await);
+        }
+        let outside = ask_on(&remote, "external:p1:e1", "Outside?").await;
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let store = Arc::clone(&remote);
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        let mut queue = crate::decision_queue::read_pending_for(
+                            &reviews,
+                            &store,
+                            &[],
+                            limit,
+                            true,
+                            external,
+                        )
+                        .await;
+                        // The device's read is cut on what it receives.
+                        if external == ExternalCards::Hide {
+                            queue.items.truncate(1);
+                            queue.truncated = true;
+                        }
+                        Ok(FleetCommandResult::decision_queue(queue))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_with_token(MATRIX_TOKEN)
+            .with_fleet(Some(runtime))
+            .with_reviews(crate::review::ReviewStore::in_memory());
+        let app = router(state.clone());
+        let host = |board: &Value| {
+            board["decision_hosts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|host| host["alias"] == "new")
+                .unwrap_or_else(|| panic!("{board}"))
+                .clone()
+        };
+        let ids = |board: &Value| -> std::collections::BTreeSet<String> {
+            crate::home_board::cards(board, "needs_you")
+                .filter_map(|card| card["entry"]["request_id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let owner = owner_get(&app, "/api/home").await;
+        let mut expected: std::collections::BTreeSet<String> = asked.iter().cloned().collect();
+        expected.insert(outside.clone());
+        assert_eq!(ids(&owner), expected, "{owner}");
+        // The external card once: from the external-only read, never also
+        // from the plain read.
+        let lanes = owner["lanes"].to_string();
+        assert_eq!(
+            lanes
+                .matches(&format!("\"request_id\":\"{outside}\""))
+                .count(),
+            1,
+            "{lanes}"
+        );
+        let sections = super::super::decisions::owner_sections(
+            &super::super::decisions::board_sections(
+                &state,
+                crate::dashboard::home::DEFAULT_LIMIT,
+                false,
+            )
+            .await,
+        );
+        let section = sections
+            .iter()
+            .find(|section| section["alias"] == "new")
+            .unwrap();
+        let held = section["queue"]["items"].to_string();
+        assert_eq!(
+            held.matches(&format!("\"request_id\":\"{outside}\""))
+                .count(),
+            1,
+            "{held}"
+        );
+        assert_ne!(host(&owner)["truncated"], true, "{owner}");
+        let (device, _) = crate::dashboard::home::device_raw_board(
+            &state,
+            crate::dashboard::home::DEFAULT_LIMIT,
+            false,
+        )
+        .await;
+        assert_eq!(ids(&device).len(), 1, "{device}");
+        assert_eq!(host(&device)["truncated"], true, "{device}");
+    }
+
     async fn person_fixture_queue(
         mut owner_cfg: DashboardConfig,
     ) -> crate::decision_queue::PendingQueue {
@@ -6836,7 +12853,7 @@ mod tests {
         }))
         .unwrap();
         // The local Mac and CLI dispatch the write as this actor.
-        super::super::home::set_later(&state, "owner", request, false)
+        super::super::home::set_later(&state, "owner", request, false, false)
             .await
             .unwrap();
         for (path, headers) in [
@@ -6856,6 +12873,538 @@ mod tests {
             email: Some("someone@example.com".into()),
         };
         assert_ne!(super::super::home::linked_operator(&state, &other), "owner");
+    }
+
+    const DEVICE_ROUTES: [&str; 6] = [
+        "/api/decisions?limit=1",
+        "/api/decisions",
+        "/api/decisions/history?limit=1",
+        "/api/decisions/history?closures=true",
+        "/api/device/home",
+        "/api/decisions/turn",
+    ];
+    /// A device answer without `generated_at`, with `external_waiting` taken
+    /// out and summed.
+    fn normalize_device_answer(value: &mut Value, waiting: &mut u64) {
+        match value {
+            Value::Object(object) => {
+                object.remove("generated_at");
+                if let Some(count) = object.remove("external_waiting") {
+                    *waiting += count.as_u64().unwrap_or(0);
+                }
+                object
+                    .values_mut()
+                    .for_each(|v| normalize_device_answer(v, waiting));
+            }
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|v| normalize_device_answer(v, waiting)),
+            _ => {}
+        }
+    }
+
+    /// A paired device's answers are the same with or without external cards
+    /// waiting or decided — page, `truncated`, counts, coverage, groups,
+    /// project revisions, history — on `/api/decisions`,
+    /// `/api/decisions/history`, `/api/device/home` and `/api/decisions/turn`.
+    /// Only `external_waiting` may differ, and only for a device whose person
+    /// the cards are for: the owner's phone (the host's console owner is every
+    /// question's recipient) counts them; a phone approved with the token
+    /// (no person) sees cards assigned to someone else and counts none.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, read before and after
+    async fn device_responses_are_the_same_with_or_without_external_cards() {
+        use crate::collaboration::{
+            ApprovalCredential, ApprovalDecision, HumanAction, NewRequest, OperatorApproval,
+        };
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login);
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        let state = state_from(cfg).with_collaboration(Arc::clone(&collaboration));
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_phone = matrix_device_approved_by(&app, Some("operate"), &session).await;
+        let token_phone = matrix_device_approved_by(&app, Some("operate"), &bearer).await;
+        let console = super::super::external_work::relay_console;
+        let sender = |session: &str| {
+            let mut from = console();
+            from.console = false;
+            from.agent_session_id = session.into();
+            from.pane = "%7".into();
+            from
+        };
+        // All in one workspace, so a project revision on the ordinary card
+        // would move if the external ones counted towards it.
+        let ask = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Approval),
+            body: body.into(),
+            workspace_id: Some("shared-ws".into()),
+            work_id: Some("w1".into()),
+            ..NewRequest::default()
+        };
+        let decide = |id: String| {
+            let collaboration = Arc::clone(&collaboration);
+            async move {
+                collaboration
+                    .reply_with_operator_approval(
+                        &console(),
+                        &id,
+                        "Recorded.".into(),
+                        OperatorApproval {
+                            decision: ApprovalDecision::Approved,
+                            recorded_by: "owner".into(),
+                            credential: ApprovalCredential::OperatorToken,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        // Ordinary work: an open question and a decided one.
+        // A choice (not an approval), so it carries a project revision.
+        let choice = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Choice),
+            expects_reply: true,
+            ..ask(body)
+        };
+        let open = collaboration
+            .create(sender("sess-a"), console(), choice("Merge it?"))
+            .await
+            .unwrap();
+        let done = collaboration
+            .create(sender("sess-b"), console(), ask("Ship it?"))
+            .await
+            .unwrap();
+        decide(done.id).await;
+        let read = |token: String| {
+            let app = app.clone();
+            async move {
+                let mut answers = Vec::new();
+                for route in DEVICE_ROUTES {
+                    let headers = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+                    let response = matrix_call(&app, "GET", route, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{route}");
+                    let mut body = body_json(response).await;
+                    let mut waiting = 0;
+                    normalize_device_answer(&mut body, &mut waiting);
+                    answers.push((route, body, waiting));
+                }
+                answers
+            }
+        };
+        let before = (
+            read(owner_phone.clone()).await,
+            read(token_phone.clone()).await,
+        );
+        assert!(
+            before.0[1].1.to_string().contains(&open.id),
+            "the phone sees ordinary work"
+        );
+        assert!(
+            before.0[5].1.to_string().contains("project_revision"),
+            "the turn board carries a project revision to compare: {}",
+            before.0[5].1
+        );
+        // External cards: an external participant's question, one nobody can
+        // answer any more, and a decided outbound approval (newest decision).
+        let question = collaboration
+            .create(
+                sender("external:dots"),
+                console(),
+                choice("secret question"),
+            )
+            .await
+            .unwrap();
+        let gone = collaboration
+            .create(sender("external:muse"), console(), ask("secret gone"))
+            .await
+            .unwrap();
+        collaboration
+            .fold_for_test(
+                &gone.id,
+                crate::collaboration::subject_check::GoneCause::Ended,
+            )
+            .await;
+        let approval = collaboration
+            .create(
+                sender(crate::collaboration::EXTERNAL_OUTBOUND_SESSION),
+                console(),
+                ask("secret send"),
+            )
+            .await
+            .unwrap();
+        decide(approval.id.clone()).await;
+        // The owner still sees them.
+        let owner =
+            body_json(matrix_call(&app, "GET", "/api/decisions", &bearer, None).await).await;
+        assert!(owner.to_string().contains(&question.id), "{owner}");
+        // Devices polling together share one board for a moment; a write
+        // forgets it. These cards arrived without one.
+        state.home_sources.forget_boards().await;
+        let after = (read(owner_phone).await, read(token_phone).await);
+        for (phone, (before, after)) in [
+            ("owner phone", (&before.0, &after.0)),
+            ("token phone", (&before.1, &after.1)),
+        ] {
+            for ((route, was, waited), (_, now, waits)) in before.iter().zip(after.iter()) {
+                assert_eq!(was, now, "{phone} {route}: the answer changed");
+                for id in [&question.id, &gone.id, &approval.id] {
+                    assert!(
+                        !now.to_string().contains(id.as_str()),
+                        "{phone} {route}: {now}"
+                    );
+                }
+                assert_eq!(*waited, 0, "{phone} {route}");
+                // The open external question waits on a decision; the one
+                // nobody can answer any more does not, and the decided
+                // approval is history.
+                let expected = match (phone, *route) {
+                    ("owner phone", r) if !r.starts_with("/api/decisions/history") => 1,
+                    _ => 0,
+                };
+                assert_eq!(*waits, expected, "{phone} {route}: external_waiting");
+            }
+        }
+    }
+
+    /// Per host alias, the `external_waiting` an answer carries.
+    fn waiting_by_host(value: &Value, out: &mut BTreeMap<String, u64>) {
+        match value {
+            Value::Object(object) => {
+                if let (Some(alias), Some(count)) = (
+                    object.get("alias").and_then(Value::as_str),
+                    object.get("external_waiting").and_then(Value::as_u64),
+                ) {
+                    *out.entry(alias.to_owned()).or_default() += count;
+                }
+                object.values().for_each(|v| waiting_by_host(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| waiting_by_host(v, out)),
+            _ => {}
+        }
+    }
+
+    /// [`device_responses_are_the_same_with_or_without_external_cards`] over
+    /// Fleet: a host whose relay filters (`fleet_decision_external_filter_v1`)
+    /// is asked for its queue and history without external cards and for
+    /// those cards alone (the count, tendd's own item about an external
+    /// participant's row included); an older relay is never read for a
+    /// device: its section is only `needs_update`, with no cards, history or
+    /// count. Either way a paired device's answers are the same with or
+    /// without them, except the filtering host's count. The owner still
+    /// reads the older host whole.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario, read before and after
+    async fn device_responses_from_fleet_hosts_are_the_same_with_or_without_external_cards() {
+        use crate::collaboration::{ExternalCards, HumanAction, NewRequest};
+        use crate::fleet::{FleetCommandResult, FleetHostState, FleetStore, HostAccessMode};
+        let mut cfg = DashboardConfig::loopback_default();
+        cfg.token = Some(MATRIX_TOKEN.into());
+        let mut login = matrix_login();
+        login.owner_subject = Some("route-matrix".into());
+        cfg.login = Some(login);
+        let stores: BTreeMap<&str, Arc<CollaborationStore>> = ["new", "old"]
+            .into_iter()
+            .map(|alias| {
+                (
+                    alias,
+                    CollaborationStore::in_memory(CollaborationOptions::default()),
+                )
+            })
+            .collect();
+        let fleet = Arc::new(FleetStore::new());
+        let mut here = fleet_host("here", "dev");
+        here.local = true;
+        fleet.upsert_host(here).await;
+        for alias in ["new", "old"] {
+            let mut host = fleet_host(alias, "dev");
+            host.mode = HostAccessMode::Control;
+            host.state = FleetHostState::Online;
+            host.node_id = Some(crate::fleet::NodeId::generate());
+            host.capabilities = vec![
+                crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+                crate::fleet::FLEET_DECISION_HISTORY_CAPABILITY.into(),
+            ];
+            if alias == "new" {
+                host.capabilities.extend([
+                    crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+                    crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+                ]);
+            }
+            fleet.upsert_host(host).await;
+        }
+        let (runtime, mut commands) = FleetRuntime::new(fleet);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let hosts = stores.clone();
+        tokio::spawn(async move {
+            let reviews = crate::review::ReviewStore::in_memory();
+            while let Some(command) = commands.recv().await {
+                let Some(store) = hosts.get(command.host.as_str()) else {
+                    let _ = command.reply.send(Err("no such host".into()));
+                    continue;
+                };
+                // An older relay knows no filter: it reads everything.
+                let old = command.host == "old";
+                let result = match command.operation {
+                    FleetOperation::DecisionQueue { limit, external } => {
+                        log.lock().unwrap().push((
+                            command.host.clone(),
+                            "queue",
+                            format!("{external:?}"),
+                        ));
+                        let external = if old {
+                            ExternalCards::Include
+                        } else {
+                            external
+                        };
+                        Ok(FleetCommandResult::decision_queue(
+                            crate::decision_queue::read_pending_for(
+                                &reviews,
+                                store,
+                                &[],
+                                limit,
+                                true,
+                                external,
+                            )
+                            .await,
+                        ))
+                    }
+                    FleetOperation::DecisionHistory {
+                        limit,
+                        include_closures,
+                        hide_external,
+                    } => {
+                        log.lock().unwrap().push((
+                            command.host.clone(),
+                            "history",
+                            format!("{hide_external:?}"),
+                        ));
+                        Ok(FleetCommandResult::decision_history(
+                            crate::decision_queue::read_history_for(
+                                &reviews,
+                                store,
+                                limit,
+                                true,
+                                include_closures,
+                                hide_external && !old,
+                            )
+                            .await,
+                        ))
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                };
+                let _ = command.reply.send(result);
+            }
+        });
+        let state = state_from(cfg).with_fleet(Some(runtime));
+        let app = router(state.clone());
+        let session = [
+            (
+                header::COOKIE,
+                state
+                    .operator
+                    .test_session_cookie(super::super::operator::Via::Group),
+            ),
+            (header::ORIGIN, MATRIX_PUBLIC.to_owned()),
+            (
+                header::HeaderName::from_static("x-tend-operator"),
+                "1".into(),
+            ),
+        ];
+        let bearer = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_phone = matrix_device_approved_by(&app, Some("operate"), &session).await;
+        let token_phone = matrix_device_approved_by(&app, Some("operate"), &bearer).await;
+        let console = super::super::external_work::relay_console;
+        let sender = |session: &str| {
+            let mut from = console();
+            from.console = false;
+            from.agent_session_id = session.into();
+            from.pane = "%7".into();
+            from
+        };
+        let ask = |body: &str| NewRequest {
+            human_action: Some(HumanAction::Approval),
+            body: body.into(),
+            workspace_id: Some("shared-ws".into()),
+            work_id: Some("w1".into()),
+            ..NewRequest::default()
+        };
+        // Ordinary work on both Fleet hosts.
+        let mut ordinary = Vec::new();
+        for store in stores.values() {
+            ordinary.push(
+                store
+                    .create(sender("sess-a"), console(), ask("Merge it?"))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let read = |token: String| {
+            let app = app.clone();
+            async move {
+                let mut answers = Vec::new();
+                for route in DEVICE_ROUTES {
+                    let headers = [(header::AUTHORIZATION, format!("Bearer {token}"))];
+                    let response = matrix_call(&app, "GET", route, &headers, None).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{route}");
+                    let mut body = body_json(response).await;
+                    let mut waits = BTreeMap::new();
+                    waiting_by_host(&body, &mut waits);
+                    normalize_device_answer(&mut body, &mut 0);
+                    answers.push((route, body, waits));
+                }
+                answers
+            }
+        };
+        let before = (
+            read(owner_phone.clone()).await,
+            read(token_phone.clone()).await,
+        );
+        // The filtering host's ordinary work reaches the phone; nothing of
+        // the older host's does, only that it needs an update.
+        let queue = before.0[1].1.to_string();
+        assert!(queue.contains(ordinary[0].as_str()), "{queue}");
+        for (route, answer, _) in before.0.iter().chain(before.1.iter()) {
+            assert!(
+                !answer.to_string().contains(ordinary[1].as_str()),
+                "{route}: {answer}"
+            );
+            let hosts = answer
+                .get("decision_hosts")
+                .or_else(|| answer.get("hosts"))
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{route}: {answer}"));
+            let old = hosts.iter().find(|h| h["alias"] == "old").unwrap();
+            assert_eq!(old["needs_update"], true, "{route}: {old}");
+            let new = hosts.iter().find(|h| h["alias"] == "new").unwrap();
+            assert!(new.get("needs_update").is_none(), "{route}: {new}");
+        }
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(host, _, external)| host != "old" || external == "Include"),
+            "a device's own board never asks the older relay; only the \
+             operator's board its snoozes are evaluated on reads it whole"
+        );
+        // External cards arrive on both Fleet hosts: an external
+        // participant's question and an outbound approval.
+        let mut external = Vec::new();
+        for store in stores.values() {
+            for session in [
+                "external:p1:e1",
+                crate::collaboration::EXTERNAL_OUTBOUND_SESSION,
+            ] {
+                external.push(
+                    store
+                        .create(sender(session), console(), ask("secret send"))
+                        .await
+                        .unwrap()
+                        .id,
+                );
+            }
+            // And tendd's own item for a gone sender's reply to an
+            // assignment sent to an external participant.
+            external.push(
+                store
+                    .external_gone_sender_item_for_test(&sender("sess-gone"))
+                    .await,
+            );
+        }
+        state.home_sources.forget_boards().await;
+        let after = (read(owner_phone).await, read(token_phone).await);
+        for (phone, (before, after)) in [
+            ("owner phone", (&before.0, &after.0)),
+            ("token phone", (&before.1, &after.1)),
+        ] {
+            for ((route, was, waited), (_, now, waits)) in before.iter().zip(after.iter()) {
+                assert_eq!(was, now, "{phone} {route}: the answer changed");
+                for id in &external {
+                    assert!(
+                        !now.to_string().contains(id.as_str()),
+                        "{phone} {route}: {now}"
+                    );
+                }
+                if route.starts_with("/api/decisions/history") {
+                    assert!(waits.is_empty(), "{phone} {route}: {waits:?}");
+                    continue;
+                }
+                // Unassigned approvals and the gone sender's item: each
+                // phone's, on the filtering host, on every route; whether the
+                // phone could decide them does not enter (the count points
+                // to the web or Mac).
+                let expected = 3;
+                assert_eq!(waited.get("new"), Some(&0), "{phone} {route}");
+                assert_eq!(waits.get("new"), Some(&expected), "{phone} {route}");
+                // The older relay has no count at all.
+                assert_eq!(waited.get("old"), None, "{phone} {route}");
+                assert_eq!(waits.get("old"), None, "{phone} {route}");
+            }
+        }
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(host, _, external)| host != "old" || external == "Include"),
+            "a device's own board never asks the older relay; only the \
+             operator's board its snoozes are evaluated on reads it whole"
+        );
+        // The owner reads the older host whole, as before; the gone
+        // sender's item is in the External group.
+        let owner =
+            body_json(matrix_call(&app, "GET", "/api/decisions", &bearer, None).await).await;
+        let text = owner.to_string();
+        for id in ordinary.iter().chain(external.iter()) {
+            assert!(text.contains(id.as_str()), "{id}: {owner}");
+        }
+        assert!(!text.contains("needs_update"), "{owner}");
+        let gone = owner["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|h| h["queue"]["items"].as_array().unwrap().iter())
+            .find(|item| item["request_id"] == external[2].as_str())
+            .unwrap();
+        assert_eq!(gone["external"], true, "{gone}");
+        assert_eq!(gone["group"], "external", "{gone}");
+        // The filtering relay was asked to leave them out (and for them
+        // alone, to count) for devices, and the plain read for the owner;
+        // the older one only the owner's plain read.
+        let asked = asked.lock().unwrap().clone();
+        let kinds = |host: &str| {
+            asked
+                .iter()
+                .filter(|(h, _, _)| h == host)
+                .map(|(_, list, filter)| format!("{list}:{filter}"))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            kinds("new"),
+            ["history:true", "queue:Hide", "queue:Include", "queue:Only"]
+                .map(str::to_owned)
+                .into()
+        );
+        assert_eq!(kinds("old"), ["queue:Include"].map(str::to_owned).into());
     }
 
     fn cache_control(response: &Response) -> Option<&str> {
@@ -6983,9 +13532,12 @@ mod tests {
     }
 
     /// An `operate` device marks Looks Good the way Home does: the key
-    /// comes from its own board, a stale key is refused, and the mark is
-    /// the Mac's record, so the operator's board shows it reviewed.
+    /// comes from its own board (of what its copy renders), a stale key is
+    /// refused, and the mark is the Mac's record at the unit's own key, so
+    /// it replays onto an earlier one and the operator's board shows it
+    /// reviewed.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one scenario: earlier record, mark, history
     async fn an_operate_device_marks_looks_good_on_the_boards_key() {
         let matrix = home_matrix(DashboardAuthMode::Token).await;
         let id = AgentId {
@@ -7032,6 +13584,26 @@ mod tests {
             .as_str()
             .expect("the device board carries the key");
         let id = unit["id"].as_str().unwrap();
+        // A Looks Good a build before the upgrade recorded for this unit,
+        // its summary taken from an agent's raw external wake prompt: the
+        // device's mark replays onto it and never reads that summary, nor
+        // does its history. The operator's history keeps it as stored.
+        let wake = "[tend:dispatch-secret-1] Completed reply from unknown@ is ready.";
+        let owner_board =
+            crate::dashboard::home::board(&matrix.state, crate::dashboard::home::DEFAULT_LIMIT)
+                .await;
+        let owner_unit = owner_board["lanes"]["finished"]["groups"][0]["items"][0].clone();
+        // The device's key is of its own copy; the record is the unit's.
+        let owner_key = owner_unit["review_key"].as_str().unwrap();
+        assert_ne!(owner_key, key);
+        let mut earlier = crate::dashboard::home::new_review(&owner_unit, owner_key, "web:token");
+        earlier.summary = wake.into();
+        matrix
+            .state
+            .reviews
+            .record(earlier, crate::review::DispositionKind::Accepted, None)
+            .await
+            .unwrap();
         let stale = matrix_call(
             &matrix.app,
             "POST",
@@ -7052,19 +13624,259 @@ mod tests {
         assert_eq!(marked.status(), StatusCode::OK);
         let record = body_json(marked).await;
         assert_eq!(record["review_key"], key);
-        let by = record["review"]["disposition"]["by"]["label"]
-            .as_str()
-            .unwrap_or("");
+        assert_eq!(
+            record["review"]["summary"],
+            crate::review::GENERIC_HOME_SUMMARY,
+            "{record}"
+        );
+        // The record's own key (a digest of the operator's copy) reaches
+        // the device as its action's prefix only, here and in history.
+        assert_eq!(record["review"]["idempotency_key"], "home:", "{record}");
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        assert!(!history.to_string().contains(owner_key), "{history}");
+        assert!(history.to_string().contains("\"home:\""), "{history}");
+        assert!(!history.to_string().contains("secret-1"), "{history}");
         assert!(
-            by.contains("route-matrix"),
-            "recorded as the device: {record}"
+            history
+                .to_string()
+                .contains(crate::review::GENERIC_HOME_SUMMARY),
+            "{history}"
         );
         let operator = [(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_history = body_json(
+            matrix_call(
+                &matrix.app,
+                "GET",
+                "/api/decisions/history",
+                &operator,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            owner_history.to_string().contains("secret-1"),
+            "{owner_history}"
+        );
         let board =
             body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
         assert_eq!(
             board["lanes"]["finished"]["groups"][0]["items"][0]["reviewed"], true,
             "{board}"
+        );
+    }
+
+    /// A finished agent whose only text is tend's external wake prompt: a
+    /// paired device's Looks Good records and returns a summary that never
+    /// comes from it (its board has no such prompt), and its history reads
+    /// the same; the owner's Looks Good on such an agent summarizes it from
+    /// the prompt as on main.
+    #[tokio::test]
+    async fn a_device_looks_good_never_summarizes_an_external_wake() {
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let wake = "[tend:dispatch-secret-1] An external participant posted a question on your assignment to unknown@.";
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        for (session, pane) in [("by-device", "%4"), ("by-owner", "%5")] {
+            let id = AgentId {
+                tmux_socket: None,
+                kind: AgentKind::Codex,
+                session_id: session.into(),
+                surface: None,
+                pane: Some(pane.into()),
+                cwd: Some(format!("/w/{session}")),
+            };
+            let store = &matrix.state.store;
+            store
+                .apply(&AgentEvent::Started { id: id.clone(), at })
+                .await;
+            store
+                .apply(&AgentEvent::PromptSubmitted {
+                    id: id.clone(),
+                    prompt: wake.into(),
+                    at,
+                })
+                .await;
+            store
+                .apply(&AgentEvent::TurnStopped {
+                    id,
+                    response: None,
+                    recap: None,
+                    ai_title: None,
+                    idle_confirmed: true,
+                    at,
+                })
+                .await;
+        }
+        let device = matrix
+            .credentials
+            .iter()
+            .find(|(p, _)| *p == OperateDevice)
+            .map(|(_, h)| h.clone())
+            .unwrap();
+        let operator = vec![(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let unit_of = |board: &Value, session: &str| {
+            board["lanes"]["finished"]["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+                .find(|unit| unit["source"]["session_id"] == session)
+                .unwrap_or_else(|| panic!("{session} in {board}"))
+        };
+        let mark = |who: Vec<(header::HeaderName, String)>, path: &'static str, unit: Value| {
+            let app = matrix.app.clone();
+            async move {
+                let response = matrix_call(
+                    &app,
+                    "POST",
+                    path,
+                    &who,
+                    Some(json!({"id": unit["id"], "review_key": unit["review_key"]})),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                body_json(response).await
+            }
+        };
+        let device_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/device/home", &device, None).await)
+                .await;
+        let marked = mark(
+            device.clone(),
+            "/api/device/home/reviewed",
+            unit_of(&device_board, "by-device"),
+        )
+        .await;
+        let leaked = |text: String| text.contains("unknown@") || text.contains("secret-1");
+        assert!(!leaked(marked.to_string()), "{marked}");
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        assert!(!leaked(history.to_string()), "{history}");
+        let owner_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
+        let owned = mark(
+            operator.clone(),
+            "/api/home/reviewed",
+            unit_of(&owner_board, "by-owner"),
+        )
+        .await;
+        assert!(
+            owned["review"]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("unknown@")),
+            "{owned}"
+        );
+    }
+
+    /// The owner's Looks Good on a unit whose line is the first line of a
+    /// full-format external wake (its marker below that line): the review
+    /// keeps the classification of the whole prompt, so a device's history
+    /// reads its summary generic and never sees the flag, while the owner
+    /// reads it as stored.
+    #[tokio::test]
+    async fn an_owner_looks_good_on_a_derived_wake_line_reads_generic_on_a_device() {
+        let matrix = home_matrix(DashboardAuthMode::Token).await;
+        let wake = "[tend] Update on your delegated work\n@muse (external participant) posted 1 new update(s) on your assignment.";
+        assert!(crate::collaboration::external_wake_prompt(wake));
+        let at = OffsetDateTime::now_utc() - time::Duration::minutes(3);
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::Codex,
+            session_id: "derived-wake".into(),
+            surface: None,
+            pane: Some("%6".into()),
+            cwd: Some("/w/derived-wake".into()),
+        };
+        let store = &matrix.state.store;
+        store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id.clone(),
+                prompt: wake.into(),
+                at,
+            })
+            .await;
+        store
+            .apply(&AgentEvent::TurnStopped {
+                id,
+                response: None,
+                recap: None,
+                ai_title: None,
+                idle_confirmed: true,
+                at,
+            })
+            .await;
+        let device = matrix
+            .credentials
+            .iter()
+            .find(|(p, _)| *p == OperateDevice)
+            .map(|(_, h)| h.clone())
+            .unwrap();
+        let operator = vec![(header::AUTHORIZATION, format!("Bearer {MATRIX_TOKEN}"))];
+        let owner_board =
+            body_json(matrix_call(&matrix.app, "GET", "/api/home", &operator, None).await).await;
+        let unit = owner_board["lanes"]["finished"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group["items"].as_array().cloned().unwrap_or_default())
+            .find(|unit| unit["source"]["session_id"] == "derived-wake")
+            .unwrap_or_else(|| panic!("unit in {owner_board}"));
+        assert_eq!(unit["external_text"], true, "{unit}");
+        let response = matrix_call(
+            &matrix.app,
+            "POST",
+            "/api/home/reviewed",
+            &operator,
+            Some(json!({"id": unit["id"], "review_key": unit["review_key"]})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let owned = body_json(response).await;
+        let summary = owned["review"]["summary"].as_str().unwrap_or("");
+        assert!(summary.contains("Update on your delegated work"), "{owned}");
+        // The derived summary alone reads as ordinary text: only the flag
+        // carries what it came from.
+        assert!(
+            !crate::collaboration::stale_external_text(summary),
+            "{summary}"
+        );
+        let history = body_json(
+            matrix_call(&matrix.app, "GET", "/api/decisions/history", &device, None).await,
+        )
+        .await;
+        let text = history.to_string();
+        assert!(
+            !text.contains("delegated work") && !text.contains("summary_external"),
+            "{history}"
+        );
+        assert!(
+            text.contains(crate::review::GENERIC_HOME_SUMMARY),
+            "{history}"
+        );
+        let owner_history = body_json(
+            matrix_call(
+                &matrix.app,
+                "GET",
+                "/api/decisions/history",
+                &operator,
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            owner_history
+                .to_string()
+                .contains("Update on your delegated work"),
+            "{owner_history}"
         );
     }
 
@@ -8388,6 +15200,7 @@ mod tests {
         let mut stream = BroadcastStream::new(rx);
 
         let agent = Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -8438,7 +15251,7 @@ mod tests {
             .await
             .expect("stream should yield the buffered Transition")
             .expect("Ok(Transition), not Lagged");
-        let sse = map_transition_recv_to_sse(Ok(next));
+        let sse = map_transition_recv_to_sse(Ok(next), false);
 
         // To assert the on-the-wire shape (event-type tag + JSON payload),
         // hand the encoded `SseEvent` to `Sse::new` and consume the resulting
@@ -8507,6 +15320,7 @@ mod tests {
         // Fill + overflow the buffer. Capacity is 2; we send 5 so the
         // receiver is now 3 messages behind.
         let agent = Agent {
+            public_omit: None,
             ask_origin: None,
             tmux_socket: None,
             tmux_session: None,
@@ -8563,7 +15377,7 @@ mod tests {
             matches!(next, Err(BroadcastStreamRecvError::Lagged(_))),
             "expected Lagged after overflowing capacity-2 channel with 5 sends, got {next:?}",
         );
-        let lagged_sse = map_transition_recv_to_sse(next);
+        let lagged_sse = map_transition_recv_to_sse(next, false);
         // axum's `Event` Debug renders the on-the-wire SSE bytes
         // (e.g. `event: lagged\ndata: 3\n\n`), so a substring match on the
         // formatted Debug output asserts the encoded event-type tag.
@@ -8587,7 +15401,7 @@ mod tests {
             recovered.is_ok(),
             "post-lag poll should yield a regular Transition: {recovered:?}",
         );
-        let ok_sse = map_transition_recv_to_sse(recovered);
+        let ok_sse = map_transition_recv_to_sse(recovered, false);
         let ok_dbg = format!("{ok_sse:?}");
         assert!(
             ok_dbg.contains("transition"),
@@ -8932,6 +15746,19 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
         }
         assert!(history.lock().unwrap().is_empty());
+    }
+
+    /// The capture's byte bound cuts at the front: never inside an
+    /// external endpoint's generated id, whose tail the redactor would not
+    /// know.
+    #[test]
+    fn a_pane_tail_never_starts_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        // The plain byte cut would keep all but the id's first three hex digits.
+        let filler = "w".repeat(PANE_OUTPUT_MAX_BYTES - id.len() + 11);
+        let text = pane_output_tail(&format!("{id} {filler}"), PANE_OUTPUT_MAX_LINES);
+        assert_eq!(text, format!(" {filler}"));
     }
 
     #[test]

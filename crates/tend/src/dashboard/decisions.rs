@@ -78,6 +78,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -87,6 +88,7 @@ use super::server::AppState;
 #[path = "decision_check.rs"]
 mod check;
 use crate::collaboration::CollaborationError as E;
+use crate::collaboration::ExternalCards;
 use crate::decision::Submission;
 pub(super) use check::check_handler;
 
@@ -159,12 +161,98 @@ fn approval_dashboard_url(value: &str) -> Option<url::Url> {
     Some(url)
 }
 
-/// One Fleet host's part of the queue.
+/// Whether `host`'s relay leaves external participants' cards out (or reads
+/// them alone) at the source when asked
+/// ([`crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY`]). A paired
+/// device gets nothing of any other host's queue or history: only that it
+/// needs an update ([`needs_update_section`]). The filter applies to the
+/// relay's own queue read, so a host that does not send that
+/// (`fleet_decision_queue_v1`, read from its mailbox instead) does not
+/// filter either.
+pub(in crate::dashboard) fn filters_external(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    let has = |capability: &str| host.capabilities.iter().any(|c| c == capability);
+    has(crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY)
+        && has(crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY)
+        && has(crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY)
+}
+
+/// Whether `host`'s relay reads the operator's page without external cards
+/// at the source, in the operator's words
+/// ([`crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY`]): Home's board then
+/// holds that host's ordinary cards from that read, never from a page
+/// external cards can fill.
+fn reads_ordinary(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DECISION_ORDINARY_CAPABILITY)
+}
+
+/// Whether a paired device's decisions may go to `host`
+/// ([`crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY`]).
+pub(in crate::dashboard) fn device_decisions(host: &crate::fleet::FleetHostSnapshot) -> bool {
+    host.capabilities
+        .iter()
+        .any(|c| c == crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY)
+}
+
+/// A paired device's whole section for a Fleet host whose relay does not
+/// filter external cards at the source ([`filters_external`]): no cards,
+/// waiting agents, history or count from it, nothing read from it at all,
+/// only `needs_update`. Its tend reads and sends external participants'
+/// cards with everything else, and none of them may reach a device, nor
+/// anything that would vary with them.
+fn needs_update_section(host: &crate::fleet::FleetHostSnapshot, list: &str) -> serde_json::Value {
+    let mut section = json!({
+        "alias": host.alias, "local": false,
+        "control": host.mode == crate::fleet::HostAccessMode::Control,
+        "needs_update": true, "covers": [],
+        "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
+    });
+    section[list] = match list {
+        "history" => json!(crate::decision_queue::assemble_history(Vec::new(), &[], 0)),
+        _ => json!(crate::decision_queue::assemble_queue(
+            &[],
+            &[],
+            Vec::new(),
+            0
+        )),
+    };
+    section
+}
+
+/// A paired device's queue section for a Fleet host: read without external
+/// cards at the source, or [`needs_update_section`] when its relay cannot.
+async fn device_remote_section(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    host: crate::fleet::FleetHostSnapshot,
+    limit: usize,
+) -> serde_json::Value {
+    if filters_external(&host) {
+        remote_queue_section(state, fleet, host, limit, ExternalCards::Hide).await
+    } else {
+        needs_update_section(&host, "queue")
+    }
+}
+
+/// The filter to ask of `host`: `external` when its relay applies it, else
+/// the plain read (an operator's; a device never reads such a host).
+fn asked_of(host: &crate::fleet::FleetHostSnapshot, external: ExternalCards) -> ExternalCards {
+    if filters_external(host) {
+        external
+    } else {
+        ExternalCards::Include
+    }
+}
+
+/// One Fleet host's part of the queue; `external` is asked of a relay only
+/// when it can apply it ([`filters_external`]).
 async fn remote_section(
     state: &AppState,
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
     limit: usize,
+    external: ExternalCards,
 ) -> serde_json::Value {
     use crate::fleet::{FleetHostState, FleetOperation, HostAccessMode};
     let control = host.mode == HostAccessMode::Control;
@@ -180,6 +268,7 @@ async fn remote_section(
     }
     // A current relay sends its host's whole queue, read there as the
     // operator console: questions, waiting agents and review items.
+    let external = asked_of(&host, external);
     if host
         .capabilities
         .iter()
@@ -188,7 +277,7 @@ async fn remote_section(
         return match fleet
             .execute(
                 host.alias.clone(),
-                FleetOperation::DecisionQueue { limit },
+                FleetOperation::DecisionQueue { limit, external },
                 FLEET_READ_TIMEOUT,
             )
             .await
@@ -279,10 +368,24 @@ pub(super) async fn queue_handler(
     device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    let mut hosts = queue_sections(&state, limit).await;
     let person = super::turn_people::viewer(&state, &headers, device.as_deref());
     let decide_only = !can_allow_permission(device.as_deref());
     let now = time::OffsetDateTime::now_utc();
+    // A device's queue is read without external cards (which it never gets):
+    // at the source where the host can, otherwise its page filled past them.
+    // Their number per host comes from a read of those cards alone.
+    let (mut hosts, counts) = if device.is_some() {
+        let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
+        let (first, audiences) = device_queue_sections(&state, page + 1, true).await;
+        let counts = external_counts(&audiences, person.as_deref());
+        let hosts = device_page(page, "queue", first, |section, n| {
+            reread_queue_section(&state, section, n)
+        })
+        .await;
+        (hosts, counts)
+    } else {
+        (queue_sections(&state, limit).await, HashMap::new())
+    };
     for host in &mut hosts {
         crate::home_board::scope_queue(host, person.as_deref(), decide_only, now);
         // Approvals of outbound sends and external participants' messages
@@ -292,55 +395,155 @@ pub(super) async fn queue_handler(
         // its payload (objectives, excerpts, private-repo grants, an external
         // question's text) is for the local owner only. The owner over
         // loopback/console still sees the full External group.
+        // It gets only how many were removed (`external_waiting`), so the app
+        // can say some wait on the web or Mac: no names, text or recipients.
+        // A host whose count could not be read in full gets none (absent,
+        // never a guessed zero).
         if device.is_some() {
-            super::external_work::strip_external_for_device(host);
+            let alias = host["alias"].as_str().unwrap_or_default();
+            let waiting = counts.get(alias).copied();
+            super::external_work::strip_external_from_section(host);
+            if let Some(waiting) = waiting {
+                host["external_waiting"] = json!(waiting);
+            }
         }
     }
-    Json(json!({
+    let answer = json!({
         "person_targeting": person.is_some(),
         "hosts": hosts,
         "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
-    }))
-    .into_response()
+    });
+    if device.is_some() {
+        // Every host's page combined (each bounded on its own): projected
+        // here, never read back by the middleware, so no total bound turns
+        // a valid page into an error.
+        return super::server::projected_json(answer);
+    }
+    Json(answer).into_response()
 }
 
 /// The decision queue, one section per host, as `GET /api/decisions`
 /// returns it (Home's board interleaves these into Your turn).
 pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_json::Value> {
-    let agents = state.store.snapshot().await;
-    let mut local = crate::decision_queue::read_pending(
-        &state.reviews,
-        &state.collaboration,
-        &agents,
-        limit,
-        true,
-    )
-    .await;
-    super::turn_people::enrich(state, &mut local, None).await;
     let fleet_hosts = fleet_hosts(state).await;
-    let mut hosts = vec![json!({
-        "alias": local_alias(&fleet_hosts), "local": true, "control": true,
-        "decides_reviews": true,
-        // Unanswerable questions are folded (`subject_check_v1`) and can be
-        // kept here; Close all only while `[review] close_unanswerable` is on.
-        "outside": true,
-        "subject_check": true,
-        "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
-        "covers": ["questions", "waiting agents", "review items"],
-        "unavailable": local.unavailable.clone(), "queue": local,
-    })];
+    let mut hosts = vec![
+        local_queue_section(
+            state,
+            local_alias(&fleet_hosts),
+            limit,
+            ExternalCards::Include,
+        )
+        .await,
+    ];
+    if let Some(fleet) = &state.fleet {
+        let sections =
+            futures::future::join_all(fleet_hosts.into_iter().filter(|host| !host.local).map(
+                |host| remote_queue_section(state, fleet, host, limit, ExternalCards::Include),
+            ))
+            .await;
+        hosts.extend(sections);
+    }
+    hosts
+}
+
+/// The queue sections Home's board is built from, for the operator
+/// ([`super::home::board`]) and for a paired device's copy of it
+/// ([`super::home::device_raw_board`]): one read per host decides which
+/// ordinary cards the board holds and what that host's queue covers, read
+/// without external cards so they never take a page slot; each of its items
+/// carries, as `device_view`, the same item as a paired device reads it.
+/// External cards are added beside them for the operator only, from a read
+/// that never decides which ordinary cards are held ([`owner_sections`]
+/// keeps them, [`device_sections`] leaves them out):
+///
+/// - this host: [`crate::decision_queue::read_pending_both`], and an
+///   external-only read;
+/// - a Fleet host whose relay filters: its read without external cards (in
+///   a device's words, as its relay redacts them), the operator's read of
+///   its ordinary cards for the operator's words of the same items (an
+///   item it lacks, or has in another generation, keeps the device's
+///   words; its keys are the held read's), and an external-only read for
+///   the external cards. The operator's read is the one without external
+///   cards at the source ([`ExternalCards::Ordinary`]) where the relay
+///   reads it ([`reads_ordinary`]), else the plain read ([`refilled`]);
+/// - any other Fleet host: the operator's plain read alone, on a page of
+///   `limit` cards besides external ones ([`refilled`]), marked
+///   `device_unreadable` (a device's copy shows only that it needs an
+///   update); for a board built for a paired device (`device`), not read
+///   at all: the host needs an update, on both its boards (no cards, not
+///   covered).
+pub(in crate::dashboard) async fn board_sections(
+    state: &AppState,
+    limit: usize,
+    device: bool,
+) -> Vec<serde_json::Value> {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let mut hosts = vec![local_board_section(state, alias, limit).await];
     if let Some(fleet) = &state.fleet {
         let sections =
             futures::future::join_all(fleet_hosts.into_iter().filter(|host| !host.local).map(
                 |host| async move {
-                    let dashboard = host
-                        .annotations
-                        .get("tend.dashboard_url")
-                        .and_then(|value| approval_dashboard_url(value));
-                    let mut section = remote_section(state, fleet, host, limit).await;
-                    if let Some(dashboard) = dashboard {
-                        section["approval_dashboard"] = json!(dashboard.as_str());
+                    if !filters_external(&host) {
+                        if device {
+                            return needs_update_section(&host, "queue");
+                        }
+                        let mut section = refilled(limit, |n| {
+                            remote_queue_section(
+                                state,
+                                fleet,
+                                host.clone(),
+                                n,
+                                ExternalCards::Include,
+                            )
+                        })
+                        .await;
+                        section["device_unreadable"] = json!(true);
+                        return section;
                     }
+                    let (held, plain, external) = tokio::join!(
+                        remote_queue_section(
+                            state,
+                            fleet,
+                            host.clone(),
+                            limit,
+                            ExternalCards::Hide
+                        ),
+                        async {
+                            // External cards take no slot of it: one read,
+                            // never read again larger.
+                            if reads_ordinary(&host) {
+                                return remote_queue_section(
+                                    state,
+                                    fleet,
+                                    host.clone(),
+                                    limit,
+                                    ExternalCards::Ordinary,
+                                )
+                                .await;
+                            }
+                            refilled(limit, |n| {
+                                remote_queue_section(
+                                    state,
+                                    fleet,
+                                    host.clone(),
+                                    n,
+                                    ExternalCards::Include,
+                                )
+                            })
+                            .await
+                        },
+                        remote_queue_section(
+                            state,
+                            fleet,
+                            host.clone(),
+                            limit,
+                            ExternalCards::Only
+                        ),
+                    );
+                    let started = started_at(&host);
+                    let mut section = owner_section(plain, &held, &started);
+                    add_external_cards(&mut section, &external, reads_ordinary(&host));
                     section
                 },
             ))
@@ -350,6 +553,811 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
     hosts
 }
 
+/// This host's [`board_sections`] entry.
+async fn local_board_section(state: &AppState, alias: String, limit: usize) -> serde_json::Value {
+    let agents = state.store.snapshot().await;
+    let (views, mut external) = tokio::join!(
+        crate::decision_queue::read_pending_both(
+            &state.reviews,
+            &state.collaboration,
+            &agents,
+            limit,
+        ),
+        crate::decision_queue::read_pending_for(
+            &state.reviews,
+            &state.collaboration,
+            &agents,
+            limit,
+            true,
+            ExternalCards::Only,
+        ),
+    );
+    let crate::decision_queue::QueueViews {
+        owner: mut held,
+        owner_shown,
+        device,
+        device_stored,
+    } = views;
+    let mut device = device.unwrap_or_default();
+    super::turn_people::enrich(state, &mut held, None).await;
+    super::turn_people::enrich(state, &mut device, None).await;
+    super::turn_people::enrich(state, &mut external, None).await;
+    let json =
+        |item: &crate::decision_queue::PendingItem| serde_json::to_value(item).unwrap_or_default();
+    let mut section = json!({
+        "alias": alias, "local": true, "control": true,
+        "decides_reviews": true,
+        "outside": true,
+        "subject_check": true,
+        "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
+        "covers": ["questions", "waiting agents", "review items"],
+        "unavailable": held.unavailable.clone(), "queue": held,
+    });
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (item, shown) in items.iter_mut().zip(&owner_shown) {
+            item["device_view"] = json(shown);
+        }
+    }
+    // A device's own page (ordered and bounded on what it receives, with
+    // its own assignments, coverage and counts), each card as stored with
+    // the device's words as `device_view`: the device's copy of the board
+    // is drafted from these ([`device_page_sections`]).
+    let mut page = section.clone();
+    page["unavailable"] = json!(device.unavailable);
+    page["queue"] = serde_json::to_value(&device).unwrap_or_default();
+    page["queue"]["items"] = device_stored
+        .iter()
+        .zip(&device.items)
+        .map(|(stored, shown)| {
+            let mut item = json(stored);
+            item["device_view"] = json(shown);
+            item
+        })
+        .collect();
+    section[DEVICE_PAGE] = page;
+    add_external_cards(&mut section, &json!({"queue": external}), true);
+    section
+}
+
+/// A section's own page for a paired device: the whole section as the
+/// device's read gives it (its cards, `truncated`, assignments
+/// (`turn_people`), counts, `covers` and `unavailable`). Taken out of the
+/// operator's sections, it replaces the section in
+/// [`device_page_sections`]; it is never a source of the operator's.
+const DEVICE_PAGE: &str = "device_page";
+
+/// A queue item's identity within its host: kind and id.
+fn item_identity(item: &serde_json::Value) -> Option<(String, String)> {
+    let kind = item.get("kind")?.as_str()?;
+    let id = ["request_id", "id", "session_id"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(serde_json::Value::as_str))?;
+    Some((kind.to_owned(), id.to_owned()))
+}
+
+/// A filtering Fleet host's [`board_sections`] entry: the operator's own
+/// read (`plain`: [`ExternalCards::Ordinary`], or [`refilled`] from a relay
+/// without it) decides its ordinary cards and coverage,
+/// as on main; its external cards are left for [`add_external_cards`] (the
+/// external-only read). `held` (the read without external cards, in a
+/// device's words) never changes them: it gives each card the device's
+/// words (`device_view`) where it holds the same generation of it, and is
+/// the device's own page ([`DEVICE_PAGE`], [`fleet_device_page`]). A card
+/// `held` lacks, or holds in another generation, has no device words: the
+/// operator's board's copy for a device leaves it out, as the device's own
+/// board (drafted from `held`) does.
+fn owner_section(
+    mut plain: serde_json::Value,
+    held: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
+) -> serde_json::Value {
+    let shown: HashMap<(String, String), &serde_json::Value> = held
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Some((item_identity(item)?, item)))
+        .collect();
+    let page = fleet_device_page(held, &plain, started);
+    if let Some(items) = plain
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.retain(|item| !super::external_work::is_external_item(item));
+        for item in items.iter_mut() {
+            if let Some(seen) = item_identity(item)
+                .and_then(|id| shown.get(&id))
+                .filter(|seen| same_generation(item, seen, started))
+            {
+                item["device_view"] = (*seen).clone();
+            }
+        }
+    }
+    plain[DEVICE_PAGE] = page;
+    plain
+}
+
+/// A filtering Fleet host's page for a paired device ([`DEVICE_PAGE`]):
+/// `held`, the read without external cards, whole (its cards, coverage,
+/// assignments and counts, a failed read's `unavailable` included). Each
+/// card is the operator's words of it when `plain` holds the same
+/// generation (for the device board's draft), the device's otherwise,
+/// with the device's as `device_view`.
+fn fleet_device_page(
+    held: &serde_json::Value,
+    plain: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
+) -> serde_json::Value {
+    let mut page = held.clone();
+    let words: HashMap<(String, String), &serde_json::Value> = plain
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| !super::external_work::is_external_item(item))
+        .filter_map(|item| Some((item_identity(item)?, item)))
+        .collect();
+    if let Some(items) = page
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in items.iter_mut() {
+            let shown = item.clone();
+            // Only the same generation of the card, shown by both reads: one
+            // changed between them, or that neither read can show the
+            // generation of, keeps the device's words, never two
+            // generations' keys.
+            if let Some(own) = item_identity(item)
+                .and_then(|id| words.get(&id))
+                .filter(|own| same_generation(own, item, started))
+            {
+                *item = (*own).clone();
+            }
+            item["device_view"] = shown;
+        }
+    }
+    page
+}
+
+/// When each agent of `host`'s Fleet snapshot started, by session: what
+/// its relay puts in a device's `since` of a wait it words generic.
+fn started_at(host: &crate::fleet::FleetHostSnapshot) -> HashMap<String, time::OffsetDateTime> {
+    host.remote
+        .iter()
+        .flat_map(|remote| &remote.agents)
+        .map(|agent| (agent.session_id.clone(), agent.started_at))
+        .collect()
+}
+
+/// Whether two reads of a queue item are the same generation of it, by
+/// positive evidence only: equal keys (`card_keys`, revision and updates)
+/// on both, or, for a waiting agent (which carries no keys), the same state
+/// since the same moment. A wait whose text the host's device rewrite made
+/// generic carries its agent's start as `since` (`started`, from the Fleet
+/// snapshot), never the wait's; the text alone never says so (an ordinary
+/// provider approval reads the same words and keeps its moment): a wait
+/// held since a moment other than the operator's read's is the same
+/// generation only by the fields both reads keep as they are, the same
+/// state, its agent's start in the held read and a wait since then in the
+/// operator's, and every approval the held read has also in the
+/// operator's. Anything else, keys missing on both included, is not.
+/// Either way a waiting agent's approvals decide too: the held read's
+/// approvals are exactly the operator's that a device is shown (those
+/// [`crate::provider_approval::names_external`] leaves), the same ids and
+/// as many, so an approval that came or went between the two reads never
+/// joins one read's approvals with the other's wait.
+fn same_generation(
+    own: &serde_json::Value,
+    held: &serde_json::Value,
+    started: &HashMap<String, time::OffsetDateTime>,
+) -> bool {
+    let keyed = |at: &str| {
+        own.pointer(at)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| {
+                held.pointer(at).and_then(serde_json::Value::as_str) == Some(value)
+            })
+    };
+    if own.get("card_keys").is_some() || held.get("card_keys").is_some() {
+        return keyed("/card_keys/revision")
+            && own.pointer("/card_keys/updates") == held.pointer("/card_keys/updates");
+    }
+    if own["kind"] != "agent_waiting"
+        || held["kind"] != "agent_waiting"
+        || !keyed("/state")
+        || !same_device_approvals(own, held)
+    {
+        return false;
+    }
+    if keyed("/since") {
+        return true;
+    }
+    let at = |item: &serde_json::Value| {
+        item["since"].as_str().and_then(|text| {
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    let start = held["session_id"]
+        .as_str()
+        .filter(|session| own["session_id"].as_str() == Some(*session))
+        .and_then(|session| started.get(session));
+    start.is_some_and(|start| {
+        at(held) == Some(*start) && at(own).is_some_and(|since| since >= *start)
+    })
+}
+
+/// Whether `held`'s approvals (a device's read: already without what a
+/// device is not shown) are exactly the approvals of `own` (the operator's
+/// read) that a device is shown: the same ids, as many. A card either read
+/// cannot read as one is never a match.
+fn same_device_approvals(own: &serde_json::Value, held: &serde_json::Value) -> bool {
+    let cards = |item: &serde_json::Value| -> Option<Vec<crate::provider_approval::Card>> {
+        match item.get("provider_approvals") {
+            None | Some(serde_json::Value::Null) => Some(Vec::new()),
+            Some(cards) => serde_json::from_value(cards.clone()).ok(),
+        }
+    };
+    let (Some(own), Some(held)) = (cards(own), cards(held)) else {
+        return false;
+    };
+    let shown: Vec<uuid::Uuid> = own
+        .iter()
+        .filter(|card| !crate::provider_approval::names_external(card))
+        .map(|card| card.id)
+        .collect();
+    let held: Vec<uuid::Uuid> = held.iter().map(|card| card.id).collect();
+    shown.len() == held.len()
+        && shown.iter().collect::<HashSet<_>>() == held.iter().collect::<HashSet<_>>()
+}
+
+/// `from`'s external cards appended to `section`'s items (the operator's
+/// only; [`device_sections`] leaves them out), and whether that read was
+/// whole: `external_truncated` when it was cut, `external_unavailable` with
+/// what kept it out when it failed. They tell the operator's board its
+/// external cards are incomplete, apart from `truncated` and `unavailable`,
+/// which say what the ordinary cards' read covered (and what a snooze
+/// compares). The external read's assignments (`turn_people`) and, with
+/// `apart` (the section's own read left external cards out: this host's,
+/// a Fleet host's `ordinary` read), its exact `unanswerable_count` are kept
+/// beside the section for [`owner_sections`] to merge, so an assigned
+/// external question stays in its person's Mine and every unanswerable one
+/// is counted. A plain read that held external cards already counted them.
+/// Only the operator's sections get any of this: [`device_sections`]
+/// drops them and a device's page is its own ([`DEVICE_PAGE`]).
+/// The external read's assignments, beside an operator's section
+/// ([`add_external_cards`]); merged by [`owner_sections`].
+const EXTERNAL_PEOPLE: &str = "external_turn_people";
+/// The external read's exact unanswerable count, beside an operator's
+/// section whose own read left external cards out ([`add_external_cards`]);
+/// added by [`owner_sections`].
+const EXTERNAL_UNANSWERABLE: &str = "external_unanswerable_count";
+
+fn add_external_cards(section: &mut serde_json::Value, from: &serde_json::Value, apart: bool) {
+    let external: Vec<serde_json::Value> = from
+        .pointer("/queue/items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| super::external_work::is_external_item(item))
+        .cloned()
+        .collect();
+    if from.pointer("/queue/truncated") == Some(&json!(true)) {
+        section["external_truncated"] = json!(true);
+    }
+    let unavailable: Vec<serde_json::Value> = ["/unavailable", "/queue/unavailable"]
+        .iter()
+        .filter_map(|at| from.pointer(at).and_then(serde_json::Value::as_array))
+        .flatten()
+        .cloned()
+        .collect();
+    let failed =
+        unavailable.is_empty() && !from.get("queue").is_some_and(serde_json::Value::is_object);
+    if !unavailable.is_empty() || failed {
+        section["external_unavailable"] = if failed {
+            json!(["external cards could not be read"])
+        } else {
+            json!(unavailable)
+        };
+    }
+    // Kept beside the section, never in its queue: [`owner_sections`]
+    // merges them for the operator, [`device_sections`] and a device's page
+    // never carry them.
+    if let Some(people) = from
+        .pointer("/queue/turn_people")
+        .filter(|people| people.as_object().is_some_and(|p| !p.is_empty()))
+    {
+        section[EXTERNAL_PEOPLE] = people.clone();
+    }
+    if apart {
+        if let Some(count) = from
+            .pointer("/queue/unanswerable_count")
+            .filter(|count| count.as_u64().is_some_and(|n| n > 0))
+        {
+            section[EXTERNAL_UNANSWERABLE] = count.clone();
+        }
+    }
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.extend(external);
+    }
+}
+
+/// The external read's assignments joined to the section's (an assigned
+/// external question stays in its person's Mine) and its exact
+/// unanswerable count added to the section's ([`add_external_cards`]).
+fn merge_external_queue(
+    section: &mut serde_json::Value,
+    people: Option<serde_json::Value>,
+    unanswerable: Option<serde_json::Value>,
+) {
+    let Some(queue) = section
+        .get_mut("queue")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(people) = people.as_ref().and_then(serde_json::Value::as_object) {
+        let merged = queue.entry("turn_people").or_insert_with(|| json!({}));
+        if !merged.is_object() {
+            *merged = json!({});
+        }
+        for (key, who) in people {
+            let mut list = merged[key.as_str()].as_array().cloned().unwrap_or_default();
+            for person in who.as_array().into_iter().flatten() {
+                if !list.contains(person) {
+                    list.push(person.clone());
+                }
+            }
+            merged[key.as_str()] = json!(list);
+        }
+    }
+    if let Some(more) = unanswerable.as_ref().and_then(serde_json::Value::as_u64) {
+        let own = queue
+            .get("unanswerable_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        queue.insert("unanswerable_count".into(), json!(own + more));
+    }
+}
+
+/// [`board_sections`] as the operator's board reads them: every item in
+/// the operator's words, external cards included.
+pub(in crate::dashboard) fn owner_sections(
+    sections: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    sections
+        .iter()
+        .map(|section| {
+            // `device_unreadable` stays: the board leaves such a host's
+            // approvals out of what a unit's revision says is visible.
+            let mut section = section.clone();
+            let (people, unanswerable) = section
+                .as_object_mut()
+                .map(|fields| {
+                    fields.remove(DEVICE_PAGE);
+                    (
+                        fields.remove(EXTERNAL_PEOPLE),
+                        fields.remove(EXTERNAL_UNANSWERABLE),
+                    )
+                })
+                .unwrap_or_default();
+            merge_external_queue(&mut section, people, unanswerable);
+            if let Some(items) = section
+                .pointer_mut("/queue/items")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for item in items.iter_mut() {
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.remove("device_view");
+                    }
+                }
+            }
+            section
+        })
+        .collect()
+}
+
+/// [`board_sections`] as a paired device's copy of the board reads them:
+/// the same ordinary items, each in the device's words (`device_view`),
+/// no external card; a host it may not read is only that it needs an update
+/// (no cards, not covered).
+pub(in crate::dashboard) fn device_sections(
+    sections: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    sections
+        .iter()
+        .map(|section| {
+            if section["device_unreadable"] == true {
+                return json!({
+                    "alias": section["alias"], "local": false, "control": section["control"],
+                    "needs_update": true, "covers": [],
+                    "unavailable": ["this host's tend must be updated before a paired device sees its decisions"],
+                    "queue": crate::decision_queue::assemble_queue(&[], &[], Vec::new(), 0),
+                });
+            }
+            let mut section = section.clone();
+            if let Some(fields) = section.as_object_mut() {
+                fields.remove("external_truncated");
+                fields.remove("external_unavailable");
+                fields.remove(EXTERNAL_PEOPLE);
+                fields.remove(EXTERNAL_UNANSWERABLE);
+                fields.remove(DEVICE_PAGE);
+            }
+            if let Some(items) = section
+                .pointer_mut("/queue/items")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                *items = items
+                    .iter()
+                    .filter(|item| !super::external_work::is_external_item(item))
+                    .filter_map(|item| item.get("device_view").cloned())
+                    .collect();
+            }
+            section
+        })
+        .collect()
+}
+
+/// The sections a paired device's own board is drafted from: per host its
+/// own page where the read gave one ([`DEVICE_PAGE`]: this host's, ordered
+/// and bounded on what the device receives), else the operator's items. It
+/// gives the cards as stored (for the draft) and as [`device_sections`]
+/// words them (for the device's copy): the same cards, so the draft and the
+/// copy agree, with that page's `truncated`.
+pub(in crate::dashboard) fn device_page_sections(
+    sections: &[serde_json::Value],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let paged: Vec<serde_json::Value> = sections
+        .iter()
+        .map(|section| {
+            let mut section = section.clone();
+            let Some(page) = section
+                .as_object_mut()
+                .and_then(|fields| fields.remove(DEVICE_PAGE))
+            else {
+                return section;
+            };
+            // The operator's external cards stay for the draft's owner copy
+            // ([`device_sections`] drops them), with what that read says of
+            // them; everything else is the device's page.
+            let external: Vec<serde_json::Value> = section
+                .pointer("/queue/items")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|item| super::external_work::is_external_item(item))
+                .cloned()
+                .collect();
+            let mut paged = page;
+            for key in ["external_truncated", "external_unavailable"] {
+                if let Some(value) = section.get(key) {
+                    paged[key] = value.clone();
+                }
+            }
+            if !paged["queue"].is_object() {
+                paged["queue"] = json!({"items": []});
+            }
+            let mut items = paged["queue"]["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            items.extend(external);
+            paged["queue"]["items"] = json!(items);
+            paged
+        })
+        .collect();
+    let visible = device_sections(&paged);
+    (owner_sections(&paged), visible)
+}
+
+/// Per host whose number is known, the audiences of the external cards
+/// waiting there, for a paired device's count ([`external_counts`]): this
+/// host's from the store, a filtering Fleet host's from an external-only
+/// read when complete, no other host's.
+pub(in crate::dashboard) async fn device_external_audiences(state: &AppState) -> ExternalAudiences {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let mut audiences: ExternalAudiences = local_external_audiences(state)
+        .await
+        .map(|a| (alias, a))
+        .into_iter()
+        .collect();
+    if let Some(fleet) = &state.fleet {
+        let only = crate::decision_queue::MAX_QUEUE_LIMIT;
+        let counted = futures::future::join_all(
+            fleet_hosts
+                .into_iter()
+                .filter(|host| !host.local && filters_external(host))
+                .map(|host| async move {
+                    let section =
+                        remote_queue_section(state, fleet, host, only, ExternalCards::Only).await;
+                    audiences_of(&section)
+                }),
+        )
+        .await;
+        audiences.extend(counted.into_iter().flatten());
+    }
+    audiences
+}
+
+/// A host's queue section with `limit` cards besides its external ones:
+/// read again larger (at most [`crate::decision_queue::MAX_QUEUE_LIMIT`], a
+/// few rounds) while external cards took page slots and the page was cut,
+/// then cut to `limit` other cards (`truncated` when any was cut).
+async fn refilled<F, Fut>(limit: usize, read: F) -> serde_json::Value
+where
+    F: Fn(usize) -> Fut,
+    Fut: std::future::Future<Output = serde_json::Value>,
+{
+    let max = crate::decision_queue::MAX_QUEUE_LIMIT;
+    let mut asked = limit;
+    let mut section = read(asked).await;
+    for _ in 0..4 {
+        let items = section["queue"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let external = items
+            .iter()
+            .filter(|item| super::external_work::is_external_item(item))
+            .count();
+        if external == 0
+            || section["queue"]["truncated"] != true
+            || items.len() - external >= limit
+            || asked >= max
+        {
+            break;
+        }
+        asked = (limit + external).max(asked + 1).min(max);
+        section = read(asked).await;
+    }
+    if let Some(items) = section
+        .pointer_mut("/queue/items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let mut ordinary = 0;
+        let before = items.len();
+        items.retain(|item| {
+            if super::external_work::is_external_item(item) {
+                return true;
+            }
+            ordinary += 1;
+            ordinary <= limit
+        });
+        if items.len() < before {
+            section["queue"]["truncated"] = json!(true);
+        }
+    }
+    section
+}
+
+/// Per host alias whose number is known, the audience of each external card
+/// waiting there ([`super::external_work::external_audiences`]): all a paired
+/// device's count needs, and nothing else about them.
+pub(in crate::dashboard) use crate::home_board::ExternalAudiences;
+
+/// The queue sections for a paired device, read without external cards: this
+/// host's and a Fleet host's at the source; a Fleet host whose relay cannot
+/// is not read at all ([`needs_update_section`]). With `count`, also the
+/// audiences of the external cards per host whose number is known
+/// ([`external_counts`]):
+///
+/// - this host: every open one, straight from the store (no page or byte
+///   limit, no sort, no bodies, no second queue read);
+/// - a Fleet host that filters: an `only` read, known when complete;
+/// - any other Fleet host: none (no `external_waiting`).
+///
+/// A host whose count cannot be read in full is left out, so its count is
+/// absent rather than a silent zero. Writes pass `count: false` and read
+/// nothing for it.
+pub(in crate::dashboard) async fn device_queue_sections(
+    state: &AppState,
+    limit: usize,
+    count: bool,
+) -> (Vec<serde_json::Value>, ExternalAudiences) {
+    let fleet_hosts = fleet_hosts(state).await;
+    let alias = local_alias(&fleet_hosts);
+    let (visible, counted) = tokio::join!(
+        local_queue_section(state, alias.clone(), limit, ExternalCards::Hide),
+        async {
+            if count {
+                local_external_audiences(state).await.map(|a| (alias, a))
+            } else {
+                None
+            }
+        },
+    );
+    let mut hosts = vec![visible];
+    let mut audiences: ExternalAudiences = counted.into_iter().collect();
+    if let Some(fleet) = &state.fleet {
+        let remote = futures::future::join_all(
+            fleet_hosts
+                .into_iter()
+                .filter(|host| !host.local)
+                .map(|host| remote_device_sections(state, fleet, host, limit, count)),
+        )
+        .await;
+        for (visible, counted) in remote {
+            hosts.push(visible);
+            audiences.extend(counted);
+        }
+    }
+    (hosts, audiences)
+}
+
+/// Whether a section read every item its host holds, so a count from it is
+/// exact.
+fn complete(section: &serde_json::Value) -> bool {
+    section["queue"]["truncated"] != true
+        && section["unavailable"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// A section's alias and its external cards' audiences, when it is
+/// [`complete`].
+fn audiences_of(section: &serde_json::Value) -> Option<(String, Vec<Vec<String>>)> {
+    complete(section).then(|| {
+        (
+            section["alias"].as_str().unwrap_or_default().to_owned(),
+            super::external_work::external_audiences(section),
+        )
+    })
+}
+
+/// One Fleet host's device section and, with `count` and when known, its
+/// external cards' audiences (see [`device_queue_sections`]).
+async fn remote_device_sections(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    host: crate::fleet::FleetHostSnapshot,
+    limit: usize,
+    count: bool,
+) -> (serde_json::Value, Option<(String, Vec<Vec<String>>)>) {
+    if filters_external(&host) {
+        let only = crate::decision_queue::MAX_QUEUE_LIMIT;
+        let (visible, counted) = tokio::join!(
+            device_remote_section(state, fleet, host.clone(), limit),
+            async {
+                if count {
+                    let section =
+                        remote_queue_section(state, fleet, host, only, ExternalCards::Only).await;
+                    audiences_of(&section)
+                } else {
+                    None
+                }
+            },
+        );
+        (visible, counted)
+    } else {
+        (needs_update_section(&host, "queue"), None)
+    }
+}
+
+/// The audience of each open external question on this host, read from the
+/// store without bodies ([`crate::collaboration::CollaborationStore::open_external_questions`]);
+/// `None` when they cannot be read.
+async fn local_external_audiences(state: &AppState) -> Option<Vec<Vec<String>>> {
+    let questions = state.collaboration.open_external_questions().await.ok()?;
+    let audience = super::turn_people::audience(state, None).await;
+    Some(
+        questions
+            .iter()
+            .map(|question| {
+                audience.as_ref().map_or_else(Vec::new, |audience| {
+                    let explicit = question
+                        .workspace_id
+                        .as_ref()
+                        .zip(question.work_id.as_ref())
+                        .map(|(ws, w)| crate::work::WorkIdentity::new(ws, w));
+                    let session = (question.workspace_id.is_none() && question.work_id.is_none())
+                        .then_some(&question.from_session_id);
+                    audience.people("human_request", explicit, session)
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Per host alias, how many external cards wait for this device
+/// ([`super::external_work::count_for_device`]).
+pub(in crate::dashboard) fn external_counts(
+    audiences: &ExternalAudiences,
+    person: Option<&str>,
+) -> HashMap<String, usize> {
+    audiences
+        .iter()
+        .map(|(alias, cards)| {
+            (
+                alias.clone(),
+                super::external_work::count_for_device(cards, person),
+            )
+        })
+        .collect()
+}
+
+/// This host's queue section, as [`queue_sections`] lists it first; with
+/// `ExternalCards::Hide`, a paired device's (without external cards).
+async fn local_queue_section(
+    state: &AppState,
+    alias: String,
+    limit: usize,
+    external: ExternalCards,
+) -> serde_json::Value {
+    let agents = state.store.snapshot().await;
+    let mut local = crate::decision_queue::read_pending_for(
+        &state.reviews,
+        &state.collaboration,
+        &agents,
+        limit,
+        true,
+        external,
+    )
+    .await;
+    super::turn_people::enrich(state, &mut local, None).await;
+    json!({
+        "alias": alias, "local": true, "control": true,
+        "decides_reviews": true,
+        // Unanswerable questions are folded (`subject_check_v1`) and can be
+        // kept here; Close all only while `[review] close_unanswerable` is on.
+        "outside": true,
+        "subject_check": true,
+        "close_unanswerable": state.collaboration.close_unanswerable_enabled(),
+        "covers": ["questions", "waiting agents", "review items"],
+        "unavailable": local.unavailable.clone(), "queue": local,
+    })
+}
+
+/// One Fleet host's queue section, as [`queue_sections`] lists it.
+async fn remote_queue_section(
+    state: &AppState,
+    fleet: &crate::fleet::FleetRuntime,
+    host: crate::fleet::FleetHostSnapshot,
+    limit: usize,
+    external: ExternalCards,
+) -> serde_json::Value {
+    let dashboard = host
+        .annotations
+        .get("tend.dashboard_url")
+        .and_then(|value| approval_dashboard_url(value));
+    let mut section = remote_section(state, fleet, host, limit, external).await;
+    if let Some(dashboard) = dashboard {
+        section["approval_dashboard"] = json!(dashboard.as_str());
+    }
+    section
+}
+
+/// The Fleet host a section came from (not this host), to read it again.
+async fn section_host(
+    state: &AppState,
+    section: &serde_json::Value,
+) -> Option<crate::fleet::FleetHostSnapshot> {
+    let alias = section.get("alias")?.as_str()?;
+    fleet_hosts(state)
+        .await
+        .into_iter()
+        .find(|host| !host.local && host.alias == alias)
+}
+
+/// One host's queue section read again with a larger page, for
+/// [`device_page`]; `None` when that host can no longer be named.
+async fn reread_queue_section(
+    state: &AppState,
+    section: serde_json::Value,
+    limit: usize,
+) -> Option<serde_json::Value> {
+    if section["local"] == true {
+        let alias = section["alias"].as_str()?.to_owned();
+        return Some(local_queue_section(state, alias, limit, ExternalCards::Hide).await);
+    }
+    let fleet = state.fleet.as_ref()?;
+    let host = section_host(state, &section).await?;
+    Some(device_remote_section(state, fleet, host, limit).await)
+}
+
 /// `GET /api/decisions/history`: past decisions, newest first, per host
 /// like the queue. A Fleet host whose relay answers
 /// `fleet_decision_history_v1` sends its own history, read there as its
@@ -357,9 +1365,144 @@ pub(super) async fn queue_sections(state: &AppState, limit: usize) -> Vec<serde_
 pub(super) async fn history_handler(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
+    device: Option<axum::Extension<super::devices::DeviceAuth>>,
 ) -> Response {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    if device.is_some() {
+        // Every host's page combined: projected here, never read back.
+        return super::server::projected_json(
+            device_history_json(&state, limit, query.closures).await,
+        );
+    }
     Json(history_json(&state, limit, query.closures).await).into_response()
+}
+
+/// [`history_json`] for a paired device, which never receives an external
+/// participant's card, decided ones included: an answered external question
+/// or a decided outbound approval still carries its body, the reply and the
+/// recipient. They are left out at the source (a Fleet host that cannot is
+/// not read: [`needs_update_section`]), stripped again here (same predicate
+/// as the queue's), and they take no page slot: the page is filled with what
+/// the device may see.
+pub(in crate::dashboard) async fn device_history_json(
+    state: &AppState,
+    limit: usize,
+    include_closures: bool,
+) -> serde_json::Value {
+    let page = limit.clamp(1, crate::decision_queue::MAX_QUEUE_LIMIT);
+    let first = history_json_for(state, page + 1, include_closures, true).await["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut hosts = device_page(page, "history", first, |section, n| async move {
+        if section["local"] == true {
+            return Some(
+                local_history_section(state, section["alias"].clone(), n, include_closures, true)
+                    .await,
+            );
+        }
+        let fleet = state.fleet.as_ref()?;
+        let host = section_host(state, &section).await?;
+        Some(remote_history(fleet, host, n, include_closures, true).await)
+    })
+    .await;
+    hosts
+        .iter_mut()
+        .for_each(super::external_work::strip_external_for_device);
+    // Shaped as `history_json`: `covers` and `history` stay this host's.
+    let local = hosts.first().cloned().unwrap_or_default();
+    json!({ "covers": local["alias"], "history": local["history"], "hosts": hosts })
+}
+
+/// How long a device's page may spend reading hosts again (all at once) after
+/// the first read: well inside the app's 30-second request timeout.
+const REFILL_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// A paired device's page of host sections (`list` is `queue` or `history`),
+/// from a first read of `limit + 1` per host: external cards, which the device
+/// never receives, take no page slot and never show as `truncated`. A host
+/// whose page holds at most `limit` other items, is truncated and has hidden
+/// ones is read again alone (`reread`), larger by the hidden count (at most
+/// [`crate::decision_queue::MAX_QUEUE_LIMIT`], a few rounds); a reread that
+/// comes back with fewer items (a failed read) is dropped and the earlier
+/// section kept. Other hosts' sections are left as they were read. Hosts are
+/// read again concurrently, all within [`REFILL_BUDGET`]: a host whose
+/// rereads have not finished by then keeps its first read, so a slow Fleet
+/// host never holds the answer past the app's timeout. Then each
+/// host keeps its external cards (counted, then stripped by the caller) and
+/// its first `limit` others, and `truncated` says whether more visible items
+/// were read than shown (or, with no hidden card on the page, what the host
+/// said).
+async fn device_page<F, Fut>(
+    limit: usize,
+    list: &str,
+    sections: Vec<serde_json::Value>,
+    reread: F,
+) -> Vec<serde_json::Value>
+where
+    F: Fn(serde_json::Value, usize) -> Fut,
+    Fut: std::future::Future<Output = Option<serde_json::Value>>,
+{
+    const ROUNDS: usize = 3;
+    let max = crate::decision_queue::MAX_QUEUE_LIMIT;
+    let items_at = format!("/{list}/items");
+    let truncated_at = format!("/{list}/truncated");
+    let external = super::external_work::is_external_item;
+    let tally = |section: &serde_json::Value| {
+        let items = section.pointer(&items_at).and_then(|v| v.as_array());
+        let len = items.map_or(0, Vec::len);
+        let hidden = items.map_or(0, |items| items.iter().filter(|i| external(i)).count());
+        (len, hidden)
+    };
+    let tally = &tally;
+    let truncated_at = &truncated_at;
+    let reread = &reread;
+    // One host's rereads, on its own copy; the first read when none helps.
+    let refill = |mut section: serde_json::Value| async move {
+        let mut fetch = limit + 1;
+        for _ in 0..ROUNDS {
+            let (len, hidden) = tally(&section);
+            let more = section.pointer(truncated_at) == Some(&json!(true));
+            if len - hidden > limit || !more || hidden == 0 || fetch >= max {
+                break;
+            }
+            fetch = (fetch + hidden).min(max);
+            match reread(section.clone(), fetch).await {
+                Some(again) if tally(&again).0 >= len => section = again,
+                _ => break,
+            }
+        }
+        section
+    };
+    let deadline = tokio::time::Instant::now() + REFILL_BUDGET;
+    let mut sections = futures::future::join_all(sections.into_iter().map(|first| async move {
+        tokio::time::timeout_at(deadline, refill(first.clone()))
+            .await
+            .unwrap_or(first)
+    }))
+    .await;
+    for section in &mut sections {
+        let (_, hidden) = tally(section);
+        let Some(items) = section
+            .pointer_mut(&items_at)
+            .and_then(|v| v.as_array_mut())
+        else {
+            continue;
+        };
+        let mut shown = 0;
+        items.retain(|item| {
+            if external(item) {
+                return true;
+            }
+            shown += 1;
+            shown <= limit
+        });
+        if let Some(truncated) = section.pointer_mut(truncated_at) {
+            let host_said = *truncated == json!(true);
+            *truncated = json!(shown > limit || (hidden == 0 && host_said));
+        }
+    }
+    sections
 }
 
 /// Past decisions per host, as `GET /api/decisions/history` returns them.
@@ -368,26 +1511,29 @@ pub(in crate::dashboard) async fn history_json(
     limit: usize,
     include_closures: bool,
 ) -> serde_json::Value {
-    let history = crate::decision_queue::read_history(
-        &state.reviews,
-        &state.collaboration,
-        limit,
-        true,
-        include_closures,
-    )
-    .await;
+    history_json_for(state, limit, include_closures, false).await
+}
+
+/// [`history_json`]; with `hide_external`, read without external cards (a
+/// paired device's): this host's and a Fleet host's at the source; a Fleet
+/// host whose relay cannot is not read ([`needs_update_section`]).
+async fn history_json_for(
+    state: &AppState,
+    limit: usize,
+    include_closures: bool,
+    hide_external: bool,
+) -> serde_json::Value {
     let fleet_hosts = fleet_hosts(state).await;
     let covers = local_alias(&fleet_hosts);
-    let mut hosts = vec![json!({
-        "alias": covers, "local": true, "unavailable": history.unavailable.clone(),
-        "history": history,
-    })];
+    let mut hosts = vec![
+        local_history_section(state, json!(covers), limit, include_closures, hide_external).await,
+    ];
     if let Some(fleet) = &state.fleet {
         let sections = futures::future::join_all(
             fleet_hosts
                 .into_iter()
                 .filter(|host| !host.local)
-                .map(|host| remote_history(fleet, host, limit, include_closures)),
+                .map(|host| remote_history(fleet, host, limit, include_closures, hide_external)),
         )
         .await;
         hosts.extend(sections);
@@ -396,12 +1542,38 @@ pub(in crate::dashboard) async fn history_json(
     json!({ "covers": covers, "history": hosts[0]["history"].clone(), "hosts": hosts })
 }
 
-/// One Fleet host's past decisions.
+/// This host's past decisions, as [`history_json`] lists them first.
+async fn local_history_section(
+    state: &AppState,
+    alias: serde_json::Value,
+    limit: usize,
+    include_closures: bool,
+    hide_external: bool,
+) -> serde_json::Value {
+    let history = crate::decision_queue::read_history_for(
+        &state.reviews,
+        &state.collaboration,
+        limit,
+        true,
+        include_closures,
+        hide_external,
+    )
+    .await;
+    json!({
+        "alias": alias, "local": true, "unavailable": history.unavailable.clone(),
+        "history": history,
+    })
+}
+
+/// One Fleet host's past decisions; with `hide_external` (a paired device's),
+/// a host whose relay cannot apply it is not read
+/// ([`needs_update_section`]).
 async fn remote_history(
     fleet: &crate::fleet::FleetRuntime,
     host: crate::fleet::FleetHostSnapshot,
     limit: usize,
     include_closures: bool,
+    hide_external: bool,
 ) -> serde_json::Value {
     use crate::fleet::{FleetHostState, FleetOperation};
     let empty = || crate::decision_queue::assemble_history(Vec::new(), &[], limit);
@@ -411,6 +1583,9 @@ async fn remote_history(
             .iter()
             .any(|capability| capability == crate::task_control::FINISH_CAPABILITY);
     let section = |history: crate::decision_queue::DecisionHistory, unavailable: Vec<String>| json!({ "alias": host.alias, "local": false, "can_finish_tasks": can_finish_tasks, "unavailable": unavailable, "history": history });
+    if hide_external && !filters_external(&host) {
+        return needs_update_section(&host, "history");
+    }
     if !matches!(
         host.state,
         FleetHostState::Online | FleetHostState::Degraded
@@ -444,6 +1619,7 @@ async fn remote_history(
             FleetOperation::DecisionHistory {
                 limit,
                 include_closures,
+                hide_external,
             },
             FLEET_READ_TIMEOUT,
         )
@@ -650,7 +1826,30 @@ pub(super) async fn review_evidence_handler(
         "host": host, "id": id, "outcome": outcome, "status": status.as_u16()
     })).await;
     match result {
-        Ok(evidence) => Json(evidence).into_response(),
+        Ok(mut evidence) => {
+            // A paired device never reads a recorded external wake inside
+            // the diff, a binary or cut section, or an id that confirms
+            // hidden content, this host's or a Fleet host's.
+            // Its ids are a digest of the diff as sent, so the response is
+            // projected here, whole, and the middleware sends it as it is.
+            if device.is_some() {
+                crate::review_evidence::project_for_device(&mut evidence.evidence);
+                let Ok(mut value) = serde_json::to_value(&evidence) else {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "review evidence could not be encoded",
+                    );
+                };
+                super::server::project_for_reader(&mut value);
+                crate::review_evidence::device_ids(&mut value);
+                let mut response = Json(value).into_response();
+                response
+                    .extensions_mut()
+                    .insert(super::server::ProjectedAtSource);
+                return response;
+            }
+            Json(evidence).into_response()
+        }
         Err(refusal) => error(status, refusal.to_string()),
     }
 }
@@ -670,20 +1869,32 @@ pub(super) async fn review_handler(
         Ok(submission) => submission,
         Err(response) => return *response,
     };
-    decision_submit::detached(review_decide(
-        state, headers, id, decision, submission, by, account,
-    ))
+    let sources = state.clone();
+    decision_submit::detached(
+        &sources,
+        review_decide(
+            state,
+            headers,
+            id,
+            decision,
+            submission,
+            (by, account),
+            device.is_some(),
+        ),
+    )
     .await
 }
 
+/// `device`: a paired device decides, and gets the review back only as it
+/// may read it ([`device_review_body`]).
 async fn review_decide(
     state: AppState,
     headers: HeaderMap,
     id: String,
     decision: ReviewDecision,
     submission: Option<Submission>,
-    by: String,
-    account: serde_json::Value,
+    (by, account): (String, serde_json::Value),
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     let note = crate::review::decision_note(decision.option.as_deref(), decision.note.as_deref());
     if note
@@ -702,10 +1913,15 @@ async fn review_decide(
         .filter(|alias| *alias != local_alias(&hosts) && *alias != "this host")
         .map(str::to_owned);
     let mine = submission.as_ref();
-    let (status, outcome, body) = match &remote {
-        Some(alias) => review_remote(&state, &hosts, alias, &id, &decision, &by, mine).await,
-        None => review_local(&state, &id, &decision, note, &by, mine).await,
+    let (status, outcome, mut body) = match &remote {
+        Some(alias) => {
+            review_remote(&state, &hosts, alias, &id, &decision, &by, mine, device).await
+        }
+        None => review_local(&state, &id, &decision, note, &by, mine, device).await,
     };
+    if device {
+        device_review_body(&mut body, remote.is_some());
+    }
     audit(
         state.decision_audit.as_ref(),
         json!({
@@ -718,6 +1934,40 @@ async fn review_decide(
     )
     .await;
     (status, body)
+}
+
+/// A review decision's answer as a paired device reads it: a review from a
+/// Fleet host, whose external rows this host cannot tell, is left out (the
+/// receipt says how it ended); this host's has a summary stored from an
+/// external wake prompt or naming an external row replaced by a generic one
+/// ([`crate::review::ReviewItem::hide_external_summary`]), and every other
+/// string of it that is a wake prompt reading `[external]` (ids redacted).
+pub(in crate::dashboard) fn device_review_body(body: &mut serde_json::Value, remote: bool) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if remote {
+        object.remove("review");
+        return;
+    }
+    let Some(review) = object.get_mut("review") else {
+        return;
+    };
+    if let Ok(mut item) = serde_json::from_value::<crate::review::ReviewItem>(review.clone()) {
+        item.hide_external_summary();
+        if let Ok(mut value) = serde_json::to_value(item) {
+            // Every other string of the stored review (its decision's
+            // needed, options and recommendation, a disposition note...)
+            // as any device read gets it: a wake prompt generic, an
+            // external id redacted.
+            crate::collaboration::hide_external_wake_value(&mut value);
+            crate::collaboration::redact::redact_value(&mut value);
+            *review = value;
+        }
+    } else {
+        // Not a review this build reads: nothing of it goes out.
+        object.remove("review");
+    }
 }
 
 fn failure(status: StatusCode, message: impl Into<String>) -> (StatusCode, serde_json::Value) {
@@ -767,6 +2017,7 @@ async fn review_local(
     note: Option<String>,
     by: &str,
     mine: Option<&Submission>,
+    device: bool,
 ) -> ReviewResult {
     use crate::review::ReviewError;
     let item = match state.reviews.get(id.to_owned()).await {
@@ -857,7 +2108,9 @@ async fn review_local(
                 .ok()
                 .and_then(|item| item.disposition)
             {
-                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                Some(recorded) => {
+                    with_audit(decision_submit::disposed(&recorded, mine, message, device))
+                }
                 None => review_failure(StatusCode::CONFLICT, message),
             }
         }
@@ -906,6 +2159,7 @@ fn checks_submissions(host: &crate::fleet::FleetHostSnapshot) -> bool {
 /// (`fleet_decision_submission_v1`); an older host takes only an unkeyed
 /// decision, as before.
 #[allow(clippy::too_many_lines)] // each refusal names its own reason
+#[allow(clippy::too_many_arguments)]
 async fn review_remote(
     state: &AppState,
     hosts: &[crate::fleet::FleetHostSnapshot],
@@ -914,6 +2168,7 @@ async fn review_remote(
     decision: &ReviewDecision,
     by: &str,
     mine: Option<&Submission>,
+    device: bool,
 ) -> ReviewResult {
     use crate::fleet::{FleetOperation, FleetReviewDispose, FleetReviewOutcome, HostAccessMode};
     let Some(fleet) = &state.fleet else {
@@ -1007,7 +2262,9 @@ async fn review_remote(
         }
         Some(FleetReviewOutcome::Conflict { message, item }) => {
             match item.and_then(|item| item.disposition) {
-                Some(recorded) => with_audit(decision_submit::disposed(&recorded, mine, message)),
+                Some(recorded) => {
+                    with_audit(decision_submit::disposed(&recorded, mine, message, device))
+                }
                 // The host names what it holds only in words.
                 None => with_audit(decision_submit::elsewhere_said(message)),
             }
@@ -1150,8 +2407,17 @@ pub(super) async fn provider_permission_handler(
 ) -> Response {
     use crate::provider_approval::{self, Choice};
     let (by, _) = operator_identity(&state, &headers, device.as_deref());
+    // A card a paired device never gets is never its to decide: such a
+    // request is answered in the agent.
+    let external = if device.is_some() {
+        provider_approval::card(id).is_some_and(|card| provider_approval::names_external(&card))
+    } else {
+        false
+    };
     let status = if answer.choice == Choice::AllowOnce && !can_allow_permission(device.as_deref()) {
         StatusCode::FORBIDDEN
+    } else if external {
+        StatusCode::CONFLICT
     } else if provider_approval::decide(id, &answer.session_id, answer.choice) {
         StatusCode::ACCEPTED
     } else {
@@ -1199,9 +2465,13 @@ pub(super) async fn answer_handler(
         Err(response) => return *response,
     };
     let device = device.map(|device| device.0);
-    decision_submit::detached(Box::pin(answer_decide(
-        state, headers, device, id, answer, submission, by, account,
-    )))
+    let sources = state.clone();
+    decision_submit::detached(
+        &sources,
+        Box::pin(answer_decide(
+            state, headers, device, id, answer, submission, by, account,
+        )),
+    )
     .await
 }
 
@@ -1225,15 +2495,10 @@ async fn answer_decide(
     }
     // A paired device never decides an external participant's card (an outbound
     // approval, or a reply to an external question): only the local owner, over
-    // loopback/console, may — the device queue never even shows these, so a
-    // device that guesses the id still cannot approve a send or answer an
-    // external question through the generic decision route.
-    if device.is_some() && super::external_work::is_external_decision(&state, &id).await {
-        return failure(
-            StatusCode::FORBIDDEN,
-            "this decision is for the local owner only (an external participant's card)",
-        );
-    }
+    // loopback/console, may. The device queue never shows these, and a device
+    // that guesses the id gets exactly what an unknown id gets (below), so the
+    // answer does not even say the card exists.
+    let hidden = device.is_some() && super::external_work::is_external_decision(&state, &id).await;
     // Checked as sent: a decline's standard words replace only an empty
     // reason, never an oversized one.
     if answer.declined && answer.approval == Some(ApprovalDecision::Approved) {
@@ -1287,8 +2552,22 @@ async fn answer_decide(
             answer.generation,
             mine,
             can_operate_start(device.as_ref()),
+            device.is_some(),
         )
         .await
+    } else if hidden {
+        // The body is checked first, as the store checks it before looking
+        // the request up: a bad body reads alike for a hidden card and an
+        // unknown id.
+        let checked = if mine.is_some_and(|submission| !submission.valid()) {
+            Err(E::InvalidOperatorApproval(id.clone()))
+        } else {
+            state.collaboration.check_reply_body(&answer.answer)
+        };
+        match checked {
+            Err(e) => failure(StatusCode::BAD_REQUEST, e.to_string()),
+            Ok(()) => failure(StatusCode::NOT_FOUND, E::NotFound(id.clone()).to_string()),
+        }
     } else if !can_operate_start(device.as_ref()) && start_item(&state, &id).await {
         // A "did not start" item's answers start an agent or change the
         // task: only an operator, or a device allowed to operate.
@@ -1305,6 +2584,7 @@ async fn answer_decide(
             approval,
             answer.generation,
             mine,
+            device.is_some(),
         )
         .await
     };
@@ -1334,8 +2614,32 @@ pub(super) fn console_for_test() -> crate::collaboration::Participant {
     console()
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::dashboard) async fn answer_local_for_test(
+    state: &AppState,
+    id: &str,
+    approval: Option<crate::collaboration::OperatorApproval>,
+    device: bool,
+) -> (StatusCode, serde_json::Value) {
+    answer_local(
+        state,
+        id,
+        crate::collaboration::RequestStatus::Completed,
+        "Recorded.".into(),
+        approval,
+        None,
+        None,
+        device,
+    )
+    .await
+}
+
 /// A question asked on this host, answered in its store. A key or a
-/// generation is checked in the reply's own transaction.
+/// generation is checked in the reply's own transaction, and so is a paired
+/// device's: a card that became external since it was read is no such
+/// request for the device.
+#[allow(clippy::too_many_arguments)]
 async fn answer_local(
     state: &AppState,
     id: &str,
@@ -1344,9 +2648,27 @@ async fn answer_local(
     approval: Option<crate::collaboration::OperatorApproval>,
     generation: Option<u64>,
     mine: Option<&Submission>,
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     let console = console();
-    let result = if generation.is_some() || mine.is_some() {
+    // A paired device's answer, an explicit approval decision included, is
+    // guarded at the write: a card that became external since the route's
+    // check reads as an unknown id and stays open.
+    let result = if device {
+        state
+            .collaboration
+            .reply_for_device(
+                &console,
+                id,
+                status,
+                answer,
+                None,
+                approval,
+                generation,
+                mine.cloned(),
+            )
+            .await
+    } else if generation.is_some() || mine.is_some() {
         state
             .collaboration
             .reply_as_operator(
@@ -1394,7 +2716,7 @@ async fn answer_local(
                 .ok()
                 .and_then(|request| request.reply)
             {
-                Some(reply) => decision_submit::answered(&reply, mine, e.to_string()),
+                Some(reply) => decision_submit::answered(&reply, mine, e.to_string(), device),
                 None => failure(StatusCode::CONFLICT, e.to_string()),
             }
         }
@@ -1416,6 +2738,7 @@ fn start_recovery_receipt(
     alias: &str,
     row: &crate::collaboration::CollaborationRequest,
     recovery: &crate::collaboration::start_failed::StartRecovery,
+    device: bool,
 ) -> Option<(StatusCode, serde_json::Value)> {
     use crate::collaboration::{start_failed::attempt_generation, RequestStatus};
     if row.id != recovery.id || attempt_generation(row) != Some(recovery.attempt) {
@@ -1443,6 +2766,7 @@ fn start_recovery_receipt(
             reply,
             Some(mine),
             format!("start recovery on {alias} was already answered"),
+            device,
         ));
     }
     let generation = row.generation();
@@ -1477,6 +2801,7 @@ async fn answer_remote(
     generation: Option<u64>,
     mine: Option<&Submission>,
     can_operate: bool,
+    device: bool,
 ) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
     let Some(fleet) = &state.fleet else {
@@ -1491,6 +2816,18 @@ async fn answer_remote(
             format!("{alias} is observe-only; answer it there, or set mode = \"control\""),
         );
     }
+    let unknown = || {
+        failure(
+            StatusCode::NOT_FOUND,
+            format!("{alias} has no request {id}"),
+        )
+    };
+    // A paired device's answer goes only to a host that reads it without
+    // acknowledging and treats it as a device's; elsewhere it is answered
+    // as for an id that host does not have. The owner reads as before.
+    if device && !device_decisions(host) {
+        return unknown();
+    }
     let read_back = || async {
         fleet
             .execute(
@@ -1498,6 +2835,8 @@ async fn answer_remote(
                 FleetOperation::CollaborationGet {
                     pane: console_route(),
                     request_id: id.to_owned(),
+                    peek: device,
+                    device,
                 },
                 FLEET_WRITE_TIMEOUT,
             )
@@ -1505,12 +2844,16 @@ async fn answer_remote(
             .map(|result| result.collaboration_request)
     };
     let stored = match read_back().await {
+        // A paired device reads an external participant's card on that host
+        // exactly as an id it does not have, which the host says in its
+        // own words (passed on by the relay as an error).
+        Ok(Some(stored)) if device && super::external_work::is_external_request(&stored) => {
+            return unknown();
+        }
         Ok(Some(stored)) => stored,
-        Ok(None) => {
-            return failure(
-                StatusCode::NOT_FOUND,
-                format!("{alias} has no request {id}"),
-            );
+        Ok(None) => return unknown(),
+        Err(error) if device && device_unknown_message(&error, id) => {
+            return unknown();
         }
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     };
@@ -1567,7 +2910,7 @@ async fn answer_remote(
             choice,
             submission: submission.clone(),
         };
-        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery) {
+        if let Some(receipt) = start_recovery_receipt(alias, &stored, &recovery, device) {
             return receipt;
         }
         let result = fleet
@@ -1584,7 +2927,7 @@ async fn answer_remote(
             if let Some(receipt) = result
                 .collaboration_request
                 .as_ref()
-                .and_then(|row| start_recovery_receipt(alias, row, &recovery))
+                .and_then(|row| start_recovery_receipt(alias, row, &recovery, device))
             {
                 return receipt;
             }
@@ -1592,7 +2935,7 @@ async fn answer_remote(
         // A missing write reply is ambiguous. Read the same attempt before
         // telling the caller whether the choice was recorded.
         if let Ok(Some(row)) = read_back().await {
-            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery) {
+            if let Some(receipt) = start_recovery_receipt(alias, &row, &recovery, device) {
                 return receipt;
             }
         }
@@ -1622,6 +2965,7 @@ async fn answer_remote(
                     body: body.to_owned(),
                     generation,
                     submission: submission.clone(),
+                    device,
                 },
                 FLEET_WRITE_TIMEOUT,
             )
@@ -1655,11 +2999,14 @@ async fn answer_remote(
             },
             Err(error) if error.contains("already terminal") => match read_back().await {
                 Ok(Some(now)) => match now.reply {
-                    Some(reply) => decision_submit::answered(&reply, mine, error),
+                    Some(reply) => decision_submit::answered(&reply, mine, error, device),
                     None => failure(StatusCode::CONFLICT, error),
                 },
                 _ => decision_submit::elsewhere_said(error),
             },
+            // Refused at dispatch, or by the holding daemon under its lock
+            // (a card that became external): as for an unknown id.
+            Err(error) if device && device_unknown_message(&error, id) => unknown(),
             Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
         };
     }
@@ -1676,9 +3023,12 @@ async fn answer_remote(
             .is_some_and(|reply| reply.status == status && reply.body == body.trim());
         return match (&stored.reply, same) {
             (_, true) => recorded(receipt),
-            (Some(reply), false) => {
-                decision_submit::answered(reply, None, format!("request {id} is already answered"))
-            }
+            (Some(reply), false) => decision_submit::answered(
+                reply,
+                None,
+                format!("request {id} is already answered"),
+                device,
+            ),
             (None, false) => failure(
                 StatusCode::CONFLICT,
                 format!("request {id} is already answered"),
@@ -1705,12 +3055,14 @@ async fn answer_remote(
                 status,
                 body: body.to_owned(),
                 report: None,
+                device,
             },
             FLEET_WRITE_TIMEOUT,
         )
         .await
     {
         Ok(_) => recorded(receipt),
+        Err(error) if device && device_unknown_message(&error, id) => unknown(),
         Err(error) if error.contains("already") => decision_submit::elsewhere_said(error),
         Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{alias}: {error}")),
     }
@@ -1742,11 +3094,11 @@ pub(super) async fn keep_handler(
         match remote {
             Some(alias) => {
                 let surface = if device.is_some() { "ios" } else { "web" };
-                keep_remote(&state, &hosts, alias, &keep, &by, surface).await
+                keep_remote(&state, &hosts, alias, &keep, &by, surface, device.is_some()).await
             }
             None => state
                 .collaboration
-                .keep_unanswerable(&keep.request_id, &keep.episode)
+                .keep_unanswerable_as(&keep.request_id, &keep.episode, device.is_some())
                 .await
                 .map_err(|e| subject_error(&e)),
         };
@@ -1794,11 +3146,15 @@ pub(super) async fn seen_handler(
     let remote = remote_alias(seen.host.as_deref(), &hosts);
     let result: Result<crate::collaboration::fyi::SeenOutcome, (StatusCode, String)> = match remote
     {
+        Some(alias) if device.is_some() && !device_host(&hosts, alias) => {
+            Err(device_unknown(alias, &seen.request_id))
+        }
         Some(alias) => match &state.fleet {
             Some(fleet) => {
                 let decider = crate::fleet_decisions::Decider {
                     actor: &by,
                     surface,
+                    device: device.is_some(),
                 };
                 crate::fleet_decisions::seen_remote(
                     fleet,
@@ -1808,7 +3164,9 @@ pub(super) async fn seen_handler(
                     &decider,
                 )
                 .await
-                .map_err(refusal)
+                .map_err(|refused| {
+                    device_refusal(refused, device.is_some(), alias, &seen.request_id)
+                })
             }
             None => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1817,7 +3175,12 @@ pub(super) async fn seen_handler(
         },
         None => state
             .collaboration
-            .mark_seen(&seen.request_id, surface, Some(by.clone()))
+            .mark_seen_as(
+                &seen.request_id,
+                surface,
+                Some(by.clone()),
+                device.is_some(),
+            )
             .await
             .map_err(|e| subject_error(&e)),
     };
@@ -1865,17 +3228,39 @@ pub(super) async fn close_unanswerable_handler(
     Json(close): Json<CloseUnanswerableRequest>,
 ) -> Response {
     let (by, account) = operator_identity(&state, &headers, device.as_deref());
-    let surface = close
-        .by_label
-        .clone()
-        .unwrap_or_else(|| if device.is_some() { "ios" } else { "web" }.to_owned());
+    // A paired device's Close all is always `ios` and carries the device
+    // flag: its host, and a Fleet host it closes on, leave external cards
+    // out exactly as unknown ids. The label alone never makes a device: the
+    // owner's own Close all may say `ios` and keeps real outcomes.
+    let surface = if device.is_some() {
+        crate::collaboration_audit::DEVICE_SURFACE.to_owned()
+    } else {
+        close.by_label.clone().unwrap_or_else(|| "web".to_owned())
+    };
     let hosts = fleet_hosts(&state).await;
     let remote = remote_alias(close.host.as_deref(), &hosts);
     let result = match remote {
-        Some(alias) => close_remote(&state, &hosts, alias, &close, &by, &surface).await,
+        Some(alias) => {
+            close_remote(
+                &state,
+                &hosts,
+                alias,
+                &close,
+                &by,
+                &surface,
+                device.is_some(),
+            )
+            .await
+        }
         None => state
             .collaboration
-            .close_unanswerable(&close.items, &state.store, &surface, Some(by.clone()))
+            .close_unanswerable_as(
+                &close.items,
+                &state.store,
+                &surface,
+                Some(by.clone()),
+                device.is_some(),
+            )
             .await
             .map_err(|e| subject_error(&e)),
     };
@@ -1949,17 +3334,66 @@ async fn keep_remote(
     keep: &KeepRequest,
     by: &str,
     surface: &str,
+    device: bool,
 ) -> Result<crate::collaboration::subject_check::KeepOutcome, (StatusCode, String)> {
+    if device && !device_host(hosts, alias) {
+        return Err(device_unknown(alias, &keep.request_id));
+    }
     crate::fleet_decisions::keep_remote(
         fleet_of(state)?,
         hosts,
         alias,
         &keep.request_id,
         &keep.episode,
-        &crate::fleet_decisions::Decider { actor: by, surface },
+        &crate::fleet_decisions::Decider {
+            actor: by,
+            surface,
+            device,
+        },
     )
     .await
-    .map_err(refusal)
+    .map_err(|refused| device_refusal(refused, device, alias, &keep.request_id))
+}
+
+/// Whether `alias` is a Fleet host a paired device's decisions may not go
+/// to ([`device_decisions`]). An unknown host is left to the usual refusal.
+fn device_host(hosts: &[crate::fleet::FleetHostSnapshot], alias: &str) -> bool {
+    hosts
+        .iter()
+        .find(|host| host.alias == alias && !host.local)
+        .is_none_or(device_decisions)
+}
+
+/// What a paired device is told about an id a Fleet host does not have (or
+/// will not show it): the same whatever the reason.
+fn device_unknown(alias: &str, id: &str) -> (StatusCode, String) {
+    (
+        StatusCode::NOT_FOUND,
+        format!("{alias} has no request {id}"),
+    )
+}
+
+/// A Fleet refusal as this API says it, with the host's own "no such
+/// request" read as [`device_unknown`] for a paired device.
+fn device_refusal(
+    refused: crate::fleet_decisions::Refusal,
+    device: bool,
+    alias: &str,
+    id: &str,
+) -> (StatusCode, String) {
+    if device && device_unknown_message(refused.message(), id) {
+        return device_unknown(alias, id);
+    }
+    refusal(refused)
+}
+
+/// Whether a Fleet error tells a device no more than "unknown id": the
+/// host's own "request not found", or the Fleet manager refusing a device
+/// decision to a relay that does not take one
+/// ([`crate::fleet::DEVICE_DECISION_REFUSED`]).
+fn device_unknown_message(message: &str, id: &str) -> bool {
+    message.contains(&format!("request not found: {id}"))
+        || message.contains(crate::fleet::DEVICE_DECISION_REFUSED)
 }
 
 async fn close_remote(
@@ -1969,16 +3403,49 @@ async fn close_remote(
     close: &CloseUnanswerableRequest,
     by: &str,
     surface: &str,
+    device: bool,
 ) -> Result<crate::collaboration::subject_check::CloseOutcome, (StatusCode, String)> {
-    crate::fleet_decisions::close_remote(
+    use crate::collaboration::subject_check::{CloseOutcome, SkippedClose};
+    // A host a device's Close all may not go to reads every listed id as
+    // one it does not have, as a host that does would skip it.
+    let unknown = || CloseOutcome {
+        closed: Vec::new(),
+        skipped: close
+            .items
+            .iter()
+            .map(|item| SkippedClose {
+                request_id: item.request_id.clone(),
+                reason: "no such request".into(),
+            })
+            .collect(),
+    };
+    if device && !device_host(hosts, alias) {
+        return Ok(unknown());
+    }
+    match crate::fleet_decisions::close_remote(
         fleet_of(state)?,
         hosts,
         alias,
         &close.items,
-        &crate::fleet_decisions::Decider { actor: by, surface },
+        &crate::fleet_decisions::Decider {
+            actor: by,
+            surface,
+            device,
+        },
     )
     .await
-    .map_err(refusal)
+    {
+        // Refused at dispatch: the relay no longer takes a device's.
+        Err(refused)
+            if device
+                && refused
+                    .message()
+                    .contains(crate::fleet::DEVICE_DECISION_REFUSED) =>
+        {
+            Ok(unknown())
+        }
+        other => other.map_err(refusal),
+    }
 }
 
 #[cfg(test)]
@@ -1992,5 +3459,348 @@ mod reply_body_tests {
         assert_eq!(reply_body("not now".into(), true), "not now");
         // An answer is never replaced, even an empty one (refused elsewhere).
         assert_eq!(reply_body(String::new(), false), "");
+    }
+}
+
+#[cfg(test)]
+mod device_page_tests {
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    fn external() -> String {
+        format!("{}x", crate::collaboration::EXTERNAL_SESSION_PREFIX)
+    }
+
+    fn item(id: &str, hidden: bool) -> Value {
+        let from = if hidden {
+            external()
+        } else {
+            "sess-pane".to_owned()
+        };
+        json!({"kind": "human_request", "request_id": id, "from_session_id": from})
+    }
+
+    fn section(alias: &str, items: Vec<Value>, truncated: bool) -> Value {
+        json!({"alias": alias, "queue": {"items": items, "truncated": truncated}})
+    }
+
+    fn ids(section: &Value) -> Vec<String> {
+        section["queue"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["request_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Home's board sections ([`super::board_sections`]): external cards take
+    /// no slot of the page, the section is read again larger while they
+    /// pushed others off, and then cut to `limit` other cards.
+    #[tokio::test]
+    async fn a_board_section_holds_limit_ordinary_cards_beside_external_ones() {
+        // Queue order: two external cards, then three ordinary ones.
+        let all = [
+            item("h1", true),
+            item("h2", true),
+            item("v1", false),
+            item("v2", false),
+            item("v3", false),
+        ];
+        let asked = Mutex::new(Vec::new());
+        let page = super::refilled(2, |n| {
+            asked.lock().unwrap().push(n);
+            let items: Vec<Value> = all.iter().take(n).cloned().collect();
+            let truncated = n < all.len();
+            async move { section("h", items, truncated) }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), vec![2, 4]);
+        assert_eq!(ids(&page), vec!["h1", "h2", "v1", "v2"]);
+        assert_eq!(page["queue"]["truncated"], true);
+        // Read larger than needed: cut back to the page, marked cut.
+        let page = super::refilled(1, |n| {
+            let items: Vec<Value> = all.iter().take(n.max(4)).cloned().collect();
+            async move { section("h", items, true) }
+        })
+        .await;
+        assert_eq!(ids(&page), vec!["h1", "h2", "v1"]);
+        assert_eq!(page["queue"]["truncated"], true);
+        // Nothing cut and nothing more: as read.
+        let whole = super::refilled(5, |n| {
+            let items: Vec<Value> = all.iter().take(n).cloned().collect();
+            async move { section("h", items, false) }
+        })
+        .await;
+        assert_eq!(ids(&whole).len(), 5);
+        assert_eq!(whole["queue"]["truncated"], false);
+    }
+
+    /// Only the host that needs it is read again; the other host's first
+    /// read stays exactly as it was (a reread there could have failed).
+    #[tokio::test]
+    async fn only_the_short_host_is_read_again() {
+        let calls = Mutex::new(Vec::new());
+        let first = vec![
+            // limit 1, read 2: a hidden card and one visible, more beyond.
+            section("short", vec![item("h1", true), item("v1", false)], true),
+            section("fine", vec![item("f1", false), item("f2", false)], true),
+        ];
+        let kept = first[1].clone();
+        let page = super::device_page(1, "queue", first, |section, n| {
+            calls.lock().unwrap().push((section["alias"].clone(), n));
+            async move { (section["alias"] == "short").then(section_again) }
+        })
+        .await;
+        assert_eq!(*calls.lock().unwrap(), vec![(json!("short"), 3)]);
+        assert_eq!(ids(&page[0]), vec!["h1", "v1", "h2"]);
+        // One visible item read, one shown: nothing more visible exists.
+        assert_eq!(page[0]["queue"]["truncated"], false);
+        // The other host: its first read, cut to the page; more visible
+        // items were read than shown, so it is truncated.
+        assert_eq!(ids(&page[1]), vec!["f1"]);
+        assert_eq!(page[1]["queue"]["truncated"], true);
+        assert_eq!(page[1]["alias"], kept["alias"]);
+    }
+
+    fn section_again() -> Value {
+        section(
+            "short",
+            vec![item("h1", true), item("v1", false), item("h2", true)],
+            false,
+        )
+    }
+
+    /// Hosts are read again at the same time, and one whose rereads outlast the
+    /// budget keeps its first read while the other's reread is used.
+    #[tokio::test(start_paused = true)]
+    async fn hosts_are_read_again_concurrently_within_a_budget() {
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        let short = |alias: &str| section(alias, vec![item("h1", true), item("v1", false)], true);
+        let first = vec![short("slow"), short("quick")];
+        let page = super::device_page(1, "queue", first, |section, _| {
+            let (in_flight, peak) = (&in_flight, &peak);
+            async move {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = in_flight.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                let wait = if section["alias"] == "slow" { 60 } else { 1 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                in_flight.fetch_sub(1, SeqCst);
+                let alias = section["alias"].as_str().unwrap().to_owned();
+                Some(section_with(
+                    &alias,
+                    vec![item("h1", true), item("v1", false), item("v2", false)],
+                ))
+            }
+        })
+        .await;
+        assert_eq!(
+            peak.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both at once"
+        );
+        // The slow host: its first read (one visible, nothing more shown).
+        assert_eq!(ids(&page[0]), vec!["h1", "v1"]);
+        assert_eq!(page[0]["queue"]["truncated"], false);
+        // The quick host: its reread, cut to the page.
+        assert_eq!(ids(&page[1]), vec!["h1", "v1"]);
+        assert_eq!(page[1]["queue"]["truncated"], true);
+    }
+
+    fn section_with(alias: &str, items: Vec<Value>) -> Value {
+        section(alias, items, false)
+    }
+
+    /// A hidden row after a full visible page never shows as `truncated`, and a
+    /// reread that comes back smaller (a failed read) keeps the first one.
+    #[tokio::test]
+    async fn truncated_counts_visible_items_only() {
+        let first = vec![section(
+            "a",
+            vec![item("v1", false), item("h1", true)],
+            true,
+        )];
+        let page = super::device_page(1, "queue", first, |_, _| async {
+            Some(section("a", Vec::new(), false))
+        })
+        .await;
+        assert_eq!(ids(&page[0]), vec!["v1", "h1"]);
+        assert_eq!(page[0]["queue"]["truncated"], false);
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// A wait the host's device rewrite made generic carries its agent's
+    /// start as `since`: the operator's read of it, waiting since then in
+    /// the same state with exactly the approvals a device is shown, is the
+    /// same generation; a held read whose `since` is neither the operator's
+    /// nor that start, another state, or other approvals (one more, one
+    /// fewer, another, the same twice) is not. The words never decide: an
+    /// ordinary approval reading the generic words joins on its own moment.
+    #[test]
+    fn a_generic_wait_joins_by_the_fields_both_reads_keep() {
+        let started = time::macros::datetime!(2026-12-14 00:00:00 UTC);
+        let starts = HashMap::from([("lead".to_owned(), started)]);
+        let approval = |n: u8, detail: &str| {
+            json!({"id": format!("00000000-0000-4000-8000-0000000000{n:02}"),
+                "session_id": "lead", "tool": "Bash", "detail": detail})
+        };
+        let (a, b, c) = (approval(1, "ls"), approval(2, "pwd"), approval(3, "date"));
+        // A device is never shown this one: its input names an external row.
+        let hidden = approval(9, "Can I proceed with xreq_0123456789abcdef?");
+        let held = |since: &str, state: &str, approvals: Vec<serde_json::Value>| {
+            json!({"kind": "agent_waiting", "session_id": "lead", "state": state, "since": since,
+                "message": crate::decision_queue::GENERIC_WAITING_MESSAGE,
+                "provider_approvals": approvals})
+        };
+        let own = json!({"kind": "agent_waiting", "session_id": "lead", "state": "waiting_input",
+            "since": "2026-12-14T00:01:00Z", "message": "tend msg wait xreq_0123456789abcdef_9_x",
+            "provider_approvals": [a.clone(), hidden.clone()]});
+        let same = |held: &serde_json::Value| super::same_generation(&own, held, &starts);
+        let at_start = "2026-12-14T00:00:00Z";
+        assert!(same(&held(at_start, "waiting_input", vec![a.clone()])));
+        assert!(!same(&held(at_start, "waiting_input", vec![])));
+        assert!(!same(&held(
+            at_start,
+            "waiting_input",
+            vec![a.clone(), a.clone()]
+        )));
+        assert!(!same(&held(at_start, "waiting_input", vec![c.clone()])));
+        assert!(!same(&held(
+            at_start,
+            "waiting_input",
+            vec![a.clone(), c.clone()]
+        )));
+        assert!(!same(&held(
+            "2026-12-14T00:00:30Z",
+            "waiting_input",
+            vec![a.clone()]
+        )));
+        assert!(!same(&held(at_start, "idle", vec![a.clone()])));
+        assert!(!super::same_generation(
+            &own,
+            &held(at_start, "waiting_input", vec![a.clone()]),
+            &HashMap::new()
+        ));
+        // An approval that came between the two reads: the operator's read
+        // has it, the held one does not. Not the same generation.
+        let mut newer = own.clone();
+        newer["provider_approvals"] = json!([a.clone(), b.clone(), hidden.clone()]);
+        assert!(!super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![a.clone()]),
+            &starts
+        ));
+        // As many approvals as a device is shown, one of them twice and the
+        // other missing: not the same.
+        assert!(!super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![a.clone(), a.clone()]),
+            &starts
+        ));
+        assert!(super::same_generation(
+            &newer,
+            &held(at_start, "waiting_input", vec![b.clone(), a.clone()]),
+            &starts
+        ));
+        // An operator's wait since before that start is another agent's.
+        let mut earlier = own.clone();
+        earlier["since"] = json!("2026-12-13T23:59:00Z");
+        assert!(!super::same_generation(
+            &earlier,
+            &held(at_start, "waiting_input", vec![a.clone()]),
+            &starts
+        ));
+        // A wait the held read words as it is still joins on its own since,
+        // and only with the same approvals: one that came or went between
+        // the reads keeps them apart.
+        let mut plain = held("2026-12-14T00:01:00Z", "waiting_input", vec![a.clone()]);
+        plain["message"] = json!("Should I merge?");
+        assert!(same(&plain));
+        let mut fewer = plain.clone();
+        fewer["provider_approvals"] = json!([]);
+        assert!(!same(&fewer));
+        assert!(!super::same_generation(&newer, &plain, &starts));
+        // An ordinary provider approval reads the generic words and keeps
+        // its own moment: it joins on that moment, the words never decide.
+        let approval_wait = held("2026-12-14T00:01:00Z", "waiting_input", vec![a.clone()]);
+        assert!(same(&approval_wait));
+        let mut moved = plain.clone();
+        moved["since"] = json!("2026-12-14T00:00:45Z");
+        assert!(!same(&moved));
+    }
+}
+
+#[cfg(test)]
+mod per_view_page_tests {
+    use crate::collaboration::{HumanAction, NewRequest, Participant};
+    use serde_json::Value;
+
+    /// This host's 300 questions of 16 KiB, each body one external row's id
+    /// (a device reads `[external]`): the operator's Home reads its page cut
+    /// within the budget, as main does; a device's board is drafted from its
+    /// own page, all 300 cards and not cut. The operator's sections never
+    /// carry the device's page.
+    #[tokio::test]
+    async fn each_board_reads_its_own_page() {
+        let state = crate::dashboard::AppState::new(
+            crate::Store::shared(),
+            std::sync::Arc::new(crate::dashboard::DashboardConfig::loopback_default()),
+            std::sync::Arc::new(crate::tmux::scanner::PaneCache::new(
+                std::time::Duration::from_secs(1),
+            )),
+            crate::session::PtySessionBackend::shared(),
+        );
+        let body = format!("xreq_{}", "z".repeat(16 * 1024 - 5));
+        for n in 0..300 {
+            state
+                .collaboration
+                .create(
+                    crate::collaboration::test_support::participant(
+                        &format!("%{n}"),
+                        &format!("sess-{n}"),
+                    ),
+                    Participant::operator_console(),
+                    NewRequest {
+                        body: body.clone(),
+                        human_action: Some(HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let sections = super::board_sections(&state, 300, false).await;
+        let own = super::owner_sections(&sections);
+        assert!(own[0].get(super::DEVICE_PAGE).is_none());
+        let owner_items = own[0]["queue"]["items"].as_array().unwrap();
+        assert!(owner_items.len() < 300, "{}", owner_items.len());
+        // Sized as main sizes the operator's page: without card keys.
+        let bytes: usize = owner_items
+            .iter()
+            .map(|item| {
+                let mut item = item.clone();
+                item.as_object_mut().unwrap().remove("card_keys");
+                item.to_string().len()
+            })
+            .sum();
+        assert!(bytes <= crate::decision_queue::MAX_QUEUE_BYTES, "{bytes}");
+        assert_eq!(own[0]["queue"]["truncated"], true);
+        let (drafted, visible) = super::device_page_sections(&sections);
+        assert_eq!(drafted[0]["queue"]["items"].as_array().unwrap().len(), 300);
+        assert_eq!(visible[0]["queue"]["items"].as_array().unwrap().len(), 300);
+        assert_eq!(visible[0]["queue"]["truncated"], false);
+        assert!(!visible[0].to_string().contains("zzzz"));
+
+        let host = |board: &Value| board["decision_hosts"][0]["truncated"].clone();
+        let owner = crate::dashboard::home::board(&state, 300).await;
+        assert_eq!(host(&owner), true, "{}", owner["decision_hosts"]);
+        let (device, _) = crate::dashboard::home::device_raw_board(&state, 300, false).await;
+        assert_eq!(host(&device), false, "{}", device["decision_hosts"]);
     }
 }

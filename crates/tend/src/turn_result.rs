@@ -304,11 +304,26 @@ fn summary(response: &str) -> String {
     while !clean.is_char_boundary(end) {
         end -= 1;
     }
+    // Never inside an external id (a reader other than the operator reads
+    // the stored summary redacted).
+    let end = crate::collaboration::redact::shape_safe_end(&clean, end);
     format!("{}…", &clean[..end])
 }
 
 #[cfg(test)]
 mod tests {
+    /// A stored summary's cut never ends inside an external id glued to the
+    /// letters before it (no rule reads its head as one).
+    #[test]
+    fn a_summary_never_ends_inside_an_external_id() {
+        let identity = crate::collaboration::redact::SAMPLE_IDENTITY;
+        let id = &identity["external:".len()..identity.rfind(':').unwrap()];
+        let response = format!("{}{id} done", "a".repeat(super::MAX_SUMMARY_BYTES - 3 - 20));
+        let summary = super::summary(&response);
+        assert!(summary.len() <= super::MAX_SUMMARY_BYTES);
+        assert!(!summary.contains("external_"), "{summary}");
+    }
+
     use super::*;
     use crate::review::DispositionKind;
     use crate::{AgentEvent, AgentId, AgentKind, Store};
