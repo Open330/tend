@@ -2793,6 +2793,146 @@ async fn an_external_only_wait_takes_no_device_slot_and_raises_no_alert() {
     assert!(!page.to_string().contains("asked-from-wake"), "{page}");
 }
 
+/// One operator's devices of both scopes cost one snooze evaluation (one
+/// operator board, so one round of Fleet queue reads) per read, not one per
+/// scope; each scope still gets its own view, and each device its scope's.
+#[test]
+fn snoozes_are_evaluated_once_per_operator_and_views_once_per_scope() {
+    let plan = BadgeScopes::plan([
+        ("dev_op".to_owned(), "owner".to_owned(), true),
+        ("dev_dec".to_owned(), "owner".to_owned(), false),
+        ("dev_dec2".to_owned(), "owner".to_owned(), false),
+        (
+            "dev_other".to_owned(),
+            "[\"iss\",\"sub\"]".to_owned(),
+            false,
+        ),
+    ]);
+    assert_eq!(plan.actors, ["owner", "[\"iss\",\"sub\"]"]);
+    assert_eq!(
+        plan.views,
+        [
+            ("owner".to_owned(), true),
+            ("owner".to_owned(), false),
+            ("[\"iss\",\"sub\"]".to_owned(), false),
+        ]
+    );
+    let scope = |device: &str| {
+        plan.devices
+            .iter()
+            .find(|(id, _)| id == device)
+            .map(|(_, scope)| scope.clone())
+            .unwrap()
+    };
+    assert_eq!(scope("dev_op"), ("owner".to_owned(), true));
+    assert_eq!(scope("dev_dec"), ("owner".to_owned(), false));
+    assert_eq!(scope("dev_dec2"), ("owner".to_owned(), false));
+    assert_eq!(plan.devices.len(), 4, "no device is dropped");
+    assert_eq!(
+        BadgeScopes::plan(Vec::<(String, String, bool)>::new()),
+        BadgeScopes::default()
+    );
+}
+
+/// With one operator's operate and decide-only devices both registered,
+/// the one snooze evaluation still wakes a snoozed project before either
+/// badge is counted: both badges count the wake, each equal to its own
+/// device Home's Your Turn.
+#[tokio::test]
+async fn one_snooze_evaluation_serves_both_scopes_badges() {
+    use crate::collaboration::{HumanAction, NewRequest};
+    use crate::dashboard::home;
+    let fake = Fake::start().await;
+    let h = harness(push_on(&fake, &[Environment::Production], false)).await;
+    let (phone, _) = pair(&h.app, "phone").await;
+    register(&h.app, &phone, PHONE_A, "production", false).await;
+    let tablet = pair_operate(&h.app).await;
+    register(&h.app, &tablet, PHONE_B, "production", false).await;
+    tick(&h, 0).await;
+    let _ = fake.take();
+    let console = crate::dashboard::external_work::relay_console;
+    let ask = |session: &str| {
+        let mut from = console();
+        from.console = false;
+        from.agent_session_id = session.into();
+        from.pane = "%7".into();
+        (
+            from,
+            NewRequest {
+                human_action: Some(HumanAction::Choice),
+                expects_reply: true,
+                body: format!("{session}?"),
+                workspace_id: Some("ws".into()),
+                work_id: Some("w1".into()),
+                ..NewRequest::default()
+            },
+        )
+    };
+    let (from, request) = ask("sess-first");
+    let first = h
+        .state
+        .collaboration
+        .create(from, console(), request)
+        .await
+        .unwrap()
+        .id;
+    let device = h.state.devices.list().into_iter().next().unwrap();
+    let actor = home::linked_operator(&h.state, &device.approved_by);
+    let raw = home::board(&h.state, home::DEFAULT_LIMIT).await;
+    let owner = h
+        .state
+        .home_sources
+        .operator_board(raw.clone(), &actor, false, None)
+        .await;
+    let card = crate::home_board::cards(&owner, "needs_you")
+        .find(|card| card["entry"]["request_id"] == first.as_str())
+        .unwrap_or_else(|| panic!("{owner}"))
+        .clone();
+    let receipts = h
+        .state
+        .home_sources
+        .snooze(
+            &owner,
+            &actor,
+            vec![serde_json::from_value(card["triage"].clone()).unwrap()],
+            &raw,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(receipts[0].error.is_none(), "{receipts:?}");
+    let (from, request) = ask("sess-second");
+    h.state
+        .collaboration
+        .create(from, console(), request)
+        .await
+        .unwrap();
+    h.state.home_sources.forget_boards().await;
+    tick(&h, 15).await;
+    let sent = fake.take();
+    let badge_of = |phone: &str| {
+        sent.iter()
+            .rev()
+            .find(|r| {
+                r.path
+                    .to_ascii_lowercase()
+                    .contains(&phone.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| panic!("{phone} in {sent:?}"))
+            .body["aps"]["badge"]
+            .clone()
+    };
+    for (token, path, phone) in [
+        (&phone, "/api/decisions/turn", PHONE_A),
+        (&tablet, "/api/device/home", PHONE_B),
+    ] {
+        let (status, shown) = call(&h.app, "GET", path, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{path} {shown}");
+        assert_eq!(badge_of(phone), shown["counts"]["your_turn"], "{path}");
+        assert_eq!(badge_of(phone), 2, "{path}: the woken snooze counts");
+    }
+}
+
 /// An `operate` device paired over HTTP; its bearer token.
 async fn pair_operate(app: &Router) -> String {
     let (status, asked) = call(

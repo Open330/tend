@@ -514,8 +514,30 @@ tend review backlog --older-than 3d --limit 50
 tend review backlog --summaries        # add each result's first summary line
 tend review backlog --queued           # also requests nobody claimed
 tend review backlog --queued --plan    # counts plus disjoint triage batches
+tend review backlog --critical         # held P0 recoveries only, at any age
 tend review backlog --json
 ```
+
+`--critical` lists only requests tend holds as P0 recoveries
+(`worker_launch_closed`, `binding_unavailable`), claimed or queued, however
+fresh: the default 24h age would hide them during the hours they matter most,
+so every other listing ends with a line pointing here. It reads the queued
+section without `--queued`, skips review results, and changes only the
+defaults (any age, 100 rows): an explicit `--older-than` or `--limit` still
+applies. JSON adds `"critical": true`; without the flag the shape is
+unchanged.
+
+Held requests can sit behind any number of ordinary ones, so `--critical`
+does not stop at the first page. It looks through up to 1000 of the newest
+requests per section (10 pages of 100, metadata only, each request counted
+once), keeps the held ones, sorts them oldest first, and only then applies
+`--limit`: `--critical --limit 1` shows one held request even when hundreds
+of ordinary ones are newer. When the scan stops before the oldest request
+(the 1000-request bound, a page that brings nothing new, or a page that fails
+after the first), the section shows `+`, the text says more may be held, and
+JSON sets `"scan_incomplete": true` on that section. A larger `--limit` cannot
+help then; `--older-than DUR` starts the scan further back. Rows already found
+are kept, and a failed later page is named under `unavailable`.
 
 Each row has the stable id (`rv_…` or `req_…`), its age (since the review was
 requested, the request was claimed, or a queued request was created), and
@@ -530,6 +552,7 @@ requested, the request was claimed, or a queued request was created), and
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
 | queued | `worker_launch_closed` | `tend workers`, then `tend review queue --filter questions --limit 500` for its recovery item; never expire or resend |
+| claim/queued | `binding_unavailable` | `tend status --all` for the recipient, `tend msg list --scope all --request-id RECOVERY` once tend opened the recovery item, then answer it in `tend review queue --filter questions --limit 500` with an explicit decision; never retire, expire or resend blindly |
 
 A queued request for a live recipient with no signal gets only the inspect
 step: it is delivered at that agent's next turn boundary. The command itself
@@ -550,7 +573,16 @@ wake. Expiring would wrongly call it undelivered and resending could run the
 work twice, so its steps only inspect (`tend workers`, the pane) and point to
 the recovery decision in `tend review queue --filter questions --limit 500`
 (the default page can omit it on a busy host; once tend has opened that
-recovery item, the row's hint names its id); `session_not_tracked` and
+recovery item, the row's hint names its id); `binding_unavailable` is a P0
+recovery tend holds on a request whose recipient's agent row vanished after
+delivery began (a wake was recorded, or the request was claimed). It replaces
+`interrupted` and the recipient signals on that row: a missing row does not
+prove the process exited, the recipient may have read the wake or run the
+work, so the row offers no `tend msg retire` or expiry preview. Its steps look
+for the recipient (`tend status --all`), read the existing recovery item by id
+once tend has opened it, and send you to answer that item with an explicit
+decision (wait and recheck, a safe handoff to a worker you checked, or stop);
+`session_not_tracked` and
 `deadline_passed` apply to review results. Fleet-relayed and external
 recipients are never judged, and when the daemon lists no agents at all the
 output says liveness was not checked instead of flagging everyone. Confirm with
@@ -567,14 +599,15 @@ id is printed twice; JSON keeps every row and adds a `plan` array. Without
 each with its exact ids, one `inspect:` command for all of them, and a `then:`
 line naming the per-item step. A row with several signals sits in its first
 batch: results `deadline_passed`, `session_not_tracked`, `waiting`; claims
-`interrupted`, `recipient_unregistered`, `recipient_not_tracked`, `waiting`;
-with `--queued`, queued `worker_launch_closed` (P0, first), `interrupted`,
+`binding_unavailable` (P0, first), `interrupted`, `recipient_unregistered`,
+`recipient_not_tracked`, `waiting`; with `--queued`, queued
+`worker_launch_closed` (P0, first), `binding_unavailable` (P0), `interrupted`,
 `recipient_unregistered`, `quiet_notice`, `recipient_not_tracked`, `waiting`.
 Only `interrupted` batches carry a `preview:`, a loop of `tend msg retire`
 previews that change nothing without `--execute`. No batch accepts, returns,
 withdraws, declines, expires, resends or deletes anything; queued expiry stays a
-per-row `--dry-run` preview, and the `worker_launch_closed` batch offers only
-inspection. A not-tracked session is shown as something to confirm, not as
+per-row `--dry-run` preview, and the `worker_launch_closed` and
+`binding_unavailable` batches offer only inspection. A not-tracked session is shown as something to confirm, not as
 proof it ended. With `+`, the batches cover only the rows read.
 
 Reads are bounded: one oldest-first page of open review items and one

@@ -227,6 +227,11 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// Exactly what went to the helpers (address off, files on), so Try
     /// Again sends the same thing.
     var payload: String?
+    /// Per recipient: the follow-up's idempotency key, kept until the
+    /// dashboard says it failed, so Try Again asks about the same
+    /// follow-up (one still waiting on the dashboard) instead of sending
+    /// it twice.
+    var followupKeys: [String: String]?
     /// The room it was said in, fixed when it arrived: it stays there if
     /// the helper later moves to another session or leaves.
     var room: String?

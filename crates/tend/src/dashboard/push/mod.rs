@@ -389,35 +389,49 @@ impl Push {
         let board = super::home::device_raw_board(state, super::home::DEFAULT_LIMIT, false)
             .await
             .0;
-        let mut by_scope = HashMap::new();
-        let mut badges = BTreeMap::new();
-        for device in state
-            .devices
-            .list()
-            .into_iter()
-            .filter(|device| targets.iter().any(|target| target.device == device.id))
-        {
-            let operate = device.scope == super::devices::Scope::Operate;
-            let actor = super::home::linked_operator(state, &device.approved_by);
-            let key = (actor.clone(), operate);
-            let badge = if let Some(badge) = by_scope.get(&key) {
-                *badge
-            } else {
-                // Every snooze evaluated (and a wake saved) on the
-                // operator's board first, as device Home does; then the
-                // device's view, which records nothing.
-                super::home::evaluate_snoozes(state, super::home::DEFAULT_LIMIT, &actor).await;
-                let scoped = state
-                    .home_sources
-                    .device_view(board.clone(), &actor, !operate, None)
-                    .await;
-                let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
-                let badge = usize::try_from(count).unwrap_or(usize::MAX);
-                by_scope.insert(key, badge);
-                badge
-            };
-            badges.insert(device.id, (operate, badge));
+        let plan = BadgeScopes::plan(
+            state
+                .devices
+                .list()
+                .into_iter()
+                .filter(|device| targets.iter().any(|target| target.device == device.id))
+                .map(|device| {
+                    let operate = device.scope == super::devices::Scope::Operate;
+                    let actor = super::home::linked_operator(state, &device.approved_by);
+                    (device.id, actor, operate)
+                }),
+        );
+        // Every snooze evaluated (and a wake saved) on the operator's board
+        // first, as device Home does: once per operator, whatever the scope
+        // of its devices (the evaluation reads the operator's own board,
+        // which no device scope changes). Each call reads that board, every
+        // Fleet host's queue included, so a second call for the same
+        // operator only repeated those reads.
+        for actor in &plan.actors {
+            super::home::evaluate_snoozes(state, super::home::DEFAULT_LIMIT, actor).await;
         }
+        // Then each scope's view, which records nothing, after every wake
+        // is saved.
+        let mut by_scope = HashMap::new();
+        for (actor, operate) in &plan.views {
+            let scoped = state
+                .home_sources
+                .device_view(board.clone(), actor, !operate, None)
+                .await;
+            let count = scoped["counts"]["your_turn"].as_u64().unwrap_or_default();
+            by_scope.insert(
+                (actor.clone(), *operate),
+                usize::try_from(count).unwrap_or(usize::MAX),
+            );
+        }
+        let badges: BTreeMap<String, (bool, usize)> = plan
+            .devices
+            .into_iter()
+            .filter_map(|(device, scope)| {
+                let badge = *by_scope.get(&scope)?;
+                Some((device, (scope.1, badge)))
+            })
+            .collect();
         // Every host read whole: the pace may back off only on such reads,
         // so an unreadable or partial host is read again each tick.
         let whole = reads.iter().all(|read| read.readable && read.complete);
@@ -636,6 +650,33 @@ fn operates(state: &AppState, device: &str) -> bool {
         .list()
         .iter()
         .any(|d| d.id == device && d.scope == super::devices::Scope::Operate)
+}
+
+/// What one read's badges take, per device to send to: each operator whose
+/// snoozes are evaluated (once, in first-seen order), each `(operator,
+/// operate)` view built (once), and every device's view.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BadgeScopes {
+    actors: Vec<String>,
+    views: Vec<(String, bool)>,
+    devices: Vec<(String, (String, bool))>,
+}
+
+impl BadgeScopes {
+    fn plan(devices: impl IntoIterator<Item = (String, String, bool)>) -> Self {
+        let mut plan = Self::default();
+        for (device, actor, operate) in devices {
+            if !plan.actors.contains(&actor) {
+                plan.actors.push(actor.clone());
+            }
+            let scope = (actor, operate);
+            if !plan.views.contains(&scope) {
+                plan.views.push(scope.clone());
+            }
+            plan.devices.push((device, scope));
+        }
+        plan
+    }
 }
 
 fn host_read(section: &Value) -> tracker::HostRead {

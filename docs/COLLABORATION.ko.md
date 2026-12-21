@@ -290,6 +290,19 @@ alias는 live peer 사이에서 room-local unique이며 32자 이하 slug입니�
 요청은 별도로 집계합니다. `tend msg list --request-id REQUEST --full`로 요청을
 조회하고 인계 전에 기존 작업 결과를 확인하세요. 진단해도 요청은 그대로 유지됩니다.
 
+수락한 뒤 답 없이 멈추는 일이 반복되면(`reply_overdue`) 매번 기록은 하지만 사람용
+복구 항목을 매번 만들지는 않습니다. 같은 요청의 다음 항목은 직전 항목 뒤 1시간,
+이어서 2시간, 4시간, 최대 8시간을 기다립니다. 기다린 뒤에도 멈춰 있으면 다시
+올리고, 24시간 동안 항목이 없으면 다시 1시간부터 셉니다. 다른 중단 사유는 기다리지
+않습니다.
+
+중단이 진행 중인 요청은 `tend msg expire`로 만료되지 않습니다. `--request-id`로
+지정해도 마찬가지이며 결과는 복구 항목에서 정합니다. 인계는 운영자가 맡습니다.
+`tend review backlog --critical`은 보류된 P0 복구(`worker_launch_closed`,
+`binding_unavailable`)를 기간과 상관없이 보여 줍니다. 읽기 전용이며 정리나 재전송은
+제안하지 않습니다. 연결된 항목은 `tend review queue --filter questions --limit 500`에서
+답하세요.
+
 에이전트가 아직 세션을 등록하지 않은 pane으로 보낸 요청이 5분 넘게 대기하면
 `tend doctor`가 24시간 적체와 별도로 일찍 경고합니다. 오래된 요청은 24시간 적체에도
 함께 집계될 수 있습니다. 메일함만으로는 느린 시작과 사라진 pane을 구분할 수 없으므로
@@ -741,6 +754,19 @@ tend msg expire --older-than 24h --quiet-only --recipient rcpt-KEY --yes
 키·경과 시간·조용한 알림·사람 결정 조건을 다시 확인합니다. 그사이 전달·claim된 알림은
 `skipped`로 남습니다. `--yes`는 `--dry-run`과 함께 쓸 수 없습니다. 전송 방식과
 알림 병합은 바꾸지 않습니다.
+
+`--by-recipient --json`은 읽기 전용 `selection`을 덧붙입니다. 표본이 잘렸으면
+`exact`가 false이고, `deferred`는 이번 표본에서 빠져 다음에 볼 알림 수입니다. 그룹마다
+`request_ids`와 미리보기 명령(`preview_argv`)만 주고 `--yes` 명령은 만들지 않습니다.
+손으로 `--yes`를 붙이면 표본을 새로 뽑으므로 미리보기 뒤에 오래된 같은 수신자의
+알림까지 정리될 수 있으며, `resample_warning`이 이를 알려 줍니다.
+
+`tend workers prune --json`을 `--execute` 없이 실행하면 daemon 계획은 그대로 두고
+`selection`을 덧붙입니다. `session_ids`는 정리 순서(가장 오래 idle한 순),
+`deferred_session_ids`는 `--limit`으로 미룬 워커입니다. `execute_argv`는 같은 정책을
+그 `--session-id`로만 묶어 다시 실행합니다. tendd가 하나씩 다시 계획·확인하고, 없는
+ID가 있으면 전체를 멈추며, 목록 밖은 건드리지 않습니다. 대상이 없거나 안전하게 다시
+넘길 수 없는 ID가 있으면 `execute_argv`는 `null`입니다.
 
 `[collaboration]`의 `wake_payload = "adaptive"`는 선택 기능입니다. 운영자
 메시지는 기존 직접 전달을 유지하고, 에이전트의 읽기 전용 질문·검토·알림 중

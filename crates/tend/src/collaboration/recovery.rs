@@ -8,6 +8,8 @@ use crate::{Agent, AgentKind, AgentState};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+mod overdue_cooldown;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PeerInterruption {
     pub request_id: String,
@@ -551,6 +553,13 @@ impl CollaborationStore {
                     if let Some(existing) = open_by_subject.get(&key) {
                         // Same recipient, same room: one item covers both.
                         info.action_request_id = Some(existing.clone());
+                    } else if current_reason == "reply_overdue"
+                        && overdue_cooldown::held(&parent.id, snapshot.values(), now)
+                    {
+                        // An active claimant that keeps stalling between
+                        // bursts of work was asked about recently: the
+                        // episode is still recorded, but no new item is
+                        // minted until the bounded cooldown runs out.
                     } else {
                         let id = super::request_id_for(now, external);
                         info.action_request_id = Some(id.clone());
@@ -2017,6 +2026,302 @@ mod tests {
             .await
             .unwrap()
             .peer_interrupted());
+    }
+
+    /// Recovery items this store minted for `parent`, oldest first.
+    async fn overdue_items(
+        mailbox: &CollaborationStore,
+        parent: &str,
+    ) -> Vec<CollaborationRequest> {
+        let mut items: Vec<_> = mailbox
+            .requests
+            .read()
+            .await
+            .values()
+            .filter(|r| {
+                r.from.agent_session_id == "tend:peer-recovery"
+                    && r.parent_request_id.as_deref() == Some(parent)
+            })
+            .cloned()
+            .collect();
+        items.sort_by_key(|r| r.created_at);
+        items
+    }
+
+    async fn age_items(mailbox: &CollaborationStore, parent: &str, by: time::Duration) {
+        let mut requests = mailbox.requests.write().await;
+        for r in requests.values_mut() {
+            if r.parent_request_id.as_deref() == Some(parent)
+                && r.from.agent_session_id == "tend:peer-recovery"
+            {
+                r.created_at -= by;
+            }
+        }
+    }
+
+    /// One idle stall of an otherwise active claimant: reminded at a Stop,
+    /// idle past the backoff and the coordinator's grace, then it resumes.
+    /// Returns whether the stall was recorded as an episode.
+    async fn stall(
+        mailbox: &CollaborationStore,
+        sender: &Participant,
+        recipient: &Participant,
+        request: &str,
+        coordinator: &Agent,
+        peer: &mut Agent,
+    ) -> bool {
+        use crate::collaboration::turn_offer::{TurnBoundaryEvent, OFFER_BACKOFF};
+        peer.state = AgentState::Idle;
+        mailbox
+            .offer_turn_boundary(recipient, TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap();
+        age_reminders(mailbox, OFFER_BACKOFF).await;
+        mailbox
+            .reconcile_peer_interruptions(&[coordinator.clone(), peer.clone()])
+            .await
+            .unwrap();
+        let interrupted = mailbox
+            .get_for(sender, request)
+            .await
+            .unwrap()
+            .peer_interrupted();
+        {
+            let mut requests = mailbox.requests.write().await;
+            if let Some(info) = requests.get_mut(request).unwrap().interruption.as_mut() {
+                info.observed_at -= time::Duration::minutes(2);
+            }
+        }
+        mailbox
+            .reconcile_peer_interruptions(&[coordinator.clone(), peer.clone()])
+            .await
+            .unwrap();
+        // A burst of real work.
+        peer.state = AgentState::Working;
+        peer.state_entered_at = OffsetDateTime::now_utc();
+        mailbox
+            .reconcile_peer_interruptions(&[coordinator.clone(), peer.clone()])
+            .await
+            .unwrap();
+        assert!(!mailbox
+            .get_for(sender, request)
+            .await
+            .unwrap()
+            .peer_interrupted());
+        assert!(
+            mailbox.pending_human_notifications().await.is_empty(),
+            "work clears the hold and its item"
+        );
+        interrupted
+    }
+
+    /// Measured: 11 `reply_overdue` items created and cancelled over ~12h
+    /// for one active claimed task. Each stall is still an episode (the
+    /// sender's wait sees it), but only the first raises an item until the
+    /// bounded cooldown runs out; then the next stall is raised again.
+    #[tokio::test]
+    async fn an_active_claimant_stalling_repeatedly_gets_one_item_per_cooldown() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (sender, coordinator) = actor("%1", "sender").await;
+        let (recipient, mut peer) = actor("%2", "peer").await;
+        let request = mailbox
+            .create(
+                sender.clone(),
+                recipient.clone(),
+                NewRequest {
+                    body: "long task".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox.claim_by_id(&recipient, &request.id).await.unwrap();
+        for cycle in 0..11 {
+            assert!(
+                stall(
+                    &mailbox,
+                    &sender,
+                    &recipient,
+                    &request.id,
+                    &coordinator,
+                    &mut peer
+                )
+                .await,
+                "stall {cycle} is still recorded"
+            );
+        }
+        let items = overdue_items(&mailbox, &request.id).await;
+        assert_eq!(items.len(), 1, "one item across 11 stalls");
+        let first_created = items[0].created_at;
+        assert!(items[0].status.is_terminal());
+
+        // Re-escalation: the first cooldown runs out.
+        age_items(&mailbox, &request.id, overdue_cooldown::COOLDOWN_FIRST).await;
+        stall(
+            &mailbox,
+            &sender,
+            &recipient,
+            &request.id,
+            &coordinator,
+            &mut peer,
+        )
+        .await;
+        let items = overdue_items(&mailbox, &request.id).await;
+        assert_eq!(items.len(), 2, "raised again after the cooldown");
+        assert_eq!(
+            items[0].created_at,
+            first_created - overdue_cooldown::COOLDOWN_FIRST,
+            "earlier items' timestamps are only read"
+        );
+        // The second hold is longer: one first-cooldown is not enough.
+        age_items(&mailbox, &request.id, overdue_cooldown::COOLDOWN_FIRST).await;
+        stall(
+            &mailbox,
+            &sender,
+            &recipient,
+            &request.id,
+            &coordinator,
+            &mut peer,
+        )
+        .await;
+        assert_eq!(overdue_items(&mailbox, &request.id).await.len(), 2);
+        age_items(&mailbox, &request.id, overdue_cooldown::COOLDOWN_FIRST).await;
+        stall(
+            &mailbox,
+            &sender,
+            &recipient,
+            &request.id,
+            &coordinator,
+            &mut peer,
+        )
+        .await;
+        assert_eq!(overdue_items(&mailbox, &request.id).await.len(), 3);
+    }
+
+    /// While a `reply_overdue` item is held back, progress still ends the
+    /// episode, and a distinct reason is raised at once.
+    #[tokio::test]
+    async fn a_held_overdue_stall_honors_progress_and_never_hides_other_reasons() {
+        use crate::collaboration::turn_offer::{TurnBoundaryEvent, OFFER_BACKOFF};
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (sender, coordinator) = actor("%1", "sender").await;
+        let (recipient, mut peer) = actor("%2", "peer").await;
+        let request = mailbox
+            .create(
+                sender.clone(),
+                recipient.clone(),
+                NewRequest {
+                    body: "long task".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        mailbox.claim_by_id(&recipient, &request.id).await.unwrap();
+        stall(
+            &mailbox,
+            &sender,
+            &recipient,
+            &request.id,
+            &coordinator,
+            &mut peer,
+        )
+        .await;
+        assert_eq!(overdue_items(&mailbox, &request.id).await.len(), 1);
+
+        // A second stall, past its grace: held, no item.
+        peer.state = AgentState::Idle;
+        mailbox
+            .offer_turn_boundary(&recipient, TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap();
+        age_reminders(&mailbox, OFFER_BACKOFF).await;
+        let agents = [coordinator.clone(), peer.clone()];
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        let observed = {
+            let mut requests = mailbox.requests.write().await;
+            let info = requests
+                .get_mut(&request.id)
+                .unwrap()
+                .interruption
+                .as_mut()
+                .unwrap();
+            info.observed_at -= time::Duration::minutes(2);
+            info.observed_at
+        };
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        let held = mailbox.get_for(&sender, &request.id).await.unwrap();
+        assert!(held.peer_interrupted());
+        let info = held.interruption.as_ref().unwrap();
+        assert_eq!(info.reason, "reply_overdue");
+        assert_eq!(info.observed_at, observed, "the episode start is kept");
+        assert!(info.action_request_id.is_none());
+        assert!(mailbox.pending_human_notifications().await.is_empty());
+
+        // Progress ends the held episode.
+        mailbox
+            .update_request(&recipient, &request.id, "still going".into())
+            .await
+            .unwrap();
+        mailbox.reconcile_peer_interruptions(&agents).await.unwrap();
+        assert!(!mailbox
+            .get_for(&sender, &request.id)
+            .await
+            .unwrap()
+            .peer_interrupted());
+
+        // A distinct reason inside the cooldown is raised as before.
+        peer.state = AgentState::Error;
+        mailbox
+            .reconcile_peer_interruptions(&[coordinator.clone(), peer.clone()])
+            .await
+            .unwrap();
+        {
+            let mut requests = mailbox.requests.write().await;
+            let info = requests
+                .get_mut(&request.id)
+                .unwrap()
+                .interruption
+                .as_mut()
+                .unwrap();
+            info.observed_at -= time::Duration::minutes(2);
+        }
+        mailbox
+            .reconcile_peer_interruptions(&[coordinator.clone(), peer.clone()])
+            .await
+            .unwrap();
+        let items = overdue_items(&mailbox, &request.id).await;
+        assert_eq!(items.len(), 2, "the error episode gets its own item");
+        assert!(items[1].body.contains("(error)"), "{}", items[1].body);
+        assert!(!items[1].status.is_terminal());
+    }
+
+    /// An item stamped in the future (the clock stepped back) holds nothing.
+    #[tokio::test]
+    async fn a_future_item_does_not_hold_back_a_new_one() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let (sender, _) = actor("%1", "sender").await;
+        let (recipient, _) = actor("%2", "peer").await;
+        let mut item = mailbox
+            .create(
+                sender,
+                recipient,
+                NewRequest {
+                    body: "template".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        item.from.agent_session_id = "tend:peer-recovery".into();
+        item.parent_request_id = Some("parent".into());
+        item.body = "recipient x claimed it, was reminded to reply".into();
+        item.created_at = now - time::Duration::minutes(5);
+        assert!(overdue_cooldown::held("parent", [&item], now));
+        assert!(!overdue_cooldown::held("other", [&item], now));
+        item.created_at = now + time::Duration::hours(3);
+        assert!(!overdue_cooldown::held("parent", [&item], now));
     }
 
     /// The Stop hook asks for offers before the stop is recorded: a
