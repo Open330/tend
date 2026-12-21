@@ -93,6 +93,8 @@ const CONFLICT_MOST: i64 = 10 * 60;
 /// waits doubling from the first value to the second, in seconds.
 const HANDED_OFF_CHECKS: (i64, i64) = (3, 60);
 const UNKNOWN_CHECKS: (i64, i64) = (15, 30 * 60);
+/// Follow-ups advanced at once by one pass (each may wait on its host).
+const ADVANCING: usize = 8;
 /// Retries of an alert that could not be raised: first wait, longest wait.
 const ALERT_RETRIES: (i64, i64) = (30, 30 * 60);
 
@@ -268,7 +270,7 @@ impl Followup {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
             FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
             // Delivered, and its reply is still read back.
-            FollowupState::Delivered => outcome::awaiting(self, now),
+            FollowupState::Delivered => outcome::reading(self, now),
             FollowupState::Failed => false,
         }
     }
@@ -520,6 +522,10 @@ impl Devices {
         else {
             return Ok(false);
         };
+        // A retry counted while its line was written stays counted.
+        let mut followup = followup.clone();
+        followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
+        let followup = &followup;
         if let Some(storage) = storage {
             if let Err(error) = storage.put_followup(followup) {
                 tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
@@ -706,6 +712,17 @@ impl Devices {
         if let Some(alert) = followup.outcome.alert.as_mut() {
             alert.item = None;
         }
+        self.put_followup(&followup);
+    }
+
+    /// Test-only: as if tendd stopped after storing a follow-up expired and
+    /// before recording its alert.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn expire_without_alert(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.fail(Reason::Expired, EXPIRED);
         self.put_followup(&followup);
     }
 
@@ -1231,7 +1248,10 @@ async fn record(state: &AppState, followup: &Followup) {
 
 /// Store and audit a change, if there was one.
 async fn settle(state: &AppState, before: &Followup, mut after: Followup) -> Followup {
-    outcome::flag(before, &mut after, now_unix());
+    let now = now_unix();
+    let asked = after.open(now);
+    // Every change a device sees is settled after its host was asked.
+    outcome::flag(&mut after, now, asked, true);
     if &after == before {
         return after;
     }
@@ -1550,7 +1570,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
-    if after.maybe_on_host() || outcome::awaiting(&after, now_unix()) {
+    if after.maybe_on_host() || outcome::reading(&after, now_unix()) {
         if before.next_check_at.is_some_and(|at| now_unix() < at) {
             return Some(before);
         }
@@ -1942,7 +1962,7 @@ fn wait_on_conflict(followup: &mut Followup, text: String) {
 /// changed, then after a growing wait (longer for `unknown`), so one the
 /// host cannot place is not asked about every tick for a day.
 fn schedule_check(before: &Followup, after: &mut Followup) {
-    let awaiting = outcome::awaiting(after, now_unix());
+    let awaiting = outcome::reading(after, now_unix());
     if !after.open(now_unix()) || !(after.maybe_on_host() || awaiting) {
         after.next_check_at = None;
         after.checks = 0;
@@ -2205,23 +2225,33 @@ fn unknown(followup: &mut Followup, detail: &str) {
 
 /// Advance every open follow-up once.
 pub(in crate::dashboard) async fn reconcile(state: &AppState) {
-    for followup in state.devices.open_followups() {
-        let _ = advance(state, &followup.id, None).await;
-    }
+    use futures::StreamExt as _;
+    // Alerts first, so slow read-backs never hold one already owed.
+    raise_alerts(state).await;
+    futures::stream::iter(state.devices.open_followups())
+        .for_each_concurrent(ADVANCING, |followup| async move {
+            let _ = advance(state, &followup.id, None).await;
+        })
+        .await;
     raise_alerts(state).await;
 }
 
 impl Devices {
-    /// Tracked follow-ups whose one alert is recorded but not yet raised,
-    /// or that Tend stopped asking about while `unknown`.
-    fn alerts_owed(&self) -> Vec<String> {
+    /// Tracked follow-ups whose one alert is to be recorded, or recorded
+    /// and not yet raised (`due_only`: and not waiting to be tried again).
+    /// Read from each row's state, so one stored without its alert (tendd
+    /// stopped between the two) still gets it.
+    fn alerts_owed(&self, due_only: bool) -> Vec<String> {
         let now = now_unix();
         self.followup_list()
             .iter()
-            .filter(|f| f.outcome.tracked)
-            .filter(|f| match &f.outcome.alert {
-                Some(alert) => alert.item.is_none() && now >= alert.retry_at,
-                None => f.state == FollowupState::Unknown && !f.open(now),
+            .filter(|f| outcome::owes_alert(f, now, f.open(now)))
+            .filter(|f| {
+                !due_only
+                    || f.outcome
+                        .alert
+                        .as_ref()
+                        .is_none_or(|alert| now >= alert.retry_at)
             })
             .map(|f| f.id.clone())
             .collect()
@@ -2233,14 +2263,16 @@ impl Devices {
 /// (a retry or a restart finds the same item), then marked raised. The
 /// follow-up itself is never sent again.
 async fn raise_alerts(state: &AppState) {
-    for id in state.devices.alerts_owed() {
+    for id in state.devices.alerts_owed(true) {
         let Some(_busy) = busy(&state.devices, &id) else {
             continue;
         };
         let Some(mut followup) = state.devices.followup(&id) else {
             continue;
         };
-        if !followup.open(now_unix()) && outcome::flag_unconfirmed(&mut followup, now_unix()) {
+        let now = now_unix();
+        let asked = followup.open(now);
+        if outcome::flag(&mut followup, now, asked, false) {
             state.devices.put_followup(&followup);
         }
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
@@ -2302,7 +2334,7 @@ async fn raise(
 pub(in crate::dashboard) fn spawn(state: AppState) -> Option<crate::dashboard::push::Worker> {
     if !state.config.allow_session_followup
         && state.devices.open_followups().is_empty()
-        && state.devices.alerts_owed().is_empty()
+        && state.devices.alerts_owed(false).is_empty()
     {
         return None;
     }

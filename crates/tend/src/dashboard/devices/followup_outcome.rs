@@ -53,6 +53,10 @@ pub(in crate::dashboard) struct Outcome {
     /// The session's terminal reply, once there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ReplySummary>,
+    /// The host closed the request without a reply from the agent (or the
+    /// operator retired it): its status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<RequestStatus>,
     /// The host answered, after delivery, that it has no such request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_lost: bool,
@@ -125,6 +129,8 @@ pub(in crate::dashboard) enum AlertCause {
     HostLost,
     /// Its host never confirmed it.
     Unconfirmed,
+    /// Its host closed the request without a reply from the agent.
+    Closed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,36 +158,61 @@ fn status_word(status: RequestStatus) -> String {
         .unwrap_or_default()
 }
 
-/// Delivered, tracked, no terminal reply yet, and still read back.
-pub(in crate::dashboard) fn awaiting(followup: &Followup, now: i64) -> bool {
+/// Delivered and tracked, and neither replied to, closed nor lost.
+fn unanswered(followup: &Followup) -> bool {
     followup.state == FollowupState::Delivered
         && followup.outcome.tracked
         && followup.outcome.reply.is_none()
+        && followup.outcome.closed.is_none()
         && !followup.outcome.host_lost
+}
+
+/// Unanswered and still read back.
+pub(in crate::dashboard) fn awaiting(followup: &Followup, now: i64) -> bool {
+    unanswered(followup)
         && followup
             .delivered_at
             .is_some_and(|at| now - at < LATE_REPLY_KEPT)
 }
 
+/// Unanswered past [`REPLY_WAIT`], however long tendd was stopped.
 fn overdue(followup: &Followup, now: i64) -> bool {
-    awaiting(followup, now)
+    unanswered(followup)
         && followup
             .delivered_at
             .is_some_and(|at| now - at >= REPLY_WAIT)
 }
 
-/// Record what the host's request says after delivery.
+/// Its reply is read back: while awaited, and once more before an overdue
+/// alert (after a long stop, past the read-back window).
+pub(in crate::dashboard) fn reading(followup: &Followup, now: i64) -> bool {
+    awaiting(followup, now) || (overdue(followup, now) && followup.outcome.alert.is_none())
+}
+
+/// Record what the host's request says after delivery. Only a reply the
+/// agent wrote counts as its reply; a request closed without one (or
+/// retired by the operator) is recorded as closed.
 pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &CollaborationRequest) {
     if !followup.outcome.tracked || followup.state != FollowupState::Delivered {
         return;
     }
     followup.outcome.request_status = Some(request.status);
-    if followup.outcome.reply.is_some() || !request.status.is_terminal() {
+    if followup.outcome.reply.is_some()
+        || followup.outcome.closed.is_some()
+        || !request.status.is_terminal()
+    {
         return;
     }
-    let reply = request.reply.as_ref();
+    let Some(reply) = request
+        .reply
+        .as_ref()
+        .filter(|_| request.retirement.is_none())
+    else {
+        followup.outcome.closed = Some(request.status);
+        return;
+    };
     let mut evidence = EvidenceCounts::default();
-    if let Some(report) = reply.and_then(|r| r.report.as_ref()) {
+    if let Some(report) = &reply.report {
         for item in report
             .evidence
             .iter()
@@ -198,31 +229,42 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
     }
     let mut links = Vec::new();
     let mut withheld = 0u32;
-    for artifact in reply.map(|r| r.artifacts.as_slice()).unwrap_or_default() {
+    for artifact in &reply.artifacts {
         evidence.artifacts += 1;
-        let artifact = artifact.trim();
-        let web = (artifact.starts_with("https://") || artifact.starts_with("http://"))
-            && artifact.len() <= 500
-            && !artifact
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace());
-        if web && links.len() < MAX_ARTIFACTS {
-            links.push(artifact.to_owned());
-        } else {
-            withheld += 1;
+        match web_link(artifact) {
+            Some(link) if links.len() < MAX_ARTIFACTS => links.push(link),
+            _ => withheld += 1,
         }
     }
     followup.outcome.reply = Some(ReplySummary {
-        status: reply.map_or(request.status, |r| r.status),
-        at: reply.map_or_else(
-            || time::OffsetDateTime::now_utc().unix_timestamp(),
-            |r| r.at.unix_timestamp(),
-        ),
-        excerpt: reply.and_then(|r| excerpt(&r.body)),
+        status: reply.status,
+        at: reply.at.unix_timestamp(),
+        excerpt: excerpt(&reply.body),
         evidence,
         links,
         withheld,
     });
+}
+
+/// An artifact a device may follow: an `http(s)` link without its query or
+/// fragment, and none that names a request.
+fn web_link(artifact: &str) -> Option<String> {
+    let artifact = artifact.trim();
+    let rest = artifact
+        .strip_prefix("https://")
+        .or_else(|| artifact.strip_prefix("http://"))?;
+    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+    let link = &artifact[..artifact.len() - rest.len() + cut];
+    let clean = link.len() <= 500
+        && !link
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '%' || c == '\\')
+        && !names_request(link);
+    clean.then(|| link.to_owned())
+}
+
+fn names_request(text: &str) -> bool {
+    text.contains("req_") || text.contains("dispatch-")
 }
 
 /// The host answered it has no such request after delivery.
@@ -232,17 +274,17 @@ pub(in crate::dashboard) fn lost(followup: &mut Followup) {
     }
 }
 
-/// The reply's first non-empty line, bounded, with paths and request ids
+/// The reply's first non-empty line, bounded. Any word with a slash or a
+/// backslash (a path, a link, `key=/path`) or that names a request is
 /// masked: a device sees what the agent said, not where things live.
 fn excerpt(body: &str) -> Option<String> {
     let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
     let masked: Vec<String> = line
         .split_whitespace()
         .map(|word| {
-            let bare = word.trim_start_matches(['(', '[', '"', '\'', '`']);
-            if bare.starts_with('/') || bare.starts_with("~/") || bare.contains(":\\") {
+            if word.contains(['/', '\\']) || word.starts_with('~') {
                 "[path]".to_owned()
-            } else if bare.starts_with("req_") || bare.starts_with("dispatch-") {
+            } else if names_request(word) {
                 "[request]".to_owned()
             } else {
                 word.chars().filter(|c| !c.is_control()).collect()
@@ -256,13 +298,23 @@ fn excerpt(body: &str) -> Option<String> {
     Some(out)
 }
 
-/// The alert a follow-up now calls for, if it has none yet.
-fn cause(before: &Followup, after: &Followup, now: i64) -> Option<(AlertCause, Option<String>)> {
-    if !after.outcome.tracked || after.outcome.alert.is_some() {
+/// The alert a tracked follow-up calls for now, read from its state alone
+/// (so a row whose change was stored before its alert, by a tendd that then
+/// stopped, still gets it). `asked`: Tend still reads an `unknown` one back.
+/// `read`: its reply was just looked for on its host, which an overdue
+/// alert needs first (a reply may have come while tendd was stopped).
+fn cause(
+    followup: &Followup,
+    now: i64,
+    asked: bool,
+    read: bool,
+) -> Option<(AlertCause, Option<String>)> {
+    if !followup.outcome.tracked || followup.outcome.alert.is_some() {
         return None;
     }
-    match after.state {
-        FollowupState::Failed if before.state != FollowupState::Failed => match after.reason {
+    let outcome = &followup.outcome;
+    match followup.state {
+        FollowupState::Failed => match followup.reason {
             // The person (or the operator) turned it off.
             Some(Reason::Revoked) | None => None,
             Some(Reason::Expired) => Some((AlertCause::Expired, None)),
@@ -273,51 +325,50 @@ fn cause(before: &Followup, after: &Followup, now: i64) -> Option<(AlertCause, O
                     .and_then(|v| v.as_str().map(str::to_owned)),
             )),
         },
+        FollowupState::Delivered if outcome.host_lost => Some((AlertCause::HostLost, None)),
         FollowupState::Delivered => {
-            if after.outcome.host_lost {
-                return Some((AlertCause::HostLost, None));
-            }
-            if let Some(reply) = &after.outcome.reply {
+            if let Some(reply) = &outcome.reply {
                 return (reply.status != RequestStatus::Completed)
                     .then(|| (AlertCause::NotCompleted, Some(status_word(reply.status))));
             }
-            overdue(after, now).then_some((AlertCause::NoReply, None))
+            if let Some(status) = outcome.closed {
+                return Some((AlertCause::Closed, Some(status_word(status))));
+            }
+            (read && overdue(followup, now)).then_some((AlertCause::NoReply, None))
         }
-        _ => None,
+        FollowupState::Unknown if !asked => Some((AlertCause::Unconfirmed, None)),
+        FollowupState::Unknown | FollowupState::Accepted => None,
     }
 }
 
-/// Record the alert a change calls for (at most one per follow-up).
-pub(in crate::dashboard) fn flag(before: &Followup, after: &mut Followup, now: i64) {
-    if let Some((cause, what)) = cause(before, after, now) {
-        after.outcome.alert = Some(OwnerAlert {
-            cause,
-            at: now,
-            what,
-            item: None,
-            tries: 0,
-            retry_at: 0,
-        });
-    }
+/// Record the alert a follow-up calls for (at most one, ever). `true` when
+/// it recorded one.
+pub(in crate::dashboard) fn flag(
+    followup: &mut Followup,
+    now: i64,
+    asked: bool,
+    read: bool,
+) -> bool {
+    let Some((cause, what)) = cause(followup, now, asked, read) else {
+        return false;
+    };
+    followup.outcome.alert = Some(OwnerAlert {
+        cause,
+        at: now,
+        what,
+        item: None,
+        tries: 0,
+        retry_at: 0,
+    });
+    true
 }
 
-/// A tracked `unknown` follow-up Tend stopped asking about: one alert.
-pub(in crate::dashboard) fn flag_unconfirmed(followup: &mut Followup, now: i64) -> bool {
-    if followup.outcome.tracked
-        && followup.outcome.alert.is_none()
-        && followup.state == FollowupState::Unknown
-    {
-        followup.outcome.alert = Some(OwnerAlert {
-            cause: AlertCause::Unconfirmed,
-            at: now,
-            what: None,
-            item: None,
-            tries: 0,
-            retry_at: 0,
-        });
-        return true;
+/// Whether a follow-up has an alert to record or raise.
+pub(in crate::dashboard) fn owes_alert(followup: &Followup, now: i64, asked: bool) -> bool {
+    match &followup.outcome.alert {
+        Some(alert) => alert.item.is_none(),
+        None => cause(followup, now, asked, false).is_some(),
     }
-    false
 }
 
 /// The Your turn item's dispatch id: one per follow-up, so every raise of
@@ -343,11 +394,12 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
         AlertCause::NoReply => "was delivered, and the session has not replied in 24 hours".into(),
         AlertCause::HostLost => "was delivered, then its host lost the request".into(),
         AlertCause::Unconfirmed => "was never confirmed by its host".into(),
+        AlertCause::Closed => format!("was closed ({what}) without a reply from the session"),
     };
     let accepted = super::followup::rfc3339(followup.created_at).unwrap_or_default();
     format!(
         "Your follow-up {id} to session {session} on {host} (accepted {accepted}) {happened}. \
-         Tend did not send it again. Read it with get_followup {id}: delivery, the reply and its \
+         Tend did not send it again. Read it with get_followup {id} from the device that sent it: delivery, the reply and its \
          evidence are shown separately. If you still want it done, send it again with a new \
          idempotency_key or start new work; answer here to close this.",
         id = followup.id,
@@ -426,6 +478,13 @@ fn reply_view(followup: &Followup, now: i64) -> Value {
         }
         return view;
     }
+    if let Some(status) = outcome.closed {
+        return json!({
+            "state": "closed_without_reply",
+            "request_status": status,
+            "evidence": { "missing": true, "label": "missing: the session never replied" },
+        });
+    }
     if outcome.host_lost {
         return json!({ "state": "host_lost", "evidence": { "missing": true, "label": "missing: no reply" } });
     }
@@ -488,6 +547,11 @@ fn next_view(followup: &Followup, now: i64) -> Value {
             Some(_) => (
                 "person",
                 "the session did not complete it; decide what next",
+                None,
+            ),
+            None if followup.outcome.closed.is_some() => (
+                "person",
+                "its host closed it without a reply; decide what next",
                 None,
             ),
             None if followup.outcome.tracked => (

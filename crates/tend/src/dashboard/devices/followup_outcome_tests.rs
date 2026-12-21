@@ -155,8 +155,13 @@ async fn a_reply_shows_links_and_evidence_but_never_paths_or_hidden_ids() {
         &hub.host,
         &out["id"],
         RequestStatus::Blocked,
-        "Blocked on /Users/june/secret/repo by req_hidden_7\nsecond line",
-        &["https://github.com/o/r/pull/9", "/Users/june/out.log"],
+        "Blocked on /Users/june/secret/repo by req_hidden_7 log=/Users/june/b.log (see [x](file:///Users/june/y)) parent=req_1_2 C:\\Users\\j\nsecond line",
+        &[
+            "https://github.com/o/r/pull/9?from=/Users/june#frag",
+            "/Users/june/out.log",
+            "file:///Users/june/out.log",
+            "https://example.org/log/req_123_4",
+        ],
     );
     state.devices.followups_due();
     super::followup::reconcile(&state).await;
@@ -164,11 +169,14 @@ async fn a_reply_shows_links_and_evidence_but_never_paths_or_hidden_ids() {
     let reply = &now["reply"];
     assert_eq!(reply["reported_status"], "blocked");
     assert_eq!(reply["links"], json!(["https://github.com/o/r/pull/9"]));
-    assert_eq!(reply["withheld_artifacts"], 1);
-    assert_eq!(reply["evidence"]["artifacts"], 2);
+    assert_eq!(reply["withheld_artifacts"], 3);
+    assert_eq!(reply["evidence"]["artifacts"], 4);
     assert_eq!(reply["evidence"]["missing"], false);
     let excerpt = reply["excerpt"].as_str().unwrap();
-    assert_eq!(excerpt, "Blocked on [path] by [request]");
+    assert_eq!(
+        excerpt,
+        "Blocked on [path] by [request] [path] (see [path] [request] [path]"
+    );
     let all = now.to_string();
     assert!(
         !all.contains("/Users/june") && !all.contains("req_hidden_7"),
@@ -350,4 +358,93 @@ async fn an_alert_the_mailbox_refuses_waits_and_is_raised_once_it_takes_it() {
     super::followup::reconcile(&state).await;
     assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_stored_before_its_alert_still_gets_one_after_a_restart() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    state
+        .devices
+        .expire_without_alert(out["id"].as_str().unwrap());
+    drop((app, state));
+    let state = hub.start().await;
+    assert!(super::followup::spawn(state.clone()).is_some());
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["cause"], "expired");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn after_a_week_stopped_the_reply_is_read_once_and_the_overdue_alert_raised() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, unanswered) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    let (_, answered) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "b").await;
+    for out in [&unanswered, &answered] {
+        state
+            .devices
+            .age_followup(out["id"].as_str().unwrap(), 7 * 24 * 3600);
+    }
+    drop((app, state));
+    // Answered while the hub was down.
+    reply(
+        &hub.host,
+        &answered["id"],
+        RequestStatus::Completed,
+        "Merged.",
+        &[],
+    );
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    let late = view(&state, &unanswered["id"]);
+    assert_eq!(late["alert"]["cause"], "no_reply", "{late}");
+    assert_eq!(late["alert"]["raised"], true);
+    let done = view(&state, &answered["id"]);
+    assert_eq!(done["reply"]["reported_status"], "completed", "{done}");
+    assert!(done.get("alert").is_none());
+    super::followup::reconcile(&state).await;
+    assert_eq!(alerts(&state, &unanswered["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_closed_without_a_reply_is_never_shown_as_the_agents_reply() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    {
+        let request_id = format!("dispatch-{}", out["id"].as_str().unwrap());
+        let mut host = hub.host.lock().unwrap();
+        host.requests.get_mut(&request_id).unwrap().status = RequestStatus::Cancelled;
+    }
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["state"], "closed_without_reply", "{now}");
+    assert!(now["reply"].get("reported_status").is_none());
+    assert_eq!(now["reply"]["evidence"]["missing"], true);
+    assert_eq!(now["alert"]["cause"], "closed");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_owed_alert_keeps_its_worker_with_follow_ups_off() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    let id = out["id"].as_str().unwrap();
+    state.devices.expire_without_alert(id);
+    drop((app, state));
+    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
+    let mailbox = CollaborationStore::load(hub.mailbox.clone()).await.unwrap();
+    let off = app_state(config(false), hub.runtime.clone(), None, Some(devices))
+        .with_collaboration(mailbox);
+    assert!(super::followup::spawn(off.clone()).is_some());
+    super::followup::reconcile(&off).await;
+    assert_eq!(alerts(&off, &out["id"]).await.len(), 1);
 }
