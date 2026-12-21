@@ -714,7 +714,10 @@ async fn worker_drain_gates_ordinary_wakes_full_delivery_and_automation_io() {
         only_if_still: tend::automation::AutomationCondition::Idle,
         account: None,
     };
-    assert!(matches!(engine.perform(&firing).await, Performed::Failed));
+    assert!(matches!(
+        engine.perform(&firing).await,
+        Performed::FailedAt("worker_input_blocked")
+    ));
     assert!(sends.lock().unwrap().is_empty());
 }
 

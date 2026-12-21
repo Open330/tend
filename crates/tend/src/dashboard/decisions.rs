@@ -1803,10 +1803,12 @@ fn mask_whole_email(text: &str) -> String {
     }
 }
 
-/// Mask addresses inside free text. The local part runs back from `@` to
-/// whitespace or a delimiter that cannot sit in an unquoted address, so
-/// non-ASCII and unusual local parts are masked whole.
-fn mask_emails_in(text: &str) -> String {
+/// Mask addresses inside free text (a device name, a label). The local part
+/// runs back from `@` to whitespace or a delimiter that cannot sit in an
+/// unquoted address, or is a whole quoted string, so non-ASCII and unusual
+/// local parts are masked whole. Any domain counts, `localhost` included:
+/// over-masking a log line costs nothing.
+pub(in crate::dashboard) fn mask_emails_in(text: &str) -> String {
     let delimiter = |c: char| c.is_whitespace() || "\"<>()[]{},;:\\".contains(c);
     let domain_char = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
     let mut out = String::with_capacity(text.len());
@@ -1814,12 +1816,15 @@ fn mask_emails_in(text: &str) -> String {
     while let Some(at) = rest.find('@') {
         let (before, after) = rest.split_at(at);
         let after = &after[1..];
-        let local_start = before
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| !delimiter(*c) && *c != '@')
-            .last()
-            .map_or(before.len(), |(index, _)| index);
+        let quoted_start = before.strip_suffix('"').and_then(|inner| inner.rfind('"'));
+        let local_start = quoted_start.unwrap_or_else(|| {
+            before
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| !delimiter(*c) && *c != '@')
+                .last()
+                .map_or(before.len(), |(index, _)| index)
+        });
         let domain_len = after
             .char_indices()
             .find(|(_, c)| !domain_char(*c))
@@ -1827,7 +1832,10 @@ fn mask_emails_in(text: &str) -> String {
         let local = &before[local_start..];
         let domain = after[..domain_len].trim_end_matches('.');
         // Already masked (a known address above) or not an address.
-        if local.is_empty() || local.ends_with("***") || !domain.contains('.') {
+        if local.is_empty()
+            || local.ends_with("***")
+            || !domain.starts_with(|c: char| c.is_alphanumeric())
+        {
             out.push_str(before);
             out.push('@');
             rest = after;
@@ -4011,7 +4019,12 @@ mod mask_email_tests {
             "a***@b.co and x***@mail.example.org."
         );
         assert_eq!(mask_emails_in("no address @ here"), "no address @ here");
-        assert_eq!(mask_emails_in("user@localhost"), "user@localhost");
+        assert_eq!(mask_emails_in("user@localhost"), "u***@localhost");
+        assert_eq!(mask_emails_in("claude@%22"), "claude@%22");
+        assert_eq!(
+            mask_emails_in("phone \"alice smith\"@example.com"),
+            "phone \"***@example.com"
+        );
         assert_eq!(
             mask_emails_in("by 홍길동@example.com"),
             "by 홍***@example.com"
@@ -4048,6 +4061,16 @@ mod mask_email_tests {
         let mut opaque = serde_json::json!({"account": {"subject": "1234567890"}});
         mask_emails(&mut opaque);
         assert_eq!(opaque["account"]["subject"], "1234567890");
+        // A device pairing audit: the person-chosen device name is free text.
+        for name in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "action": "device_paired",
+                "name": name,
+                "by": format!("app:{name}#abcd"),
+            });
+            mask_emails(&mut entry);
+            assert!(!entry.to_string().contains("lice"), "{name}: {entry}");
+        }
         // The provider-permission audit carries only the label (`by`).
         for email in ["alice@localhost", "\"alice smith\"@example.com"] {
             let mut entry = serde_json::json!({

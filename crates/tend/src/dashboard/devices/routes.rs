@@ -343,7 +343,11 @@ async fn token(State(state): State<AppState>, body: Bytes) -> Response {
         )
             .into_response(),
         Poll::Issued(device, token) => {
-            tracing::info!(device = %device.id, name = %device.name, "dashboard device paired");
+            tracing::info!(
+                device = %device.id,
+                name = %crate::dashboard::decisions::mask_emails_in(&device.name),
+                "dashboard device paired"
+            );
             audit(
                 &state,
                 json!({
