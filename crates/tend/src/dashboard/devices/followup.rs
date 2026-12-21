@@ -971,10 +971,13 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
             if followup.phase == Some(Phase::QueuedUntilIdle) {
                 out["phase"] = json!("waiting_on_conflict");
             }
+            // Past its wait it goes when the session is next idle.
+            let now = now_unix();
             out["conflict"] = json!({
                 "waiting_since": rfc3339(conflict.since),
                 "attempts": conflict.attempts,
-                "next_retry_at": rfc3339(conflict.retry_at),
+                "next_retry_at": rfc3339(conflict.retry_at.max(now)),
+                "waits_for_idle": now >= conflict.retry_at,
             });
         }
     }

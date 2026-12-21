@@ -339,9 +339,14 @@ impl Client {
         });
         let resp = self.call(&req).await?;
         if !resp["ok"].as_bool().unwrap_or(false) {
-            let refusal = resp["error_code"]
-                .as_str()
-                .and_then(collaboration::refusal::SendRefusal::from_code);
+            // A daemon that predates `error_code` is read by the exact start
+            // of its own message.
+            let refusal = match resp["error_code"].as_str() {
+                Some(code) => collaboration::refusal::SendRefusal::from_code(code),
+                None => resp["error"]
+                    .as_str()
+                    .and_then(collaboration::refusal::SendRefusal::from_daemon_message),
+            };
             return match refusal {
                 Some(refusal) => Ok(Err((refusal, response_error(&resp).to_string()))),
                 None => Err(response_error(&resp)),

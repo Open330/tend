@@ -646,12 +646,16 @@ final class ChatStore {
         orderRooms()
         // Deliveries still in flight when the app closed will never settle.
         for index in messages.indices where messages[index].author == .me {
-            for (helper, delivery) in messages[index].delivery where delivery == .sending {
-                messages[index].delivery[helper] = .failed(String(localized: "the app closed before it went out"))
+            for (helper, delivery) in messages[index].delivery {
+                if delivery == .sending {
+                    messages[index].delivery[helper] = .failed(String(localized: "the app closed before it went out"))
+                } else if case .waitingOnConflict = delivery {
+                    // No longer tracked: its retry time would go stale.
+                    messages[index].delivery[helper] = .queued
+                }
             }
         }
         if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
-        resumeWaitingFollowups()
         chatCursor = saved.chatCursor
         chatEpoch = saved.chatEpoch ?? 0
         resumed = true
@@ -1605,28 +1609,6 @@ final class ChatStore {
         } catch is CancellationError {
         } catch {
             setDelivery(messageID, helper.id, .failed(error.localizedDescription))
-        }
-    }
-
-    /// Follow-ups still waiting when the app closed keep waiting on the
-    /// dashboard: ask again with the same key (the dashboard answers with
-    /// that follow-up as it is now; nothing is sent twice) and track it.
-    private func resumeWaitingFollowups() {
-        guard demo == nil else { return }
-        // Only while the dashboard surely still has it (it keeps one at
-        // most 6 hours before it settles, and a settled one for days): an
-        // older key could otherwise send it again.
-        let since = Date().addingTimeInterval(-6 * 3600)
-        for message in messages where message.author == .me && message.at > since {
-            for (helperID, delivery) in message.delivery {
-                let waiting: Bool
-                switch delivery {
-                case .queued, .waitingOnConflict: waiting = true
-                default: waiting = false
-                }
-                guard waiting, message.followupKeys?[helperID] != nil, let payload = message.payload, let helper = byID[helperID] else { continue }
-                Task { await self.followup(payload, to: helper, messageID: message.id) }
-            }
         }
     }
 

@@ -99,6 +99,19 @@ impl SendRefusal {
         }
     }
 
+    /// The refusal a daemon that predates `error_code` gave, by the exact
+    /// start of its message (the store's own wording).
+    #[must_use]
+    pub fn from_daemon_message(message: &str) -> Option<Self> {
+        if message.starts_with(LEGACY_OVERLAP) {
+            Some(Self::PathOverlap)
+        } else if message.starts_with(LEGACY_UNRESERVED) {
+            Some(Self::ExecuteUnreserved)
+        } else {
+            None
+        }
+    }
+
     /// The Fleet command error that carries it: `refused <relay code>: `
     /// and the host's message.
     #[must_use]
@@ -116,14 +129,7 @@ impl SendRefusal {
             let (code, _) = rest.split_once(": ")?;
             return Self::from_relay_code(code);
         }
-        let message = error.strip_prefix(LEGACY_PREFIX)?;
-        if message.starts_with(LEGACY_OVERLAP) {
-            Some(Self::PathOverlap)
-        } else if message.starts_with(LEGACY_UNRESERVED) {
-            Some(Self::ExecuteUnreserved)
-        } else {
-            None
-        }
+        Self::from_daemon_message(error.strip_prefix(LEGACY_PREFIX)?)
     }
 }
 
@@ -172,6 +178,19 @@ mod tests {
             Some(SendRefusal::ExecuteUnreserved)
         );
         assert_eq!(SendRefusal::of(&CollaborationError::Disabled), None);
+        // A daemon without `error_code`: its own message, from the start.
+        assert_eq!(
+            SendRefusal::from_daemon_message(&overlap.to_string()),
+            Some(SendRefusal::PathOverlap)
+        );
+        assert_eq!(
+            SendRefusal::from_daemon_message(&unreserved.to_string()),
+            Some(SendRefusal::ExecuteUnreserved)
+        );
+        assert_eq!(
+            SendRefusal::from_daemon_message(&format!("wrapped: {overlap}")),
+            None
+        );
     }
 
     /// Only the start of an error counts: the words of a refusal inside any
