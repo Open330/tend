@@ -272,6 +272,8 @@ struct Wire {
     /// The next operation of this name runs on the host, and its answer is
     /// lost on the way back.
     lose: Option<&'static str>,
+    /// Commands the hub sent without pinning the host's node.
+    unpinned: Vec<&'static str>,
 }
 
 type SharedWire = Arc<Mutex<Wire>>;
@@ -296,8 +298,10 @@ async fn snapshot(target: &Target) -> FleetHostSnapshot {
     let mut capabilities = vec![
         "collaboration".to_owned(),
         crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY.to_owned(),
-        crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.to_owned(),
     ];
+    if daemon(crate::decision_queue::DEVICE_DECISIONS_CAPABILITY) {
+        capabilities.push(crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.to_owned());
+    }
     if daemon(oa::DAEMON_FOLLOWUP_CAPABILITY) {
         capabilities.push(oa::FLEET_FOLLOWUP_CAPABILITY.to_owned());
     }
@@ -335,10 +339,38 @@ async fn snapshot(target: &Target) -> FleetHostSnapshot {
 /// other failure reads `remote request_failed: …`.
 async fn answer(target: &Target, request: RelayRequest) -> Result<FleetCommandResult, String> {
     let failed = |error: String| format!("remote request_failed: {error}");
+    // `collaboration_origin` in relay.rs: the pane's own socket.
     let console = |pane: &crate::topology::PaneKey| CollaborationOrigin {
+        exact_session: false,
+        pane: pane.pane_id.clone(),
+        socket: matches!(
+            pane.window.session.endpoint.host,
+            HostKind::Tmux | HostKind::Rmux
+        )
+        .then(|| pane.window.session.endpoint.socket.clone()),
         console: true,
-        ..agent_origin(&pane.pane_id)
+        agent_session_id: None,
     };
+    // `required_capabilities` in relay.rs: each daemon connection must
+    // list what the request needs, or nothing is sent.
+    let mut required = Vec::new();
+    match &request {
+        RelayRequest::CollaborationGet { device: true, .. } => {
+            required.push(crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY);
+        }
+        RelayRequest::CollaborationFollowupAttested { .. } => {
+            required.push(oa::DAEMON_FOLLOWUP_CAPABILITY);
+        }
+        RelayRequest::DecisionApprovalAttested { .. } => {
+            required.push(oa::DAEMON_APPROVAL_CAPABILITY);
+        }
+        _ => {}
+    }
+    let client = required
+        .into_iter()
+        .fold(target.client.clone(), |client, capability| {
+            client.requiring(capability)
+        });
     match request {
         RelayRequest::CollaborationGet {
             pane,
@@ -349,18 +381,15 @@ async fn answer(target: &Target, request: RelayRequest) -> Result<FleetCommandRe
         } => {
             let origin = console(&pane);
             let read = if device {
-                target
-                    .client
+                client
                     .collaboration_peek_for_device(&origin, &collaboration_request_id)
                     .await
             } else if peek {
-                target
-                    .client
+                client
                     .collaboration_peek(&origin, &collaboration_request_id)
                     .await
             } else {
-                target
-                    .client
+                client
                     .collaboration_get(&origin, &collaboration_request_id)
                     .await
             };
@@ -373,11 +402,20 @@ async fn answer(target: &Target, request: RelayRequest) -> Result<FleetCommandRe
             attestation,
             ..
         } => {
-            if target.backend.resolve_pane(&pane.pane_id).is_none() {
-                return Err(failed(format!("no pane {}", pane.pane_id)));
+            // `exact_backend` in relay.rs: the whole pane key, not its id.
+            let kind = target.backend.kind();
+            if pane.window.session.endpoint.host != kind
+                || !target
+                    .backend
+                    .list_panes()
+                    .iter()
+                    .any(|known| crate::topology::PaneKey::from_pane(kind, known) == pane)
+            {
+                return Err(failed(
+                    "exact pane target is stale or no longer exists".into(),
+                ));
             }
-            match target
-                .client
+            match client
                 .collaboration_followup_attested_or_refusal(&console(&pane), &input, &attestation)
                 .await
             {
@@ -397,8 +435,7 @@ async fn answer(target: &Target, request: RelayRequest) -> Result<FleetCommandRe
         }
         RelayRequest::DecisionApprovalAttested {
             input, attestation, ..
-        } => target
-            .client
+        } => client
             .collaboration_approval_attested(
                 &crate::decision_queue::operator_origin(),
                 &input,
@@ -421,7 +458,13 @@ fn relay(
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let name = op_name(&command.operation);
-            wire.lock().unwrap().sent.push(name);
+            {
+                let mut wire = wire.lock().unwrap();
+                wire.sent.push(name);
+                if command.expected_node.is_none() {
+                    wire.unpinned.push(name);
+                }
+            }
             // The Fleet manager refuses a command pinned to another machine.
             if command
                 .expected_node
@@ -433,6 +476,26 @@ fn relay(
                     command.host
                 )));
                 continue;
+            }
+            // An attested command goes only to a relay whose hello says the
+            // daemon verifies it (the Fleet manager's own gate).
+            let needed = match &command.operation {
+                FleetOperation::CollaborationFollowupAttested { .. } => {
+                    Some(oa::FLEET_FOLLOWUP_CAPABILITY)
+                }
+                FleetOperation::DecisionApprovalAttested { .. } => {
+                    Some(oa::FLEET_APPROVAL_CAPABILITY)
+                }
+                _ => None,
+            };
+            if let Some(needed) = needed {
+                let hello = snapshot(&target).await;
+                if !hello.capabilities.iter().any(|c| c == needed) {
+                    let _ = command.reply.send(Err(format!(
+                        "host 'mini' cannot verify an owner attestation (no {needed}); nothing was sent"
+                    )));
+                    continue;
+                }
             }
             let id = uuid::Uuid::new_v4().to_string();
             let request = match command.operation {
@@ -619,7 +682,15 @@ impl Hub {
     }
 
     fn audit_text(&self) -> String {
-        std::fs::read_to_string(&self.audit).unwrap_or_default()
+        std::fs::read_to_string(&self.audit).expect("the hub wrote its audit")
+    }
+
+    /// Every command to `mini` named its node (a re-paired alias is never
+    /// written to).
+    fn assert_all_pinned(&self) {
+        let wire = self.wire.lock().unwrap();
+        assert!(wire.unpinned.is_empty(), "unpinned: {:?}", wire.unpinned);
+        assert!(!wire.sent.is_empty());
     }
 }
 
@@ -647,7 +718,11 @@ async fn a_trusted_dashboardless_host_records_one_approval_across_a_lost_answer(
         .decide(&card.id, "approved", &submission, generation)
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{out}");
-    assert!(target.peek(&card.id).await.reply.is_some(), "it landed");
+    let first = target
+        .peek(&card.id)
+        .await
+        .reply
+        .expect("it landed on the host");
 
     // The device asks again with the same key: the same decision, proven.
     let (status, out) = hub
@@ -677,6 +752,18 @@ async fn a_trusted_dashboardless_host_records_one_approval_across_a_lost_answer(
         reply.submission.as_ref().unwrap().actor,
         format!("device:{}", hub.device_id())
     );
+    // The retry changed nothing the first decision recorded.
+    assert_eq!(reply.at, first.at);
+    assert_eq!(reply.submission, first.submission);
+    let verified_at = |reply: &collaboration::CollaborationReply| {
+        reply
+            .operator_approval
+            .as_ref()
+            .and_then(|approval| approval.attested.as_ref())
+            .map(|stamp| stamp.verified_at)
+    };
+    assert_eq!(verified_at(&reply), verified_at(&first));
+    assert!(verified_at(&first).is_some());
     // One result: nothing else was created on the host for it.
     let every = target.every_request().await;
     assert_eq!(every.len(), 1, "{every:?}");
@@ -684,11 +771,10 @@ async fn a_trusted_dashboardless_host_records_one_approval_across_a_lost_answer(
     // A different decision with a fresh key is not a second result.
     let (status, out) = hub.decide(&card.id, "declined", &key(), generation).await;
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
-    let now = target.peek(&card.id).await;
-    assert_eq!(
-        now.reply.unwrap().operator_approval,
-        reply.operator_approval
-    );
+    let now = target.peek(&card.id).await.reply.unwrap();
+    assert_eq!(now.operator_approval, reply.operator_approval);
+    assert_eq!(verified_at(&now), verified_at(&first));
+    hub.assert_all_pinned();
 }
 
 /// A host that never enrolled this hub records nothing and the device is
@@ -732,7 +818,9 @@ async fn an_unenrolled_host_records_no_approval_and_says_why() {
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
     let error = out["error"].as_str().unwrap();
     assert!(
-        error.contains("did not accept") && error.contains("nothing was recorded"),
+        error.contains("did not accept")
+            && error.contains("does not trust hub")
+            && error.contains("nothing was recorded"),
         "{error}"
     );
     assert_eq!(hub.sent("approval_attested"), 1);
@@ -741,6 +829,7 @@ async fn an_unenrolled_host_records_no_approval_and_says_why() {
     assert!(now.reply.is_none(), "no approval recorded: {now:?}");
     assert!(!now.status.is_terminal());
     assert_eq!(target.every_request().await.len(), 1);
+    hub.assert_all_pinned();
 }
 
 /// A follow-up from the device to `s1` while a peer holds files under the
@@ -776,7 +865,12 @@ async fn a_followup_held_by_an_overlap_is_delivered_exactly_once_after_release()
         !out.to_string().contains(&held.id),
         "the device never sees the holder: {out}"
     );
-    assert!(!hub.audit_text().contains(&held.id));
+    let audit = hub.audit_text();
+    assert!(
+        audit.contains("device_followup_waiting_on_conflict"),
+        "{audit}"
+    );
+    assert!(!audit.contains(&held.id), "{audit}");
 
     // Still held when its wait is over: refused again, nothing stored.
     hub.reconcile_due().await;
@@ -812,18 +906,11 @@ async fn a_followup_held_by_an_overlap_is_delivered_exactly_once_after_release()
         .await
         .unwrap();
 
+    // Offered again: the host takes it, handed off to `s1`.
     hub.reconcile_due().await;
     let now = hub.stored(&out["id"]);
-    assert_ne!(now["phase"], "waiting_on_conflict", "{now}");
-    assert_ne!(now["state"], "failed", "{now}");
-    for _ in 0..3 {
-        hub.reconcile_due().await;
-    }
-    assert_eq!(
-        hub.sent("followup_attested"),
-        3,
-        "offered once after release"
-    );
+    assert_eq!(now["state"], "accepted", "{now}");
+    assert_eq!(now["phase"], "handed_off", "{now}");
     let delivered = to_s1(&target.every_request().await);
     assert_eq!(delivered.len(), 1, "exactly once: {delivered:?}");
     let request = &delivered[0];
@@ -837,5 +924,27 @@ async fn a_followup_held_by_an_overlap_is_delivered_exactly_once_after_release()
         .verified_owner()
         .expect("the owner's verified command");
     assert_eq!(owner.hub_node, hub.hub_node());
+    assert_eq!(owner.device_id, hub.device_id());
+
+    // `s1` takes it: the hub reads that back as delivered, and it stays so.
+    target
+        .client
+        .collaboration_claim(&agent_origin("%1"), &request.id)
+        .await
+        .unwrap();
+    hub.reconcile_due().await;
+    assert_eq!(hub.stored(&out["id"])["state"], "delivered");
+    for _ in 0..3 {
+        hub.reconcile_due().await;
+    }
+    let now = hub.stored(&out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!(
+        hub.sent("followup_attested"),
+        3,
+        "two refusals, one hand-off, nothing after"
+    );
+    assert_eq!(to_s1(&target.every_request().await).len(), 1);
+    hub.assert_all_pinned();
     assert_eq!(hub.stored(&out["id"])["provenance"], "verified");
 }
