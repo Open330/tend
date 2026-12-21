@@ -58,8 +58,8 @@ pub(in crate::dashboard) struct Outcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<RequestStatus>,
     /// The host answered a read-back made after the read-back window
-    /// ended: the last one owed (a reply may have come while tendd was
-    /// stopped).
+    /// ended (a delivered one's, or an `unknown` one's): the last one owed,
+    /// for what came while tendd was stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub final_read: bool,
     /// The host answered, after delivery, that it has no such request.
@@ -428,20 +428,20 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
 pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) -> String {
     let what = alert.what.as_deref().unwrap_or("");
     let happened = match alert.cause {
-        AlertCause::Expired => "was not handed off before it expired".to_owned(),
-        AlertCause::Failed => format!("failed before it reached the session ({what})"),
-        AlertCause::NotCompleted => format!("was answered {what}, not completed"),
-        AlertCause::NoReply => "was delivered, and the session has not replied in 24 hours".into(),
-        AlertCause::HostLost => "was delivered, then its host lost the request".into(),
-        AlertCause::Unconfirmed => "was never confirmed by its host".into(),
-        AlertCause::Closed => format!("was closed ({what}) without a reply from the session"),
+        AlertCause::Expired => "expired unsent".to_owned(),
+        AlertCause::Failed => format!("failed ({what})"),
+        AlertCause::NotCompleted => format!("was answered {what}"),
+        AlertCause::NoReply => "got no reply in 24h".into(),
+        AlertCause::HostLost => "was lost by its host".into(),
+        AlertCause::Unconfirmed => "was never confirmed".into(),
+        AlertCause::Closed => format!("closed unanswered ({what})"),
     };
     // Kept to about 200 bytes: it has to fit a mailbox's message limit
     // (16 KiB by default; one below 256 bytes is not supported, and the
     // alert then stays recorded on the follow-up, unraised).
     format!(
-        "Follow-up {id} on {host} {happened}; not resent. See get_followup. \
-         To still do it, send it again with a new key. Answer to close.",
+        "Follow-up {id} on {host} {happened}; not resent. See get_followup; \
+         to redo it, resend with a new key. Answer to close.",
         id = followup.id,
         host = followup.host,
     )
@@ -686,18 +686,23 @@ mod unit {
 #[cfg(test)]
 mod body {
     #[test]
-    fn the_longest_alert_fits_a_256_byte_limit() {
+    fn every_alert_fits_a_256_byte_limit_with_the_longest_host_alias() {
         let mut followup: super::Followup = serde_json::from_value(serde_json::json!({
             "id": "0b7c2a51-2f0e-4c49-9a0e-5f3c1d2e4b6a", "device": "d", "key": "k",
-            "fingerprint": "f", "host": "a-long-host-alias", "session_id": "s",
+            "fingerprint": "f", "host": "h".repeat(63), "session_id": "s",
             "state": "failed", "text_bytes": 1, "created_at": 0, "updated_at": 0,
             "expires_at": 0
         }))
         .unwrap();
         followup.outcome.tracked = true;
         for (cause, what) in [
+            (super::AlertCause::Expired, None),
             (super::AlertCause::NoReply, None),
+            (super::AlertCause::HostLost, None),
+            (super::AlertCause::Unconfirmed, None),
             (super::AlertCause::Failed, Some("audit_unavailable")),
+            (super::AlertCause::Failed, Some("session_replaced")),
+            (super::AlertCause::NotCompleted, Some("declined")),
             (super::AlertCause::Closed, Some("cancelled")),
         ] {
             let alert = super::OwnerAlert {

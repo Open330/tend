@@ -268,7 +268,15 @@ impl Followup {
     pub(super) fn open(&self, now: i64) -> bool {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
-            FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
+            // Read back for a day; a tracked one once more after (answered,
+            // or for at most a second day) before its alert.
+            FollowupState::Unknown => {
+                now - self.updated_at < UNKNOWN_KEPT_ASKING
+                    || (self.outcome.tracked
+                        && self.outcome.alert.is_none()
+                        && !self.outcome.final_read
+                        && now - self.updated_at < 2 * UNKNOWN_KEPT_ASKING)
+            }
             // Delivered, and its reply is still read back.
             FollowupState::Delivered => outcome::reading(self, now),
             FollowupState::Failed => false,
@@ -1305,6 +1313,7 @@ async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: 
         ..after.clone()
     };
     rescheduled.outcome.alert.clone_from(&before.outcome.alert);
+    rescheduled.outcome.final_read = before.outcome.final_read;
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
@@ -2246,6 +2255,12 @@ async fn follow(
     let accepted = followup.state == FollowupState::Accepted;
     let looked = lookup(fleet, followup).await;
     let answered = matches!(looked, Lookup::Found(_));
+    if followup.state == FollowupState::Unknown
+        && matches!(looked, Lookup::Found(_) | Lookup::Absent)
+        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
+    {
+        followup.outcome.final_read = true;
+    }
     match looked {
         Lookup::Found(request) => {
             read_back(followup, &request, hub);

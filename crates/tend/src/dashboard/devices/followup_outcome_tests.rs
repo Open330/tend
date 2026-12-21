@@ -723,3 +723,30 @@ async fn a_caller_given_session_id_never_reaches_the_shared_alert() {
         assert!(!all.contains(hidden), "{hidden} in the shared queue");
     }
 }
+
+#[tokio::test]
+async fn an_unconfirmed_hand_off_is_read_once_more_after_a_long_stop_before_its_alert() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), 30 * 3600);
+    drop((app, state));
+    // It did land, and was delivered, while the hub was stopped.
+    let request = format!("dispatch-{}", out["id"].as_str().unwrap());
+    let mut late = super::followup_tests::mailbox_request_for(&request, "s1");
+    late.dispatch_id = out["id"].as_str().map(str::to_owned);
+    late.notified_at = Some(time::OffsetDateTime::now_utc());
+    hub.host.lock().unwrap().requests.insert(request, late);
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert!(now.get("alert").is_none(), "no unconfirmed alert: {now}");
+    assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
+}
