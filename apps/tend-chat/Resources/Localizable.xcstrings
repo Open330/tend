@@ -3212,26 +3212,6 @@
         }
       }
     },
-    "Waiting: another helper is changing the same files": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "다른 도우미가 같은 파일을 고치는 중이라 기다려요"
-          }
-        }
-      }
-    },
-    "Waiting: another helper is changing the same files · next try %@": {
-      "localizations": {
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "다른 도우미가 같은 파일을 고치는 중이라 기다려요 · 다음 시도 %@"
-          }
-        }
-      }
-    },
     "What Everyone Is Doing": {
       "localizations": {
         "ko": {

@@ -646,13 +646,8 @@ final class ChatStore {
         orderRooms()
         // Deliveries still in flight when the app closed will never settle.
         for index in messages.indices where messages[index].author == .me {
-            for (helper, delivery) in messages[index].delivery {
-                if delivery == .sending {
-                    messages[index].delivery[helper] = .failed(String(localized: "the app closed before it went out"))
-                } else if case .waitingOnConflict = delivery {
-                    // No longer tracked: its retry time would go stale.
-                    messages[index].delivery[helper] = .queued
-                }
+            for (helper, delivery) in messages[index].delivery where delivery == .sending {
+                messages[index].delivery[helper] = .failed(String(localized: "the app closed before it went out"))
             }
         }
         if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
@@ -1569,18 +1564,11 @@ final class ChatStore {
             setDelivery(messageID, helper.id, .failed(String(localized: "replies are off on this dashboard (allow_session_followup)")))
             return
         }
-        // One key per message and helper, kept until the dashboard says it
-        // failed: Try Again after a lost answer or a failed poll asks about
-        // the same follow-up instead of sending it twice.
         let key = followupKey(messageID, helper.id)
         do {
             var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: key)
-            // Tracked while the dashboard keeps it (until expires_at), the
-            // answer after the last wait included.
-            let started = Date()
-            var deadline = started.addingTimeInterval(300)
-            while true {
-                if let expires = state.expiresAt { deadline = max(deadline, expires.addingTimeInterval(30)) }
+            let deadline = Date().addingTimeInterval(300)
+            while Date() < deadline {
                 switch state.state {
                 case "delivered":
                     setDelivery(messageID, helper.id, .delivered)
@@ -1594,31 +1582,11 @@ final class ChatStore {
                     setDelivery(messageID, helper.id, .failed(String(localized: "the computer could not confirm it; look at the helper")))
                     return
                 default:
-                    if state.phase == "waiting_on_conflict" {
-                        // The dashboard offers it again by itself until it
-                        // expires; never sent again from here.
-                        setDelivery(messageID, helper.id, .waitingOnConflict(retryAt: state.conflict?.nextRetryAt))
-                    } else {
-                        setDelivery(messageID, helper.id, .queued)
-                    }
+                    setDelivery(messageID, helper.id, .queued)
                 }
-                guard let id = state.id, Date() < deadline else { return }
-                if state.phase == "waiting_on_conflict" || Date().timeIntervalSince(started) > 300 {
-                    // A long wait: at most one look every 30 seconds,
-                    // whatever else changes meanwhile.
-                    try await Task.sleep(for: .seconds(30))
-                } else {
-                    try await waitForChange(upTo: 5)
-                }
-                // The dashboard keeps it whatever this look says: a failed
-                // look is tried again, not shown as a failed delivery.
-                do {
-                    state = try await client.followupState(id: id)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    continue
-                }
+                guard let id = state.id else { return }
+                try await waitForChange(upTo: 5)
+                state = try await client.followupState(id: id)
             }
         } catch is CancellationError {
         } catch {

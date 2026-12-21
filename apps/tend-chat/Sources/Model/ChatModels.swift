@@ -171,9 +171,6 @@ enum Delivery: Hashable, Sendable, Codable {
     case sending
     /// Waiting for the helper to be free.
     case queued
-    /// Waiting because another helper holds the files it would change;
-    /// the dashboard offers it again by itself (next at `retryAt`).
-    case waitingOnConflict(retryAt: Date?)
     case delivered
     case failed(String)
 
@@ -181,8 +178,6 @@ enum Delivery: Hashable, Sendable, Codable {
         switch self {
         case .sending: String(localized: "Sending…")
         case .queued: String(localized: "Waiting until it's free")
-        case .waitingOnConflict(let retryAt?): String(localized: "Waiting: another helper is changing the same files · next try \(retryAt.formatted(date: .omitted, time: .shortened))")
-        case .waitingOnConflict(nil): String(localized: "Waiting: another helper is changing the same files")
         case .delivered: String(localized: "Delivered")
         case .failed(let reason): String(localized: "Not sent: \(reason)")
         }
@@ -233,7 +228,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// Again sends the same thing.
     var payload: String?
     /// Per recipient: the follow-up's idempotency key, kept until the
-    /// dashboard says it failed, so Try Again never sends it twice.
+    /// dashboard says it failed, so Try Again asks about the same
+    /// follow-up (one still waiting on the dashboard) instead of sending
+    /// it twice.
     var followupKeys: [String: String]?
     /// The room it was said in, fixed when it arrived: it stays there if
     /// the helper later moves to another session or leaves.

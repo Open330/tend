@@ -1236,7 +1236,19 @@ async fn accept(
             ));
         }
     };
-    Ok(admit(state, followup, queued).await)
+    // Admitted in its own task: a caller that goes away mid-audit does not
+    // leave it `reserving` (which would hold its session's order).
+    let admitting = tokio::spawn({
+        let state = state.clone();
+        async move { admit(&state, followup, queued).await }
+    });
+    admitting.await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the follow-up could not be admitted; read it back with the same idempotency_key"
+                .into(),
+        )
+    })
 }
 
 /// Write the accepted line, then let the follow-up move: until then it is
