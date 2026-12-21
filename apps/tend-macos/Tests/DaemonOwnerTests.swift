@@ -43,11 +43,12 @@ private final class SocketProbe: @unchecked Sendable {
     private var up = false
     private var helloAnswer: [String: Any] = [:]
 
-    func bringUp(minProtocol: Int = 1, maxProtocol: Int = 6) {
+    func bringUp(minProtocol: Int = 1, maxProtocol: Int = 6, bootID: String = "boot-1") {
         lock.withLock {
             up = true
             helloAnswer = [
                 "ok": true,
+                "boot_id": bootID,
                 "min_protocol": minProtocol,
                 "max_protocol": maxProtocol,
                 "capabilities": [
@@ -222,10 +223,14 @@ private let agentSocket = TenddOwner.launchAgentSocketPath(uid: testUID)
 @Test func reloadRestartsTheLaunchAgentInsteadOfSpawning() async throws {
     let launchctl = LaunchctlProbe(loaded: ["dev.open330.tendd"])
     let socket = SocketProbe()
-    socket.bringUp()
+    socket.bringUp(bootID: "before")
     var spawned = 0
     let manager = DaemonManager(
-        launchctl: launchctl.launchctl,
+        launchctl: TendLaunchctl { arguments in
+            let status = try await launchctl.launchctl.run(arguments)
+            if arguments.first == "kickstart" { socket.bringUp(bootID: "after") }
+            return status
+        },
         uid: testUID,
         readyAttempts: 2,
         readyInterval: .milliseconds(1),
@@ -283,7 +288,7 @@ private let agentSocket = TenddOwner.launchAgentSocketPath(uid: testUID)
         }
     )
 
-    await #expect(throws: TenddLaunchAgentError.self) {
+    await #expect(throws: TenddLaunchdProbeError.self) {
         try await manager.ensureRunning(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
     }
     #expect(spawned == 0)
@@ -303,8 +308,33 @@ private let agentSocket = TenddOwner.launchAgentSocketPath(uid: testUID)
         }
     )
 
-    await #expect(throws: TenddLaunchAgentError.self) {
+    await #expect(throws: TenddLaunchdProbeError.self) {
         try await manager.ensureRunning(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
     }
     #expect(spawned == 0)
+}
+
+@MainActor
+@Test func reloadFailsWhenTheSocketIsHeldByATenddLaunchdDoesNotManage() async throws {
+    let launchctl = LaunchctlProbe(loaded: ["dev.open330.tendd"])
+    let socket = SocketProbe()
+    // A stray tendd keeps answering with the same identity after kickstart -k.
+    socket.bringUp(bootID: "stray")
+    var spawned = 0
+    let manager = DaemonManager(
+        launchctl: launchctl.launchctl,
+        uid: testUID,
+        readyAttempts: 2,
+        readyInterval: .milliseconds(1),
+        spawner: { _ in
+            spawned += 1
+            return { true }
+        }
+    )
+
+    await #expect(throws: TenddLaunchAgentError.self) {
+        try await manager.replaceRunningDaemon(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
+    }
+    #expect(spawned == 0)
+    #expect(launchctl.kickstarts == [["kickstart", "-k", "gui/501/dev.open330.tendd"]])
 }

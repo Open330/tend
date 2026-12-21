@@ -427,10 +427,7 @@ enum TenddOwner: Equatable, Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                throw TenddLaunchAgentError(
-                    label: label,
-                    detail: String(localized: "launchctl could not report it: \(error.localizedDescription)")
-                )
+                throw TenddLaunchdProbeError(label: label, detail: error.localizedDescription)
             }
             switch status {
             case 0:
@@ -438,7 +435,7 @@ enum TenddOwner: Equatable, Sendable {
             case launchctlServiceNotFound:
                 continue
             default:
-                throw TenddLaunchAgentError(
+                throw TenddLaunchdProbeError(
                     label: label,
                     detail: String(localized: "launchctl print exited with status \(status).")
                 )
@@ -465,6 +462,17 @@ struct TenddLaunchAgentError: LocalizedError {
 
     var errorDescription: String? {
         String(localized: "The LaunchAgent \(label) owns tendd on this Mac. \(detail)")
+    }
+}
+
+/// launchd could not say whether a tendd LaunchAgent is loaded, so the app
+/// neither spawns tendd nor assumes the job owns it.
+struct TenddLaunchdProbeError: LocalizedError {
+    let label: String
+    let detail: String
+
+    var errorDescription: String? {
+        String(localized: "Could not tell whether the LaunchAgent \(label) runs tendd. \(detail)")
     }
 }
 
@@ -571,6 +579,10 @@ final class DaemonManager {
     /// Asks launchd to start (or with `restart`, kill and restart) its job,
     /// then waits for that tendd to answer. Never spawns a tendd of its own.
     private func startLaunchAgent(label: String, restart: Bool, client: TendIPCClient) async throws {
+        // On a restart the answer must come from a new process: a tendd that
+        // launchd does not control (one an older app spawned, say) would
+        // keep the socket, and its `hello` would pass for the restarted job.
+        let previousBootID = restart ? (try? await client.hello())?.bootID : nil
         TendLog.daemon.info("asking launchd to \(restart ? "restart" : "start", privacy: .public) \(label, privacy: .public)")
         var arguments = ["kickstart"]
         if restart { arguments.append("-k") }
@@ -585,7 +597,19 @@ final class DaemonManager {
         do {
             // launchd may still be tearing the old process down after `-k`,
             // so the job gets a longer window than a spawned child.
-            try await waitUntilReady(client: client, isRunning: nil, attempts: readyAttempts * 3)
+            try await waitUntilReady(
+                client: client,
+                isRunning: nil,
+                attempts: readyAttempts * 3,
+                accept: { hello in previousBootID == nil || hello.bootID != previousBootID }
+            )
+        } catch is TenddDidNotRestart {
+            throw TenddLaunchAgentError(
+                label: label,
+                detail: String(
+                    localized: "The tendd on the socket did not restart: another tendd that launchd does not manage is holding it. Quit that tendd, then reload."
+                )
+            )
         } catch let error as TendIPCError {
             switch error {
             case .server, .incompatibleProtocol:
@@ -633,15 +657,20 @@ final class DaemonManager {
 
     /// Polls `hello` until tendd answers. `isRunning` lets a spawned child
     /// that already exited end the wait early.
+    private struct TenddDidNotRestart: Error {}
+
+    /// Polls `hello` until tendd answers and `accept` takes the answer.
     private func waitUntilReady(
         client: TendIPCClient,
         isRunning: (@MainActor () -> Bool)?,
-        attempts: Int
+        attempts: Int,
+        accept: (TendDaemonHello) -> Bool = { _ in true }
     ) async throws {
         var lastError: Error?
         for attempt in 0..<attempts {
             do {
-                try await client.hello()
+                let hello = try await client.hello()
+                guard accept(hello) else { throw TenddDidNotRestart() }
                 TendLog.daemon.info("tendd is ready")
                 return
             } catch {
