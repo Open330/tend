@@ -1610,7 +1610,15 @@ final class ChatStore {
                 } else {
                     try await waitForChange(upTo: 5)
                 }
-                state = try await client.followupState(id: id)
+                // The dashboard keeps it whatever this look says: a failed
+                // look is tried again, not shown as a failed delivery.
+                do {
+                    state = try await client.followupState(id: id)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    continue
+                }
             }
         } catch is CancellationError {
         } catch {

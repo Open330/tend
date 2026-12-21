@@ -257,14 +257,13 @@ impl Followup {
         self.phase == Some(Phase::HandedOff)
     }
 
-    /// Whether it goes before `later` to the same session: accepted
-    /// earlier and not yet in that session's mailbox. A row cut off while
-    /// `reserving` counts only for its first minute, and one that turned
-    /// `unknown` (its send may still commit) for its first ten minutes, so
-    /// neither holds the session's queue for good.
+    /// Whether it goes before `later` to the same session: stored earlier
+    /// (its order is taken under the lock that stores it) and not yet in
+    /// that session's mailbox. One that turned `unknown` (its send may
+    /// still commit) counts for its first ten minutes, so it does not hold
+    /// the session's queue for good.
     fn goes_before(&self, later: &Followup, now: i64) -> bool {
         let waiting = match (self.state, self.phase) {
-            (FollowupState::Accepted, Some(Phase::Reserving)) => now - self.created_at < 60,
             (FollowupState::Accepted, Some(Phase::HandedOff)) => false,
             (FollowupState::Accepted, _) => true,
             (FollowupState::Unknown, _) => now - self.updated_at < UNKNOWN_HOLDS_ORDER,
@@ -274,8 +273,13 @@ impl Followup {
             && self.id != later.id
             && self.host == later.host
             && self.session_id == later.session_id
-            && (self.created_at, self.accepted_ns, &self.id)
-                < (later.created_at, later.accepted_ns, &later.id)
+            && if self.accepted_ns != 0 && later.accepted_ns != 0 {
+                (self.accepted_ns, &self.id) < (later.accepted_ns, &later.id)
+            } else {
+                // A row stored before the order existed.
+                (self.created_at, self.accepted_ns, &self.id)
+                    < (later.created_at, later.accepted_ns, &later.id)
+            }
     }
 
     /// As it is stored. A conflict wait is written with phase `reserving`:
@@ -467,6 +471,19 @@ impl Devices {
         self.followup_list()
             .iter()
             .any(|f| f.goes_before(followup, now))
+    }
+
+    /// A `reserving` follow-up whose promotion could not be stored, as it
+    /// is now (failed) in memory only: its stored row fails at next start.
+    fn fail_reserving_in_memory(&self, failed: &Followup) {
+        let _transition = self.transition();
+        if let Some(slot) = self
+            .followup_list()
+            .iter_mut()
+            .find(|f| f.id == failed.id && f.phase == Some(Phase::Reserving))
+        {
+            *slot = failed.clone();
+        }
     }
 
     /// Follow-ups the reconciler still moves.
@@ -1262,11 +1279,14 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
             return next;
         }
         Err(()) => {
-            // Still `reserving`, so never sent; it fails at the next start.
+            // Still `reserving` in the store, so never sent; it fails at
+            // the next start. Failed here now too, so it does not hold
+            // its session's order until then.
             next.fail(
                 Reason::AuditUnavailable,
                 "the device store could not be written; nothing was sent",
             );
+            state.devices.fail_reserving_in_memory(&next);
             return next;
         }
     }
