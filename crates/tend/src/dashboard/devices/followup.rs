@@ -77,6 +77,9 @@ const DELIVERY_WAIT: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(3);
 /// How long an `unknown` follow-up is still asked about.
 const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
+/// How long an earlier follow-up that turned `unknown` still keeps later
+/// ones to its session waiting (its send may commit late).
+const UNKNOWN_HOLDS_ORDER: i64 = 10 * 60;
 /// The wait after the first path-overlap refusal, in seconds; it doubles
 /// with each refusal up to [`CONFLICT_MOST`].
 const CONFLICT_FIRST: i64 = 30;
@@ -254,6 +257,54 @@ impl Followup {
         self.phase == Some(Phase::HandedOff)
     }
 
+    /// Whether it goes before `later` to the same session: accepted
+    /// earlier and not yet in that session's mailbox. A row cut off while
+    /// `reserving` counts only for its first minute, and one that turned
+    /// `unknown` (its send may still commit) for its first ten minutes, so
+    /// neither holds the session's queue for good.
+    fn goes_before(&self, later: &Followup, now: i64) -> bool {
+        let waiting = match (self.state, self.phase) {
+            (FollowupState::Accepted, Some(Phase::Reserving)) => now - self.created_at < 60,
+            (FollowupState::Accepted, Some(Phase::HandedOff)) => false,
+            (FollowupState::Accepted, _) => true,
+            (FollowupState::Unknown, _) => now - self.updated_at < UNKNOWN_HOLDS_ORDER,
+            _ => false,
+        };
+        waiting
+            && self.id != later.id
+            && self.host == later.host
+            && self.session_id == later.session_id
+            && (self.created_at, self.accepted_ns, &self.id)
+                < (later.created_at, later.accepted_ns, &later.id)
+    }
+
+    /// As it is stored. A conflict wait is written with phase `reserving`:
+    /// a tendd that predates conflict waits fails such a row at start
+    /// (never sent) instead of sending it as an ordinary queued follow-up
+    /// to whatever machine the host name reaches then. [`Self::loaded`]
+    /// reads it back.
+    pub(super) fn stored(&self) -> std::borrow::Cow<'_, Followup> {
+        if self.state == FollowupState::Accepted && self.conflict.is_some() && self.before_handoff()
+        {
+            let mut stored = self.clone();
+            stored.phase = Some(Phase::Reserving);
+            std::borrow::Cow::Owned(stored)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
+    /// A stored row as it is in memory (see [`Self::stored`]).
+    pub(super) fn loaded(mut self) -> Followup {
+        if self.state == FollowupState::Accepted
+            && self.conflict.is_some()
+            && self.phase == Some(Phase::Reserving)
+        {
+            self.phase = Some(Phase::QueuedUntilIdle);
+        }
+        self
+    }
+
     fn fail(&mut self, reason: Reason, detail: impl Into<String>) {
         self.state = FollowupState::Failed;
         self.phase = None;
@@ -407,15 +458,10 @@ impl Devices {
     /// An earlier follow-up to the same session not yet in its mailbox:
     /// it goes first (follow-ups to one session keep their order).
     fn earlier_followup_waiting(&self, followup: &Followup) -> bool {
-        self.followup_list().iter().any(|f| {
-            f.id != followup.id
-                && f.host == followup.host
-                && f.session_id == followup.session_id
-                && f.state == FollowupState::Accepted
-                && !f.handed_off()
-                && (f.created_at, f.accepted_ns, &f.id)
-                    < (followup.created_at, followup.accepted_ns, &followup.id)
-        })
+        let now = now_unix();
+        self.followup_list()
+            .iter()
+            .any(|f| f.goes_before(followup, now))
     }
 
     /// Follow-ups the reconciler still moves.
@@ -1531,13 +1577,15 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
                 Reason::HostRefused,
                 "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",
             ),
-            None => unknown(
-            followup,
-            &format!(
-                    "the host did not confirm the hand-off ({}); it may still arrive, and is not sent again",
-                    line_of(&error)
-                ),
-            ),
+            None => {
+                // The host's words stay out of what a device reads: they
+                // may name another agent's request or paths.
+                tracing::info!(followup = %followup.id, error = %line_of(&error), "a follow-up hand-off was not confirmed");
+                unknown(
+                    followup,
+                    "the host did not confirm the hand-off; it may still arrive, and is not sent again",
+                );
+            }
         },
     }
 }

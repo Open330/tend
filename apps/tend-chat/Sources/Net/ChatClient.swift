@@ -192,10 +192,18 @@ struct ChatClient: Sendable {
     // MARK: Writing
 
     struct FollowupState: Decodable, Sendable {
+        struct Conflict: Decodable, Sendable {
+            let next_retry_at: String?
+            var nextRetryAt: Date? { next_retry_at.flatMap { try? Date($0, strategy: .iso8601) } }
+        }
         let id: String?
         let state: String
         let phase: String?
         let reason: String?
+        let expires_at: String?
+        /// Set while it waits on another helper's hold.
+        let conflict: Conflict?
+        var expiresAt: Date? { expires_at.flatMap { try? Date($0, strategy: .iso8601) } }
     }
 
     /// A reply to one helper. Queued by the dashboard until it is idle.

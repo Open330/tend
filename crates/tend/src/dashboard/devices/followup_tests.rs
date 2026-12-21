@@ -963,6 +963,8 @@ async fn a_host_that_cannot_confirm_leaves_it_unknown_not_failed() {
 
     // Handed off, the host stops answering and the session ends: unknown,
     // until the host says it was never read.
+    // (Long enough after the unconfirmed one that it no longer goes first.)
+    rig.state.devices.age_followups(11 * 60);
     let (_, quiet) = rig.send(&key(), "s1", "host goes quiet").await;
     assert_eq!(quiet["phase"], "handed_off");
     rig.host.lock().unwrap().get_fails = true;
@@ -1244,6 +1246,11 @@ async fn refusals_are_read_by_their_type_and_old_hosts_are_understood() {
     )));
     let (_, timed_out) = rig.send(&key(), "s2", "maybe landed").await;
     assert_eq!(timed_out["state"], "unknown", "{timed_out}");
+    assert!(
+        !timed_out.to_string().contains("req_hidden_7")
+            && !timed_out.to_string().contains("/w/api"),
+        "the host's words never reach the device: {timed_out}"
+    );
     rig.refuse(None);
     rig.reconcile_due().await;
     assert_eq!(stored(&rig, &timed_out["id"])["state"], "unknown");
@@ -1477,4 +1484,41 @@ async fn an_unknown_follow_up_is_not_asked_about_every_tick() {
     // Rescheduling is not news: how long it is still asked about holds.
     assert_eq!(stored(&rig, &out["id"])["updated_at"], before["updated_at"]);
     assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_later_follow_up_waits_a_while_behind_an_unconfirmed_one() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, first) = rig.send(&key(), "s1", "first, unconfirmed").await;
+    assert_eq!(first["state"], "unknown", "{first}");
+    rig.host.lock().unwrap().fail_send = false;
+    // It may still commit late: the next one does not overtake it yet.
+    let (_, second) = rig.send(&key(), "s1", "second").await;
+    assert_eq!(second["phase"], "queued_until_idle", "{second}");
+    assert_eq!(rig.attempts(), 1);
+    // Not for good: after a while the queue moves on.
+    rig.state.devices.age_followups(11 * 60);
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &second["id"])["state"], "delivered");
+    assert_eq!(rig.attempts(), 2);
+}
+
+/// A conflict wait is stored so that a tendd that predates it fails it at
+/// start (`reserving`: never sent) rather than sending it as an ordinary
+/// queued follow-up to whatever machine the host name reaches then; this
+/// tendd reads it back as waiting.
+#[tokio::test]
+async fn a_stored_conflict_wait_is_never_sent_by_an_older_tendd() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "stored safely").await;
+    let row = rig
+        .state
+        .devices
+        .followup(out["id"].as_str().unwrap())
+        .unwrap();
+    let stored: Value = serde_json::to_value(row.stored().as_ref()).unwrap();
+    assert_eq!(stored["phase"], "reserving", "{stored}");
+    let back: super::followup::Followup = serde_json::from_value(stored).unwrap();
+    assert_eq!(back.loaded(), row);
 }

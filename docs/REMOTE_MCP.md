@@ -184,7 +184,8 @@ and machine (if the host name now reaches another machine: `failed`,
 session still there, still idle). It never overrides the other agent's hold,
 and the device never sees the holder's request or paths. Follow-ups to one
 session go in the order they were accepted, so a later one waits for an
-earlier one waiting on a conflict. Do not send it again; to retry, reuse
+earlier one waiting on a conflict (or, for ten minutes, for an earlier one
+whose send is `unknown`, which may still commit). Do not send it again; to retry, reuse
 the same `idempotency_key`. A refusal that the host could not reserve the
 session's files at all is `failed`, `host_refused`.
 
