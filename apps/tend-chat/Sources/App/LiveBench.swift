@@ -8,14 +8,16 @@
 // still leaves what it saw):
 //   <ms> start                 connected, before the first fetch
 //   <ms> loaded                the first fleet snapshot is applied
-//   <ms> shown <n>             bench-answer-<n> is in the chat
+//   <ms> shown <n>             bench-answer-<n> is in the chat (also b<n>)
 //   <ms> shown q<n>            bench-question-<n> is
-//   <ms> shown s<k>            the k-th line that is exactly "bench-same" is
+//   <ms> shown s<at>           a line that is exactly "bench-same" is; <at>
+//                              is its time in ms (the turn's response time)
 //   <ms> dup <key>             a line it already counted is in the chat twice
+//   <ms> order <key> …         before the stop: every key, in chat order
 //   <ms> link = <state>        the live signal changed (live, off, down N, unsupported)
 //   <ms> problem = <text>      the line over the composer (`= none` when it clears)
 //   <ms> stop <why>            done, signal or not-loaded; the last line
-// Only `shown` and `dup` have three fields, so a report that reads `<ms> shown <n>` by
+// Only `shown` and `dup` have three fields (`order` has more), so a report that reads `<ms> shown <n>` by
 // field count (the first version) still reads this file.
 // Exit status: 0 when the chat loaded, 2 when it never did, 3 when the out
 // file cannot be written, 128+signal on SIGINT/SIGTERM.
@@ -84,22 +86,18 @@ enum LiveBench {
                 }
                 var seen: [String: Int] = [:]
                 for message in store.messages {
-                    guard let key = LiveBench.key(message.text) else { continue }
+                    guard let key = LiveBench.key(message) else { continue }
                     seen[key, default: 0] += 1
                 }
                 for (key, count) in seen.sorted(by: { $0.key < $1.key }) {
                     let before = counted[key, default: 0]
-                    if key == "s" {
-                        // The same words each turn: every one is its own line.
-                        for turn in stride(from: before + 1, through: count, by: 1) { write("shown s\(turn)") }
-                    } else {
-                        if before == 0 { write("shown \(key)") }
-                        if count > max(before, 1) { write("dup \(key)") }
-                    }
+                    if before == 0 { write("shown \(key)") }
+                    if count > max(before, 1) { write("dup \(key)") }
                     counted[key] = max(before, count)
                 }
                 try? await Task.sleep(for: .milliseconds(20))
             }
+            write("order " + store.messages.compactMap(LiveBench.key).joined(separator: " "))
             store.stop()
             write("stop \(LiveBench.stopSignal != nil ? "signal" : loaded ? "done" : "not-loaded")")
             try? file.close()
@@ -123,13 +121,18 @@ enum LiveBench {
         }
     }
 
-    /// "bench-answer-7" → "7", "bench-question-3: …" → "q3", "bench-same" → "s".
-    static func key(_ text: String) -> String? {
-        if text == "bench-same" { return "s" }
+    /// "bench-answer-7" → "7", "bench-answer-b7" → "b7", "bench-question-3: …"
+    /// → "q3", "bench-same" → "s" and its time in ms.
+    static func key(_ message: ChatMessage) -> String? {
+        let text = message.text
+        if text == "bench-same" { return "s\(Int64((message.at.timeIntervalSince1970 * 1000).rounded()))" }
         for (prefix, tag) in [("bench-answer-", ""), ("bench-question-", "q")] {
             guard let range = text.range(of: prefix) else { continue }
-            let digits = text[range.upperBound...].prefix(while: \.isNumber)
-            if !digits.isEmpty { return tag + digits }
+            var rest = text[range.upperBound...]
+            var mark = tag
+            if tag.isEmpty, rest.first == "b" { mark = "b"; rest = rest.dropFirst() }
+            let digits = rest.prefix(while: \.isNumber)
+            if !digits.isEmpty { return mark + digits }
         }
         return nil
     }

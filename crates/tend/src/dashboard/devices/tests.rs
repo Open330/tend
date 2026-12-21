@@ -3631,11 +3631,16 @@ async fn bench_tick(store: &crate::fleet::FleetStore, tick: usize) {
 /// `BENCH_MIX=1` turns the answers in turn into the cases a plain answer
 /// does not try, each logged as `answer <key>`:
 /// - `N`: an answer, the helper idle after it (as without the mix);
-/// - `N`: work, an answer 300 ms later and work again 300 ms after it:
-///   inside the app's minimum gap, so only the chat journal holds it;
-/// - `sK`: one helper's K-th turn, ending in the same words every time
-///   ("bench-same"): working, then the answer a second later;
+/// - `N`, then `bN`: work, an answer 300 ms later and another answer from
+///   the same helper 300 ms after it, both inside the app's minimum gap:
+///   no snapshot holds `N`, only the chat journal (logged `cover N bN`);
+/// - `s<ms>`: one helper's turn ending in the same words every time
+///   ("bench-same"), keyed by its response time in ms: working, then the
+///   answer a second later;
 /// - `qN`: a question ("bench-question-N").
+///
+/// `BENCH_NO_JOURNAL=1` drops `chat_since` from fleet requests: a client
+/// then reads snapshots only, as from a dashboard without the journal.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live bench, run by hand"]
 #[allow(clippy::too_many_lines)] // one loop playing every case in turn
@@ -3659,6 +3664,7 @@ async fn live_bench_serve() {
     let every = bench_env("BENCH_EVERY").unwrap_or(15) * 1000;
     let phase = bench_env("BENCH_PHASE_MS").unwrap_or(0);
     let mix = bench_env("BENCH_MIX") == Some(1);
+    let no_journal = bench_env("BENCH_NO_JOURNAL") == Some(1);
     let dir = std::path::PathBuf::from(std::env::var("BENCH_DIR").unwrap());
     let log = Arc::new(std::sync::Mutex::new(
         std::fs::File::create(dir.join("log")).unwrap(),
@@ -3674,7 +3680,10 @@ async fn live_bench_serve() {
     std::fs::write(dir.join("token"), &token).unwrap();
     let logged = log.clone();
     let app = app.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            if no_journal && request.uri().path() == "/api/device/fleet" {
+                *request.uri_mut() = "/api/device/fleet".parse().unwrap();
+            }
             let line = format!(
                 "{} req {} {}\n",
                 ms(),
@@ -3708,10 +3717,9 @@ async fn live_bench_serve() {
                 |after: u64, alias, index, step| steps.push_back((now + after, alias, index, step));
             match if mix { answers % 4 } else { 0 } {
                 1 => {
-                    // The work starting fetches at once; the answer and the
-                    // next work both come inside the app's 1.5 s minimum
-                    // gap, so no snapshot holds the answer: only the
-                    // journal does.
+                    // The work fetches at once; both answers come inside
+                    // the app's 1.5 s minimum gap, so the next snapshot
+                    // holds only the second: the first is in the journal.
                     plan(0, alias, index, Step::Work(format!("bench-task-{answers}")));
                     plan(
                         300,
@@ -3723,7 +3731,7 @@ async fn live_bench_serve() {
                         600,
                         alias,
                         index,
-                        Step::Work(format!("bench-next-{answers}")),
+                        Step::Answer(format!("bench-answer-b{answers}"), format!("b{answers}")),
                     );
                 }
                 2 => {
@@ -3734,7 +3742,7 @@ async fn live_bench_serve() {
                         1000,
                         "mini",
                         49,
-                        Step::Answer("bench-same".into(), format!("s{same}")),
+                        Step::Answer("bench-same".into(), "s".into()),
                     );
                 }
                 3 => plan(
@@ -3756,9 +3764,11 @@ async fn live_bench_serve() {
         }
         while steps.front().is_some_and(|(at, ..)| elapsed() >= *at) {
             let (_, alias, index, step) = steps.pop_front().unwrap();
+            // Whole ms, so the app's message time names the same turn.
+            let now = time::OffsetDateTime::now_utc();
+            let now = now.replace_millisecond(now.millisecond()).unwrap();
             store
                 .mutate_host(alias, |host| {
-                    let now = time::OffsetDateTime::now_utc();
                     let agent = &mut host.remote.as_mut().unwrap().agents[index];
                     agent.state_entered_at = now;
                     match &step {
@@ -3779,8 +3789,18 @@ async fn live_bench_serve() {
                     }
                 })
                 .await;
-            if let Step::Answer(_, key) | Step::Ask(_, key) = &step {
-                write(key);
+            match &step {
+                Step::Answer(_, key) if key == "s" => {
+                    write(&format!("s{}", now.unix_timestamp_nanos() / 1_000_000));
+                }
+                Step::Answer(_, key) | Step::Ask(_, key) => write(key),
+                Step::Work(_) => {}
+            }
+            if let Step::Answer(_, key) = &step {
+                if let Some(covered) = key.strip_prefix('b') {
+                    let line = format!("{} cover {covered} {key}\n", ms());
+                    log.lock().unwrap().write_all(line.as_bytes()).unwrap();
+                }
             }
         }
         tick += 1;

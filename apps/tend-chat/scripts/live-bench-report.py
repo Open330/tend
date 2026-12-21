@@ -18,11 +18,16 @@ every shown answer is timed, and one not shown is missing when it came more
 than TAIL_MS before the last fleet fetch. The last fetch is not taken for
 when the app stopped: later answers are only listed.
 
-Keys are the answer numbers, or with BENCH_MIX `q<n>` (questions) and
-`s<k>` (the same words, k-th turn).
+Keys are the answer numbers, or with BENCH_MIX `q<n>` (questions),
+`b<n>` (the answer that covered n) and `s<ms>` (the same words, keyed by
+the turn's response time). The log's `<ms> cover <n> b<n>` names a cover:
+it is only a test of the journal when no fleet fetch came between the two
+answers. The app's `<ms> order <key> ...` lists the keys in chat order.
 
 Exit status: 1 when an answer in the window never showed, showed twice,
-showed out of order, or (new format) showed without the server sending it;
+showed before it was sent, stands in the chat out of the order it was
+sent, a cover had a fetch between its answers, or (new format) a line
+showed that the server never sent;
 the app stopped
 on its own terms (`stop signal`, `stop not-loaded`) or left no stop line
 in the new format (killed or crashed), or there is no valid sample (fewer
@@ -39,14 +44,16 @@ TAIL_MS = 5000
 
 
 def parse_log(lines):
-    requests, answers = [], {}
+    requests, answers, covers = [], {}, []
     for line in lines:
         parts = line.split()
         if len(parts) >= 4 and parts[1] == "req":
             requests.append((int(parts[0]), parts[3]))
         elif len(parts) == 3 and parts[1] == "answer":
             answers[parts[2]] = int(parts[0])
-    return requests, answers
+        elif len(parts) == 4 and parts[1] == "cover":
+            covers.append((parts[2], parts[3]))
+    return requests, answers, covers
 
 
 def parse_shown(lines):
@@ -77,7 +84,7 @@ def by_number(keys):
 
 def report(name, log_lines, shown_lines):
     """Returns (printed lines, failures)."""
-    requests, answers = parse_log(log_lines)
+    requests, answers, covers = parse_log(log_lines)
     shown, events = parse_shown(shown_lines)
     out, failures = [], []
     stop = next(((ms, rest) for ms, kind, rest in reversed(events) if kind == "stop"), None)
@@ -160,14 +167,24 @@ def report(name, log_lines, shown_lines):
         out.append(f"  shown but not in the server log: {unknown}")
         if new:
             failures.append(f"shown but never sent: {unknown}")
-    # Each helper's lines show in the order they came: one helper's turns
-    # (`s<k>`) must not swap, nor any two lines more than a fetch apart.
-    sent = sorted((t, k) for k, t in answers.items() if k in shown)
-    swapped = [f"{a}>{b}" for (ta, a), (tb, b) in zip(sent, sent[1:])
-               if shown[a] > shown[b] and (tb - ta > 3000 or a.startswith("s") and b.startswith("s"))]
-    if swapped:
-        out.append(f"  shown out of order: {swapped}")
-        failures.append(f"shown out of order: {swapped}")
+    early_shown = by_number(k for k, t in answers.items() if k in shown and shown[k] < t)
+    if early_shown:
+        failures.append(f"shown before it was sent: {early_shown}")
+    order = next((rest.split() for _, kind, rest in reversed(events) if kind == "order"), None)
+    if order is not None:
+        firsts = list(dict.fromkeys(k for k in order if k in answers))
+        expected = sorted(firsts, key=lambda k: answers[k])
+        if firsts != expected:
+            out.append(f"  chat order {firsts} != sent order {expected}")
+            failures.append("out of order in the chat")
+    for covered, cover in covers:
+        if covered not in answers or cover not in answers:
+            continue
+        between = [t for t in fleet if answers[covered] - 200 <= t <= answers[cover]]
+        if between:
+            failures.append(f"cover {covered}/{cover} not a journal test: a fetch came between")
+    if covers:
+        out.append(f"  covers: {len(covers)} ({', '.join(c for c, _ in covers)} covered)")
     problems = [rest for _, kind, rest in events if kind == "problem" and rest != "none"]
     if problems:
         out.append(f"  problems shown: {len(problems)} ({problems[-1]})")
