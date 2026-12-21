@@ -92,6 +92,50 @@ impl PaneBackend for CollaborationWakeBackend {
     }
 }
 
+/// [`CollaborationWakeBackend`] whose panes all show `screen`.
+pub(crate) struct ScreenWakeBackend {
+    pub(crate) inner: CollaborationWakeBackend,
+    pub(crate) screen: Arc<Mutex<String>>,
+}
+
+impl PaneBackend for ScreenWakeBackend {
+    fn kind(&self) -> HostKind {
+        HostKind::Tmux
+    }
+
+    fn list_panes(&self) -> Vec<PaneInfo> {
+        self.inner.list_panes()
+    }
+
+    fn resolve_pane(&self, pane_id: &str) -> Option<PaneInfo> {
+        self.inner.resolve_pane(pane_id)
+    }
+
+    fn capture_pane(&self, _pane_id: &str) -> Option<String> {
+        Some(self.screen.lock().unwrap().clone())
+    }
+
+    fn pane_pid_map(&self) -> HashMap<u32, String> {
+        HashMap::new()
+    }
+
+    fn current_pane(&self) -> Option<String> {
+        None
+    }
+
+    fn focus_pane(&self, _pane_id: &str) -> bool {
+        false
+    }
+
+    fn send_text(&self, pane_id: &str, text: &str) -> bool {
+        self.inner.send_text(pane_id, text)
+    }
+
+    fn caps(&self) -> BackendCaps {
+        BackendCaps::default()
+    }
+}
+
 /// Records every attempt and accepts input only while `accepting` is set,
 /// like a pane whose application is not taking keystrokes.
 pub(crate) struct RefusingWakeBackend {

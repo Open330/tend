@@ -314,13 +314,44 @@ impl Config {
         }
         let choice =
             crate::swap_api::SpawnAccount::parse(self.agent.get(program)?.account.as_deref()?)?;
-        Some(crate::swap_api::AccountRoute {
+        Some(self.route_with(program, choice))
+    }
+
+    /// [`Self::account_route`], with `account` (`auto`, `work` or
+    /// `work@claude`) chosen for this one launch in place of
+    /// `[agent.<program>].account`. `None` keeps the configured policy.
+    /// Refused for a program Tend cannot route to an account.
+    pub fn account_route_choosing(
+        &self,
+        program: &str,
+        account: Option<&str>,
+    ) -> Result<Option<crate::swap_api::AccountRoute>, String> {
+        let Some(account) = account else {
+            return Ok(self.account_route(program));
+        };
+        if !crate::swap_api::PROVIDERS.contains(&program) {
+            return Err(format!(
+                "account selection applies to {} only, not {program}",
+                crate::swap_api::PROVIDERS.join(" and ")
+            ));
+        }
+        let choice = crate::swap_api::SpawnAccount::parse(account)
+            .ok_or_else(|| "account must not be blank".to_string())?;
+        Ok(Some(self.route_with(program, choice)))
+    }
+
+    fn route_with(
+        &self,
+        program: &str,
+        choice: crate::swap_api::SpawnAccount,
+    ) -> crate::swap_api::AccountRoute {
+        crate::swap_api::AccountRoute {
             provider: program.to_owned(),
             choice,
             aas: self.swap.aas.clone(),
             profiles: self.accounts.for_provider(program).to_vec(),
             module_off: !self.accounts_module().enabled,
-        })
+        }
     }
 
     /// Unknown top-level entries that are not sections. A feature always

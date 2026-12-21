@@ -424,10 +424,31 @@ async fn wake_idle_collaboration_peers_with_inflight(
         {
             continue;
         }
-        // Never write into a human primary's terminal for agent work, even
+        // Never write agent work into a human primary's terminal, even
         // user-authorized: its provider hook hands the request over at the
-        // next turn boundary instead (`tend hook … --event stop`).
+        // next turn boundary instead (`tend hook … --event stop`). A primary
+        // idle at its prompt reaches no further boundary, so it gets one
+        // claim-by-id pointer once it is proven idle at an empty composer.
         if request.awaits_turn_boundary(recipient) {
+            let wake_key = collaboration_wake_key(recipient);
+            if request.idle_primary_pointer_due(time::OffsetDateTime::now_utc())
+                && !wake_inflight.contains(&wake_key)
+            {
+                let quiet = collaboration.quiet_notices_waiting(recipient).await;
+                let prompt = with_quiet_notices(idle_primary_pointer_prompt(&request), quiet);
+                if Box::pin(send_mailbox_wake(
+                    collaboration,
+                    recipient,
+                    &request,
+                    &prompt,
+                    backends,
+                    store,
+                ))
+                .await
+                {
+                    wake_inflight.insert(wake_key);
+                }
+            }
             continue;
         }
         let wake_key = collaboration_wake_key(recipient);
@@ -1290,9 +1311,20 @@ async fn send_mailbox_wake(
             return false;
         }
     }
+    let idle_primary = request.awaits_turn_boundary(recipient);
+    if idle_primary && !Box::pin(idle_primary_ready(&agents, recipient, request, backends)).await {
+        return false;
+    }
     // Final transport decision under the pane guard: the recipient's own
     // hook may have been offered this request since the scan.
-    let reserved_at = match collaboration.reserve_typed_wake(&request.id).await {
+    let reservation = if idle_primary {
+        collaboration
+            .reserve_idle_primary_pointer(&request.id, recipient)
+            .await
+    } else {
+        collaboration.reserve_typed_wake(&request.id).await
+    };
+    let reserved_at = match reservation {
         Ok(tend::collaboration::turn_offer::TypedWake::Allowed { reserved_at }) => reserved_at,
         Ok(tend::collaboration::turn_offer::TypedWake::Refused) | Err(_) => return false,
     };
@@ -1321,7 +1353,7 @@ async fn send_mailbox_wake(
         .as_ref()
         .is_some_and(|delivery| delivery.submitted);
     if let Some(delivered) = delivered {
-        let marked = if request.protected_review == Some(ReviewRoute::OptedIn) {
+        let marked = if request.protected_review == Some(ReviewRoute::OptedIn) || idle_primary {
             // Opted-in primaries receive one notice. Leave the request in the
             // mailbox if the notice was typed but the agent did not claim it.
             collaboration.mark_notified(&request.id).await
@@ -1406,6 +1438,69 @@ async fn protected_review_ready(
         && collaboration
             .protected_review_still_queued(request_id, recipient, route)
             .await
+}
+
+/// How long a human primary must have sat idle before Tend types its one
+/// pointer: a person who just finished reading or is about to type keeps it.
+const IDLE_PRIMARY_QUIET: time::Duration = time::Duration::seconds(30);
+
+/// A human primary may take a typed pointer: every live row on its pane is
+/// Idle and has been for [`IDLE_PRIMARY_QUIET`], nothing waits on a person,
+/// it is not draining, and its prompt is on screen and empty. A registered
+/// session needs its own hook-reported (deterministic) Idle row; a pane whose
+/// agent has not registered yet (Codex registers only at its first prompt)
+/// has only screen evidence, which the composer read then confirms.
+async fn idle_primary_ready(
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    if recipient.draining
+        || recipient.console
+        || recipient.is_external()
+        || tend::prompt_delivery::idle_gate(
+            &recipient.pane,
+            agents,
+            recipient.socket.as_deref(),
+            None,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let live: Vec<_> = agents
+        .iter()
+        .filter(|agent| agent.state != tend::AgentState::Stopped)
+        .collect();
+    let pending = tend::collaboration::is_pending_session(&recipient.agent_session_id)
+        || tend::collaboration::is_pending_session(&request.to.agent_session_id);
+    let registered = live.iter().any(|agent| {
+        agent.session_id == recipient.agent_session_id
+            && agent
+                .state_source
+                .is_some_and(|source| source.source.is_deterministic())
+    });
+    if !(registered || pending)
+        || live.iter().any(|agent| {
+            agent.state != tend::AgentState::Idle
+                || now - agent.state_entered_at < IDLE_PRIMARY_QUIET
+                || tend::decision_queue::agent_needs_person(agent)
+        })
+    {
+        return false;
+    }
+    Box::pin(opted_in_review_composer_clear(recipient, backends)).await
+}
+
+/// The one line typed into an idle human primary for a user-authorized
+/// request: a claim-by-id pointer, never the request body.
+fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> String {
+    format!(
+        "{} The user authorized delivery to this session; that grants no execute authority.",
+        mailbox_collaboration_request_prompt(request)
+    )
 }
 
 /// An opted-in human pane may have a draft even while its hooks report Idle.

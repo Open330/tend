@@ -1899,6 +1899,25 @@ impl CollaborationRequest {
         self.user_authorized && !self.from.console && !recipient.accepts_peer_work()
     }
 
+    /// One typed mailbox pointer is due for this turn-boundary request: a
+    /// human primary that sits idle never reaches another turn boundary, so
+    /// without it the user-authorized request waits for someone to type.
+    /// Only the pointer (claim by id) is typed, never the body, and only once
+    /// (`notified_at`); the waker also proves the session idle at an empty
+    /// composer under the pane guard first. Never while the session's own
+    /// hook was offered it within the backoff.
+    #[must_use]
+    pub fn idle_primary_pointer_due(&self, now: OffsetDateTime) -> bool {
+        self.status == RequestStatus::Queued
+            && self.notified_at.is_none()
+            && self.wake_delivery.is_none()
+            && self.should_notify()
+            && self
+                .turn_offer
+                .as_ref()
+                .is_none_or(|offer| !offer.offered_recently(now) && !offer.typed_wake_recent(now))
+    }
+
     /// What the person read when they decided: the sequence of the last
     /// update on this request, 0 before any. An answer written against an
     /// older generation did not see what the asker added since, so the
