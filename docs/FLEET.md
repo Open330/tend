@@ -370,6 +370,11 @@ The relay passes the `if_unchanged` token on to its own daemon, which still
 reads the queue fresh under the operator's scope and leaves it out of the IPC
 reply only when its token is exactly the one sent. A daemon without this
 answers in full, and the relay compares the token itself.
+A relay's `decision_queue` read also sends an optional `relay` hint, which the
+daemon records only as `decision_relay: true` on that read's audit line. The
+CLI declares it itself and nothing verifies it: it grants nothing, is not
+Fleet attribution (`via_fleet`), and changes no reply. An absent flag (older
+relay or daemon, or any other caller) means unknown, not a local caller.
 
 The dashboard's push sender is the one unattended reader. Each of its reads
 asks every host for the alert page (limit 500) and the badge's board page

@@ -143,6 +143,13 @@ pub struct CollaborationAuditEntry {
     /// there, from which surface, through which controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_fleet: Option<FleetVia>,
+    /// Audit-only route hint on a console decision read: the caller said it
+    /// is `tend relay` answering a Fleet controller. Caller-declared and
+    /// unverified (any local client can send it); it grants nothing, names
+    /// no one, and is never Fleet attribution (`via_fleet`). Absent means
+    /// untagged, not proof of a local caller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_relay: bool,
     /// Encoded daemon IPC response size, including its newline; not model tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<usize>,
@@ -208,6 +215,8 @@ pub struct CollaborationAuditContext {
     pub purpose: Option<crate::collaboration::LaunchPurpose>,
     pub release_reason: Option<String>,
     pub via_fleet: Option<FleetVia>,
+    /// See [`CollaborationAuditEntry::decision_relay`].
+    pub decision_relay: bool,
 }
 
 /// Where a Fleet decision came from (`docs/proposals/FLEET_UNANSWERABLE.md`).
@@ -261,6 +270,7 @@ impl CollaborationAuditContext {
             purpose: None,
             release_reason: None,
             via_fleet: None,
+            decision_relay: false,
         }
     }
 
@@ -295,6 +305,7 @@ impl CollaborationAuditContext {
             purpose: self.purpose,
             release_reason: self.release_reason,
             via_fleet: self.via_fleet,
+            decision_relay: self.decision_relay,
             response_bytes: None,
             request_bytes: None,
             response_body_bytes: None,
@@ -502,6 +513,7 @@ fn same_read(open: &CollaborationAuditEntry, entry: &CollaborationAuditEntry) ->
         && open.read_view == entry.read_view
         && open.query_limit == entry.query_limit
         && open.via_fleet == entry.via_fleet
+        && open.decision_relay == entry.decision_relay
         && open.ok == entry.ok
 }
 
@@ -839,6 +851,45 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[2].coalesced_reads, None);
         assert_eq!(entries[2].response_bytes, Some(10));
+    }
+
+    #[tokio::test]
+    async fn relay_and_untagged_reads_coalesce_apart() {
+        let log = CollaborationAuditLog::in_memory();
+        for i in 0..3_i64 {
+            let at = t0() + time::Duration::seconds(i);
+            log.append(console_read(at, 100, 10)).await;
+            let mut relayed = console_read(at, 100, 10);
+            relayed.decision_relay = true;
+            log.append(relayed).await;
+        }
+        log.flush().await;
+        let entries = log.entries().await;
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        for relay in [false, true] {
+            let line = entries.iter().find(|e| e.decision_relay == relay).unwrap();
+            assert_eq!(line.coalesced_reads, Some(3), "relay={relay}");
+            assert_eq!(
+                line.via_fleet, None,
+                "a relay read is not Fleet attribution"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_relay_is_written_only_when_set() {
+        let plain = serde_json::to_value(console_read(t0(), 100, 10)).unwrap();
+        assert!(plain.get("decision_relay").is_none(), "{plain}");
+        let mut relayed = console_read(t0(), 100, 10);
+        relayed.decision_relay = true;
+        let encoded = serde_json::to_value(&relayed).unwrap();
+        assert_eq!(encoded["decision_relay"], serde_json::json!(true));
+        assert!(encoded.get("via_fleet").is_none(), "{encoded}");
+        let decoded: CollaborationAuditEntry = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.decision_relay);
+        // Lines written before the hint existed read as untagged.
+        let old: CollaborationAuditEntry = serde_json::from_value(plain).unwrap();
+        assert!(!old.decision_relay);
     }
 
     #[test]

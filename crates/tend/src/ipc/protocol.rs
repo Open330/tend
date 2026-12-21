@@ -218,6 +218,12 @@ pub(super) enum RequestBody {
         /// in full.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_unchanged: Option<String>,
+        /// Audit-only hint: `tend relay` is reading for a Fleet controller.
+        /// Caller-declared and unverified; it only tags the console read's
+        /// audit line (`decision_relay`) and changes nothing else. Older
+        /// daemons ignore it.
+        #[serde(default)]
+        relay: bool,
     },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).

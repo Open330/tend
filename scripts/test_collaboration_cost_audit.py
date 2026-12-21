@@ -1,5 +1,7 @@
 """Regression checks for attribution, pairing and bounded duplicate reporting."""
+import contextlib
 import datetime as dt
+import io
 import importlib.util
 import json
 from pathlib import Path
@@ -76,6 +78,103 @@ class CostAuditTests(unittest.TestCase):
             self.assertEqual(report["observed_from"], "2026-10-20T01:00:00+00:00")
             shape = report["ipc_shapes"][0]
             self.assertEqual((shape["calls"], shape["elapsed_us_samples"]), (61, 61))
+
+    def test_decision_reads_separate_logical_physical_route_and_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            actor = {"client_kind": "dashboard", "caller_pid": 4242, "executable": "/opt/tend"}
+            base = {"actor": actor, "operation": "decision_queue", "read_view": "full",
+                    "query_limit": 500, "scope": "all", "ok": True}
+            rows = [
+                # Straddles `since`: 10 reads, some before the window.
+                dict(base, at="2026-10-20T00:02:00Z", first_at="2026-10-19T23:58:00Z",
+                     coalesced_reads=10, response_bytes=1000, max_response_bytes=400,
+                     conditional_unchanged=True),
+                dict(base, at="2026-10-20T01:00:00Z", response_bytes=90, request_bytes=60,
+                     via_fleet={"controller": "secret-host", "actor": "person@example",
+                                "surface": "ios", "device": True}),
+                dict(base, at="2026-10-20T01:01:00Z", query_limit=50,
+                     via_fleet={"controller": "secret-host", "actor": "person@example",
+                                "surface": "Free Form id-123"}),
+                dict(base, at="2026-10-20T01:02:00Z", ok=False, error="unknown request rq-secret",
+                     actor={"client_kind": "unknown", "caller_pid": 7}),
+                dict(base, at="2026-10-20T01:03:00Z", operation="list"),  # not a decision read
+                dict(base, at="2026-10-19T23:00:00Z"),  # before since
+            ]
+            ledger.write_text("\n".join(json.dumps(row) for row in rows))
+            since = dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc)
+            report = audit.summarize(ledger, [], since, 300)
+            (row,) = report["decision_reads"]
+            self.assertEqual(row["operation"], "decision_queue")
+            self.assertEqual((row["logical_calls"], row["physical_records"]), (13, 4))
+            self.assertEqual((row["coalesced_records"], row["max_coalesced_reads"]), (1, 10))
+            self.assertEqual((row["records_straddling_since"], row["calls_straddling_since"]), (1, 10))
+            self.assertEqual((row["failed_calls"], row["error_records"]), (1, 1))
+            self.assertEqual((row["response_bytes"], row["response_bytes_records"]), (1090, 2))
+            self.assertEqual(row["max_response_bytes"], 400)
+            self.assertEqual((row["request_bytes"], row["request_bytes_records"]), (60, 1))
+            self.assertEqual(row["by_route"], {"unrecorded": 11, "via_fleet": 2})
+            self.assertEqual(row["via_fleet_surfaces"], {"ios (device)": 1, "other": 1})
+            self.assertEqual(row["by_client"], {"dashboard": 12, "unknown": 1})
+            self.assertEqual(row["by_query_limit"], {"50": 1, "500": 12})
+            # A coalesced flag is the last read's: counted per line, not per read.
+            self.assertEqual((row["conditional_records"], row["conditional_unchanged_records"]), (1, 1))
+            # Logical totals agree with the existing per-client IPC rows.
+            ipc_decision = sum(r["calls"] for r in report["ipc"] if r["operation"] == "decision_queue")
+            self.assertEqual(ipc_decision, row["logical_calls"])
+            # The IPC rows must not extrapolate the last read's flag to all 10 reads.
+            ipc_rows = [r for r in report["ipc"] if r["operation"] == "decision_queue"]
+            self.assertEqual(sum(r.get("conditional_samples", 0) for r in ipc_rows), row["conditional_records"])
+            self.assertEqual(sum(r.get("conditional_hits", 0) for r in ipc_rows),
+                             row["conditional_unchanged_records"])
+            encoded = json.dumps(report)
+            for secret in ("secret-host", "person@example", "rq-secret", "Free Form", "4242"):
+                self.assertNotIn(secret, encoded)
+
+    def test_decision_relay_counts_only_boolean_true_as_relay_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            base = {"actor": {"client_kind": "cli"}, "ok": True}
+            rows = [
+                # Coalesced relayed reads count per logical call.
+                dict(base, operation="decision_queue", at="2026-10-20T01:05:00Z",
+                     first_at="2026-10-20T01:00:00Z", coalesced_reads=5, decision_relay=True),
+                dict(base, operation="decision_history", at="2026-10-20T01:06:00Z",
+                     decision_relay=True),
+                # Not the boolean true: never relay_reported, never local.
+                dict(base, operation="decision_queue", at="2026-10-20T01:07:00Z", decision_relay="true"),
+                dict(base, operation="decision_queue", at="2026-10-20T01:08:00Z", decision_relay=1),
+                dict(base, operation="decision_queue", at="2026-10-20T01:09:00Z", decision_relay=False),
+                dict(base, operation="decision_queue", at="2026-10-20T01:10:00Z"),
+                # A recorded via_fleet wins over the client's hint.
+                dict(base, operation="decision_queue", at="2026-10-20T01:11:00Z", decision_relay=True,
+                     via_fleet={"surface": "ios"}),
+            ]
+            ledger.write_text("\n".join(json.dumps(row) for row in rows))
+            report = audit.summarize(ledger, [], dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc), 300)
+            routes = {row["operation"]: row["by_route"] for row in report["decision_reads"]}
+            self.assertEqual(routes["decision_queue"],
+                             {"relay_reported": 5, "unrecorded": 4, "via_fleet": 1})
+            self.assertEqual(routes["decision_history"], {"relay_reported": 1})
+            self.assertNotIn("local", json.dumps(report["decision_reads"]))
+            self.assertTrue(any("unverified" in c for c in report["decision_read_caveats"]))
+
+    def test_decision_reads_absent_without_decision_rows_and_text_output_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            ledger.write_text(json.dumps({"at": "2026-10-20T01:00:00Z", "operation": "list",
+                                          "actor": {"client_kind": "watch"}, "ok": True}))
+            report = audit.summarize(ledger, [], dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc), 300)
+            self.assertEqual(report["decision_reads"], [])
+            ledger.write_text(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                                          "operation": "decision_history", "query_limit": True,
+                                          "actor": {"client_kind": "cli"}, "ok": True}))
+            out = io.StringIO()
+            with patch.object(audit.sys, "argv", ["audit", "--audit", str(ledger)]), \
+                    contextlib.redirect_stdout(out):
+                audit.main()
+            self.assertIn("decision_history: 1 calls / 1 lines", out.getvalue())
+            self.assertIn("query_limit: {'unrecorded': 1}", out.getvalue())  # bool is not a limit
 
     def test_pairs_provider_formats_and_keeps_ui_separate(self):
         with tempfile.TemporaryDirectory() as directory:

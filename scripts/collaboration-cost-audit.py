@@ -110,12 +110,125 @@ def session_events(path):
                     yield (at or call[0], call[1], call[2], item.get("content", ""))
 
 
+DECISION_READ_OPERATIONS = ("decision_queue", "decision_history")
+KNOWN_CLIENTS = ("cli", "watch", "mcp", "dashboard")
+# A Fleet surface is a short label (`ios`, ...); anything else is reported as
+# `other` so a free-form value cannot leak an identifier into the report.
+SURFACE_LABEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def decision_read_route(row):
+    """Route evidence recorded on the line itself, never inferred.
+
+    `via_fleet` is written only when a Fleet controller relayed the call.
+    Its absence is not proof of a local caller (older daemons and the read
+    path may not record it), so it stays `unrecorded`, not `local`. The
+    controller/actor fields are identifiers and are never reported.
+
+    `decision_relay: true` is a routing hint the CLI declares about itself
+    for a relayed decision queue/history read; the daemon does not verify
+    it, so it is `relay_reported`, never `via_fleet`. Only the JSON boolean
+    `true` counts (no truthy strings or numbers), and its absence or `false`
+    still says nothing about locality, so those stay `unrecorded`. A
+    recorded `via_fleet` takes precedence.
+    """
+    via = row.get("via_fleet")
+    if not isinstance(via, dict):
+        return ("relay_reported" if row.get("decision_relay") is True else "unrecorded"), None
+    surface = via.get("surface")
+    surface = surface if isinstance(surface, str) and SURFACE_LABEL.fullmatch(surface) else "other"
+    return "via_fleet", (surface, via.get("device") is True)
+
+
+def new_decision_reads(operation):
+    return {"operation": operation, "logical_calls": 0, "physical_records": 0,
+            "coalesced_records": 0, "max_coalesced_reads": 0,
+            "failed_calls": 0, "error_records": 0,
+            "response_bytes": 0, "response_bytes_records": 0,
+            "max_response_bytes": 0, "request_bytes": 0, "request_bytes_records": 0,
+            "records_straddling_since": 0, "calls_straddling_since": 0,
+            "by_route": collections.Counter(), "via_fleet_surfaces": collections.Counter(),
+            "by_client": collections.Counter(), "by_query_limit": collections.Counter(),
+            "conditional_records": 0, "conditional_unchanged_records": 0}
+
+
+def add_decision_read(table, row, reads, since, at, client):
+    """Fold one ledger line into the per-operation decision read summary.
+
+    Counts physical lines and the logical calls they stand for side by side.
+    Attribution comes only from fields written on the line: `via_fleet` and
+    the OS-observed `actor.client_kind`; `query_limit` and `caller_pid` are
+    reported as recorded facts (limit) or not at all (pid), never as a route.
+    """
+    operation = row.get("operation")
+    if operation not in DECISION_READ_OPERATIONS:
+        return
+    entry = table.setdefault(operation, new_decision_reads(operation))
+    entry["logical_calls"] += reads
+    entry["physical_records"] += 1
+    if reads > 1:
+        entry["coalesced_records"] += 1
+        first = timestamp(row.get("first_at"))
+        if first is not None and first < since <= at:
+            # Part of this line's reads happened before the window; the
+            # ledger keeps only sums, so they cannot be split off.
+            entry["records_straddling_since"] += 1
+            entry["calls_straddling_since"] += reads
+    entry["max_coalesced_reads"] = max(entry["max_coalesced_reads"], reads)
+    if row.get("ok") is False:
+        entry["failed_calls"] += reads
+    if isinstance(row.get("error"), str):
+        entry["error_records"] += 1  # Counted only: error text can name ids.
+    wire = count(row.get("response_bytes"))
+    if wire is not None:
+        entry["response_bytes"] += wire
+        entry["response_bytes_records"] += 1
+        largest = count(row.get("max_response_bytes")) if reads > 1 else wire
+        entry["max_response_bytes"] = max(entry["max_response_bytes"],
+                                          largest if largest is not None else wire // reads)
+    wire = count(row.get("request_bytes"))
+    if wire is not None:
+        entry["request_bytes"] += wire
+        entry["request_bytes_records"] += 1
+    route, fleet = decision_read_route(row)
+    entry["by_route"][route] += reads
+    if fleet:
+        surface, device = fleet
+        entry["via_fleet_surfaces"][f"{surface}{' (device)' if device else ''}"] += reads
+    entry["by_client"][client if client in KNOWN_CLIENTS else "unknown"] += reads
+    limit = count(row.get("query_limit"))
+    entry["by_query_limit"]["unrecorded" if limit is None else str(limit)] += reads
+    if isinstance(row.get("conditional_unchanged"), bool):
+        # On a coalesced line the flag is the LAST read's only.
+        entry["conditional_records"] += 1
+        entry["conditional_unchanged_records"] += int(row["conditional_unchanged"])
+
+
+def finish_decision_reads(table):
+    rows = []
+    for operation in DECISION_READ_OPERATIONS:
+        entry = table.get(operation)
+        if entry is None:
+            continue
+        for field in ("by_route", "via_fleet_surfaces", "by_client", "by_query_limit"):
+            entry[field] = dict(sorted(entry[field].items()))
+        records = entry["physical_records"]
+        entry["calls_per_record"] = entry["logical_calls"] / records if records else None
+        rows.append(entry)
+    return rows
+
+
 def summarize(audit, sessions, since, repeat_seconds):
     ipc = collections.Counter()
     ipc_failed = collections.Counter()
     ipc_metrics = collections.defaultdict(collections.Counter)
     unknown_at = 0
     shapes = {}
+    decision_reads = {}
     ledgers = audit_files(audit)
     observed_from = observed_to = None
     if ledgers:
@@ -136,6 +249,7 @@ def summarize(audit, sessions, since, repeat_seconds):
             executable = executable if isinstance(executable, str) else None
             key = (client, row.get("operation", "unknown"))
             ipc[key] += reads
+            add_decision_read(decision_reads, row, reads, since, at, client)
             # Split response shapes: a large preview must not hide small badge reads.
             view = row.get("read_view")
             view = next(iter(view), "unknown") if isinstance(view, dict) else view
@@ -177,8 +291,10 @@ def summarize(audit, sessions, since, repeat_seconds):
                 metrics["request_extra_bytes"] += wire - body
                 metrics["request_cost_samples"] += 1
             if isinstance(row.get("conditional_unchanged"), bool):
-                ipc_metrics[key]["conditional_samples"] += reads
-                ipc_metrics[key]["conditional_hits"] += reads * int(row["conditional_unchanged"])
+                # merge_read keeps only the LAST read's flag: count lines, never
+                # extrapolate it to the reads a coalesced line stands for.
+                ipc_metrics[key]["conditional_samples"] += 1
+                ipc_metrics[key]["conditional_hits"] += int(row["conditional_unchanged"])
             if row.get("ok") is False:
                 ipc_failed[key] += reads
     stats = {}
@@ -254,13 +370,22 @@ def summarize(audit, sessions, since, repeat_seconds):
                     "Legacy or downgraded responses without body counters are unmeasured, not zero-cost.",
                     "Identical short-window results are candidates for review, not proven waste.",
                     "Only supplied session files are measured; provider caching/tokenization is unknown.",
-                    "IPC shapes use recorded view, limit, status and scope; human_only and cursor/page position are not recorded."],
+                    "IPC shapes use recorded view, limit, status and scope; human_only and cursor/page position are not recorded.",
+                    "IPC conditional_samples/conditional_hits count ledger lines; a coalesced line records only its last read's flag, so the other reads' outcomes are unknown."],
         "audit_available": bool(ledgers),
         "audit_files": [str(path) for path in ledgers],
         "observed_from": observed_from.isoformat() if observed_from else None,
         "observed_to": observed_to.isoformat() if observed_to else None,
         "ipc": ipc_rows,
         "ipc_shapes": sorted(shape_rows, key=lambda row: row["response_bytes"], reverse=True),
+        "decision_reads": finish_decision_reads(decision_reads),
+        "decision_read_caveats": [
+            "logical_calls counts the reads a coalesced line stands for; physical_records counts ledger lines.",
+            "Successful console decision reads are held for a 5-minute coalescing window: reads at the end of the window may not be written yet, and a line straddling `since` counts reads from before it (records_straddling_since).",
+            "Coalesced byte totals are sums over the reads that reported them; *_records counts lines, not reads.",
+            "conditional_* counts lines; on a coalesced line the flag describes only its last read.",
+            "by_route is via_fleet only when the line records it; relay_reported is the CLI's own unverified decision_relay claim, not daemon-observed routing; unrecorded is not proof of a local caller. by_client is the OS-observed client kind; caller pid and query_limit are never used as attribution.",
+            "This section never reports error text, caller pids or Fleet controller/actor names."],
         "sessions_scanned": len(seen_files),
         "unmeasured_calls_without_timestamp": unknown_at,
         "tool_results": sorted(stats.values(), key=lambda s: s["output_bytes"], reverse=True),
@@ -308,6 +433,23 @@ def main():
               f"{row['calls']} calls, {row['response_bytes']} bytes "
               f"({row['response_bytes_samples']} measured), p95 {latency}")
         print(f"    executable: {row['executable'] or 'unrecorded'}")
+    if report["decision_reads"]:
+        print("Console decision reads (logical calls / physical ledger lines):")
+    for row in report["decision_reads"]:
+        print(f"  {row['operation']}: {row['logical_calls']} calls / {row['physical_records']} lines "
+              f"({row['coalesced_records']} coalesced, max {row['max_coalesced_reads']} per line), "
+              f"{row['failed_calls']} failed, {row['error_records']} error lines")
+        print(f"    responses: {row['response_bytes']} bytes / {row['response_bytes_records']} measured lines, "
+              f"max single {row['max_response_bytes']}; straddling since: "
+              f"{row['records_straddling_since']} lines / {row['calls_straddling_since']} calls")
+        print(f"    route: {row['by_route']} fleet surfaces: {row['via_fleet_surfaces']}")
+        print(f"    client: {row['by_client']} query_limit: {row['by_query_limit']}")
+        if row["conditional_records"]:
+            print(f"    conditional: {row['conditional_unchanged_records']} unchanged / "
+                  f"{row['conditional_records']} lines")
+    if report["decision_reads"]:
+        for caveat in report["decision_read_caveats"]:
+            print(f"  Note: {caveat}")
     print(f"Tool results from {report['sessions_scanned']} supplied sessions:")
     for row in report["tool_results"]:
         print(f"  {row['tool']}: {row['calls']} calls, {row['output_bytes']} bytes, "
