@@ -311,7 +311,11 @@ fn review(
         None
     };
     let blocked = blocked_reason(request, release, &liveness, &open_follow_on);
-    let revision = revision(request, requests, &children, &liveness, inputs);
+    // What it holds now, which for a row stored without a scope depends on
+    // the filesystem: part of the revision, so a broader hold than the one
+    // reviewed is never released.
+    let scope = super::execute_overlap::held(request);
+    let revision = revision(request, requests, &children, &liveness, &scope, inputs);
     HoldReview {
         request_id: request.id.clone(),
         status: request.status,
@@ -320,7 +324,7 @@ fn review(
         created_at: request.created_at,
         age_secs: (now - request.created_at).whole_seconds().max(0),
         last_activity_at: super::request_latest_activity(request),
-        scope: super::execute_overlap::held(request),
+        scope,
         interruption,
         wake_in_flight: request.wake_delivery.is_some(),
         liveness,
@@ -375,6 +379,7 @@ fn revision(
     requests: &HashMap<String, CollaborationRequest>,
     children: &[&CollaborationRequest],
     liveness: &HolderLiveness,
+    scope: &[String],
     inputs: &SubjectInputs<'_>,
 ) -> String {
     use std::fmt::Write as _;
@@ -398,6 +403,7 @@ fn revision(
         serde_json::to_vec(&sharing_recovery(request, requests)).unwrap_or_default(),
         serde_json::to_vec(children).unwrap_or_default(),
         serde_json::to_vec(liveness).unwrap_or_default(),
+        serde_json::to_vec(scope).unwrap_or_default(),
         format!("{agents:?}").into_bytes(),
     ] {
         hash.update((part.len() as u64).to_be_bytes());
@@ -1412,6 +1418,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.len(), 1);
+    }
+
+    /// A row stored without a scope holds what the filesystem makes of its
+    /// directory now: a checkout appearing above it between preview and
+    /// commit widens the hold, and the old revision is refused.
+    #[tokio::test]
+    async fn a_hold_widened_by_the_filesystem_needs_a_new_preview() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.repo);
+        let held = store.create(lead, holder, task()).await.unwrap();
+        let mut legacy = get(&store, &held.id).await;
+        legacy.execute_scope = None;
+        store.commit_request_rows(&[legacy]).await.unwrap();
+        let registry = gone();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(review.scope, std::slice::from_ref(&fx.repo));
+        let workspace = std::path::Path::new(&fx.repo).parent().unwrap();
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        let widened = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(widened.scope, [workspace.to_string_lossy().into_owned()]);
+        assert_stale(&store, &held.id, &review.revision, &registry, "widened").await;
     }
 
     #[tokio::test]
