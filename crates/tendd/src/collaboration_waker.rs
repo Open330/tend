@@ -1446,8 +1446,6 @@ async fn send_idle_primary_pointer(
     if !sender_origin_vouched(request) {
         return false;
     }
-    let quiet = collaboration.quiet_notices_waiting(recipient).await;
-    let prompt = with_quiet_notices(prompt, quiet);
     let guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
     let agents = store.by_pane(&recipient.pane).await;
     if !collaboration
@@ -1590,6 +1588,11 @@ async fn idle_primary_ready(
     {
         return false;
     }
+    // The provider is bound to the original address: a pane whose agent was
+    // replaced by another provider is not the session the user meant.
+    if recipient.agent_kind != request.to.agent_kind {
+        return false;
+    }
     let occupant = if tend::collaboration::is_pending_session(&recipient.agent_session_id) {
         live.len() == 1
             && Box::pin(pending_occupant_current(
@@ -1620,15 +1623,32 @@ async fn pending_occupant_current(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
-    let pane_id = recipient.pane.clone();
-    let Some(pane) = tokio::task::spawn_blocking(move || backend.resolve_pane(&pane_id))
-        .await
-        .ok()
-        .flatten()
-    else {
+    // On the addressed server only: one pane id can exist on several.
+    let (pane_id, socket) = (recipient.pane.clone(), recipient.socket.clone());
+    let listed = tokio::task::spawn_blocking(move || {
+        backend
+            .list_panes()
+            .into_iter()
+            .filter(|pane| {
+                pane.pane_id == pane_id
+                    && endpoint_matches(&pane_id, pane.socket.as_deref(), socket.as_deref())
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let Some(pane) = listed.first().cloned() else {
         return false;
     };
-    occupant.kind == recipient.agent_kind
+    // A grouped session lists one pane several times; anything else is
+    // ambiguity, not evidence.
+    if listed
+        .iter()
+        .any(|other| other.window_id != pane.window_id || other.socket != pane.socket)
+    {
+        return false;
+    }
+    occupant.kind == request.to.agent_kind
         && tend::collaboration::pending_recipient_ready(
             &request.to,
             std::slice::from_ref(occupant),

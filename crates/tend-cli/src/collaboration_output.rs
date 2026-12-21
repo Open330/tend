@@ -79,7 +79,7 @@ fn has_turn_offer(request: &CollaborationRequest) -> bool {
 
 pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> &'static str {
     if request.notified_at.is_some() {
-        "Tend typed one claim-by-id pointer into the idle primary. A claim is still pending. Do not resend it."
+        "Tend attempted its one claim-by-id pointer into the idle primary (or the primary was notified); delivery is unverified and a claim is still pending. Do not resend it."
     } else if has_turn_offer(request) {
         "The primary hook recorded an offer. A claim is still pending. Do not resend it."
     } else if request.user_authorized {
