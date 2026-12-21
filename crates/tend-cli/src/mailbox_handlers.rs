@@ -381,6 +381,9 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
         }
         return Ok(());
     }
+    if matches!(action, MsgCmd::Hold { .. } | MsgCmd::ReleaseHold { .. }) {
+        return cmd_msg_hold(client, action).await;
+    }
     let origin = collaboration_origin(client).await?;
     match action {
         MsgCmd::Accept { request_id, json } => {
@@ -739,9 +742,109 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
                 }
             }
         }
-        MsgCmd::Expire { .. } | MsgCmd::Retire { .. } => {
+        MsgCmd::Expire { .. }
+        | MsgCmd::Retire { .. }
+        | MsgCmd::Hold { .. }
+        | MsgCmd::ReleaseHold { .. } => {
             unreachable!("handled before resolving an origin")
         }
+    }
+    Ok(())
+}
+
+fn print_hold(review: &tend::collaboration::hold_review::HoldReview) {
+    println!("request    {}", review.request_id);
+    println!(
+        "recipient  {} ({})",
+        review.recipient, review.recipient_session
+    );
+    println!(
+        "status     {:?}, open since {}, last activity {}",
+        review.status, review.created_at, review.last_activity_at
+    );
+    println!("paths      {}", review.scope.join(", "));
+    if let Some(reason) = &review.interruption {
+        println!("interrupted  {reason}");
+    }
+    if review.wake_in_flight {
+        println!("wake       in flight");
+    }
+    println!("recipient  {}", review.liveness.describe());
+    if !review.open_follow_on.is_empty() {
+        println!("follow-on  {}", review.open_follow_on.join(", "));
+    }
+    match (&review.release, &review.blocked) {
+        (Some(release), None) => println!(
+            "release    {} (preview: tend msg release-hold {} --reason ... --evidence ...)",
+            match release {
+                tend::collaboration::hold_review::HoldRelease::Retire => "retire",
+                tend::collaboration::hold_review::HoldRelease::Expire => "expire",
+            },
+            review.request_id
+        ),
+        (_, Some(why)) => println!("release    not now: {why}"),
+        (None, None) => println!("release    not now"),
+    }
+    println!("revision   {}", review.revision);
+}
+
+/// `msg hold` and `msg release-hold`, as this host's operator console.
+async fn cmd_msg_hold(client: &Client, action: MsgCmd) -> Result<()> {
+    let operator = CollaborationOrigin {
+        pane: String::new(),
+        socket: None,
+        console: true,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    match action {
+        MsgCmd::Hold { request_id, json } => {
+            let review = client
+                .collaboration_hold_review(&operator, &request_id)
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string(&review)?);
+            } else {
+                print_hold(&review);
+            }
+        }
+        MsgCmd::ReleaseHold {
+            request_id,
+            reason,
+            evidence,
+            execute,
+            revision,
+            json,
+        } => {
+            let (request, review) = client
+                .collaboration_hold_release(
+                    &operator,
+                    &request_id,
+                    &reason,
+                    &evidence,
+                    revision.as_deref(),
+                    !execute,
+                )
+                .await?;
+            if json {
+                let mut output = collaboration_output::receipt(&request);
+                output["dry_run"] = serde_json::json!(!execute);
+                output["hold"] = serde_json::to_value(&review)?;
+                println!("{}", serde_json::to_string(&output)?);
+            } else if execute {
+                println!(
+                    "released {} ({:?}): {reason} (evidence: {evidence})",
+                    request.id, request.status
+                );
+            } else {
+                print_hold(&review);
+                println!(
+                    "would release {} as {:?}; commit with --execute --revision {}",
+                    request.id, request.status, review.revision
+                );
+            }
+        }
+        _ => unreachable!("only hold commands reach cmd_msg_hold"),
     }
     Ok(())
 }

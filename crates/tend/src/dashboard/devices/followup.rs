@@ -1356,7 +1356,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             Reason::HostRefused,
             format!(
                 "the host refused it ({}); nothing was delivered",
-                line_of(result.message.as_deref().unwrap_or("no reason given"))
+                device_refusal(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
         // The host's own reservation refusal: definite, nothing was created.
@@ -1364,7 +1364,7 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             Reason::HostRefused,
             format!(
                 "the host refused it ({}); nothing was delivered",
-                line_of(&error)
+                device_refusal(&error)
             ),
         ),
         Err(error) => unknown(
@@ -1385,6 +1385,20 @@ const RESERVATION_REFUSALS: [&str; 2] = [
     "execute paths overlap open execute request ",
     "execute request refused: ",
 ];
+
+/// What a paired device reads of a host's refusal. An overlap refusal
+/// names another agent's request, its recipient and the host's paths, none
+/// of which the device may see: it gets a generic conflict, and the host's
+/// operator reviews the holder there (`tend msg hold`).
+fn device_refusal(error: &str) -> String {
+    if error.contains(RESERVATION_REFUSALS[0]) {
+        "another agent's open work on that host holds files in this session's folder; \
+         the host's operator can review it there"
+            .to_owned()
+    } else {
+        line_of(error)
+    }
+}
 
 fn is_overlap_refusal(error: &str) -> bool {
     RESERVATION_REFUSALS
@@ -1656,6 +1670,33 @@ mod request_contract {
             "sending collaboration request: {unreserved}"
         )));
         assert!(!super::is_overlap_refusal("timed out waiting for the host"));
+    }
+
+    /// A device never reads the holder's id, recipient or the host's paths
+    /// from an overlap refusal; other refusals keep their words.
+    #[test]
+    fn a_device_gets_a_generic_overlap_conflict() {
+        let refusal = crate::collaboration::CollaborationError::PathOverlap {
+            request_id: "req_18ea8a69b2ba54d8_18".into(),
+            path: "/Users/someone".into(),
+        };
+        let relayed = format!(
+            "collaboration request failed: {refusal}; held by codex dispatch-5cbb9b4a (claimed, open 3d, recipient gone (pane gone)); review it with `tend msg hold req_18ea8a69b2ba54d8_18`"
+        );
+        let shown = super::device_refusal(&relayed);
+        for hidden in [
+            "req_18ea",
+            "/Users/someone",
+            "dispatch-5cbb9b4a",
+            "pane gone",
+        ] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+        assert!(shown.contains("another agent's open work"));
+        assert_eq!(
+            super::device_refusal("the session is not paired"),
+            "the session is not paired"
+        );
     }
 
     /// The body is the same as before reply-expecting follow-ups, so a

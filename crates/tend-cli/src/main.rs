@@ -858,6 +858,33 @@ enum MsgCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show who holds an open execute reservation: its recipient, status,
+    /// age, reserved paths, whether the recipient is alive, and the revision
+    /// `release-hold` needs. Read-only; this host's operator only.
+    Hold {
+        request_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Release one reviewed execute reservation whose recipient is
+    /// established gone: retire an interrupted original or expire a queued
+    /// request nobody claimed. Previews unless `--execute --revision` is
+    /// given; stops no process and reports no success.
+    ReleaseHold {
+        request_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        evidence: String,
+        /// Commit the release; without this flag only preview it.
+        #[arg(long, requires = "revision")]
+        execute: bool,
+        /// The revision the preview printed; a changed hold is refused.
+        #[arg(long, value_name = "REVISION")]
+        revision: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop being woken for replies to your own requests you no longer need,
     /// for example ones you gave up on or re-sent. Their work, replies and
     /// `msg wait` results are unchanged; use `cancel` to stop queued work.

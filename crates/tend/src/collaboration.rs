@@ -5613,10 +5613,14 @@ impl CollaborationStore {
             }
             // A submission that lands after an external request was cancelled
             // is recorded as history, never promoted to a reply/review.
-            let late = request.status == RequestStatus::Cancelled
+            // An operator's release of a stale execute hold expires a queued
+            // request with a retirement record: a report arriving after it
+            // is kept the same way, without reopening it.
+            let late = (request.status == RequestStatus::Cancelled
                 && (request.superseded_by.is_some()
                     || request.retirement.is_some()
                     || request.to.is_external())
+                || request.status == RequestStatus::Expired && request.retirement.is_some())
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
@@ -14350,6 +14354,7 @@ mod tests {
 
 #[cfg(test)]
 mod database_tests;
+pub mod hold_review;
 pub mod older;
 pub mod outside;
 pub mod protected_review;

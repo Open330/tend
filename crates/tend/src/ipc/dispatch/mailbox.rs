@@ -88,6 +88,10 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationRetire { .. } => {
             collaboration_retire(ctx, conn, turn, body).await
         }
+        body @ (RequestBody::CollaborationHoldReview { .. }
+        | RequestBody::CollaborationHoldRelease { .. }) => {
+            collaboration_hold(ctx, conn, turn, body).await
+        }
         body @ RequestBody::CollaborationCancel { .. } => {
             collaboration_cancel(ctx, conn, turn, body).await
         }
@@ -412,7 +416,7 @@ async fn collaboration_send(
                     .await
                 {
                     Ok(request) => Response::with_collaboration_request(request),
-                    Err(error) => Response::err(error.to_string()),
+                    Err(error) => Response::err(overlap_refusal(collaboration, store, error).await),
                 }
             }
             Err(error) => Response::err(error.to_string()),
@@ -425,6 +429,27 @@ async fn collaboration_send(
         response
     };
     Ok(Flow::Respond(response))
+}
+
+/// A refusal as this host's caller reads it: an overlap refusal names its
+/// holder's recipient, status, age and liveness, so the operator can review
+/// it (`tend msg hold`). Paired devices never get this text: the follow-up
+/// relay reports a generic conflict.
+async fn overlap_refusal(
+    collaboration: &collaboration::CollaborationStore,
+    store: &crate::state::Store,
+    error: collaboration::CollaborationError,
+) -> String {
+    let text = error.to_string();
+    match &error {
+        collaboration::CollaborationError::PathOverlap { request_id, .. } => {
+            match collaboration.hold_summary(request_id, store).await {
+                Some(summary) => format!("{text}; {summary}"),
+                None => text,
+            }
+        }
+        _ => text,
+    }
 }
 
 async fn collaboration_turn_boundary_offer(
@@ -1598,24 +1623,105 @@ async fn collaboration_retire(
         let mut audit_context =
             CollaborationAuditContext::new(CollaborationAuditOperation::Retire, origin.clone());
         audit_context.request_id = Some(request_id.clone());
-        let response =
-            if !origin.console || origin.agent_session_id.is_some() || origin.exact_session {
-                Response::err("retirement requires an explicit operator console origin")
-            } else {
-                match collaboration
-                    .retire_request(&request_id, &reason, &evidence, dry_run)
-                    .await
-                {
-                    Ok(request) => Response::with_collaboration_request(request),
-                    Err(error) => Response::err(error.to_string()),
-                }
-            };
+        let response = if !origin.console
+            || origin.agent_session_id.is_some()
+            || origin.exact_session
+        {
+            Response::err("retirement requires an explicit operator console origin")
+        } else if collaboration.is_execute_hold(&request_id).await {
+            Response::err(format!(
+                    "request {request_id} holds an execute reservation; review it with `tend msg hold {request_id}` and release it with `tend msg release-hold`"
+                ))
+        } else {
+            match collaboration
+                .retire_request(&request_id, &reason, &evidence, dry_run)
+                .await
+            {
+                Ok(request) => Response::with_collaboration_request(request),
+                Err(error) => Response::err(error.to_string()),
+            }
+        };
         *pending_audit = Some(collaboration_audit_entry(
             collaboration_actor,
             audit_context,
             &response,
         ));
         response
+    };
+    Ok(Flow::Respond(response))
+}
+
+/// `tend msg hold` and `tend msg release-hold`: this host's operator only.
+async fn collaboration_hold(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    body: RequestBody,
+) -> Result<Flow, RuntimeError> {
+    let operator = |origin: &CollaborationOrigin| {
+        origin.console && origin.agent_session_id.is_none() && !origin.exact_session
+    };
+    let response = match body {
+        RequestBody::CollaborationHoldReview { origin, request_id } => {
+            turn.kind = "collaboration_hold_review";
+            if operator(&origin) {
+                match ctx.collaboration.review_hold(&request_id, &ctx.store).await {
+                    Ok(review) => {
+                        let mut response = Response::ok();
+                        response.collaboration_hold = Some(review);
+                        response
+                    }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            } else {
+                Response::err("reviewing a hold requires an explicit operator console origin")
+            }
+        }
+        RequestBody::CollaborationHoldRelease {
+            origin,
+            request_id,
+            reason,
+            evidence,
+            revision,
+            dry_run,
+        } => {
+            turn.kind = "collaboration_hold_release";
+            let mut audit_context = CollaborationAuditContext::new(
+                CollaborationAuditOperation::ReleaseHold,
+                origin.clone(),
+            );
+            audit_context.request_id = Some(request_id.clone());
+            let response = if operator(&origin) {
+                match ctx
+                    .collaboration
+                    .release_hold(
+                        &request_id,
+                        &reason,
+                        &evidence,
+                        revision.as_deref(),
+                        &ctx.store,
+                        dry_run,
+                    )
+                    .await
+                {
+                    Ok((request, review)) => {
+                        let mut response = Response::with_collaboration_request(request);
+                        response.collaboration_hold = Some(review);
+                        response
+                    }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            } else {
+                Response::err("releasing a hold requires an explicit operator console origin")
+            };
+            turn.pending_audit = Some(collaboration_audit_entry(
+                &conn.collaboration_actor,
+                audit_context,
+                &response,
+            ));
+            response
+        }
+        _ => unreachable!("dispatch routed another request to collaboration_hold"),
     };
     Ok(Flow::Respond(response))
 }
