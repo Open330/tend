@@ -155,6 +155,74 @@ fn codex_placeholder_shown(raw: &str, kind: AgentKind) -> bool {
             .any(|placeholder| placeholder.starts_with(shown))
 }
 
+/// Whether the raw capture `raw` (colour escapes kept) positively shows an
+/// idle, empty prompt that nobody has typed into: no running turn, no open
+/// dialog, Claude's prompt box holding only `❯`, or Codex's composer drawing
+/// its dim placeholder (typed text, even text equal to a placeholder, is not
+/// dim). Any other screen, and any other provider, is not empty.
+#[must_use]
+pub fn prompt_positively_empty(raw: &str, kind: AgentKind) -> bool {
+    let screen = crate::screen::strip_ansi(raw);
+    if !crate::agent_tui::agent_prompt_visible(&screen) {
+        return false;
+    }
+    match (read_composer(&screen, kind), kind) {
+        (Composer::Empty, AgentKind::ClaudeCode) => claude_box_unambiguous(&screen),
+        (Composer::Empty | Composer::Draft, AgentKind::Codex) => {
+            codex_placeholder_shown(raw, kind) && codex_composer_at_bottom(&screen)
+        }
+        _ => false,
+    }
+}
+
+/// Codex's composer is the live input surface only with nothing but its
+/// key-hint and status lines below it.
+fn codex_composer_at_bottom(screen: &str) -> bool {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines
+        .iter()
+        .rposition(|line| line.starts_with('›'))
+        .is_some_and(|at| lines.len() - at - 1 <= 3)
+}
+
+/// Claude's prompt box, read strictly: its own rules start at the left edge,
+/// span the same width, and enclose exactly the `❯` line, with only the
+/// status lines below. A draft's continuation lines are indented, so a rule
+/// or `❯` typed into a multiline draft cannot pose as the box.
+fn claude_box_unambiguous(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let is_rule = |line: &str| line.chars().count() >= 5 && line.chars().all(|c| c == '─');
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| is_rule(line))
+        .map(|(i, _)| i)
+        .collect();
+    let [.., top, bottom] = rules[..] else {
+        return false;
+    };
+    let below = lines[bottom + 1..]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    bottom == top + 2
+        && lines[top].chars().count() == lines[bottom].chars().count()
+        && lines[top + 1]
+            .strip_prefix('❯')
+            .is_some_and(|rest| rest.trim().is_empty())
+        // Nothing rule-like, even indented, sits in the box or just above it.
+        && !lines[..top]
+            .iter()
+            .rev()
+            .take(3)
+            .any(|line| is_rule(line.trim()))
+        && below <= 4
+}
+
 /// Quit the agent in `req.pane` if, and only if, its prompt is plainly idle
 /// and empty. Blocking: it waits up to `req.timeout` for the exit.
 pub fn graceful_stop(req: &StopRequest<'_>) -> StopOutcome {
@@ -292,6 +360,32 @@ mod tests {
         fn send_prompt_text_on(&self, socket: Option<&str>, pane_id: &str, text: &str) -> bool {
             self.send_text_on(socket, pane_id, text)
         }
+    }
+
+    #[test]
+    fn a_prompt_is_positively_empty_only_when_unambiguous() {
+        let claude = "done\n────────────────────\n❯ \n────────────────────\n? for shortcuts\n";
+        assert!(prompt_positively_empty(claude, AgentKind::ClaudeCode));
+        // A multiline draft holding a rule and a lone `❯` (continuation lines
+        // are indented) must not pose as an empty box.
+        let posing = "────────────────────\n❯ please fix\n  ──────────\n  ❯\n────────────────────\n? for shortcuts\n";
+        assert!(!prompt_positively_empty(posing, AgentKind::ClaudeCode));
+        let unindented = "────────────────────\n❯ please fix\n────────────────────\n❯\n────────────────────\n? for shortcuts\n";
+        assert!(!prompt_positively_empty(unindented, AgentKind::ClaudeCode));
+        let draft = "────────────────────\n❯ half typed\n────────────────────\n? for shortcuts\n";
+        assert!(!prompt_positively_empty(draft, AgentKind::ClaudeCode));
+        let glyphs = "────────────────────\n❯❯ \n────────────────────\n? for shortcuts\n";
+        assert!(!prompt_positively_empty(glyphs, AgentKind::ClaudeCode));
+        let codex_dim = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n";
+        assert!(prompt_positively_empty(codex_dim, AgentKind::Codex));
+        assert!(!prompt_positively_empty(
+            "› Write tests\n",
+            AgentKind::Codex
+        ));
+        assert!(!prompt_positively_empty(claude, AgentKind::Copilot));
+        // An old prompt with something else's input below it is not live.
+        let shell_below = format!("{codex_dim}  ⏎ send\nexited\n$ \n$ partially typed\n");
+        assert!(!prompt_positively_empty(&shell_below, AgentKind::Codex));
     }
 
     const CLAUDE_IDLE: &str =

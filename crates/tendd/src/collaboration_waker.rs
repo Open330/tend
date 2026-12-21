@@ -424,10 +424,26 @@ async fn wake_idle_collaboration_peers_with_inflight(
         {
             continue;
         }
-        // Never write into a human primary's terminal for agent work, even
+        // Never write agent work into a human primary's terminal, even
         // user-authorized: its provider hook hands the request over at the
-        // next turn boundary instead (`tend hook … --event stop`).
+        // next turn boundary instead (`tend hook … --event stop`). A primary
+        // idle at its prompt reaches no further boundary, so it gets one
+        // claim-by-id pointer once it is proven idle at an empty composer.
         if request.awaits_turn_boundary(recipient) {
+            let wake_key = collaboration_wake_key(recipient);
+            if request.idle_primary_pointer_due(time::OffsetDateTime::now_utc())
+                && !wake_inflight.contains(&wake_key)
+                && Box::pin(send_idle_primary_pointer(
+                    collaboration,
+                    recipient,
+                    &request,
+                    backends,
+                    store,
+                ))
+                .await
+            {
+                wake_inflight.insert(wake_key);
+            }
             continue;
         }
         let wake_key = collaboration_wake_key(recipient);
@@ -1406,6 +1422,296 @@ async fn protected_review_ready(
         && collaboration
             .protected_review_still_queued(request_id, recipient, route)
             .await
+}
+
+/// Type the one claim-by-id pointer into an idle human primary for a
+/// user-authorized request. Every check is repeated under the pane input
+/// guard. The reservation, taken atomically against the session's own hook
+/// offer, durably records the one attempt before anything is typed; the
+/// screen is read once more right before typing. Only a definite pre-send
+/// refusal (or that last read) releases it: a delivery that may have typed
+/// anything counts as the one pointer, so it is never retyped.
+async fn send_idle_primary_pointer(
+    collaboration: &Arc<CollaborationStore>,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    store: &tend::Store,
+) -> bool {
+    let Some(prompt) = idle_primary_pointer_prompt(request) else {
+        return false;
+    };
+    if !sender_origin_vouched(request) {
+        return false;
+    }
+    let guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
+    let agents = store.by_pane(&recipient.pane).await;
+    if !collaboration
+        .launch_address_is_current(
+            &request.to,
+            recipient,
+            text_backend(backends, &recipient.pane),
+        )
+        .await
+        || !Box::pin(idle_primary_ready(
+            collaboration,
+            &agents,
+            recipient,
+            request,
+            backends,
+        ))
+        .await
+    {
+        return false;
+    }
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let Ok(tend::collaboration::turn_offer::TypedWake::Allowed {
+        reserved_at: Some(reserved_at),
+    }) = collaboration
+        .reserve_idle_primary_pointer(&request.id, recipient)
+        .await
+    else {
+        return false;
+    };
+    // The person may have started typing while the reservation committed.
+    if !Box::pin(idle_primary_prompt_empty(recipient, backends)).await {
+        let _ = collaboration
+            .release_idle_primary_pointer(&request.id, reserved_at)
+            .await;
+        return false;
+    }
+    let delivered = tend::prompt_delivery::deliver_prompt_holding(
+        guard,
+        collaboration,
+        store,
+        &agents,
+        backend,
+        tend::prompt_delivery::PromptDelivery {
+            pane: &recipient.pane,
+            socket: recipient.socket.as_deref(),
+            text: &prompt,
+            submit: true,
+            origin: Some(tend::PromptOrigin::Peer),
+        },
+    )
+    .await;
+    if matches!(
+        delivered,
+        Err(tend::prompt_delivery::DeliveryRefused::NotSent
+            | tend::prompt_delivery::DeliveryRefused::WorkerDraining)
+    ) {
+        // Definitely nothing typed: the hook may take it, or a later scan.
+        let _ = collaboration
+            .release_idle_primary_pointer(&request.id, reserved_at)
+            .await;
+        return false;
+    }
+    tracing::debug!(
+        request_id = request.id,
+        pane = recipient.pane,
+        submitted = ?delivered.as_ref().map(|delivery| delivery.submitted),
+        "idle primary pointer typed",
+    );
+    true
+}
+
+/// Typing into a human primary rests on the request's own caller evidence:
+/// recorded, matched, and observed on the very pane the request names as
+/// its sender (a caller cannot borrow another session's identity). Without
+/// it the session's hook may still offer the request.
+fn sender_origin_vouched(request: &CollaborationRequest) -> bool {
+    request.provenance.as_ref().is_some_and(|p| {
+        p.origin_match == CollaborationOriginMatch::Matched
+            && p.observed_pane.as_deref() == Some(request.from.pane.as_str())
+    })
+}
+
+/// How long a human primary must have sat idle before Tend types its one
+/// pointer: a person who just finished reading or is about to type keeps it.
+const IDLE_PRIMARY_QUIET: time::Duration = time::Duration::seconds(30);
+
+/// A human primary may take a typed pointer (read under the pane guard):
+/// every live row on its pane is Idle and has been for
+/// [`IDLE_PRIMARY_QUIET`], none waits on a person, it is not draining, the
+/// session it is addressed as is still the pane's occupant, and its prompt
+/// is positively on screen and empty. A registered session needs its own
+/// hook-reported (deterministic) Idle row. A pane whose agent has not
+/// registered yet (Codex registers only at its first prompt) is re-resolved
+/// against the pane as it is now: one live row of the addressed provider in
+/// the addressed room.
+async fn idle_primary_ready(
+    collaboration: &CollaborationStore,
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    if recipient.draining
+        || recipient.console
+        || recipient.is_external()
+        || tend::prompt_delivery::idle_gate(
+            &recipient.pane,
+            agents,
+            recipient.socket.as_deref(),
+            None,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let now = time::OffsetDateTime::now_utc();
+    // Only rows on the exact delivery endpoint: one pane id can exist on
+    // several servers.
+    let live: Vec<_> = agents
+        .iter()
+        .filter(|agent| {
+            agent.state != tend::AgentState::Stopped
+                && recipient.socket.as_deref().is_none_or(|socket| {
+                    agent.tmux_socket.as_deref().is_some_and(|recorded| {
+                        tend::backend::pane_endpoints_match(Some(&recipient.pane), recorded, socket)
+                    })
+                })
+        })
+        .collect();
+    let awaiting_person = collaboration.sessions_awaiting_person().await;
+    if live.is_empty()
+        || live.iter().any(|agent| {
+            agent.state != tend::AgentState::Idle
+                || now - agent.state_entered_at < IDLE_PRIMARY_QUIET
+                || tend::decision_queue::agent_needs_person(agent)
+                || awaiting_person.contains(&agent.session_id)
+        })
+    {
+        return false;
+    }
+    // The provider is bound to the original address: a pane whose agent was
+    // replaced by another provider is not the session the user meant.
+    if recipient.agent_kind != request.to.agent_kind {
+        return false;
+    }
+    // A request addressed to a pane before its agent registered is checked
+    // against the pane as it is now, whoever the scan picked to adopt it.
+    let pending_address_current =
+        !tend::collaboration::is_pending_session(&request.to.agent_session_id)
+            || (live.len() == 1
+                && Box::pin(pending_occupant_current(
+                    live[0], recipient, request, backends,
+                ))
+                .await);
+    // A registered session is the one its own hook reports Idle here.
+    let registered_current = tend::collaboration::is_pending_session(&recipient.agent_session_id)
+        || live.iter().any(|agent| {
+            agent.session_id == recipient.agent_session_id
+                && agent.kind == recipient.agent_kind
+                && agent
+                    .state_source
+                    .is_some_and(|source| source.source.is_deterministic())
+        });
+    let occupant = pending_address_current && registered_current;
+    occupant && Box::pin(idle_primary_prompt_empty(recipient, backends)).await
+}
+
+/// The unregistered pane a `pending-` request addresses, resolved again now:
+/// one live row, of the addressed provider, on a Tend-launched agent pane
+/// still in the addressed room and endpoint.
+async fn pending_occupant_current(
+    occupant: &tend::state::Agent,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let Some(pane) = Box::pin(addressed_pane(backend, recipient)).await else {
+        return false;
+    };
+    occupant.kind == request.to.agent_kind
+        && tend::collaboration::pending_recipient_ready(
+            &request.to,
+            std::slice::from_ref(occupant),
+            &[pane],
+        )
+        .is_some_and(|ready| {
+            ready.agent_kind == recipient.agent_kind
+                && ready.pane == recipient.pane
+                && ready.socket == recipient.socket
+                && ready.room == recipient.room
+        })
+}
+
+/// `recipient`'s pane as listed now on its own server (one pane id can exist
+/// on several), or `None` when it is missing or ambiguous.
+async fn addressed_pane(
+    backend: tend::SharedBackend,
+    recipient: &tend::collaboration::Participant,
+) -> Option<tend::tmux::PaneInfo> {
+    let (pane_id, socket) = (recipient.pane.clone(), recipient.socket.clone());
+    let listed = tokio::task::spawn_blocking(move || {
+        backend
+            .list_panes()
+            .into_iter()
+            .filter(|pane| {
+                pane.pane_id == pane_id
+                    && endpoint_matches(&pane_id, pane.socket.as_deref(), socket.as_deref())
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let pane = listed.first().cloned()?;
+    // A grouped session lists one pane several times; anything else is
+    // ambiguity, not evidence.
+    (!listed
+        .iter()
+        .any(|other| other.window_id != pane.window_id || other.socket != pane.socket))
+    .then_some(pane)
+}
+
+/// The pane's foreground program is positively the agent itself (not a
+/// shell or another program left running under its old screen), and its raw
+/// screen positively shows an empty, idle prompt at the bottom.
+async fn idle_primary_prompt_empty(
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let Some(pane) = Box::pin(addressed_pane(backend.clone(), recipient)).await else {
+        return false;
+    };
+    let recipient = recipient.clone();
+    tokio::task::spawn_blocking(move || {
+        tend::discovery::foreground_is_agent(&pane, recipient.agent_kind)
+            && backend
+                .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
+                .is_some_and(|raw| {
+                    tend::worker_stop::prompt_positively_empty(&raw, recipient.agent_kind)
+                })
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The one line typed into an idle human primary for a user-authorized
+/// request. Fixed wording around the daemon's own request id: nothing the
+/// sender wrote (body, labels, contract ids) reaches the terminal. `None`
+/// for an id that is not plainly safe to type.
+fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> Option<String> {
+    let id = &request.id;
+    let safe = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    safe.then(|| {
+        format!(
+            "[tend:{id}] A user-authorized request is queued for this session. Claim it before acting: tend_inbox(request_id=\"{id}\") (MCP) or `tend msg accept {id} --json`, and act only on what the claim returns (it grants no execute authority)."
+        )
+    })
 }
 
 /// An opted-in human pane may have a draft even while its hooks report Idle.

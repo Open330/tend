@@ -253,8 +253,16 @@ remaining bytes fit, so a reply reminder that took part of the budget does not
 hold the queue behind it for a whole turn. If even the compact id does not fit,
 the queue stops there in order. Offer attempts are
 recorded on the request (`turn_offer`); they are attempts, not proof of
-delivery. A primary that is idle with no turn coming keeps the request queued
-until then.
+delivery. A primary that sits idle with no turn coming would reach no boundary,
+so tendd types one claim-by-id pointer into it: fixed text and the request id,
+never the body or anything the sender wrote. Only once the session has been
+Idle for 30 s (by its own hook; a freshly launched pane that has not registered
+yet is re-resolved against the pane), nothing waits on a person, its prompt is
+positively on screen and empty (no draft, no running turn, no dialog), and its
+hook was not offered the request within the backoff; a request whose caller
+evidence does not match its sender is never typed. The pointer is reserved
+against the hook offer and typed at most once; submitting it is also what lets
+a fresh Codex pane register.
 
 When a Claude Code or Codex session starts or resumes (and after Claude Code
 compacts its context), its `SessionStart` hook asks tendd what that session
@@ -297,7 +305,7 @@ Fleet sends refuse the flag until relay and destination negotiate it. The protec
 unsolicited agent work, not to second-guess the user, so nobody has to accept
 the request again on the target. The sender asserts the authorization on the
 user's behalf; it is recorded on the request (`user_authorized: true`). Daemons
-without `collaboration_user_authorized_v2` refuse the flag instead of queuing
+without `collaboration_user_authorized_v3` refuse the flag instead of queuing
 the request silently.
 New peers use configured provider defaults; conversation history, exact model
 and account settings are not cloned from the primary.
