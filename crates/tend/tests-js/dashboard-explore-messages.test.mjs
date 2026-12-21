@@ -152,6 +152,7 @@ test("the owner's verified follow-up names its device and hub; a relayed console
   const said = S.verifiedOwner("app:Muse#1a2b3c4d", "jiun-mini");
   assert.ok(find(root, hasClass("mx-detail")).text.includes(said), "detail, redacted view included");
   assert.ok(find(root, (n) => n.dataset?.id === "req_v").text.includes(said), "list row");
+  assert.ok(find(root, (n) => n.dataset?.id === "req_u").text.includes(S.unverifiedSender), "list row says unverified too");
   findAll(root, hasClass("mx-row")).find((r) => r.dataset.id === "req_u").click();
   assert.ok(find(root, hasClass("mx-detail")).text.includes(S.unverifiedSender));
   findAll(root, hasClass("mx-row")).find((r) => r.dataset.id === "req_p").click();

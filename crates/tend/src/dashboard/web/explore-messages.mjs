@@ -627,6 +627,7 @@ export function mountMessages(deps) {
         panes.append(el("span", null, `${endpoint(request.from)} → ${endpoint(request.to)}`));
         const verified = verifiedSender(request.verified_owner);
         if (verified) panes.append(el("span", "mx-verified", S.verifiedOwner(verified.device, verified.hub)));
+        else if (request.from?.console && request.source_node_id) panes.append(el("span", null, S.unverifiedSender));
         const artifacts = (request.artifacts?.length || 0) + (request.reply?.artifacts?.length || 0);
         if (details && artifacts) panes.append(el("span", null, S.artifactsCount({ n: artifacts })));
         const duration = responseLatency(request);

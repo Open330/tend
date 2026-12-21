@@ -76,7 +76,7 @@ struct MessageRow: View, Equatable {
                 .font(.caption2)
                 .foregroundStyle(deliveryFailed ? Color.red : deliveredAll ? Theme.accent : Color.secondary)
                 .animation(.snappy, value: deliveryLine)
-                if !deliveryFailed, let provenance = Provenance.summary(message.recipients.compactMap { message.provenance?[$0] }) {
+                if let provenance = Provenance.summary(message.recipients.map { message.provenance?[$0] }) {
                     ProvenanceLine(provenance: provenance, hub: store.hubName)
                 }
                 if deliveryFailed, !readOnly {

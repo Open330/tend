@@ -1900,6 +1900,16 @@ fn collaboration_row(
     if let Some(owner) = request.verified_owner() {
         value["verified_owner"] = json!(owner.sender());
     }
+    // A decision the owner's paired device recorded on this row.
+    if let Some(owner) = request
+        .reply
+        .as_ref()
+        .and_then(|reply| reply.operator_approval.as_ref())
+        .and_then(|approval| approval.attested.as_deref())
+        .filter(|owner| owner.stamps(&request.id))
+    {
+        value["reply"]["verified_by"] = json!(owner.sender());
+    }
     if !details_included {
         redact_collaboration_details(&mut value);
         scrub_external_ids(&mut value);
@@ -1943,6 +1953,15 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
     {
         for field in ["body", "artifacts"] {
             reply.remove(field);
+        }
+        // A paired device's attested decision: the raw stamp names who
+        // paired it and its attestation (`reply.verified_by` is the display
+        // form, [`collaboration_row`]).
+        if let Some(approval) = reply
+            .get_mut("operator_approval")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            approval.remove("attested");
         }
     }
 }
@@ -3995,6 +4014,34 @@ mod tests {
         };
         let expected =
             json!({"device": "app:Muse#1a2b3c4d", "hub": "jiun-mini", "hub_node_id": "node-hub"});
+        // An approval card the device approved: the raw stamp (who paired
+        // it, its attestation) is the operator's alone.
+        let approved = |stamped: &str| {
+            let mut card = row("dispatch-1");
+            card.reply = Some(
+                serde_json::from_value(json!({
+                    "status": "completed", "body": "Approved.", "at": "2026-12-21T00:01:00Z",
+                    "operator_approval": {"decision": "approved", "recorded_by": "app:Muse#1a2b3c4d",
+                        "credential": "paired_device", "attested": {
+                            "op": "approval", "request_id": stamped, "attestation_id": "sub-1",
+                            "hub_node": "node-hub", "hub_label": "jiun-mini", "device_id": "dev-1",
+                            "device_label": "app:Muse#1a2b3c4d", "owner": "owner@example.invalid",
+                            "verified_at": "2026-12-21T00:01:00Z"}},
+                }))
+                .unwrap(),
+            );
+            card
+        };
+        for details in [true, false] {
+            let shown = collaboration_row(&approved("dispatch-1"), details);
+            assert_eq!(shown["reply"]["verified_by"], expected, "details={details}");
+            let text = shown.to_string();
+            assert_eq!(text.contains("owner@example.invalid"), details, "{text}");
+            assert_eq!(text.contains("sub-1"), details, "{text}");
+            assert!(collaboration_row(&approved("dispatch-0"), details)["reply"]
+                .get("verified_by")
+                .is_none());
+        }
         for details in [true, false] {
             let shown = collaboration_row(&row("dispatch-1"), details);
             assert_eq!(shown["verified_owner"], expected, "details={details}");

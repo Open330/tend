@@ -1453,6 +1453,11 @@ private extension Array {
         #expect(Provenance.summary([ok, waiting]) == waiting)
         #expect(Provenance.summary([ok]) == ok)
         #expect(Provenance.summary([]) == nil)
+        // A recipient with nothing known (an older dashboard, a failed send)
+        // never lets the message read verified; a problem still shows.
+        #expect(Provenance.summary([ok, nil]) == nil)
+        #expect(Provenance.summary([nil, not]) == not)
+        #expect(Provenance.summary([nil, waiting, ok]) == waiting)
     }
 
     @Test func archivesWithoutProvenanceStillLoad() throws {

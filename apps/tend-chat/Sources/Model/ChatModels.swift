@@ -239,9 +239,16 @@ struct Provenance: Hashable, Sendable, Codable {
         }
     }
 
-    /// Several helpers: one line for all, the one that needs a look first.
-    static func summary(_ all: [Provenance]) -> Provenance? {
-        all.first { $0.status == .unverified } ?? all.first { $0.status == .pending } ?? all.first
+    /// Several helpers, one entry per recipient (nil: not known, e.g. an
+    /// older dashboard or a send that failed): one line for all, the one
+    /// that needs a look first. Verified only when every recipient is.
+    static func summary(_ all: [Provenance?]) -> Provenance? {
+        let known = all.compactMap { $0 }
+        if let look = known.first(where: { $0.status == .unverified }) ?? known.first(where: { $0.status == .pending }) {
+            return look
+        }
+        guard !known.isEmpty, known.count == all.count else { return nil }
+        return known.first
     }
 }
 
