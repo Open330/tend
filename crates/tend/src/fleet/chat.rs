@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use super::FleetHostSnapshot;
 use crate::event::{AgentKind, AgentState};
+use crate::process_tree::WorkloadSummary;
 use crate::state::Agent;
 
 /// Most events kept.
@@ -243,7 +244,7 @@ impl ChatJournal {
         }
         let mut agent = agent.clone();
         agent.subagents = Vec::new();
-        agent.workload = Default::default();
+        agent.workload = WorkloadSummary::default();
         agent.pending_command = None;
         self.events.push_back((
             ChatEvent {
