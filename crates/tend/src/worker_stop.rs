@@ -211,8 +211,9 @@ fn claude_box_unambiguous(screen: &str) -> bool {
         .count();
     bottom == top + 2
         && lines[top].chars().count() == lines[bottom].chars().count()
-        && lines[top + 1].starts_with('❯')
-        && lines[top + 1].trim_start_matches('❯').trim().is_empty()
+        && lines[top + 1]
+            .strip_prefix('❯')
+            .is_some_and(|rest| rest.trim().is_empty())
         // Nothing rule-like, even indented, sits in the box or just above it.
         && !lines[..top]
             .iter()
@@ -373,6 +374,8 @@ mod tests {
         assert!(!prompt_positively_empty(unindented, AgentKind::ClaudeCode));
         let draft = "────────────────────\n❯ half typed\n────────────────────\n? for shortcuts\n";
         assert!(!prompt_positively_empty(draft, AgentKind::ClaudeCode));
+        let glyphs = "────────────────────\n❯❯ \n────────────────────\n? for shortcuts\n";
+        assert!(!prompt_positively_empty(glyphs, AgentKind::ClaudeCode));
         let codex_dim = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n";
         assert!(prompt_positively_empty(codex_dim, AgentKind::Codex));
         assert!(!prompt_positively_empty(

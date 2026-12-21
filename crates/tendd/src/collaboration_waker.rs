@@ -1680,19 +1680,17 @@ async fn idle_primary_prompt_empty(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
-    if !Box::pin(addressed_pane(backend.clone(), recipient))
-        .await
-        .is_some_and(|pane| tend::discovery::foreground_is_agent(&pane, recipient.agent_kind))
-    {
+    let Some(pane) = Box::pin(addressed_pane(backend.clone(), recipient)).await else {
         return false;
-    }
+    };
     let recipient = recipient.clone();
     tokio::task::spawn_blocking(move || {
-        backend
-            .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
-            .is_some_and(|raw| {
-                tend::worker_stop::prompt_positively_empty(&raw, recipient.agent_kind)
-            })
+        tend::discovery::foreground_is_agent(&pane, recipient.agent_kind)
+            && backend
+                .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
+                .is_some_and(|raw| {
+                    tend::worker_stop::prompt_positively_empty(&raw, recipient.agent_kind)
+                })
     })
     .await
     .unwrap_or(false)
