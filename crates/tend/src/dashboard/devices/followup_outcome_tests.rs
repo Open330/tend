@@ -908,7 +908,7 @@ async fn after_a_month_stopped_the_reply_is_still_read_once() {
 }
 
 #[tokio::test]
-async fn a_host_silent_at_the_last_read_back_gets_one_alert_and_is_not_asked_again() {
+async fn a_host_silent_for_a_day_after_a_month_gets_one_alert_and_is_not_asked_again() {
     let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
     let state = hub.start().await;
     let (app, token) = pair(&state).await;
@@ -920,9 +920,48 @@ async fn a_host_silent_at_the_last_read_back_gets_one_alert_and_is_not_asked_aga
     let state = hub.start().await;
     state.devices.followups_due();
     super::followup::reconcile(&state).await;
-    let now = view(&state, &out["id"]);
-    assert_eq!(now["alert"]["cause"], "no_reply", "{now}");
+    // One silent read is not the end: the host may be reconnecting.
+    assert!(view(&state, &out["id"]).get("alert").is_none());
+    let now = super::followup::now_unix();
+    assert!(state.devices.followup(&id).unwrap().open(now));
+    // Silent for a day: one alert, and it is not asked again.
+    state.devices.age_followup(&id, 25 * 3600);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let after = view(&state, &out["id"]);
+    assert_eq!(after["alert"]["cause"], "no_reply", "{after}");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
-    let stored = state.devices.followup(&id).unwrap();
-    assert!(!stored.open(super::followup::now_unix()), "not asked again");
+    let now = super::followup::now_unix();
+    assert!(
+        !state.devices.followup(&id).unwrap().open(now),
+        "not asked again"
+    );
+}
+
+#[tokio::test]
+async fn a_brief_outage_after_a_month_still_finds_the_reply() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, 31 * 24 * 3600);
+    drop((app, state));
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[],
+    );
+    hub.host.lock().unwrap().get_fails = true;
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    hub.host.lock().unwrap().get_fails = false;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
+    assert!(now.get("alert").is_none(), "{now}");
 }

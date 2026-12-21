@@ -735,6 +735,7 @@ impl Devices {
         followup.updated_at -= by;
         followup.expires_at -= by;
         followup.delivered_at = followup.delivered_at.map(|at| at - by);
+        followup.outcome.silent_since = followup.outcome.silent_since.map(|at| at - by);
         if let Some(alert) = followup.outcome.alert.as_mut() {
             alert.at -= by;
             alert.retry_at -= by;
@@ -2259,7 +2260,7 @@ async fn follow(
     hub: Option<&crate::fleet::NodeId>,
 ) -> bool {
     let said = look(fleet, followup, hub).await;
-    outcome::looked(followup, now_unix());
+    outcome::looked(followup, now_unix(), said);
     said
 }
 
@@ -2383,6 +2384,12 @@ async fn raise_alerts(state: &AppState, flag_new: bool) {
         let Some(mut followup) = state.devices.followup(&id) else {
             continue;
         };
+        // Mailbox off: an alert already recorded waits as it is (shown as
+        // owner_alerts: off), not written again every tick.
+        let mailbox_on = state.collaboration.enabled();
+        if !mailbox_on && followup.outcome.alert.is_some() {
+            continue;
+        }
         let now = now_unix();
         if flag_new {
             outcome::flag(&mut followup, now, None);
@@ -2405,7 +2412,7 @@ async fn raise_alerts(state: &AppState, flag_new: bool) {
         let mut followup = followup;
         // Mailbox off: kept recorded and shown (owner_alerts: off), raised
         // once it is on.
-        if !state.collaboration.enabled() {
+        if !mailbox_on {
             continue;
         }
         match raise(state, &followup, &alert).await {
