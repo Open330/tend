@@ -23,6 +23,9 @@ use crate::fleet::NodeId;
 pub const DAEMON_FOLLOWUP_CAPABILITY: &str = "owner_followup_attested_v1";
 /// The daemon verifies attested approvals on its socket.
 pub const DAEMON_APPROVAL_CAPABILITY: &str = "owner_approval_attested_v1";
+/// The daemon lists, adds and removes trusted hubs over its socket, without
+/// a dashboard (`trust_enrolment`). Local only: never relayed.
+pub const DAEMON_TRUST_LOCAL_CAPABILITY: &str = "trusted_hubs_local_v1";
 /// The relay carries attested follow-ups to a daemon that verifies them.
 pub const FLEET_FOLLOWUP_CAPABILITY: &str = "fleet_owner_followup_v1";
 /// The relay carries attested approvals to a daemon that verifies them.
@@ -273,6 +276,16 @@ impl TrustPaths {
     pub fn hub_public_key(&self) -> PathBuf {
         self.hub_key.with_file_name(HUB_PUBLIC_FILENAME)
     }
+}
+
+/// A hub to trust, as `tend fleet trust-hub add` sends it.
+#[derive(Debug, Clone)]
+pub struct TrustedHubRequest {
+    pub node_id: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub label: Option<String>,
+    pub replace: bool,
 }
 
 /// One hub this host accepts attestations from.

@@ -4,27 +4,37 @@
 //!
 //! `hub-key` (on the hub) prints this dashboard's node id, public key and
 //! fingerprint, and the line to run on each target. `trust-hub` (on the
-//! target) calls this host's own dashboard, which changes trust only for an
-//! authenticated operator. It asks the person for the dashboard token on the
-//! terminal and never reads it from `config.toml` or the environment, so no
-//! Tend tool an agent drives can enrol a hub on its own.
+//! target) asks this host's tendd over its socket, so it works on a host
+//! without a dashboard. tendd refuses a caller under an agent, and a change
+//! needs the one-time enrolment code tendd keeps in a private file: the
+//! person reads it themselves and types it here (never echoed). No Tend
+//! tool returns the code, so no Tend tool an agent drives can enrol a hub
+//! on its own. `--dashboard` keeps the older route through this host's own
+//! dashboard, authorized by the dashboard token typed on the terminal.
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
 use tend::config::Config;
-use tend::owner_attestation::{fingerprint, plausible_public_key, TrustPaths};
+use tend::ipc::Client;
+use tend::owner_attestation::{fingerprint, plausible_public_key, TrustPaths, TrustedHubRequest};
 
 #[derive(Debug, Args)]
 pub(crate) struct TrustHubArgs {
     #[command(subcommand)]
     command: TrustHubCommand,
+    /// Go through this host's own dashboard and its token (typed on the
+    /// terminal) instead of tendd and the enrolment code.
+    #[arg(long, global = true)]
+    dashboard: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum TrustHubCommand {
-    /// Accept owner attestations from a Fleet hub (asks for the dashboard
-    /// token on the terminal).
+    /// Accept owner attestations from a Fleet hub. Run it yourself in a
+    /// terminal on this host (`ssh -t` from elsewhere): it asks for the
+    /// one-time enrolment code, which you read with `cat` from the file it
+    /// names, in a terminal no agent watches.
     Add {
         /// The hub's node id (`tend fleet hub-key` on the hub).
         node_id: String,
@@ -33,10 +43,14 @@ enum TrustHubCommand {
         /// A name for the hub.
         #[arg(long)]
         label: Option<String>,
+        /// Change the key of a hub this host already trusts.
+        #[arg(long)]
+        replace: bool,
     },
     /// List the hubs this host trusts.
     List,
-    /// Stop trusting a hub; takes effect at once.
+    /// Stop trusting a hub; takes effect at once (asks for the enrolment
+    /// code).
     Remove { node_id: String },
 }
 
@@ -61,21 +75,40 @@ pub(crate) fn hub_key() -> Result<()> {
     Ok(())
 }
 
-fn ask_token() -> Result<String> {
+fn require_terminal(what: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         bail!(
-            "tend fleet trust-hub asks for the dashboard token on a terminal; run it yourself \
+            "tend fleet trust-hub asks for {what} on a terminal; run it yourself \
              (over `ssh -t` for another host)"
         );
     }
-    eprint!("This host's dashboard token (not shown): ");
+    Ok(())
+}
+
+/// Ask for a secret on the terminal without echoing it.
+fn ask_secret(what: &str, prompt: &str) -> Result<String> {
+    require_terminal(what)?;
+    eprint!("{prompt}");
     std::io::stderr().flush()?;
-    let token = read_hidden()?;
+    let secret = read_hidden()?;
     eprintln!();
-    if token.is_empty() {
-        bail!("no token given; nothing changed");
+    if secret.is_empty() {
+        bail!("nothing typed; nothing changed");
     }
-    Ok(token)
+    Ok(secret)
+}
+
+fn ask_token() -> Result<String> {
+    ask_secret(
+        "the dashboard token",
+        "This host's dashboard token (not shown): ",
+    )
+}
+
+fn ask_code(code_path: &str) -> Result<String> {
+    eprintln!("Type this host's one-time enrolment code. Read it yourself in a terminal no");
+    eprintln!("agent watches (it is replaced once used):  cat '{code_path}'");
+    ask_secret("the enrolment code", "Enrolment code (not shown): ")
 }
 
 /// One line from the terminal without echoing it, so the token never lands
@@ -124,9 +157,92 @@ fn print_hubs(value: &Value) {
     }
 }
 
-pub(crate) async fn run(args: TrustHubArgs, cfg: &Config) -> Result<()> {
-    let path = "/api/fleet/trusted-hubs";
+fn fingerprint_of<'a>(listing: &'a Value, node: &str) -> Option<&'a str> {
+    listing["hubs"]
+        .as_array()?
+        .iter()
+        .find(|hub| hub["node_id"].as_str() == Some(node))
+        .and_then(|hub| hub["fingerprint"].as_str())
+}
+
+pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Result<()> {
+    if args.dashboard {
+        return run_dashboard(args.command, cfg).await;
+    }
+    let hello = client
+        .hello(std::time::Duration::from_secs(3))
+        .await
+        .context("reaching tendd on this host (is it running?)")?;
+    if !hello
+        .capabilities
+        .iter()
+        .any(|c| c == tend::owner_attestation::DAEMON_TRUST_LOCAL_CAPABILITY)
+    {
+        bail!(
+            "tendd on this host is too old to change Fleet hub trust itself; upgrade tend here, \
+             or use --dashboard if this host runs a dashboard"
+        );
+    }
+    let listing = client.trusted_hubs_list().await?;
+    let code_path = listing["code_path"].as_str().unwrap_or("?").to_owned();
     match args.command {
+        TrustHubCommand::List => print_hubs(&listing),
+        TrustHubCommand::Add {
+            node_id,
+            public_key,
+            label,
+            replace,
+        } => {
+            if !plausible_public_key(&public_key) {
+                bail!("that is not a hub public key (see `tend fleet hub-key` on the hub)");
+            }
+            require_terminal("the enrolment code")?;
+            let node_id = node_id.trim().to_owned();
+            let print = fingerprint(&public_key);
+            if let Some(old) = fingerprint_of(&listing, &node_id) {
+                if !old.eq_ignore_ascii_case(&print) {
+                    if !replace {
+                        bail!(
+                            "hub {node_id} is already trusted with key {old}, not {print}; \
+                             pass --replace to change its key"
+                        );
+                    }
+                    eprintln!("Replacing hub {node_id}'s key {old} with {print}.");
+                }
+            }
+            eprintln!("Hub {node_id}, key fingerprint {print}.");
+            eprintln!("Check it against `tend fleet hub-key` on the hub before you go on.");
+            let code = ask_code(&code_path)?;
+            let hub = TrustedHubRequest {
+                node_id,
+                fingerprint: print,
+                public_key: public_key.trim().to_owned(),
+                label,
+                replace,
+            };
+            let value = client.trusted_hub_add(&hub, &code).await?;
+            println!("Trusted. Paired devices of that hub now reach agents here as you.");
+            print_hubs(&value);
+        }
+        TrustHubCommand::Remove { node_id } => {
+            let node_id = node_id.trim().to_owned();
+            let Some(print) = fingerprint_of(&listing, &node_id) else {
+                bail!("this host does not trust hub {node_id}");
+            };
+            require_terminal("the enrolment code")?;
+            eprintln!("Removing hub {node_id} (key {print}).");
+            let code = ask_code(&code_path)?;
+            let value = client.trusted_hub_remove(&node_id, &code).await?;
+            println!("Removed.");
+            print_hubs(&value);
+        }
+    }
+    Ok(())
+}
+
+async fn run_dashboard(command: TrustHubCommand, cfg: &Config) -> Result<()> {
+    let path = "/api/fleet/trusted-hubs";
+    match command {
         TrustHubCommand::List => {
             let token = ask_token()?;
             let value =
@@ -138,6 +254,7 @@ pub(crate) async fn run(args: TrustHubArgs, cfg: &Config) -> Result<()> {
             node_id,
             public_key,
             label,
+            replace,
         } => {
             if !plausible_public_key(&public_key) {
                 bail!("that is not a hub public key (see `tend fleet hub-key` on the hub)");
@@ -146,17 +263,22 @@ pub(crate) async fn run(args: TrustHubArgs, cfg: &Config) -> Result<()> {
             eprintln!("Hub {node_id}, key fingerprint {print}.");
             eprintln!("Check it against `tend fleet hub-key` on the hub.");
             let token = ask_token()?;
+            let mut body = json!({
+                "node_id": node_id,
+                "public_key": public_key,
+                "fingerprint": print,
+                "label": label,
+            });
+            // Only when asked: an older dashboard refuses unknown fields.
+            if replace {
+                body["replace"] = json!(true);
+            }
             let value = crate::external_cli::call_with(
                 cfg,
                 &token,
                 reqwest::Method::POST,
                 path,
-                Some(json!({
-                    "node_id": node_id,
-                    "public_key": public_key,
-                    "fingerprint": print,
-                    "label": label,
-                })),
+                Some(body),
             )
             .await?;
             println!("Trusted. Paired devices of that hub now reach agents here as you.");

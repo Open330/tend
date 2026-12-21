@@ -52,20 +52,40 @@ ids. Unverified paths keep today's evidence labels unchanged.
   carries an already-signed blob.
 - **Trusted hubs on the target.** `$XDG_DATA_HOME/tend/trusted-hubs.json`,
   owner-only: a list of `{node_id, public_key, label, added_at}`. It is
-  changed only through the target's **own dashboard**, by an authenticated
-  operator (`operator::authenticate`: an operator sign-in session or the
-  dashboard bearer token), at `GET/POST/DELETE /api/fleet/trusted-hubs`; the
-  POST must echo the key's fingerprint. Two clients use that route:
-  - `tend fleet trust-hub add <node-id> <public-key> [--label]`, which
-    **asks for the dashboard token on the terminal** (it never reads it from
-    `config.toml` or the environment), and `list` / `remove <node-id>`
-    likewise. The token is read without echo, so it never reaches the
-    pane's scrollback that Tend's capture tools can read. Typing into a pane
-    through Tend (`send_prompt`, keys) cannot supply a secret Tend never
-    shows; an agent would first have to read the token file itself, which is
-    the accepted same-UID residual below.
-  - A web dashboard control on the operator session is a follow-up (not in
-    C1); the route already accepts an operator sign-in session.
+  changed through one shared implementation (`trust_enrolment`: validation,
+  label sanitizing, own-node refusal, one lock for the file and the code,
+  audit lines in `dashboard-decisions.jsonl`) reached two ways; both require
+  the key's fingerprint to be echoed, and changing a trusted hub's key must be
+  asked for (`replace`, `--replace`), otherwise it is a conflict:
+  - **Local, no dashboard needed** (2026-12-21, so a Fleet host without a
+    dashboard can enrol a hub): `tend fleet trust-hub add <node-id>
+    <public-key> [--label] [--replace]`, `list` and `remove <node-id>` talk to
+    the target's tendd over its socket (`trusted_hub_add`,
+    `trusted_hubs_list`, `trusted_hub_remove`, capability
+    `trusted_hubs_local_v1`; never relayed, no `FleetOperation`, no MCP
+    tool). A change is authorized by the host's **one-time enrolment code**:
+    8 Crockford base32 characters (40 bits) tendd keeps at
+    `$XDG_DATA_HOME/tend/trust-hub-code` (`0600`, created at start). No Tend
+    surface returns it: IPC responses and errors name only its path, the
+    request type's `Debug` redacts it, audit lines never carry it. The person
+    reads it with `cat` in a terminal no agent watches and types it at the
+    CLI's hidden prompt; the CLI needs a terminal and never reads the file
+    itself. Under the lock, tendd validates the request, then checks the
+    code, then **replaces the code before writing the trust file** (a failed
+    replacement refuses and changes nothing), so a code once shown is dead
+    once used; three wrong codes also replace it. Input errors and conflicts
+    are answered before the code is looked at, so they do not use it up.
+    tendd also refuses a caller under an agent first (`refuse_agent_caller`,
+    the check Fleet decisions use: the caller's pane holds no live agent and
+    no agent process is among its ancestors) as defence in depth. `list` is
+    open: node ids, labels, fingerprints, added times and the code's path.
+  - **Through the target's own dashboard**, by an authenticated operator
+    (`operator::authenticate`: an operator sign-in session or the dashboard
+    bearer token), at `GET/POST/DELETE /api/fleet/trusted-hubs` (`replace`
+    is an optional POST field). `tend fleet trust-hub --dashboard …` uses it
+    and **asks for the dashboard token on the terminal** (never from
+    `config.toml` or the environment, read without echo). A web dashboard
+    control on the operator session is a follow-up.
   `tend fleet hub-key` on the hub prints its node id, public key, fingerprint
   and the `add` line. The daemon re-reads the file on every verification, so
   a removal takes effect at once. A daemon trusts its own dashboard's key for
@@ -277,10 +297,18 @@ Same-UID processes are not isolated from each other on these Macs. A
 process running as the owner on the hub can read `fleet-hub-key.pem` (and
 could already SSH to every target as the owner); a process on a target can
 edit `trusted-hubs.json` or the collaboration database directly, or read
-the dashboard token from `config.toml` and call the trust route. Tend does
+the dashboard token from `config.toml` and call the trust route, or read
+`trust-hub-code` and send it over the socket from a process that is not
+under an agent (a detached `tmux` server or `launchd` job is not). A code
+the person shows with `cat` in a pane that Tend's capture tools can read is
+readable by an agent until it is used (or until three wrong codes replace
+it), so the instructions say to read it in a terminal no agent watches; an
+enrolment abandoned after `cat` leaves that code valid until the next use.
+Only with such a private-file read can an agent enrol a hub through Tend. Tend does
 not claim to stop a deliberately malicious same-UID program; it guarantees
 that no Tend surface mints or relays a verified stamp without the hub key,
-and no Tend surface enrols a hub without the operator's credential, so an
+and no Tend surface enrols a hub without the operator's credential (the
+dashboard token or the one-time enrolment code, both private files), so an
 agent using Tend's tools as designed cannot forge one, and nothing Tend
 exposes (IPC, MCP, relay, dashboard reads, excerpt readers) returns the key
 or the token. Keychain storage was considered; on these hosts any same-UID process
@@ -313,7 +341,11 @@ attested input carrying extra fields is refused; expired; replay (identical
 retry returns the same row, an unattested row under the same id conflicts);
 derived rows (recovery, supersession, gone sender) carry no stamp; revoked
 device and non-operate device (hub refuses to sign); trust changes only with
-operator authentication; observe-only host; plain answer to an approval
+operator authentication (dashboard) or the enrolment code (local: works with
+no dashboard, refused for a caller under an agent even with the code, wrong
+or used code refused, fingerprint mismatch refused before the code is used,
+key replacement only when asked, code replaced after use and after three
+wrong codes, a failed replacement changes nothing); observe-only host; plain answer to an approval
 card is not an approval; approval retry with a fresh envelope returns the
 same receipt; concurrent local answer; mixed versions (no capability →
 unverified follow-up / approval refusal with upgrade hint).

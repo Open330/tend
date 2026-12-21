@@ -120,6 +120,8 @@ pub mod timeline;
 pub mod tmux;
 pub mod topology;
 pub mod transport;
+#[cfg(feature = "dashboard")]
+pub mod trust_enrolment;
 pub mod work;
 pub mod work_compose;
 #[doc(hidden)]
