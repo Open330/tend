@@ -692,3 +692,51 @@ async fn an_unconfirmed_alert_does_not_hold_later_follow_ups_to_its_session() {
     let (_, next) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "b").await;
     assert_eq!(next["state"], "delivered", "not held behind it: {next}");
 }
+
+async fn with_limit(hub: &Hub, limit: usize) -> AppState {
+    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
+    let mailbox = CollaborationStore::load(CollaborationOptions {
+        max_message_bytes: limit,
+        ..hub.mailbox.clone()
+    })
+    .await
+    .unwrap();
+    app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(mailbox)
+}
+
+#[tokio::test]
+async fn an_alert_keeps_its_words_across_a_limit_change_and_fits_a_tiny_limit() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, super::followup::TTL + 1);
+    drop((app, state));
+
+    // Raised in brief under a small limit, cut off before it was recorded.
+    let small = with_limit(&hub, 120).await;
+    super::followup::reconcile(&small).await;
+    let item = view(&small, &out["id"])["alert"]["item_id"].clone();
+    assert!(item.is_string());
+    small.devices.forget_alert_item(&id);
+    drop(small);
+    // Restarted with the default limit: the same words, the same item.
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["item_id"], item);
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+
+    // A limit below even the brief words still gets one.
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), super::followup::TTL + 1);
+    drop((app, state));
+    let tiny = with_limit(&hub, 40).await;
+    super::followup::reconcile(&tiny).await;
+    assert_eq!(view(&tiny, &out["id"])["alert"]["raised"], true);
+}

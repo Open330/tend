@@ -1286,11 +1286,14 @@ async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: 
     }
     // A read-back that only moved its own schedule changed nothing a
     // device sees, nor how long an `unknown` one is still asked about.
-    let rescheduled = Followup {
+    // Nor did recording its alert (which must not reopen an `unknown`
+    // one's read-backs or order hold).
+    let mut rescheduled = Followup {
         next_check_at: before.next_check_at,
         checks: before.checks,
         ..after.clone()
     };
+    rescheduled.outcome.alert.clone_from(&before.outcome.alert);
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
@@ -2322,11 +2325,21 @@ async fn raise_alerts(state: &AppState) {
         let now = now_unix();
         let asked = followup.open(now);
         outcome::flag(&mut followup, now, asked, false);
+        let limit = state.collaboration.max_message_bytes();
+        let fitted = followup
+            .outcome
+            .alert
+            .as_ref()
+            .filter(|a| a.item.is_none() && a.body.is_none())
+            .map(|a| outcome::fitted_body(&followup, a, limit));
+        if let (Some(body), Some(alert)) = (fitted, followup.outcome.alert.as_mut()) {
+            alert.body = Some(body);
+        }
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
             continue;
         };
-        // Its cause is on disk before the item exists, so a raise after a
-        // restart sends the same words under the same dispatch id.
+        // Its cause and words are on disk before the item exists, so a raise
+        // after a restart sends the same words under the same dispatch id.
         if !state.devices.record_followup(&followup) {
             tracing::warn!(followup = %id, "could not record a follow-up alert; not raised yet");
             continue;
@@ -2370,37 +2383,21 @@ async fn raise(
         socket: None,
         window_id: CONSOLE_PANE.into(),
     });
-    let request = |body| NewRequest {
+    let request = NewRequest {
         dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
         human_action: Some(HumanAction::Information),
-        body,
+        body: alert
+            .body
+            .clone()
+            .unwrap_or_else(|| outcome::alert_body(followup, alert)),
         expects_reply: true,
         work_mode: WorkMode::ReadOnly,
         ..NewRequest::default()
     };
-    let full = state
+    let created = state
         .collaboration
-        .create(
-            console.clone(),
-            console.clone(),
-            request(outcome::alert_body(followup, alert)),
-        )
+        .create(console.clone(), console, request)
         .await;
-    // Too long for this mailbox's limit (nothing was stored): the brief
-    // words, the same every time.
-    let created = match full {
-        Err(crate::collaboration::CollaborationError::MessageTooLarge(_)) => {
-            state
-                .collaboration
-                .create(
-                    console.clone(),
-                    console,
-                    request(outcome::alert_brief(followup, alert)),
-                )
-                .await
-        }
-        other => other,
-    };
     created.map(|row| row.id).map_err(|error| error.to_string())
 }
 

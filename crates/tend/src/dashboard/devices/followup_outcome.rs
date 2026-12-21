@@ -145,6 +145,10 @@ pub(in crate::dashboard) struct OwnerAlert {
     /// The Your turn item, once raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// The words it is raised with, fixed (to fit the mailbox's message
+    /// limit) before the first raise, so every raise is the same item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// Failed raises so far, and when the next is tried.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tries: u32,
@@ -370,6 +374,7 @@ pub(in crate::dashboard) fn flag(
         at: now,
         what,
         item: None,
+        body: None,
         tries: 0,
         retry_at: 0,
     });
@@ -412,14 +417,27 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
         .to_string()
 }
 
-/// The alert in the fewest words, for a mailbox whose message limit the
-/// full words exceed.
-pub(in crate::dashboard) fn alert_brief(followup: &Followup, alert: &OwnerAlert) -> String {
-    format!(
+/// The words to raise an alert with under a mailbox message limit of
+/// `limit` bytes: the full words, else the brief ones, else the brief ones
+/// cut to fit.
+pub(in crate::dashboard) fn fitted_body(
+    followup: &Followup,
+    alert: &OwnerAlert,
+    limit: usize,
+) -> String {
+    let full = alert_body(followup, alert);
+    if full.len() <= limit {
+        return full;
+    }
+    let mut brief = format!(
         "Follow-up {} needs you ({}).",
         followup.id,
         status_word_of(alert.cause)
-    )
+    );
+    while brief.len() > limit.max(1) {
+        brief.pop();
+    }
+    brief
 }
 
 fn status_word_of(cause: AlertCause) -> String {
@@ -667,6 +685,7 @@ mod unit {
             at: 10,
             what: Some("session_ended".into()),
             item: Some("dispatch-x".into()),
+            body: None,
             tries: 0,
             retry_at: 0,
         };
