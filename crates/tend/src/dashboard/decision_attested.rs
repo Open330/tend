@@ -99,7 +99,7 @@ pub(super) async fn approve_remote(
     if let Some(refused) = refusal(state, host, device, hub.as_ref()) {
         return refused;
     }
-    let (Some(device), Some(paths), Some(hub), Some(node)) =
+    let (Some(device), Some(paths), Some(hub), Some(audience)) =
         (device, paths, hub, host.node_id.clone())
     else {
         unreachable!("refusal() checked the device, hub and node");
@@ -116,7 +116,7 @@ pub(super) async fn approve_remote(
         let _ = fleet
             .execute_on_node(
                 alias.to_owned(),
-                node.clone(),
+                audience.clone(),
                 FleetOperation::Refresh,
                 super::FLEET_WRITE_TIMEOUT,
             )
@@ -127,7 +127,7 @@ pub(super) async fn approve_remote(
             .await
             .hosts
             .into_iter()
-            .find(|now| now.alias == alias && now.node_id.as_ref() == Some(&node))
+            .find(|now| now.alias == alias && now.node_id.as_ref() == Some(&audience))
         {
             host = now;
         }
@@ -166,7 +166,7 @@ pub(super) async fn approve_remote(
                 jti: input.submission_key.clone(),
                 issuer_node: hub.clone(),
                 issuer_label: issuer_label.clone(),
-                audience_node: node.clone(),
+                audience_node: audience.clone(),
                 device_id: device.id.clone(),
                 device_label: Device::label(&device.name, &device.id),
                 owner: device
@@ -198,7 +198,7 @@ pub(super) async fn approve_remote(
         fleet
             .execute_on_node(
                 alias.to_owned(),
-                node.clone(),
+                audience.clone(),
                 FleetOperation::CollaborationGet {
                     pane: console_route(),
                     request_id: id.to_owned(),
@@ -219,7 +219,7 @@ pub(super) async fn approve_remote(
     let result = fleet
         .execute_on_node(
             alias.to_owned(),
-            node.clone(),
+            audience.clone(),
             FleetOperation::DecisionApprovalAttested { input, attestation },
             super::FLEET_WRITE_TIMEOUT,
         )

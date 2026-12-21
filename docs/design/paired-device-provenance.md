@@ -250,6 +250,16 @@ hosts without the capability keep the current answer ("open the dashboard
 on X", plus "upgrade tend on X" for a missing capability). Both ends audit
 the decision.
 
+As built: the hub skips a separate card read and sends the attested
+decision straight to the node; the host's store makes every check in the
+reply transaction (console card, approval card, still open, generation,
+external rows, submission). The note signed is the reply body as the
+dashboard normalizes it ("Approved." for an empty approval). A host whose
+cached trust list lacks the hub is refreshed once before refusing, as for
+follow-ups. The hub's receipt requires the returned card's reply to carry
+the submission key, the `device:<id>` actor, the decision and a stamp with
+this hub's node, the submission key as attestation id and the device id.
+
 ### Mixed versions
 
 - Old hub → new target: nothing changes (no attested ops sent).
@@ -283,7 +293,10 @@ instruction name the verified device and hub. The follow-up view (device
 API) carries `provenance` and `provenance_reason`. No client renders them
 yet: the web dashboard, macOS app, iOS app and Tend Chat show the request's
 `from` label and not the verified sender, and the web dashboard has no
-trusted-hubs control. These are follow-up gaps to file, not part of C1.
+trusted-hubs control. For C2, the clients already send `approval`,
+`generation` and `submission` for an approval card, so a remote approval
+works from them without change; the success body adds `verified: true`,
+and the recorded `operator_approval.attested` is not yet rendered. These are follow-up gaps to file, not part of C1.
 
 ### Tests
 

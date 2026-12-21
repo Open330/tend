@@ -2028,6 +2028,30 @@ mod tests {
     }
 
     #[test]
+    fn attested_approvals_are_relayed_only_over_a_daemon_that_verifies_them() {
+        let capability = tend::owner_attestation::FLEET_APPROVAL_CAPABILITY;
+        assert!(!super::relays_over_daemon(
+            capability,
+            &[tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY.into()]
+        ));
+        assert!(super::relays_over_daemon(
+            capability,
+            &[tend::owner_attestation::DAEMON_APPROVAL_CAPABILITY.into()]
+        ));
+        let request: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "decision_approval_attested", "request_id": "r",
+            "input": {"request_id": "req", "decision": "approved", "note": "",
+                "generation": 0, "submission_key": "k"},
+            "attestation": {"v": 1, "payload": "p", "sig": "s"}
+        }))
+        .unwrap();
+        assert_eq!(
+            super::required_capabilities(&request),
+            [tend::owner_attestation::DAEMON_APPROVAL_CAPABILITY]
+        );
+    }
+
+    #[test]
     fn bulk_older_requires_a_daemon_that_checks_the_fleet_node() {
         let capability = tend::fleet::FLEET_DECISION_OLDER_CAPABILITY;
         assert!(!super::relays_over_daemon(

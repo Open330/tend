@@ -5,6 +5,7 @@
 
 use super::*;
 
+#[allow(clippy::too_many_lines)] // one dispatch table for the mailbox requests
 pub(super) async fn handle(
     ctx: &ServerCtx,
     conn: &mut Conn,

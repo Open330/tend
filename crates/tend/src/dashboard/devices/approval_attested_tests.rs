@@ -58,6 +58,7 @@ async fn approval_card(remote: &CollaborationStore) -> String {
 
 /// `capable`: mini's relay verifies attested approvals. `trusted`: it
 /// trusts this dashboard's hub key.
+#[allow(clippy::too_many_lines)] // one fixture: keys, trust, host and its fake relay
 async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig {
     let (hub_dir, target_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let hub = TrustPaths::in_dir(hub_dir.path(), hub_dir.path().join("host-id"));
@@ -91,8 +92,9 @@ async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig
     let mut mini = host("mini");
     mini.mode = mode;
     mini.node_id = Some(target_node);
+    mini.capabilities = vec![crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into()];
     if capable {
-        mini.capabilities = vec![oa::FLEET_APPROVAL_CAPABILITY.into()];
+        mini.capabilities.push(oa::FLEET_APPROVAL_CAPABILITY.into());
     }
     if trusted {
         mini.trusted_hubs = vec![hub_node];
