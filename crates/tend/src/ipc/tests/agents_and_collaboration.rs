@@ -2145,6 +2145,53 @@ async fn widening_a_listing_over_ipc_is_console_only() {
         "unexpected error: {denied}"
     );
 
+    // Recovery states ride only the console's whole-fleet metadata page and
+    // stay scoped to that page's originals; every other read gets none.
+    let (meta, full) = (
+        collaboration::CollaborationReadView::Metadata,
+        collaboration::CollaborationReadView::Full,
+    );
+    let (all, incoming) = (RequestMailbox::All, RequestMailbox::Incoming);
+    let query = collaboration::CollaborationQuery {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let eligible = client
+        .collaboration_query_result(&console, all, MailboxScope::All, &query, 0, meta, false)
+        .await
+        .unwrap();
+    assert_eq!(eligible.page.total, 2);
+    let page_ids: HashSet<_> = eligible.page.requests.iter().map(|r| &r.id).collect();
+    assert!(eligible
+        .recovery_states
+        .keys()
+        .all(|id| page_ids.contains(id)));
+    for (origin, mailbox, scope, view, hide_external) in [
+        (console.clone(), all, MailboxScope::All, full, false),
+        (console.clone(), all, MailboxScope::All, meta, true),
+        (console.clone(), all, MailboxScope::Room, meta, false),
+        (console.clone(), incoming, MailboxScope::All, meta, false),
+        (origin("%1", false), all, MailboxScope::Caller, meta, false),
+    ] {
+        let query = collaboration::CollaborationQuery {
+            hide_external,
+            ..query.clone()
+        };
+        let result = client
+            .collaboration_query_result(&origin, mailbox, scope, &query, 0, view, false)
+            .await
+            .unwrap();
+        assert!(
+            result.recovery_states.is_empty(),
+            "{mailbox:?}/{scope:?}/{view:?}/{hide_external} leaked recovery states"
+        );
+    }
+    let agent = origin("%1", false);
+    assert!(client
+        .collaboration_query_result(&agent, all, MailboxScope::All, &query, 0, meta, false)
+        .await
+        .is_err());
+
     tx.send(()).unwrap();
     handle.await.unwrap();
 }

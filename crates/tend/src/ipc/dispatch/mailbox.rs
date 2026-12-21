@@ -1066,22 +1066,32 @@ async fn collaboration_list(
         audit_context.scope = (!matches!(scope, MailboxScope::Caller)).then_some(scope);
         let response = match current {
             Ok(current) if query.is_some() => {
-                match collaboration
-                    .query_for_offset(
-                        &current,
-                        mailbox,
-                        scope,
-                        query.as_ref().expect("query present"),
-                        offset,
-                    )
-                    .await
-                {
-                    Ok(mut page) => {
-                        let view = if metadata_only {
-                            collaboration::CollaborationReadView::Metadata
-                        } else {
-                            view
-                        };
+                let query_ref = query.as_ref().expect("query present");
+                let view = if metadata_only {
+                    collaboration::CollaborationReadView::Metadata
+                } else {
+                    view
+                };
+                // Recovery states ride along only on the operator console's
+                // whole-fleet, body-free page; every other read is unchanged.
+                let recovery_eligible = current.console
+                    && matches!(mailbox, RequestMailbox::All)
+                    && matches!(scope, MailboxScope::All)
+                    && view == collaboration::CollaborationReadView::Metadata
+                    && !query_ref.hide_external;
+                let result = if recovery_eligible {
+                    collaboration
+                        .operator_recovery_page(&current, query_ref, offset)
+                        .await
+                        .map(|(page, states)| (page, (!states.is_empty()).then_some(states)))
+                } else {
+                    collaboration
+                        .query_for_offset(&current, mailbox, scope, query_ref, offset)
+                        .await
+                        .map(|page| (page, None))
+                };
+                match result {
+                    Ok((mut page, recovery_states)) => {
                         for request in &mut page.requests {
                             view.apply(request);
                         }
@@ -1091,6 +1101,7 @@ async fn collaboration_list(
                             .as_ref()
                             .and_then(collaboration::CollaborationQuery::byte_budget);
                         response.collaboration_page = Some(page);
+                        response.collaboration_recovery_states = recovery_states;
                         response
                     }
                     Err(error) => Response::err(error.to_string()),

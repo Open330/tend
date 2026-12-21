@@ -330,6 +330,63 @@ async fn assert_legacy_list_query_fallback(
     server.await.unwrap();
 }
 
+/// A daemon that predates recovery states omits the field: the client reads
+/// an empty map. A daemon that sends it is decoded by original request id.
+#[tokio::test]
+async fn recovery_states_are_optional_on_the_wire() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("recovery-states.sock");
+    let listener = Listener::bind(&socket).unwrap();
+    let query = collaboration::CollaborationQuery::default();
+    let page = query.page(&[], 0);
+    let responses = [
+        serde_json::json!({"ok":true,"protocol":PROTOCOL_VERSION,
+            "collaboration_scope":"all","collaboration_page":page}),
+        serde_json::json!({"ok":true,"protocol":PROTOCOL_VERSION,
+            "collaboration_scope":"all","collaboration_page":page,
+            "collaboration_recovery_states":{"orig-1":"open"}}),
+    ]
+    .map(|response| encode_line(&response, PROTOCOL_VERSION).unwrap());
+    let server = tokio::spawn(async move {
+        for bytes in responses {
+            let stream = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            let mut reader = BufReader::new(read);
+            reader.read_line(&mut line).await.unwrap();
+            write.write_all(b"{\"ok\":true}\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.contains("collaboration_list"));
+            write.write_all(&bytes).await.unwrap();
+        }
+    });
+    let client = Client::new(socket);
+    let console = CollaborationOrigin {
+        exact_session: false,
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: true,
+        agent_session_id: None,
+    };
+    let read = || {
+        client.collaboration_query_result(
+            &console,
+            RequestMailbox::All,
+            MailboxScope::All,
+            &query,
+            0,
+            collaboration::CollaborationReadView::Metadata,
+            false,
+        )
+    };
+    assert!(read().await.unwrap().recovery_states.is_empty());
+    let states = read().await.unwrap().recovery_states;
+    assert_eq!(states.len(), 1);
+    assert_eq!(states["orig-1"], collaboration::RecoveryState::Open);
+    server.await.unwrap();
+}
+
 fn collaboration_test_pane(pane_id: &str, pane_index: &str) -> PaneInfo {
     PaneInfo {
         session_group: None,

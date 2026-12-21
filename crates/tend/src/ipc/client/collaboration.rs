@@ -865,11 +865,20 @@ impl Client {
         for request in &mut page.requests {
             view.apply(request);
         }
+        let recovery_states = response
+            .get("collaboration_recovery_states")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(RuntimeError::Json)?
+            .unwrap_or_default();
         Ok(CollaborationQueryResult {
             byte_budget_supported: response["collaboration_byte_budget"].as_u64().is_some(),
             page,
             scope: actual_scope,
             legacy_requests,
+            recovery_states,
         })
     }
 

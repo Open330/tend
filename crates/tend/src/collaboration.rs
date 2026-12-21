@@ -32,9 +32,9 @@ pub use mailbox_snapshot::{MailboxSnapshot, MAILBOX_SNAPSHOT_CAPABILITY};
 pub use open_counts::{CollaborationOpenCounts, HUMAN_QUERY_CAPABILITY, OPEN_COUNTS_CAPABILITY};
 mod health;
 pub use health::{
-    CollaborationHealth, ExpireSample, ExpireSummary, PrimaryDeliveryOutcome, WeeklyOutcome,
-    WorkerDeliveryOutcome, COLLABORATION_HEALTH_CAPABILITY, EXPIRE_SUMMARY_CAPABILITY,
-    FILTERED_EXPIRE_CAPABILITY, OUTCOME_WEEKS,
+    CollaborationHealth, ExpireSample, ExpireSummary, PrimaryDeliveryOutcome, RecoveryActionCounts,
+    WeeklyOutcome, WorkerDeliveryOutcome, COLLABORATION_HEALTH_CAPABILITY,
+    EXPIRE_SUMMARY_CAPABILITY, FILTERED_EXPIRE_CAPABILITY, OUTCOME_WEEKS,
 };
 mod overview;
 pub use overview::{
@@ -14666,6 +14666,7 @@ mod tests {
 #[cfg(test)]
 mod database_tests;
 pub mod hold_review;
+mod lifecycle;
 pub mod older;
 pub mod outside;
 pub mod protected_review;
@@ -14674,6 +14675,7 @@ mod purpose_promote_tests;
 #[cfg(test)]
 mod recipient_slot_tests;
 mod recovery;
+mod recovery_page;
 pub mod redact;
 pub mod refusal;
 mod retirement;
@@ -14687,6 +14689,7 @@ pub use retirement::{RequestRetirement, RETIRE_CAPABILITY};
 mod external_tests;
 #[cfg(test)]
 mod reply_wake_tests;
+pub use lifecycle::{RecoveryGuidance, RecoveryKind, RecoveryState};
 pub use recovery::PeerInterruption;
 
 #[cfg(test)]
