@@ -757,6 +757,8 @@ mod decision_decline;
 mod history_invalidations;
 mod launch_identity;
 mod mutation_views;
+#[cfg(feature = "dashboard")]
+mod owner_attestation;
 mod swift_fixtures;
 mod turn_boundary;
 mod work_queue;

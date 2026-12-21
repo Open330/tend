@@ -44,6 +44,13 @@ pub(super) async fn handle(
                 collaboration_hello(&mut r, collaboration);
                 r.protocol = requested;
                 r.dashboard_url = ctx.dashboard_url.get();
+                // Only a daemon that can verify them takes attested
+                // follow-ups (the dashboard feature carries the crypto).
+                if cfg!(feature = "dashboard") && ctx.owner_trust.is_some() {
+                    if let Some(capabilities) = r.capabilities.as_mut() {
+                        capabilities.push(crate::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
+                    }
+                }
                 // Only a service that would take a job now is
                 // advertised; status stays served regardless.
                 if let Some(capabilities) = r.capabilities.as_mut() {

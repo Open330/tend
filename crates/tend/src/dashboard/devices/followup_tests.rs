@@ -47,6 +47,14 @@ pub(in crate::dashboard) struct FakeHost {
     pub local: bool,
     /// The send's answer carries another follow-up's request.
     pub ack_other: bool,
+    /// Attested follow-ups the host took, as it got them.
+    pub attested: Vec<(
+        PaneKey,
+        crate::owner_attestation::FollowupInput,
+        crate::owner_attestation::Attestation,
+    )>,
+    /// The host's daemon refuses every attestation (its trust was removed).
+    pub refuse_attestation: bool,
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -190,6 +198,39 @@ pub(in crate::dashboard) async fn fleet(
                 continue;
             }
             let result = match command.operation {
+                FleetOperation::CollaborationFollowupAttested { .. } if host.refuse_attestation => {
+                    Err(format!(
+                        "{}this host does not trust hub x",
+                        crate::owner_attestation::REFUSED
+                    ))
+                }
+                // The host's daemon verified it: the row carries the stamp.
+                FleetOperation::CollaborationFollowupAttested {
+                    pane,
+                    input,
+                    attestation,
+                } => {
+                    let id = format!("dispatch-{}", input.dispatch_id);
+                    let mut row = mailbox_request(&id, &input.session, &input.text);
+                    row.dispatch_id = Some(input.dispatch_id.clone());
+                    row.provenance = Some(
+                        serde_json::from_value(json!({
+                            "client_kind": "cli", "origin_match": "unverifiable",
+                            "owner": {"op": "followup", "request_id": id,
+                                "attestation_id": input.dispatch_id,
+                                "hub_node": "00000000-0000-4000-8000-000000000001",
+                                "hub_label": "hub", "device_id": "dev", "device_label": "app:phone",
+                                "owner": "owner", "verified_at": "2026-12-21T00:00:00Z"}
+                        }))
+                        .unwrap(),
+                    );
+                    if host.deliver {
+                        row.notified_at = Some(time::OffsetDateTime::now_utc());
+                    }
+                    host.requests.insert(id, row.clone());
+                    host.attested.push((pane, input, attestation));
+                    Ok(FleetCommandResult::collaboration_request(row))
+                }
                 FleetOperation::CollaborationSend {
                     pane,
                     request,
@@ -1074,4 +1115,116 @@ async fn a_send_answered_with_another_request_is_unknown() {
     let (_, out) = rig.send(&key(), "s1", "same session, other dispatch").await;
     assert_eq!(out["state"], "unknown", "{out}");
     assert_eq!(rig.host.lock().unwrap().attempts, 1);
+}
+
+/// A rig whose dashboard has a Fleet hub key, and whose host `mini` relays
+/// attested follow-ups (`capable`) and trusts this hub (`trusted`).
+async fn hub_rig(agents: Value, capable: bool, trusted: bool) -> (Rig, crate::fleet::NodeId) {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("decisions.jsonl");
+    let (runtime, store, host) = fleet(agents).await;
+    let mut state = app_state(config(true), runtime, Some(audit.clone()), None);
+    let paths =
+        crate::owner_attestation::TrustPaths::in_dir(dir.path(), dir.path().join("host-id"));
+    let hub_node = crate::fleet::load_or_create_node_id(&paths.node_id).unwrap();
+    state.owner_trust = Some(Arc::new(paths));
+    let mut mini = store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    if capable {
+        mini.capabilities
+            .push(crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY.to_owned());
+    }
+    if trusted {
+        mini.trusted_hubs.push(hub_node.clone());
+    }
+    store.upsert_host(mini).await;
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    (
+        Rig {
+            state,
+            app,
+            store,
+            host,
+            token,
+            audit,
+            _dir: dir,
+        },
+        hub_node,
+    )
+}
+
+#[tokio::test]
+async fn a_host_that_trusts_this_hub_gets_the_owners_signed_followup() {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Verifier as _;
+    let (rig, hub_node) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    let (status, out) = rig.send(&key(), "s1", "push the branch").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["state"], "delivered");
+    assert_eq!(out["provenance"], "verified");
+    assert_eq!(rig.sends(), 0, "never also sent unverified");
+    let host = rig.host.lock().unwrap();
+    let (pane, input, attestation) = &host.attested[0];
+    assert_eq!(pane.pane_id, "%3");
+    assert_eq!(input.session, "s1");
+    assert_eq!(input.text, "push the branch");
+    assert_eq!(Some(input.dispatch_id.as_str()), out["id"].as_str());
+    // Signed by this hub's key, for that host, that session and that text.
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let payload = b64.decode(&attestation.payload).unwrap();
+    let claims: crate::owner_attestation::Claims = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(claims.issuer_node, hub_node);
+    assert_eq!(claims.audience_node.as_str(), "node-mini");
+    assert_eq!(claims.session.as_deref(), Some("s1"));
+    assert_eq!(claims.scope, "operate");
+    assert!(claims.device_label.starts_with("app:phone#"));
+    assert_eq!(
+        claims.content_sha256,
+        crate::owner_attestation::content_digest("push the branch")
+    );
+    let paths = rig.state.owner_trust.as_deref().unwrap();
+    let public = std::fs::read_to_string(paths.hub_public_key()).unwrap();
+    let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(
+        &base64::engine::general_purpose::STANDARD
+            .decode(public.trim())
+            .unwrap(),
+    )
+    .unwrap();
+    let signature =
+        p256::ecdsa::Signature::from_slice(&b64.decode(&attestation.sig).unwrap()).unwrap();
+    key.verify(&payload, &signature).unwrap();
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_verify_or_does_not_trust_gets_it_unverified() {
+    for (capable, trusted, why) in [
+        (false, true, "host_unsupported"),
+        (true, false, "hub_not_trusted"),
+    ] {
+        let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), capable, trusted).await;
+        let (status, out) = rig.send(&key(), "s1", "run the linter").await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert_eq!(out["provenance"], "unverified");
+        assert_eq!(out["provenance_reason"], why);
+        assert_eq!(rig.sends(), 1);
+        assert!(rig.host.lock().unwrap().attested.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_refused_attestation_fails_and_is_never_resent_unverified() {
+    let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    rig.host.lock().unwrap().refuse_attestation = true;
+    let (status, out) = rig.send(&key(), "s1", "push the branch").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["state"], "failed");
+    assert_eq!(out["reason"], "provenance_refused");
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(rig.sends(), 0, "no unverified fallback");
 }

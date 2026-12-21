@@ -675,6 +675,7 @@ mod tests {
                 observed_pane: Some("%3".into()),
                 pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
                 origin_match: CollaborationOriginMatch::Matched,
+                owner: None,
             },
             None,
             Some("req_1"),

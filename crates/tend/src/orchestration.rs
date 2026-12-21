@@ -429,6 +429,7 @@ mod tests {
             received_at: None,
             error: None,
             remote: None,
+            trusted_hubs: Vec::new(),
         }
     }
     fn policy() -> OrchestrationConfig {

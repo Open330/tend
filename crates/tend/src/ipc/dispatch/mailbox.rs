@@ -24,6 +24,11 @@ pub(super) async fn handle(
         body @ RequestBody::CollaborationSend { .. } => {
             collaboration_send(ctx, conn, turn, body).await
         }
+        RequestBody::CollaborationFollowupAttested {
+            origin,
+            input,
+            attestation,
+        } => collaboration_followup_attested(ctx, conn, turn, origin, input, attestation).await,
         body @ RequestBody::CollaborationTurnBoundaryOffer { .. } => {
             collaboration_turn_boundary_offer(ctx, conn, turn, body).await
         }
@@ -307,32 +312,117 @@ async fn collaboration_set_identity(
     Ok(Flow::Respond(response))
 }
 
-#[allow(clippy::too_many_lines)] // one send path for routing, durable acceptance and audit
 async fn collaboration_send(
     ctx: &ServerCtx,
     conn: &mut Conn,
     turn: &mut Turn,
     body: RequestBody,
 ) -> Result<Flow, RuntimeError> {
-    let store = &ctx.store;
-    let backends = &ctx.backends;
-    let collaboration = &ctx.collaboration;
-    let collaboration_actor = &mut conn.collaboration_actor;
-    let kind = &mut turn.kind;
-    let pending_audit = &mut turn.pending_audit;
-    let response_view = &mut turn.response_view;
     let RequestBody::CollaborationSend {
         origin,
         target,
-        mut request,
+        request,
         view,
     } = body
     else {
         unreachable!("dispatch routed another request to collaboration_send")
     };
+    turn.kind = "collaboration_send";
+    send_request(ctx, conn, turn, origin, target, request, view, None).await
+}
+
+/// `owner_followup_attested_v1`: verify the hub's attestation, build the
+/// follow-up from what it signed, and send it as the console through the
+/// ordinary path with the verified owner on its provenance. Every refusal
+/// comes before anything is stored.
+async fn collaboration_followup_attested(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    origin: CollaborationOrigin,
+    input: crate::owner_attestation::FollowupInput,
+    attestation: crate::owner_attestation::Attestation,
+) -> Result<Flow, RuntimeError> {
+    turn.kind = "collaboration_followup_attested";
+    let owner = match verify_followup(ctx, &origin, &input, &attestation) {
+        Ok(owner) => owner,
+        Err(reason) => {
+            tracing::warn!(dispatch = %input.dispatch_id, %reason, "owner attestation refused");
+            return Ok(Flow::Respond(Response::err(reason)));
+        }
+    };
+    let request = crate::owner_attestation::followup_request(
+        &input.dispatch_id,
+        crate::owner_attestation::verified_followup_body(&owner, &input.text),
+    );
+    let target = format!("session:{}", input.session);
+    send_request(
+        ctx,
+        conn,
+        turn,
+        origin,
+        target,
+        Box::new(request),
+        collaboration::CollaborationReadView::Full,
+        Some(owner),
+    )
+    .await
+}
+
+fn verify_followup(
+    ctx: &ServerCtx,
+    origin: &CollaborationOrigin,
+    input: &crate::owner_attestation::FollowupInput,
+    attestation: &crate::owner_attestation::Attestation,
+) -> Result<crate::owner_attestation::VerifiedOwner, String> {
+    use crate::owner_attestation::REFUSED;
+    if !origin.console {
+        return Err(format!(
+            "{REFUSED}only the operator console sends a follow-up"
+        ));
+    }
+    let Some(paths) = ctx.owner_trust.as_deref() else {
+        return Err(format!(
+            "{REFUSED}this daemon does not verify owner attestations"
+        ));
+    };
+    #[cfg(feature = "dashboard")]
+    {
+        let (claims, owner) =
+            crate::owner_attestation::verify(attestation, paths, time::OffsetDateTime::now_utc())?;
+        crate::owner_attestation::check_followup(&claims, input)?;
+        Ok(owner)
+    }
+    #[cfg(not(feature = "dashboard"))]
+    {
+        let _ = (paths, input, attestation);
+        Err(format!(
+            "{REFUSED}this daemon was built without verification"
+        ))
+    }
+}
+
+/// One send: route, durable acceptance and audit. `owner` is a verified
+/// owner attestation, set only by [`collaboration_followup_attested`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn send_request(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    origin: CollaborationOrigin,
+    target: String,
+    mut request: Box<NewRequest>,
+    view: collaboration::CollaborationReadView,
+    owner: Option<crate::owner_attestation::VerifiedOwner>,
+) -> Result<Flow, RuntimeError> {
+    let store = &ctx.store;
+    let backends = &ctx.backends;
+    let collaboration = &ctx.collaboration;
+    let collaboration_actor = &mut conn.collaboration_actor;
+    let pending_audit = &mut turn.pending_audit;
+    let response_view = &mut turn.response_view;
     let response = {
         *response_view = view;
-        *kind = "collaboration_send";
         collaboration_actor.observe_pane(backends).await;
         let mut audit_context =
             CollaborationAuditContext::new(CollaborationAuditOperation::Send, origin.clone());
@@ -398,7 +488,8 @@ async fn collaboration_send(
                 // stamped from the sending execution surface.
                 let anchor = if origin.console { &recipient } else { &sender };
                 topology.stamp_request_metadata(anchor, &mut request);
-                let provenance = collaboration_actor.provenance(&origin);
+                let mut provenance = collaboration_actor.provenance(&origin);
+                provenance.owner = owner.map(Box::new);
                 let sender_work = topology.durable_work(&sender);
                 match collaboration
                     .create_from_pane(

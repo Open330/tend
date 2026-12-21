@@ -1151,6 +1151,7 @@ async fn operator_full_wake_injects_console_requests() {
                 observed_pane: Some("%1".into()),
                 pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
                 origin_match: CollaborationOriginMatch::Matched,
+                owner: None,
             }),
         )
         .await
@@ -2322,6 +2323,7 @@ async fn terminal_reply_wakes_idle_sender_without_injecting_body() {
                 observed_pane: Some("%1".into()),
                 pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
                 origin_match: CollaborationOriginMatch::Matched,
+                owner: None,
             }),
         )
         .await
@@ -3344,4 +3346,60 @@ async fn a_binding_that_changed_since_the_scan_is_not_current() {
         }
     }
     assert!(!bound_row_is_current(&bound, &replaced));
+}
+
+/// A follow-up this daemon verified as the owner's (a Fleet hub's owner
+/// attestation) names the paired device and hub in both wake renderers and
+/// drops the unverified label; a copy under another id, or the same request
+/// without the stamp, keeps today's wording.
+#[test]
+fn a_verified_owner_followup_names_its_device_and_hub_in_every_wake() {
+    let console = serde_json::json!({"agent_kind": "unknown", "agent_session_id": "console",
+        "pane": "console", "room": {"host": "tmux", "window_id": "@1"}, "state": "idle",
+        "console": true});
+    let to = serde_json::json!({"agent_kind": "claude_code", "agent_session_id": "s-1",
+        "pane": "%3", "room": {"host": "tmux", "window_id": "@1"}, "state": "idle"});
+    let owner = serde_json::json!({"op": "followup", "request_id": "dispatch-1",
+        "attestation_id": "1", "hub_node": "00000000-0000-4000-8000-000000000001",
+        "hub_label": "jiun-mini", "device_id": "dev_muse", "device_label": "app:Muse#12345678",
+        "owner": "owner@example.com", "verified_at": "2026-12-21T00:00:00Z"});
+    let request = |owner: Option<serde_json::Value>, id: &str| -> CollaborationRequest {
+        let mut provenance = serde_json::json!({"client_kind": "cli", "caller_pid": 77,
+            "origin_match": "unverifiable"});
+        if let Some(owner) = owner {
+            provenance["owner"] = owner;
+        }
+        serde_json::from_value(serde_json::json!({
+            "id": id, "from": console, "to": to, "kind": "task", "work_mode": "execute",
+            "body": "ship it", "expects_reply": true, "status": "queued",
+            "created_at": "2026-12-21T00:00:00Z", "provenance": provenance
+        }))
+        .unwrap()
+    };
+    let verified = request(Some(owner.clone()), "dispatch-1");
+    for prompt in [
+        mailbox_collaboration_request_prompt(&verified),
+        full_collaboration_request_prompt(&verified),
+    ] {
+        assert!(
+            prompt.contains("the owner via paired device app:Muse#12345678"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Fleet hub jiun-mini and verified on this host"));
+        assert!(
+            prompt.contains("caller pid 77"),
+            "pane evidence stays: {prompt}"
+        );
+        assert!(!prompt.contains("unverified"), "{prompt}");
+    }
+    for unverified in [
+        request(Some(owner), "req_copy"),
+        request(None, "dispatch-1"),
+    ] {
+        let prompt = full_collaboration_request_prompt(&unverified);
+        assert!(prompt.contains("origin unverified"), "{prompt}");
+        assert!(!prompt.contains("paired device"), "{prompt}");
+        let mailbox = mailbox_collaboration_request_prompt(&unverified);
+        assert!(mailbox.contains("origin unverifiable"), "{mailbox}");
+    }
 }

@@ -514,6 +514,23 @@ impl Devices {
         Ok(devices)
     }
 
+    /// Sign for a device that holds `operate` now, under the lock that
+    /// removes or limits devices: a device removed or limited before this
+    /// returns gets nothing signed. `sign` sees the device as it is.
+    pub(in crate::dashboard) fn attest_operate<T>(
+        &self,
+        device_id: &str,
+        sign: impl FnOnce(&Device) -> Option<T>,
+    ) -> Option<T> {
+        let _transition = self.transition();
+        let registry = self.registry();
+        let device = registry
+            .devices
+            .iter()
+            .find(|device| device.id == device_id && device.scope == Scope::Operate)?;
+        sign(device)
+    }
+
     fn transition(&self) -> std::sync::MutexGuard<'_, ()> {
         self.transitions
             .lock()

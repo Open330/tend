@@ -690,6 +690,7 @@ async fn run() -> Result<()> {
             )),
             home: Some(home_sources),
             bound_link: local_dashboard.then(|| dashboard_url.clone()),
+            owner_trust: tend::owner_attestation::TrustPaths::default_paths(),
         };
         tokio::spawn(async move {
             if let Err(e) = tend::dashboard::serve(
@@ -752,6 +753,7 @@ async fn run() -> Result<()> {
         .with_work_queue(work_queue, cfg.work_queue.max_busy_agents)
         .with_mux_snapshots(mux_snapshots) // WS-F: snapshot
         .with_swap(Some(swap_jobs))
+        .with_owner_trust(tend::owner_attestation::TrustPaths::default_paths())
         .with_restart_controller(Arc::clone(&restart));
     let handle = tokio::spawn(server.run(shutdown_tx.subscribe()));
 
