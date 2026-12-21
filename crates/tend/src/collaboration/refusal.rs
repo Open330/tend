@@ -29,6 +29,17 @@ const FLEET_PREFIX: &str = "refused ";
 const LEGACY_PREFIX: &str = "remote request_failed: sending collaboration request: ";
 const LEGACY_OVERLAP: &str = "execute paths overlap open execute request ";
 const LEGACY_UNRESERVED: &str = "execute request refused: ";
+/// The rest of an overlap refusal as it crosses Fleet.
+const OVERLAP_REST: &str = "held by another agent's open work on this host; narrow paths, wait for it, use a separate worktree, or set allow_path_overlap";
+
+/// A device-visible detail an older dashboard stored with the host's whole
+/// overlap message in it: shown without that message.
+#[must_use]
+pub fn redact_overlap_detail(detail: &str) -> Option<&'static str> {
+    detail.contains(LEGACY_OVERLAP).then_some(
+        "the host refused it: another agent's open work held files this session would change; nothing was delivered",
+    )
+}
 
 impl SendRefusal {
     /// The refusal a collaboration error is, when it is one of these.
@@ -73,6 +84,19 @@ impl SendRefusal {
         [Self::PathOverlap, Self::ExecuteUnreserved]
             .into_iter()
             .find(|refusal| refusal.relay_code() == code)
+    }
+
+    /// The refusal's words as they cross Fleet: the host's own message for
+    /// a refusal with nothing private in it, and for an overlap a fixed one
+    /// without the holder's request id or paths (another agent's work the
+    /// reader may not see). It starts as the store's message does, so a
+    /// controller that predates the code still reads it as an overlap.
+    #[must_use]
+    pub fn fleet_message(self, message: &str) -> String {
+        match self {
+            Self::PathOverlap => format!("{LEGACY_OVERLAP}{OVERLAP_REST}"),
+            Self::ExecuteUnreserved => message.to_owned(),
+        }
     }
 
     /// The Fleet command error that carries it: `refused <relay code>: `
@@ -126,6 +150,22 @@ mod tests {
             path: "/repo".into(),
         };
         assert_eq!(SendRefusal::of(&overlap), Some(SendRefusal::PathOverlap));
+        let redacted = SendRefusal::PathOverlap.fleet_message(&overlap.to_string());
+        assert!(
+            !redacted.contains("req_1") && !redacted.contains("/repo"),
+            "{redacted}"
+        );
+        assert_eq!(
+            SendRefusal::from_fleet_error(&format!(
+                "remote request_failed: sending collaboration request: {redacted}"
+            )),
+            Some(SendRefusal::PathOverlap),
+            "an older controller still reads it as an overlap"
+        );
+        assert!(
+            super::redact_overlap_detail(&format!("the host refused it ({overlap})")).is_some()
+        );
+        assert!(super::redact_overlap_detail("the session ended").is_none());
         let unreserved = CollaborationError::ExecuteUnreserved("no directory".into());
         assert_eq!(
             SendRefusal::of(&unreserved),

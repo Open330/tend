@@ -105,6 +105,10 @@ struct MessageRow: View, Equatable {
         if states.count == 1 { return states[0].label }
         let delivered = states.filter { $0 == .delivered }.count
         if let failed = states.first(where: { if case .failed = $0 { true } else { false } }) { return failed.label }
+        // Why one still waits, and when Tend tries again.
+        if let waiting = states.first(where: { if case .waitingOnConflict = $0 { true } else { false } }) {
+            return String(localized: "Delivered to \(delivered) of \(states.count)") + " · " + waiting.label
+        }
         return String(localized: "Delivered to \(delivered) of \(states.count)")
     }
 

@@ -963,7 +963,10 @@ async fn answer_request(
                     return Ok(RelayFrame::Error {
                         request_id,
                         code: refusal.relay_code().into(),
-                        message: format!("sending collaboration request: {message}"),
+                        message: format!(
+                            "sending collaboration request: {}",
+                            refusal.fleet_message(&message)
+                        ),
                     })
                 }
             };

@@ -651,6 +651,7 @@ final class ChatStore {
             }
         }
         if source == .demo, let fleet = DemoFleet(restoring: saved.demo) { demo = fleet }
+        resumeWaitingFollowups()
         chatCursor = saved.chatCursor
         chatEpoch = saved.chatEpoch ?? 0
         resumed = true
@@ -1570,8 +1571,12 @@ final class ChatStore {
         let key = followupKey(messageID, helper.id)
         do {
             var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: key)
-            var deadline = Date().addingTimeInterval(300)
-            while Date() < deadline {
+            // Tracked while the dashboard keeps it (until expires_at), the
+            // answer after the last wait included.
+            let started = Date()
+            var deadline = started.addingTimeInterval(300)
+            while true {
+                if let expires = state.expiresAt { deadline = max(deadline, expires.addingTimeInterval(30)) }
                 switch state.state {
                 case "delivered":
                     setDelivery(messageID, helper.id, .delivered)
@@ -1589,18 +1594,39 @@ final class ChatStore {
                         // The dashboard offers it again by itself until it
                         // expires; never sent again from here.
                         setDelivery(messageID, helper.id, .waitingOnConflict(retryAt: state.conflict?.nextRetryAt))
-                        if let expires = state.expiresAt { deadline = max(deadline, expires) }
                     } else {
                         setDelivery(messageID, helper.id, .queued)
                     }
                 }
-                guard let id = state.id else { return }
-                try await waitForChange(upTo: state.phase == "waiting_on_conflict" ? 30 : 5)
+                guard let id = state.id, Date() < deadline else { return }
+                try await waitForChange(upTo: state.phase == "waiting_on_conflict" || Date().timeIntervalSince(started) > 300 ? 30 : 5)
                 state = try await client.followupState(id: id)
             }
         } catch is CancellationError {
         } catch {
             setDelivery(messageID, helper.id, .failed(error.localizedDescription))
+        }
+    }
+
+    /// Follow-ups still waiting when the app closed keep waiting on the
+    /// dashboard: ask again with the same key (the dashboard answers with
+    /// that follow-up as it is now; nothing is sent twice) and track it.
+    private func resumeWaitingFollowups() {
+        guard demo == nil else { return }
+        // Only while the dashboard surely still has it (it keeps one at
+        // most 6 hours before it settles, and a settled one for days): an
+        // older key could otherwise send it again.
+        let since = Date().addingTimeInterval(-6 * 3600)
+        for message in messages where message.author == .me && message.at > since {
+            for (helperID, delivery) in message.delivery {
+                let waiting: Bool
+                switch delivery {
+                case .queued, .waitingOnConflict: waiting = true
+                default: waiting = false
+                }
+                guard waiting, message.followupKeys?[helperID] != nil, let payload = message.payload, let helper = byID[helperID] else { continue }
+                Task { await self.followup(payload, to: helper, messageID: message.id) }
+            }
         }
     }
 

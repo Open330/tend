@@ -727,7 +727,9 @@ impl LocalTask {
                     .await
                 {
                     Ok(Ok(request)) => Ok(FleetCommandResult::collaboration_request(request)),
-                    Ok(Err((refusal, message))) => Err(refusal.fleet_error(&message)),
+                    Ok(Err((refusal, message))) => {
+                        Err(refusal.fleet_error(&refusal.fleet_message(&message)))
+                    }
                     Err(error) => Err(error.to_string()),
                 }
             }

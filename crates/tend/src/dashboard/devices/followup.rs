@@ -171,9 +171,9 @@ pub(in crate::dashboard) struct Followup {
     pub delivered_at: Option<i64>,
     pub expires_at: i64,
     /// The host refused it for another agent's hold on the same files:
-    /// it waits, with its text, to be offered again. Stored beside a
-    /// `queued_until_idle` phase, which a tendd that predates it reads as
-    /// an ordinary queued follow-up.
+    /// it waits, with its text, to be offered again. Stored with phase
+    /// `reserving` ([`Followup::stored`]), which a tendd that predates it
+    /// fails at start without sending it.
     #[serde(default)]
     pub conflict: Option<ConflictWait>,
     /// When a follow-up on its host is next read back (none: at once).
@@ -988,7 +988,9 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
         out["reason"] = json!(reason);
     }
     if let Some(detail) = &followup.detail {
-        out["detail"] = json!(detail);
+        // An older tendd stored the host's whole overlap message.
+        out["detail"] =
+            json!(crate::collaboration::refusal::redact_overlap_detail(detail).unwrap_or(detail));
     }
     if let Some(handoff) = handoff(followup) {
         out["handoff"] = handoff;
