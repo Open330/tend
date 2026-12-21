@@ -2,20 +2,25 @@
 //! open review results, requests a recipient claimed but never answered and,
 //! with `--queued`, requests nobody claimed. `--plan` adds disjoint triage
 //! batches; without it the output and JSON keep their old shape.
+//! `--critical` lists only held P0 recoveries (`worker_launch_closed`,
+//! `binding_unavailable`) at any age, which the default 24h age would hide
+//! during their first day.
 //!
 //! Each row carries its stable id, its age and the commands that act on it;
 //! nothing here changes the store. Reads are bounded: one oldest-first page
 //! of open review items and one metadata-only page per request section whose
 //! creation already predates the cutoff, so no body and no full history is
-//! ever transferred.
+//! ever transferred. `--critical` alone walks up to [`CRITICAL_PAGES`]
+//! metadata pages per section, because held rows can sit behind ordinary
+//! ones; `--limit` then cuts the held rows found, not the rows read.
 
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use tend::collaboration::{
-    CollaborationQuery, CollaborationReadView, CollaborationRequest, MailboxScope, Participant,
-    RequestMailbox, RequestStatus,
+    CollaborationCursor, CollaborationPage, CollaborationQuery, CollaborationReadView,
+    CollaborationRequest, MailboxScope, Participant, RequestMailbox, RequestStatus,
 };
 use tend::ipc::Client;
 use tend::review::{ReviewItem, ReviewQuery, ReviewTarget};
@@ -25,6 +30,10 @@ use time::OffsetDateTime;
 pub(super) const DEFAULT_LIMIT: usize = 20;
 /// Most rows per section one call reads.
 pub(super) const MAX_LIMIT: usize = 100;
+/// Most metadata pages of [`MAX_LIMIT`] requests a `--critical` section
+/// walks: deep enough to reach held rows behind a busy queue, bounded so
+/// one call never reads the whole store.
+pub(super) const CRITICAL_PAGES: usize = 10;
 
 /// The recipient session is not among this host's tracked agents.
 pub(super) const RECIPIENT_NOT_TRACKED: &str = "recipient_not_tracked";
@@ -44,24 +53,43 @@ pub(super) const QUIET_NOTICE: &str = "quiet_notice";
 /// delivery is uncertain; it is neither awaiting registration nor safe to
 /// expire or resend.
 pub(super) const WORKER_LAUNCH_CLOSED: &str = "worker_launch_closed";
-/// Where a closed launch's recovery item is answered; the default page is
+/// A request whose recipient lost its agent binding after delivery began (a
+/// wake was recorded, or it was claimed): tend holds it as a P0 recovery.
+/// A missing agent row does not prove the process exited and delivery is
+/// uncertain, so neither a retire nor a resend is offered.
+pub(super) const BINDING_UNAVAILABLE: &str = "binding_unavailable";
+/// The held P0 recoveries `--critical` lists, at any age by default.
+pub(super) const CRITICAL_SIGNALS: &[&str] = &[WORKER_LAUNCH_CLOSED, BINDING_UNAVAILABLE];
+/// Where a held request's recovery item is answered; the default page is
 /// too short to be sure it is listed.
 const RECOVERY_QUEUE: &str = "tend review queue --filter questions --limit 500";
+/// The age when `--older-than` is not given and `--critical` is not set.
+const DEFAULT_AGE: time::Duration = time::Duration::hours(24);
 
 #[derive(Debug, clap::Args)]
 #[allow(clippy::struct_excessive_bools)] // independent CLI flags
 pub(crate) struct BacklogArgs {
-    /// Only what has waited longer than this (24h, 3d, 90m).
+    /// Only what has waited longer than this (24h, 3d, 90m). Default 24h;
+    /// with --critical, any age unless given.
     #[arg(
         long,
         value_name = "DUR",
-        default_value = "24h",
         value_parser = crate::review_decline::parse_age
     )]
-    older_than: time::Duration,
-    /// Rows per section (at most 100).
-    #[arg(long, default_value_t = DEFAULT_LIMIT)]
-    limit: usize,
+    older_than: Option<time::Duration>,
+    /// Rows per section (at most 100). Default 20; with --critical, 100
+    /// unless given, and it counts held rows found, not rows read.
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Only held P0 recoveries (`worker_launch_closed`, `binding_unavailable`)
+    /// among claimed and queued requests, however fresh: the default 24h
+    /// age hides them while they matter most. It looks through up to 1000
+    /// of the newest requests per section for them, so --limit 1 still
+    /// finds one behind many ordinary rows, and says so when it stopped
+    /// before the end. An explicit --older-than or --limit still applies.
+    /// Review results are not read.
+    #[arg(long)]
+    critical: bool,
     /// Also print each review result's first summary line. Request bodies
     /// are never read.
     #[arg(long)]
@@ -91,6 +119,11 @@ pub(super) struct Section<T> {
     /// are counted, so `more` means the true counts may be higher.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub signal_counts: BTreeMap<&'static str, usize>,
+    /// Present (true) only with `--critical`, when the scan stopped before
+    /// the oldest request (page cap, a stuck cursor or a failed page): held
+    /// rows may remain unread however `--limit` is set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scan_incomplete: bool,
 }
 
 // Not derived: a derive would demand `T: Default` of every row type.
@@ -101,6 +134,7 @@ impl<T> Default for Section<T> {
             more: false,
             unavailable: None,
             signal_counts: BTreeMap::new(),
+            scan_incomplete: false,
         }
     }
 }
@@ -118,6 +152,7 @@ impl<T> Section<T> {
             more,
             unavailable: None,
             signal_counts,
+            scan_incomplete: false,
         }
     }
 
@@ -184,6 +219,10 @@ pub(super) struct Backlog {
     pub cutoff: OffsetDateTime,
     /// Whether recipient signals were judged against this host's agents.
     pub liveness_checked: bool,
+    /// Present (true) only with `--critical`: request sections hold only
+    /// held P0 recoveries and review results were not read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub critical: bool,
     pub reviews: Section<ReviewRow>,
     pub claims: Section<ClaimRow>,
     /// Present only with `--queued`.
@@ -230,8 +269,17 @@ const REVIEW_BATCHES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The per-item step for a held `binding_unavailable` request.
+const BINDING_MANUAL: &str = "do not retire or resend blindly; inspect the request and \
+     tend status --all (a missing agent row does not prove the process exited), then answer \
+     its recovery item in tend review queue --filter questions --limit 500 with an explicit \
+     decision (wait and recheck, safe handoff, or stop), one id at a time";
+const BINDING_REASON: &str = "P0 recovery: the recipient's agent binding is unavailable after \
+     delivery began; delivery and execution are uncertain";
+
 /// Claim batches, most actionable first.
 const CLAIM_BATCHES: &[(&str, &str, &str)] = &[
+    (BINDING_UNAVAILABLE, BINDING_REASON, BINDING_MANUAL),
     (
         INTERRUPTED,
         "tend recorded the attempt as interrupted",
@@ -263,6 +311,7 @@ const QUEUED_BATCHES: &[(&str, &str, &str)] = &[
         "do not expire or resend; check tend workers and the pane, then answer the \
          recovery item in tend review queue --filter questions --limit 500, one id at a time",
     ),
+    (BINDING_UNAVAILABLE, BINDING_REASON, BINDING_MANUAL),
     (
         INTERRUPTED,
         "tend recorded the attempt as interrupted",
@@ -400,10 +449,172 @@ pub(super) fn plan(
     plan
 }
 
+/// What one call reads, after defaults: an explicit `--older-than` or
+/// `--limit` always wins, and `--critical` only changes the defaults.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub older_than: time::Duration,
+    pub limit: usize,
+    pub queued: bool,
+    pub critical: bool,
+}
+
+pub(super) fn scope(
+    older_than: Option<time::Duration>,
+    limit: Option<usize>,
+    queued: bool,
+    critical: bool,
+) -> Scope {
+    let (age, rows) = if critical {
+        // A held recovery matters from its first minute, and a busy host's
+        // newest-first page must reach it among ordinary queued rows.
+        (time::Duration::ZERO, MAX_LIMIT)
+    } else {
+        (DEFAULT_AGE, DEFAULT_LIMIT)
+    };
+    Scope {
+        older_than: older_than.unwrap_or(age),
+        limit: limit.unwrap_or(rows).clamp(1, MAX_LIMIT),
+        queued: queued || critical,
+        critical,
+    }
+}
+
+/// Only the rows carrying a held P0 recovery signal; counts follow them.
+fn critical_only<T, S>(section: Section<T>, signals: S) -> Section<T>
+where
+    S: Fn(&T) -> &[&'static str],
+{
+    if section.unavailable.is_some() {
+        return section;
+    }
+    let more = section.more;
+    let items: Vec<T> = section
+        .items
+        .into_iter()
+        .filter(|row| signals(row).iter().any(|s| CRITICAL_SIGNALS.contains(s)))
+        .collect();
+    Section::new(items, more, signals)
+}
+
+/// Collects held P0 recoveries across newest-first metadata pages, each
+/// request once, for `--critical`. Pure, so the paging rules are testable
+/// without a daemon.
+#[derive(Debug, Default)]
+pub(super) struct HeldScan {
+    seen: HashSet<String>,
+    held: Vec<CollaborationRequest>,
+    pages: usize,
+    cursor: Option<CollaborationCursor>,
+    /// The scan stopped before the oldest request.
+    incomplete: bool,
+}
+
+impl HeldScan {
+    /// Keeps the page's held requests not seen before and returns the
+    /// cursor of the next page to read, or `None` once the scan is over.
+    /// It stops early, marked incomplete, at the page cap, on a page that
+    /// brought no new request, or when the cursor is missing or does not
+    /// move: a misbehaving store can never keep it looping.
+    pub(super) fn take(&mut self, page: CollaborationPage) -> Option<CollaborationCursor> {
+        self.pages += 1;
+        let mut progressed = false;
+        for request in page.requests {
+            if !self.seen.insert(request.id.clone()) {
+                continue;
+            }
+            progressed = true;
+            if launch_closed(&request) || binding_lost(&request) {
+                self.held.push(request);
+            }
+        }
+        if !page.has_more {
+            return None;
+        }
+        let next = page
+            .next_cursor
+            .filter(|next| progressed && self.cursor.as_ref() != Some(next));
+        if next.is_none() || self.pages >= CRITICAL_PAGES {
+            self.incomplete = true;
+            return None;
+        }
+        self.cursor.clone_from(&next);
+        next
+    }
+}
+
+/// What a `--critical` scan of one section found.
+pub(super) struct HeldRead {
+    pub requests: Vec<CollaborationRequest>,
+    pub incomplete: bool,
+    /// Why a later page failed; the held rows already found are kept.
+    pub stopped: Option<String>,
+}
+
+/// Walks at most [`CRITICAL_PAGES`] metadata pages of requests in `status`
+/// created before the cutoff, keeping only held recoveries. Only a failed
+/// first page fails the section.
+async fn read_held(
+    client: &Client,
+    status: RequestStatus,
+    cutoff: OffsetDateTime,
+) -> Result<HeldRead, String> {
+    let mut scan = HeldScan::default();
+    let mut cursor = None;
+    let mut stopped = None;
+    loop {
+        match read_page(client, status, cutoff, MAX_LIMIT, cursor.take()).await {
+            Ok(page) => match scan.take(page) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            },
+            Err(why) if scan.pages == 0 => return Err(why),
+            Err(why) => {
+                scan.incomplete = true;
+                stopped = Some(format!("scan stopped after page {}: {why}", scan.pages));
+                break;
+            }
+        }
+    }
+    Ok(HeldRead {
+        requests: scan.held,
+        incomplete: scan.incomplete,
+        stopped,
+    })
+}
+
+/// One `--critical` section: its held rows, already sorted oldest first by
+/// `rows`, cut to `limit` only after filtering. Counts cover every held row
+/// found; `more` says the cut or the scan left some out.
+pub(super) fn held_section<T, S>(
+    read: Result<HeldRead, String>,
+    limit: usize,
+    rows: impl FnOnce(&[CollaborationRequest], bool) -> Section<T>,
+    signals: S,
+) -> Section<T>
+where
+    S: Fn(&T) -> &[&'static str],
+{
+    let read = match read {
+        Ok(read) => read,
+        Err(why) => return Section::unavailable(why),
+    };
+    let all = critical_only(rows(&read.requests, read.incomplete), signals);
+    let mut section = Section {
+        more: all.more || all.items.len() > limit,
+        unavailable: read.stopped,
+        scan_incomplete: read.incomplete,
+        ..all
+    };
+    section.items.truncate(limit);
+    section
+}
+
 pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
     let now = OffsetDateTime::now_utc();
-    let cutoff = now - args.older_than;
-    let limit = args.limit.clamp(1, MAX_LIMIT);
+    let scope = scope(args.older_than, args.limit, args.queued, args.critical);
+    let cutoff = now - scope.older_than;
+    let limit = scope.limit;
     // Liveness is only a signal when the daemon answered with agents: an
     // empty table (fresh daemon, failed read) would flag every recipient.
     let live: Option<HashSet<String>> = client
@@ -412,45 +623,70 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
         .ok()
         .filter(|agents| !agents.is_empty())
         .map(|agents| agents.into_iter().map(|agent| agent.session_id).collect());
-    let reviews = match client
-        .review_list(&ReviewQuery {
-            open_only: true,
-            oldest_first: true,
-            limit,
-            offset: 0,
-        })
-        .await
-    {
-        Ok(page) => review_rows(
-            &page.items,
-            page.has_more,
-            now,
-            cutoff,
-            live.as_ref(),
-            args.summaries,
-        ),
-        Err(error) => Section::unavailable(error.to_string()),
-    };
-    let claims = match read_requests(client, RequestStatus::Claimed, cutoff, limit).await {
-        Ok((requests, has_more)) => claim_rows(&requests, has_more, now, cutoff, live.as_ref()),
-        Err(why) => Section::unavailable(why),
-    };
-    let older_than_secs = args.older_than.whole_seconds();
-    let queued = if args.queued {
-        let read = read_requests(client, RequestStatus::Queued, cutoff, limit).await;
-        Some(match read {
-            Ok((requests, has_more)) => {
-                queued_rows(&requests, has_more, now, older_than_secs, live.as_ref())
-            }
-            Err(why) => Section::unavailable(why),
-        })
+    let reviews = if scope.critical {
+        // Review results are never held recoveries; `render` says so.
+        Section::default()
     } else {
-        None
+        match client
+            .review_list(&ReviewQuery {
+                open_only: true,
+                oldest_first: true,
+                limit,
+                offset: 0,
+            })
+            .await
+        {
+            Ok(page) => review_rows(
+                &page.items,
+                page.has_more,
+                now,
+                cutoff,
+                live.as_ref(),
+                args.summaries,
+            ),
+            Err(error) => Section::unavailable(error.to_string()),
+        }
+    };
+    let older_than_secs = scope.older_than.whole_seconds();
+    let (claims, queued) = if scope.critical {
+        // Held rows can sit behind any number of ordinary ones, so scan
+        // pages for them and apply the limit to what was found.
+        let claims = held_section(
+            read_held(client, RequestStatus::Claimed, cutoff).await,
+            limit,
+            |requests, more| claim_rows(requests, more, now, cutoff, live.as_ref()),
+            |row: &ClaimRow| row.signals.as_slice(),
+        );
+        let queued = held_section(
+            read_held(client, RequestStatus::Queued, cutoff).await,
+            limit,
+            |requests, more| queued_rows(requests, more, now, older_than_secs, live.as_ref()),
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        (claims, Some(queued))
+    } else {
+        let claims = match read_requests(client, RequestStatus::Claimed, cutoff, limit).await {
+            Ok((requests, has_more)) => claim_rows(&requests, has_more, now, cutoff, live.as_ref()),
+            Err(why) => Section::unavailable(why),
+        };
+        let queued = if scope.queued {
+            let read = read_requests(client, RequestStatus::Queued, cutoff, limit).await;
+            Some(match read {
+                Ok((requests, has_more)) => {
+                    queued_rows(&requests, has_more, now, older_than_secs, live.as_ref())
+                }
+                Err(why) => Section::unavailable(why),
+            })
+        } else {
+            None
+        };
+        (claims, queued)
     };
     let backlog = Backlog {
         older_than_secs,
         cutoff,
         liveness_checked: live.is_some(),
+        critical: scope.critical,
         plan: args.plan.then(|| plan(&reviews, &claims, queued.as_ref())),
         reviews,
         claims,
@@ -472,12 +708,27 @@ async fn read_requests(
     cutoff: OffsetDateTime,
     limit: usize,
 ) -> Result<(Vec<CollaborationRequest>, bool), String> {
+    read_page(client, status, cutoff, limit, None)
+        .await
+        .map(|page| (page.requests, page.has_more))
+}
+
+/// One metadata page of requests in `status` created before the cutoff,
+/// starting after `cursor` when one is given.
+async fn read_page(
+    client: &Client,
+    status: RequestStatus,
+    cutoff: OffsetDateTime,
+    limit: usize,
+    cursor: Option<CollaborationCursor>,
+) -> Result<CollaborationPage, String> {
     // A claim is never older than its request, so filtering creation time
     // in the store keeps every candidate; the claim time is judged later.
     let query = CollaborationQuery {
         status: Some(status),
         until: Some(cutoff),
         limit: Some(limit),
+        cursor,
         ..CollaborationQuery::default()
     };
     let result = client
@@ -496,7 +747,7 @@ async fn read_requests(
         Ok(result) if result.legacy_requests.is_some() => {
             Err("this tendd cannot page requests; restart it with the same tend build".into())
         }
-        Ok(result) => Ok((result.page.requests, result.page.has_more)),
+        Ok(result) => Ok(result.page),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -588,6 +839,13 @@ fn request_signals(
         signals.push(WORKER_LAUNCH_CLOSED);
         return signals;
     }
+    if binding_lost(request) {
+        // It replaces `interrupted`, whose retire preview would treat a
+        // missing row as proof the recipient is gone, and the recipient
+        // signals, which say the same thing less precisely.
+        signals.push(BINDING_UNAVAILABLE);
+        return signals;
+    }
     if request.peer_interrupted() {
         signals.push(INTERRUPTED);
     }
@@ -606,6 +864,67 @@ fn launch_closed(request: &CollaborationRequest) -> bool {
             .interruption
             .as_ref()
             .is_some_and(|info| info.reason == WORKER_LAUNCH_CLOSED)
+}
+
+/// An original tend holds because its recipient's agent binding vanished
+/// after delivery began. Recovery records mirroring it do not qualify.
+fn binding_lost(request: &CollaborationRequest) -> bool {
+    request.peer_interrupted()
+        && request
+            .interruption
+            .as_ref()
+            .is_some_and(|info| info.reason == BINDING_UNAVAILABLE)
+}
+
+/// `recovery ID; ` for an open recovery item tend has already opened.
+fn recovery_id(request: &CollaborationRequest) -> Option<String> {
+    request
+        .interruption
+        .as_ref()
+        .filter(|info| info.active)
+        .and_then(|info| info.action_request_id.as_deref())
+        .filter(|action| !action.is_empty())
+        .map(|action| shell_word(&clean(action)))
+}
+
+/// Read-only steps for a held `binding_unavailable` request: inspect, look
+/// for the recipient, read the existing recovery item, and answer it with
+/// an explicit decision. Nothing retires, expires or resends.
+fn binding_steps(request: &CollaborationRequest) -> Vec<String> {
+    let session = clean(&request.to.agent_session_id);
+    let mut steps = vec![format!(
+        "tend status --all   (look for recipient {} in pane {}; a missing agent row does not \
+         prove the process exited)",
+        if session.is_empty() {
+            "?"
+        } else {
+            session.as_str()
+        },
+        clean(&request.to.pane)
+    )];
+    let recovery = recovery_id(request);
+    if let Some(action) = &recovery {
+        steps.push(format!(
+            "tend msg list --scope all --request-id {action}   (read recovery item {action} \
+             before deciding)"
+        ));
+    }
+    let why = if request.status == RequestStatus::Claimed {
+        "it was claimed, so work may have run"
+    } else if request.wake_delivery.is_some() || request.notified_at.is_some() {
+        "a wake was recorded, so the recipient may have read it"
+    } else {
+        "delivery is uncertain"
+    };
+    let item = recovery.map_or_else(
+        || "answer its recovery item once it appears".to_owned(),
+        |action| format!("recovery {action}; answer it"),
+    );
+    steps.push(format!(
+        "{RECOVERY_QUEUE}   ({item} with an explicit decision: wait and recheck, safe handoff \
+         to a worker you checked, or stop; {why}: do not retire or resend blindly)"
+    ));
+    steps
 }
 
 /// The read-only next step for a recipient signal, if any.
@@ -652,7 +971,9 @@ fn claim_row(
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
     // An interrupted attempt has a dedicated, previewed exit; a claim whose
     // recipient merely looks gone has none, so only confirm first.
-    if signals.contains(&INTERRUPTED) {
+    if signals.contains(&BINDING_UNAVAILABLE) {
+        next.extend(binding_steps(request));
+    } else if signals.contains(&INTERRUPTED) {
         next.push(retire_preview(id));
     } else if let Some(hint) = recipient_hint(&signals, &request.to.pane) {
         next.push(hint);
@@ -712,18 +1033,16 @@ fn queued_row(
         // undelivered and resending could run the work twice.
         next.push("tend workers   (inspect the closed launch and its pane)".into());
         // The default queue page can omit the recovery item on a busy host.
-        let recovery = request
-            .interruption
-            .as_ref()
-            .filter(|info| info.active)
-            .and_then(|info| info.action_request_id.as_deref())
-            .filter(|action| !action.is_empty())
-            .map(|action| format!("recovery {}; ", shell_word(&clean(action))))
+        let recovery = recovery_id(request)
+            .map(|action| format!("recovery {action}; "))
             .unwrap_or_default();
         next.push(format!(
             "{RECOVERY_QUEUE}   ({recovery}answer its recovery item once it appears; delivery \
              is uncertain: do not expire or resend)"
         ));
+    } else if signals.contains(&BINDING_UNAVAILABLE) {
+        // Expiry would call a possibly-read wake undelivered.
+        next.extend(binding_steps(request));
     } else if signals.contains(&INTERRUPTED) {
         next.push(retire_preview(id));
     } else {
@@ -817,12 +1136,90 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
     let mut out = String::new();
     let age = crate::attend::humanize_since(backlog.cutoff, now);
     let rows = backlog.plan.is_none();
-    let reviews = &backlog.reviews;
+    render_reviews(&mut out, backlog, &age, rows, now);
+    let claims = &backlog.claims;
+    // `--critical` reads every age unless told otherwise.
+    let over = if backlog.older_than_secs > 0 {
+        format!(" for over {age}")
+    } else {
+        String::new()
+    };
     header(
         &mut out,
-        &format!("Open review results older than {age}"),
-        reviews,
+        &format!("Claimed requests unanswered{over}"),
+        claims,
     );
+    for row in claims.items.iter().filter(|_| rows) {
+        request_line(
+            &mut out,
+            row.claimed_at,
+            now,
+            &row.id,
+            &row.kind,
+            &row.from,
+            &row.to,
+        );
+        request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
+    }
+    more_hint(&mut out, claims);
+    if let Some(queued) = &backlog.queued {
+        header(
+            &mut out,
+            &format!("Queued requests unclaimed{over}"),
+            queued,
+        );
+        for row in queued.items.iter().filter(|_| rows) {
+            request_line(
+                &mut out,
+                row.created_at,
+                now,
+                &row.id,
+                &row.kind,
+                &row.from,
+                &row.to,
+            );
+            request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
+        }
+        more_hint(&mut out, queued);
+    }
+    render_plan(&mut out, backlog);
+    if !backlog.critical {
+        // The age hides a held recovery during its first day, when it
+        // matters most; say where it is listed.
+        out.push_str(
+            "held P0 recoveries younger than the age (worker_launch_closed, \
+             binding_unavailable): tend review backlog --critical\n",
+        );
+    }
+    if !backlog.liveness_checked {
+        out.push_str("recipient liveness not checked: tendd listed no agents\n");
+    }
+    out.push_str("read-only: nothing was changed\n");
+    out
+}
+
+/// The review-results section, or the `--critical` heading that replaces
+/// it (a critical scan does not read review results).
+fn render_reviews(out: &mut String, backlog: &Backlog, age: &str, rows: bool, now: OffsetDateTime) {
+    let reviews = &backlog.reviews;
+    if backlog.critical {
+        let _ = writeln!(
+            out,
+            "Held P0 recoveries ({}) at {}: review results not read",
+            CRITICAL_SIGNALS.join(", "),
+            if backlog.older_than_secs > 0 {
+                format!("over {age}")
+            } else {
+                "any age".to_owned()
+            }
+        );
+    } else {
+        header(
+            out,
+            &format!("Open review results older than {age}"),
+            reviews,
+        );
+    }
     for row in reviews.items.iter().filter(|_| rows) {
         let _ = write!(
             out,
@@ -843,55 +1240,21 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
     if reviews.more {
         out.push_str("  … more: --limit N\n");
     }
-    let claims = &backlog.claims;
-    header(
-        &mut out,
-        &format!("Claimed requests unanswered for over {age}"),
-        claims,
-    );
-    for row in claims.items.iter().filter(|_| rows) {
-        request_line(
-            &mut out,
-            row.claimed_at,
-            now,
-            &row.id,
-            &row.kind,
-            &row.from,
-            &row.to,
+}
+
+/// How to see more of a request section. A `--critical` scan that stopped
+/// early cannot be widened by `--limit`; only a narrower age reaches past it.
+fn more_hint<T>(out: &mut String, section: &Section<T>) {
+    if section.scan_incomplete {
+        let _ = writeln!(
+            out,
+            "  … more may be held: the scan stopped before the oldest request (it reads at \
+             most the newest {}); --older-than DUR reaches older ones",
+            CRITICAL_PAGES * MAX_LIMIT
         );
-        request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
-    }
-    if claims.more {
+    } else if section.more {
         out.push_str("  … more: --limit N\n");
     }
-    if let Some(queued) = &backlog.queued {
-        header(
-            &mut out,
-            &format!("Queued requests unclaimed for over {age}"),
-            queued,
-        );
-        for row in queued.items.iter().filter(|_| rows) {
-            request_line(
-                &mut out,
-                row.created_at,
-                now,
-                &row.id,
-                &row.kind,
-                &row.from,
-                &row.to,
-            );
-            request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
-        }
-        if queued.more {
-            out.push_str("  … more: --limit N\n");
-        }
-    }
-    render_plan(&mut out, backlog);
-    if !backlog.liveness_checked {
-        out.push_str("recipient liveness not checked: tendd listed no agents\n");
-    }
-    out.push_str("read-only: nothing was changed\n");
-    out
 }
 
 /// The batches, each with its exact ids and the commands that only read or
@@ -1151,6 +1514,7 @@ mod tests {
             older_than_secs: 86_400,
             cutoff,
             liveness_checked: false,
+            critical: false,
             reviews: review_rows(
                 &[review("rv_old", "2026-12-12T12:00:00Z", None)],
                 false,
@@ -1387,6 +1751,7 @@ mod tests {
             older_than_secs: 86_400,
             cutoff,
             liveness_checked: true,
+            critical: false,
             plan: Some(batches),
             reviews,
             claims,
@@ -1501,6 +1866,7 @@ mod tests {
             older_than_secs: 86_400,
             cutoff: now - time::Duration::days(1),
             liveness_checked: true,
+            critical: false,
             reviews: Section::default(),
             claims: Section::default(),
             queued: Some(section),
@@ -1527,7 +1893,6 @@ mod tests {
     #[test]
     fn a_closed_worker_launch_is_p0_and_never_offered_expiry_or_resend() {
         let now = datetime!(2026-12-16 12:00 UTC);
-        let cutoff = now - time::Duration::days(1);
         let live: HashSet<String> = ["s-live".to_owned()].into();
         let launch = participant("pending-launch:L1", None, false);
         let mut mirror = launch_closed_row(queued(
@@ -1607,11 +1972,21 @@ mod tests {
             assert!(batch.preview.is_none(), "{batch:?}");
             assert!(!batch.inspect.contains("expire"), "{batch:?}");
         }
+        assert_closed_launch_rendered(section, plan, now);
+    }
 
+    /// The text and JSON views of a planned backlog holding one closed
+    /// worker launch: the batch names the P0 and no per-row `next:` repeats.
+    fn assert_closed_launch_rendered(
+        section: Section<QueuedRow>,
+        plan: Vec<Batch>,
+        now: OffsetDateTime,
+    ) {
         let backlog = Backlog {
             older_than_secs: 86_400,
-            cutoff,
+            cutoff: now - time::Duration::days(1),
             liveness_checked: true,
+            critical: false,
             reviews: Section::default(),
             claims: Section::default(),
             queued: Some(section),
@@ -1670,5 +2045,462 @@ mod tests {
                 unnamed.next
             );
         }
+    }
+
+    /// A request held because its recipient's binding vanished after a
+    /// wake: the P0 shape from a fresh, unclaimed task.
+    fn binding_lost_row(
+        mut request: CollaborationRequest,
+        action: Option<&str>,
+    ) -> CollaborationRequest {
+        request = interrupted(request);
+        let info = request.interruption.as_mut().unwrap();
+        info.reason = BINDING_UNAVAILABLE.into();
+        info.action_request_id = action.map(str::to_owned);
+        request
+    }
+
+    fn forbidden_in(steps: &str) {
+        for verb in [
+            "tend msg retire",
+            "tend msg expire",
+            "tend msg send",
+            "--execute",
+            "--yes",
+        ] {
+            assert!(!steps.contains(verb), "{verb} in {steps}");
+        }
+    }
+
+    #[test]
+    fn a_lost_binding_after_a_wake_is_held_never_retired_and_names_its_recovery() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let mut fresh = queued(
+            "req_lost",
+            "2026-12-16T11:55:00Z",
+            participant("s-gone", None, false),
+            false,
+        );
+        fresh.notified_at = Some(datetime!(2026-12-16 11:55:05 UTC));
+        let held = binding_lost_row(fresh, Some("req_rec1"));
+        let row = queued_row(&held, now, 0, Some(&live));
+        // Not `interrupted` (retire) nor `recipient_not_tracked` (expiry).
+        assert_eq!(row.signals, [BINDING_UNAVAILABLE]);
+        assert_eq!(
+            row.next[0],
+            "tend msg list --scope all --request-id req_lost"
+        );
+        assert!(
+            row.next[1].starts_with("tend status --all   (look for recipient s-gone in pane %7;"),
+            "{:?}",
+            row.next
+        );
+        assert!(row.next[1].contains("does not prove the process exited"));
+        assert!(
+            row.next[2].starts_with("tend msg list --scope all --request-id req_rec1   ("),
+            "{:?}",
+            row.next
+        );
+        assert!(
+            row.next[3].starts_with(
+                "tend review queue --filter questions --limit 500   (recovery req_rec1; answer \
+                 it with an explicit decision: wait and recheck, safe handoff"
+            ),
+            "{:?}",
+            row.next
+        );
+        let steps = row.next.join(" ");
+        assert!(steps.contains("a wake was recorded"), "{steps}");
+        assert!(steps.contains("do not retire or resend blindly"), "{steps}");
+        forbidden_in(&steps);
+
+        // Before tend opens the recovery item: no invented id.
+        let unnamed = queued_row(
+            &binding_lost_row(
+                queued(
+                    "req_lost2",
+                    "2026-12-16T11:55:00Z",
+                    participant("s-gone", None, false),
+                    false,
+                ),
+                None,
+            ),
+            now,
+            0,
+            None,
+        );
+        assert_eq!(unnamed.next.len(), 3, "{:?}", unnamed.next);
+        assert!(unnamed.next[2].contains("(answer its recovery item once it appears with"));
+
+        // A claimed one: work may have run, so retire is not offered either.
+        let claimed = binding_lost_row(
+            claim(
+                "req_claimed_lost",
+                "2026-12-12T00:00:00Z",
+                Some("2026-12-12T00:01:00Z"),
+                participant("s-gone", None, false),
+            ),
+            Some("req_rec2"),
+        );
+        let claims = claim_rows(
+            std::slice::from_ref(&claimed),
+            false,
+            now,
+            now - time::Duration::days(1),
+            Some(&live),
+        );
+        assert_eq!(claims.items[0].signals, [BINDING_UNAVAILABLE]);
+        let steps = claims.items[0].next.join(" ");
+        assert!(steps.contains("work may have run"), "{steps}");
+        assert!(steps.contains("recovery req_rec2;"), "{steps}");
+        forbidden_in(&steps);
+
+        // A recovery record mirroring the parent is not itself held.
+        let mut mirror = binding_lost_row(
+            queued(
+                "req_mirror",
+                "2026-12-16T11:55:00Z",
+                participant("s-live", None, false),
+                false,
+            ),
+            None,
+        );
+        mirror.interruption.as_mut().unwrap().request_id = "req_lost".into();
+        assert!(queued_row(&mirror, now, 0, Some(&live)).signals.is_empty());
+        assert_binding_lost_batches(row, &claims);
+    }
+
+    /// Both lost bindings, claimed and queued, batch as P0 recoveries with
+    /// no preview and no retire, expire or resend step.
+    fn assert_binding_lost_batches(row: QueuedRow, claims: &Section<ClaimRow>) {
+        let queued_section = Section::new(vec![row], false, |r: &QueuedRow| r.signals.as_slice());
+        let batches = plan(&Section::default(), claims, Some(&queued_section));
+        let groups: Vec<_> = batches
+            .iter()
+            .map(|b| (b.section, b.category, b.ids.join(" ")))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("claims", BINDING_UNAVAILABLE, "req_claimed_lost".into()),
+                ("queued", BINDING_UNAVAILABLE, "req_lost".into()),
+            ]
+        );
+        for batch in &batches {
+            assert!(batch.preview.is_none(), "{batch:?}");
+            assert!(batch.reason.starts_with("P0 recovery"), "{batch:?}");
+            assert!(batch.manual.starts_with("do not retire or resend blindly"));
+            assert!(batch.manual.contains(RECOVERY_QUEUE));
+            forbidden_in(&batch.inspect);
+        }
+    }
+
+    #[test]
+    fn the_default_age_hides_a_fresh_hold_and_critical_lists_it_without_overriding_filters() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let (default, critical) = default_and_critical_scopes();
+
+        let held = binding_lost_row(
+            queued(
+                "req_lost",
+                "2026-12-16T11:55:00Z",
+                participant("s-gone", None, false),
+                false,
+            ),
+            Some("req_rec1"),
+        );
+        let ordinary = queued(
+            "req_plain",
+            "2026-12-16T11:50:00Z",
+            participant("s-live", None, false),
+            false,
+        );
+        let requests = vec![held, ordinary];
+        let hidden = queued_rows(
+            &requests,
+            false,
+            now,
+            default.older_than.whole_seconds(),
+            None,
+        );
+        assert!(hidden.items.is_empty(), "the 24h default hides it");
+
+        let read = queued_rows(
+            &requests,
+            true,
+            now,
+            critical.older_than.whole_seconds(),
+            None,
+        );
+        assert_eq!(read.items.len(), 2);
+        let only = critical_only(read, |r: &QueuedRow| r.signals.as_slice());
+        let ids: Vec<_> = only.items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["req_lost"]);
+        assert!(only.more, "the page flag survives the filter");
+        assert_eq!(only.signal_counts[BINDING_UNAVAILABLE], 1);
+        let unavailable: Section<QueuedRow> = Section::unavailable("old tendd".into());
+        let kept = critical_only(unavailable, |r: &QueuedRow| r.signals.as_slice());
+        assert_eq!(kept.unavailable.as_deref(), Some("old tendd"));
+        assert_critical_and_plain_rendered(only, now);
+    }
+
+    /// `--critical` reads every age at the maximum limit, yet explicit
+    /// filters win and the limit stays bounded. Returns the default and
+    /// critical scopes.
+    fn default_and_critical_scopes() -> (Scope, Scope) {
+        let default = scope(None, None, false, false);
+        assert_eq!(
+            default,
+            Scope {
+                older_than: DEFAULT_AGE,
+                limit: DEFAULT_LIMIT,
+                queued: false,
+                critical: false
+            }
+        );
+        let critical = scope(None, None, false, true);
+        assert_eq!(
+            critical,
+            Scope {
+                older_than: time::Duration::ZERO,
+                limit: MAX_LIMIT,
+                queued: true,
+                critical: true
+            }
+        );
+        // Explicit filters always win, and the limit stays bounded.
+        let explicit = scope(Some(time::Duration::days(3)), Some(5), false, true);
+        assert_eq!(explicit.older_than, time::Duration::days(3));
+        assert_eq!(explicit.limit, 5);
+        assert_eq!(scope(None, Some(9_999), true, false).limit, MAX_LIMIT);
+        (default, critical)
+    }
+
+    /// The `--critical` text and JSON for one held row, then the plain view
+    /// that points at `--critical` and keeps the old JSON shape.
+    fn assert_critical_and_plain_rendered(only: Section<QueuedRow>, now: OffsetDateTime) {
+        let backlog = Backlog {
+            older_than_secs: 0,
+            cutoff: now,
+            liveness_checked: true,
+            critical: true,
+            reviews: Section::default(),
+            claims: Section::default(),
+            queued: Some(only),
+            plan: None,
+        };
+        let out = render(&backlog, now);
+        assert!(
+            out.starts_with(
+                "Held P0 recoveries (worker_launch_closed, binding_unavailable) at any age: \
+                 review results not read\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Claimed requests unanswered (0)\n"), "{out}");
+        assert!(out.contains("Queued requests unclaimed (1+)\n"), "{out}");
+        assert!(out.contains("  req_lost "), "{out}");
+        assert!(!out.contains("req_plain"), "{out}");
+        assert!(!out.contains("tend review backlog --critical"), "{out}");
+        assert!(out.ends_with("read-only: nothing was changed\n"), "{out}");
+        let json = serde_json::to_value(&backlog).unwrap();
+        assert_eq!(json["critical"], true);
+
+        // Without --critical the text says where held recoveries are listed,
+        // and the JSON keeps its old shape.
+        let plain = Backlog {
+            older_than_secs: 86_400,
+            cutoff: now - time::Duration::days(1),
+            liveness_checked: true,
+            critical: false,
+            reviews: Section::default(),
+            claims: Section::default(),
+            queued: None,
+            plan: None,
+        };
+        let out = render(&plain, now);
+        assert!(out.contains(": tend review backlog --critical\n"), "{out}");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("critical").is_none(), "{json}");
+    }
+
+    fn page(requests: Vec<CollaborationRequest>, next: Option<&str>) -> CollaborationPage {
+        CollaborationPage {
+            total: requests.len(),
+            requests,
+            has_more: next.is_some(),
+            next_cursor: next.map(|id| CollaborationCursor {
+                created_at: datetime!(2026-12-16 00:00 UTC),
+                id: id.to_owned(),
+            }),
+        }
+    }
+
+    fn ordinary(prefix: &str, n: usize) -> Vec<CollaborationRequest> {
+        (0..n)
+            .map(|i| {
+                queued(
+                    &format!("{prefix}{i}"),
+                    "2026-12-16T11:00:00Z",
+                    participant("s-live", None, false),
+                    false,
+                )
+            })
+            .collect()
+    }
+
+    fn held(id: &str, created: &str) -> CollaborationRequest {
+        binding_lost_row(
+            queued(id, created, participant("s-gone", None, false), false),
+            None,
+        )
+    }
+
+    #[test]
+    fn critical_finds_a_held_row_behind_a_full_page_and_limits_after_filtering() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let mut scan = HeldScan::default();
+        // The first page is all ordinary rows: the old single read showed
+        // nothing for --critical --limit 1 here.
+        let next = scan.take(page(ordinary("req_a", MAX_LIMIT), Some("c1")));
+        assert_eq!(next.map(|c| c.id).as_deref(), Some("c1"));
+        // The second repeats a row (a shifted page) and holds two recoveries.
+        let mut second = ordinary("req_a", 1);
+        second.push(held("req_held_new", "2026-12-16T10:00:00Z"));
+        second.extend(ordinary("req_b", 5));
+        second.push(held("req_held_old", "2026-12-15T10:00:00Z"));
+        second.push(held("req_held_new", "2026-12-16T10:00:00Z"));
+        assert!(scan.take(page(second, None)).is_none());
+        assert!(!scan.incomplete);
+        let read = HeldRead {
+            requests: scan.held,
+            incomplete: scan.incomplete,
+            stopped: None,
+        };
+        let section = held_section(
+            Ok(read),
+            1,
+            |requests, more| queued_rows(requests, more, now, 0, None),
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        let ids: Vec<_> = section.items.iter().map(|r| r.id.as_str()).collect();
+        // Sorted oldest first, then cut to the limit; the duplicate is gone.
+        assert_eq!(ids, ["req_held_old"]);
+        assert!(section.more, "a second held row was cut by --limit");
+        assert!(!section.scan_incomplete);
+        assert_eq!(section.signal_counts[BINDING_UNAVAILABLE], 2);
+        let mut out = String::new();
+        more_hint(&mut out, &section);
+        assert_eq!(out, "  … more: --limit N\n");
+        let json = serde_json::to_value(&section).unwrap();
+        assert!(json.get("scan_incomplete").is_none(), "{json}");
+    }
+
+    #[test]
+    fn critical_scan_stops_at_the_page_cap_or_a_stuck_cursor_and_says_so() {
+        // The cap: every page is full and claims more.
+        let mut capped = HeldScan::default();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            let id = format!("c{pages}");
+            let rows = ordinary(&format!("req_p{pages}_"), 2);
+            if capped.take(page(rows, Some(&id))).is_none() {
+                break;
+            }
+            assert!(pages < CRITICAL_PAGES, "the scan must stop");
+        }
+        assert_eq!(pages, CRITICAL_PAGES);
+        assert!(capped.incomplete);
+        // The help text promises this bound.
+        assert_eq!(CRITICAL_PAGES * MAX_LIMIT, 1000);
+
+        // A cursor that does not move.
+        let mut stuck = HeldScan::default();
+        assert!(stuck.take(page(ordinary("req_x", 2), Some("c1"))).is_some());
+        assert!(stuck.take(page(ordinary("req_y", 2), Some("c1"))).is_none());
+        assert!(stuck.incomplete);
+
+        // A page that brings nothing new, though its cursor moved.
+        let mut repeat = HeldScan::default();
+        assert!(repeat
+            .take(page(ordinary("req_x", 2), Some("c1")))
+            .is_some());
+        assert!(repeat
+            .take(page(ordinary("req_x", 2), Some("c2")))
+            .is_none());
+        assert!(repeat.incomplete);
+
+        // More claimed without a cursor.
+        let mut lost = HeldScan::default();
+        let mut no_cursor = page(vec![held("req_h", "2026-12-16T10:00:00Z")], None);
+        no_cursor.has_more = true;
+        assert!(lost.take(no_cursor).is_none());
+        assert!(lost.incomplete);
+        assert_eq!(lost.held.len(), 1);
+
+        // An incomplete scan keeps what it found and says --limit won't help.
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let section = held_section(
+            Ok(HeldRead {
+                requests: lost.held,
+                incomplete: true,
+                stopped: Some("scan stopped after page 1: gone".into()),
+            }),
+            MAX_LIMIT,
+            |requests, more| queued_rows(requests, more, now, 0, None),
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        assert_eq!(section.items.len(), 1);
+        assert!(section.more && section.scan_incomplete);
+        assert_eq!(
+            section.unavailable.as_deref(),
+            Some("scan stopped after page 1: gone")
+        );
+        let mut out = String::new();
+        more_hint(&mut out, &section);
+        assert!(
+            out.contains("scan stopped before the oldest request"),
+            "{out}"
+        );
+        assert!(out.contains("--older-than DUR"), "{out}");
+        assert!(!out.contains("--limit N"), "{out}");
+        let json = serde_json::to_value(&section).unwrap();
+        assert_eq!(json["scan_incomplete"], true);
+
+        // A failed first page fails the section, as before.
+        let failed: Section<QueuedRow> = held_section(
+            Err("old tendd".into()),
+            1,
+            |requests, more| queued_rows(requests, more, now, 0, None),
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        assert_eq!(failed.unavailable.as_deref(), Some("old tendd"));
+    }
+
+    #[test]
+    fn critical_parses_and_leaves_unset_filters_to_the_scope() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: BacklogArgs,
+        }
+        let cli = Cli::try_parse_from(["backlog", "--critical"]).unwrap();
+        assert!(cli.args.critical);
+        assert!(cli.args.older_than.is_none() && cli.args.limit.is_none());
+        let cli = Cli::try_parse_from([
+            "backlog",
+            "--critical",
+            "--older-than",
+            "2h",
+            "--limit",
+            "7",
+        ])
+        .unwrap();
+        assert_eq!(cli.args.older_than, Some(time::Duration::hours(2)));
+        assert_eq!(cli.args.limit, Some(7));
+        assert!(Cli::try_parse_from(["backlog", "--older-than", "0s"]).is_err());
     }
 }
