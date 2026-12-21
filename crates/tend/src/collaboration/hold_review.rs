@@ -91,7 +91,7 @@ pub struct HoldReview {
     pub age_secs: i64,
     #[serde(with = "time::serde::rfc3339")]
     pub last_activity_at: OffsetDateTime,
-    /// The reserved absolute paths.
+    /// The absolute paths it holds now, as the overlap check reads them.
     pub scope: Vec<String>,
     /// The active interruption's reason, if any.
     pub interruption: Option<String>,
@@ -147,12 +147,15 @@ fn age_words(secs: i64) -> String {
     }
 }
 
+/// An open execute request that holds files now, exactly as the overlap
+/// check reads it (a pathless request in or above home holds nothing).
 fn is_hold(request: &CollaborationRequest) -> bool {
     request.work_mode == WorkMode::Execute
         && !request.status.is_terminal()
         && !request.allow_path_overlap
         && !request.to.console
         && !request.to.is_external()
+        && !super::execute_overlap::held(request).is_empty()
 }
 
 /// Whether the unguarded operator retirement would end `request`'s execute
@@ -317,10 +320,7 @@ fn review(
         created_at: request.created_at,
         age_secs: (now - request.created_at).whole_seconds().max(0),
         last_activity_at: super::request_latest_activity(request),
-        scope: request
-            .execute_scope
-            .clone()
-            .unwrap_or_else(|| request.paths.clone()),
+        scope: super::execute_overlap::held(request),
         interruption,
         wake_in_flight: request.wake_delivery.is_some(),
         liveness,
@@ -605,9 +605,9 @@ mod tests {
         repo: String,
     }
 
-    /// A home directory with a working folder (not a separate checkout)
-    /// inside it, as on the owner's hosts: an agent working in `$HOME`
-    /// reserves the whole tree, the folder included.
+    /// A shared directory outside any checkout with a working folder inside
+    /// it (named `home`, but not this host's home unless a test says so):
+    /// an agent working there with no paths reserves the whole tree.
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::paths::canonicalize(dir.path()).unwrap();
@@ -1369,6 +1369,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A pathless request in or above home holds nothing (stored before
+    /// that rule or after): it is not a hold, so the older cleanup paths
+    /// handle it as before and it never blocks a writer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pathless_home_request_is_not_a_hold() {
+        let fx = fixture();
+        let _home = super::super::execute_overlap::set_test_home(fx.home.clone().into());
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let fresh = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        assert_eq!(fresh.execute_scope.as_deref(), Some(&[][..]));
+        // As an older build stored it: the whole home.
+        let mut legacy = fresh.clone();
+        legacy.id = "legacy-home".into();
+        legacy.execute_scope = Some(vec![fx.home.clone()]);
+        store.commit_request_rows(&[legacy.clone()]).await.unwrap();
+        for id in [&fresh.id, &legacy.id] {
+            let row = get(&store, id).await;
+            assert!(!is_hold(&row), "{id}");
+            assert!(!needs_reviewed_release(&row), "{id}");
+            let review = store.review_hold(id, &gone()).await.unwrap();
+            assert!(review.scope.is_empty());
+            assert!(review
+                .blocked
+                .is_some_and(|b| b.contains("not an open execute reservation")));
+        }
+        store
+            .create(lead.clone(), agent("%43", "writer", &fx.repo), task())
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let expired = store
+            .expire_queued_filtered(future, false, false, Some(&legacy.id))
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
     }
 
     #[tokio::test]

@@ -149,20 +149,7 @@ fn check<'a>(
         {
             continue;
         }
-        let mut held = match &request.execute_scope {
-            Some(scope) => scope.clone(),
-            // Accepted before reservations existed: derive it the same way
-            // when its recipient's directory is known.
-            None => match scope_for(&request.to, &request.paths, home) {
-                Ok(scope) => scope,
-                Err(_) => continue,
-            },
-        };
-        // Stored before a pathless request in or above home stopped
-        // reserving: it holds nothing now either.
-        if names_no_path(&request.paths) {
-            held.retain(|path| !home_wide(Path::new(path), home));
-        }
+        let held = held_with_home(request, home);
         for mine in wanted {
             if let Some(other) = held.iter().find(|other| overlaps(mine, other)) {
                 return Err(CollaborationError::PathOverlap {
@@ -178,6 +165,30 @@ fn check<'a>(
         }
     }
     Ok(())
+}
+
+/// What an open request holds now, as the overlap check reads it: its
+/// stored scope (or one derived for a request accepted before scopes were
+/// stored), less a home-wide claim of a request naming no path. Empty when
+/// it reserves nothing.
+fn held_with_home(request: &CollaborationRequest, home: Option<&Path>) -> Vec<String> {
+    let mut held = match &request.execute_scope {
+        Some(scope) => scope.clone(),
+        // Accepted before reservations existed: derive it the same way
+        // when its recipient's directory is known.
+        None => scope_for(&request.to, &request.paths, home).unwrap_or_default(),
+    };
+    // Stored before a pathless request in or above home stopped
+    // reserving: it holds nothing now either.
+    if names_no_path(&request.paths) {
+        held.retain(|path| !home_wide(Path::new(path), home));
+    }
+    held
+}
+
+/// [`held_with_home`] against this host's home directory.
+pub(super) fn held(request: &CollaborationRequest) -> Vec<String> {
+    held_with_home(request, home().as_deref())
 }
 
 /// Absolute paths a request claims. No paths means the whole checkout,
@@ -230,7 +241,7 @@ thread_local! {
 
 /// Stand in for the home directory on this test thread until the guard
 /// drops.
-#[cfg(all(test, unix))] // its only caller symlinks
+#[cfg(all(test, unix))] // its callers are unix-only
 pub(super) fn set_test_home(home: PathBuf) -> impl Drop {
     struct Reset;
     impl Drop for Reset {
