@@ -337,6 +337,7 @@ async fn snapshot(target: &Target) -> FleetHostSnapshot {
 /// The relay's answer to one request, as `tend relay` gives it and the
 /// Fleet manager maps it: a definite mailbox refusal keeps its type, any
 /// other failure reads `remote request_failed: …`.
+#[allow(clippy::too_many_lines)] // one arm per relayed operation, as relay.rs
 async fn answer(target: &Target, request: RelayRequest) -> Result<FleetCommandResult, String> {
     let failed = |error: String| format!("remote request_failed: {error}");
     // `collaboration_origin` in relay.rs: the pane's own socket.
