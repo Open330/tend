@@ -8,11 +8,13 @@ private final class LaunchctlProbe: @unchecked Sendable {
     private let lock = NSLock()
     private let loaded: Set<String>
     private let kickstartStatus: Int32
+    private let printFailure: Int32?
     private var calls: [[String]] = []
 
-    init(loaded: Set<String> = [], kickstartStatus: Int32 = 0) {
+    init(loaded: Set<String> = [], kickstartStatus: Int32 = 0, printFailure: Int32? = nil) {
         self.loaded = loaded
         self.kickstartStatus = kickstartStatus
+        self.printFailure = printFailure
     }
 
     var recorded: [[String]] { lock.withLock { calls } }
@@ -24,7 +26,8 @@ private final class LaunchctlProbe: @unchecked Sendable {
             switch arguments.first {
             case "print":
                 let label = arguments.last?.split(separator: "/").last.map(String.init) ?? ""
-                return loaded.contains(label) ? 0 : 113
+                if let printFailure { return printFailure }
+                return loaded.contains(label) ? 0 : TenddOwner.launchctlServiceNotFound
             case "kickstart":
                 return kickstartStatus
             default:
@@ -38,12 +41,21 @@ private final class LaunchctlProbe: @unchecked Sendable {
 private final class SocketProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var up = false
-    private var helloAnswer: [String: Any] = ["ok": true, "min_protocol": 1, "max_protocol": 6]
+    private var helloAnswer: [String: Any] = [:]
 
     func bringUp(minProtocol: Int = 1, maxProtocol: Int = 6) {
         lock.withLock {
             up = true
-            helloAnswer = ["ok": true, "min_protocol": minProtocol, "max_protocol": maxProtocol]
+            helloAnswer = [
+                "ok": true,
+                "min_protocol": minProtocol,
+                "max_protocol": maxProtocol,
+                "capabilities": [
+                    TendIPCClient.byteSafeCapability,
+                    TendIPCClient.attachmentIdentityCapability,
+                    TendIPCClient.workControlCapability,
+                ],
+            ]
         }
     }
 
@@ -227,4 +239,72 @@ private let agentSocket = TenddOwner.launchAgentSocketPath(uid: testUID)
 
     #expect(spawned == 0)
     #expect(launchctl.kickstarts == [["kickstart", "-k", "gui/501/dev.open330.tendd"]])
+}
+
+@MainActor
+@Test func reloadOfAnIncompatibleLaunchAgentLeavesLaunchdInCharge() async throws {
+    let launchctl = LaunchctlProbe(loaded: ["dev.open330.tendd"])
+    let socket = SocketProbe()
+    socket.bringUp(minProtocol: 1, maxProtocol: 2)
+    var spawned = 0
+    let manager = DaemonManager(
+        launchctl: launchctl.launchctl,
+        uid: testUID,
+        readyAttempts: 2,
+        readyInterval: .milliseconds(1),
+        spawner: { _ in
+            spawned += 1
+            return { true }
+        }
+    )
+
+    await #expect(throws: IncompatibleTenddError.self) {
+        try await manager.replaceRunningDaemon(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
+    }
+    #expect(spawned == 0)
+    // Restarted through launchd only: no bootout, no stop.
+    #expect(launchctl.recorded.allSatisfy { $0.first == "print" || $0.first == "kickstart" })
+    #expect(launchctl.kickstarts == [["kickstart", "-k", "gui/501/dev.open330.tendd"]])
+}
+
+@MainActor
+@Test func aFailedLaunchdProbeNeverFallsBackToSpawning() async throws {
+    let launchctl = LaunchctlProbe(printFailure: 5)
+    let socket = SocketProbe()
+    var spawned = 0
+    let manager = DaemonManager(
+        launchctl: launchctl.launchctl,
+        uid: testUID,
+        readyAttempts: 2,
+        readyInterval: .milliseconds(1),
+        spawner: { _ in
+            spawned += 1
+            return { true }
+        }
+    )
+
+    await #expect(throws: TenddLaunchAgentError.self) {
+        try await manager.ensureRunning(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
+    }
+    #expect(spawned == 0)
+    #expect(launchctl.kickstarts.isEmpty)
+}
+
+@MainActor
+@Test func aThrowingLaunchdProbeNeverFallsBackToSpawning() async throws {
+    let socket = SocketProbe()
+    var spawned = 0
+    let manager = DaemonManager(
+        launchctl: TendLaunchctl { _ in throw TendBoundedSubprocess.TimedOut(timeout: 5) },
+        uid: testUID,
+        spawner: { _ in
+            spawned += 1
+            return { true }
+        }
+    )
+
+    await #expect(throws: TenddLaunchAgentError.self) {
+        try await manager.ensureRunning(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
+    }
+    #expect(spawned == 0)
 }

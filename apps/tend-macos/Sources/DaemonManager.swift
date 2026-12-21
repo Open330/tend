@@ -407,24 +407,40 @@ enum TenddOwner: Equatable, Sendable {
         return .launchAgent(label: loadedLabel)
     }
 
+    /// `launchctl print`'s exit status for a label launchd does not know.
+    static let launchctlServiceNotFound: Int32 = 113
+
     /// The first job in `launchAgentLabels` that launchd has loaded in the
-    /// user's GUI domain. `launchctl print` exits non-zero for an unknown
-    /// label, and a failed probe counts as "not loaded" so the app keeps
-    /// today's behaviour rather than ending up with no daemon at all.
+    /// user's GUI domain. Only a definite "no such service" counts as absent:
+    /// a probe that fails any other way throws, because guessing "absent"
+    /// would let the app spawn a second tendd beside a KeepAlive job — the
+    /// very loop this owner check exists to prevent.
     static func loadedLaunchAgent(
         launchctl: TendLaunchctl,
         uid: uid_t = getuid()
     ) async throws -> String? {
         for label in launchAgentLabels {
             try Task.checkCancellation()
+            let status: Int32
             do {
-                let status = try await launchctl.run(["print", launchdTarget(label: label, uid: uid)])
-                if status == 0 { return label }
+                status = try await launchctl.run(["print", launchdTarget(label: label, uid: uid)])
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                TendLog.daemon.error(
-                    "launchctl print failed: \(error.localizedDescription, privacy: .public)"
+                throw TenddLaunchAgentError(
+                    label: label,
+                    detail: String(localized: "launchctl could not report it: \(error.localizedDescription)")
+                )
+            }
+            switch status {
+            case 0:
+                return label
+            case launchctlServiceNotFound:
+                continue
+            default:
+                throw TenddLaunchAgentError(
+                    label: label,
+                    detail: String(localized: "launchctl print exited with status \(status).")
                 )
             }
         }
@@ -448,7 +464,7 @@ struct TenddLaunchAgentError: LocalizedError {
     let detail: String
 
     var errorDescription: String? {
-        String(localized: "The LaunchAgent \(label) did not bring tendd up. \(detail)")
+        String(localized: "The LaunchAgent \(label) owns tendd on this Mac. \(detail)")
     }
 }
 
@@ -504,21 +520,7 @@ final class DaemonManager {
 
         switch try await TenddOwner.resolve(socketPath: client.socketPath, launchctl: launchctl, uid: uid) {
         case .launchAgent(let label):
-            do {
-                try await startLaunchAgent(label: label, restart: false, client: client)
-            } catch let error as TendIPCError {
-                switch error {
-                case .server, .incompatibleProtocol:
-                    // Same answer as an incompatible tendd found running:
-                    // the app offers the explicit replacement.
-                    throw IncompatibleTenddError(
-                        socketPath: client.socketPath,
-                        detail: error.localizedDescription
-                    )
-                default:
-                    throw error
-                }
-            }
+            try await startLaunchAgentOrReportIncompatible(label: label, restart: false, client: client)
         case .app:
             try await launchBundledDaemon(client: client)
         }
@@ -533,26 +535,37 @@ final class DaemonManager {
             socketPath: socketPath, launchctl: launchctl, uid: uid
         ) {
             // launchd owns tendd: restart its job instead of running a second
-            // copy. That reloads config and picks up an upgraded binary.
-            do {
-                try await startLaunchAgent(label: label, restart: true, client: client)
-                return
-            } catch let error as TendIPCError {
-                switch error {
-                case .server, .incompatibleProtocol:
-                    // The job runs a tendd this app cannot speak to. Fall
-                    // through to the explicit replacement, which boots the
-                    // job out for this session and runs the bundled tendd:
-                    // still one owner at a time.
-                    TendLog.daemon.info("LaunchAgent tendd is incompatible; replacing it with the bundled tendd")
-                default:
-                    throw error
-                }
-            }
+            // copy. That reloads config and picks up an upgraded binary. A job
+            // that still runs a tendd this app cannot speak to stays in
+            // charge; the person upgrades it rather than the app competing.
+            try await startLaunchAgentOrReportIncompatible(label: label, restart: true, client: client)
+            return
         }
         let owner = try await DaemonSocketOwner.find(socketPath: socketPath)
         try await owner.stop()
         try await launchBundledDaemon(client: client)
+    }
+
+    private func startLaunchAgentOrReportIncompatible(
+        label: String,
+        restart: Bool,
+        client: TendIPCClient
+    ) async throws {
+        do {
+            try await startLaunchAgent(label: label, restart: restart, client: client)
+        } catch let error as TendIPCError {
+            switch error {
+            case .server, .incompatibleProtocol:
+                throw IncompatibleTenddError(
+                    socketPath: client.socketPath,
+                    detail: String(
+                        localized: "It is run by the LaunchAgent \(label); upgrade that install (tend upgrade, or brew upgrade tend for Homebrew), then reload. \(error.localizedDescription)"
+                    )
+                )
+            default:
+                throw error
+            }
+        }
     }
 
     /// Asks launchd to start (or with `restart`, kill and restart) its job,
