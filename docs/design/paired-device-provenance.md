@@ -114,9 +114,10 @@ request itself:
 - Approval (`collaboration_approval_attested`): `{request_id, decision,
   note, generation, submission_key, attestation}`. The daemon builds the
   `OperatorApproval` (`decision`, `recorded_by` = the device label from the
-  claims, `credential: paired_device`, `attested`) and the
-  `Submission` (key from the claims, actor from the claims' device label),
-  with no report, artifacts or other reply fields.
+  claims, `credential: paired_device`, `attested`) and the `Submission`:
+  `key` from the claims, `actor` = `device:<device_id>` from the signed full
+  device id (the format `decision_submit::actor` uses for a local device),
+  `by` = the device label. No report, artifacts or other reply fields.
 
 ### Verification on the target (tendd)
 
@@ -143,7 +144,9 @@ requests never look at an attestation. The daemon:
    `operator_approval.attested` on the reply. Neither field exists on
    `NewRequest` or any IPC input.
 
-`VerifiedOwner` records the request id it was verified for. Readers (wake,
+`VerifiedOwner` records the id of the row it was committed on: the stored
+row id (`dispatch-<uuid>` for a follow-up, not the signed raw dispatch
+UUID), set by the store when it commits. Readers (wake,
 instruction, dashboard) honour it only when that id equals the row's own
 id, and every path that derives a new row by cloning another (recovery
 actions, supersession notices, gone-sender actions) clears it as well, so
@@ -156,11 +159,14 @@ with a reason code), nothing created.
 returns the same row (dispatch idempotency), and an existing row under that
 id that does not carry a stamp for the same `jti` is a dispatch conflict.
 An approval requires `generation` and the submission key; the store
-recognizes a retry by key, actor and the immutable decision (decision,
-recorded_by, credential, issuer node, attestation id), not by the fresh
-signature or verification time, and refuses everything else. The hub
-accepts the receipt only when the returned reply carries an attested
-approval for the same issuer and attestation id. Expiry bounds both. A
+recognizes a retry as today (submission key and authenticated actor, and the
+same status and body) plus the immutable decision (decision, recorded_by,
+credential, and the stamp's issuer node, device id and attestation id),
+never the fresh signature or verification time, and refuses everything
+else. The hub accepts the receipt only when the returned row has the card's
+request id and its reply carries the submission key, the authenticated
+actor `device:<id>`, the decision, and an attested approval with the same
+issuer node and attestation id. Expiry bounds both. A
 replay therefore yields only the identical receipt.
 
 **Revocation.** The hub signs only for a device that holds `operate` at
