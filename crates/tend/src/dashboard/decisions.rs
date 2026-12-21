@@ -1726,10 +1726,7 @@ pub(in crate::dashboard) async fn audit(path: Option<&PathBuf>, entry: serde_jso
 
 /// [`audit`], saying whether the line was written (or, without an audit
 /// file, logged). For actions that must not happen unrecorded.
-pub(in crate::dashboard) async fn try_audit(
-    path: Option<&PathBuf>,
-    entry: serde_json::Value,
-) -> bool {
+pub(crate) async fn try_audit(path: Option<&PathBuf>, entry: serde_json::Value) -> bool {
     tracing::info!(target: "tend::dashboard::decisions", entry = %entry, "web decision");
     let Some(path) = path else {
         return true;

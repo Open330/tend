@@ -473,12 +473,22 @@ own verified command once that host trusts this dashboard as its **hub**:
 
 ```sh
 tend fleet hub-key                 # on the hub: prints the line below
-tend fleet trust-hub add <node-id> <public-key> --label <hub>   # on each host
+# on each host, yourself, in a terminal no agent watches (`ssh -t` is fine):
+cat "$HOME/Library/Application Support/tend/trust-hub-code"   # macOS; Linux: ~/.local/share/tend/
+tend fleet trust-hub add <node-id> <public-key> --label <hub>  # type that code
 tend fleet trust-hub list | remove <node-id>
 ```
 
-`trust-hub` asks for that host's dashboard token on the terminal (it never
-reads it from `config.toml`), so only the owner enrols a hub. The hub signs
+`trust-hub` talks to the host's own tendd, so it works on a host with no
+dashboard. A change needs the host's **one-time enrolment code**, which tendd
+keeps in an owner-only file and never returns through any Tend surface; the
+CLI asks for it on the terminal without echoing it, and tendd replaces it after
+every change. tendd also refuses the request from a
+process under an agent. Changing a trusted hub's key needs `--replace`.
+`--dashboard` keeps the older route through the host's dashboard, authorized
+by the dashboard token typed on the terminal (the CLI checks for a key change
+first, because a dashboard older than this change replaces a key without
+`--replace`). The hub signs
 each follow-up for one host, session and text; the host's daemon verifies it
 and the agent sees `from the owner via paired device … verified on this
 host`, with an `owner_command` record on the request. Hosts that do not trust
