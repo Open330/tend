@@ -1591,21 +1591,25 @@ async fn idle_primary_ready(
     if recipient.agent_kind != request.to.agent_kind {
         return false;
     }
-    let occupant = if tend::collaboration::is_pending_session(&recipient.agent_session_id) {
-        live.len() == 1
-            && Box::pin(pending_occupant_current(
-                live[0], recipient, request, backends,
-            ))
-            .await
-    } else {
-        live.iter().any(|agent| {
+    // A request addressed to a pane before its agent registered is checked
+    // against the pane as it is now, whoever the scan picked to adopt it.
+    let pending_address_current =
+        !tend::collaboration::is_pending_session(&request.to.agent_session_id)
+            || (live.len() == 1
+                && Box::pin(pending_occupant_current(
+                    live[0], recipient, request, backends,
+                ))
+                .await);
+    // A registered session is the one its own hook reports Idle here.
+    let registered_current = tend::collaboration::is_pending_session(&recipient.agent_session_id)
+        || live.iter().any(|agent| {
             agent.session_id == recipient.agent_session_id
                 && agent.kind == recipient.agent_kind
                 && agent
                     .state_source
                     .is_some_and(|source| source.source.is_deterministic())
-        })
-    };
+        });
+    let occupant = pending_address_current && registered_current;
     occupant && Box::pin(idle_primary_prompt_empty(recipient, backends)).await
 }
 
