@@ -155,6 +155,24 @@ fn codex_placeholder_shown(raw: &str, kind: AgentKind) -> bool {
             .any(|placeholder| placeholder.starts_with(shown))
 }
 
+/// Whether the raw capture `raw` (colour escapes kept) positively shows an
+/// idle, empty prompt that nobody has typed into: no running turn, no open
+/// dialog, Claude's prompt box holding only `❯`, or Codex's composer drawing
+/// its dim placeholder (typed text, even text equal to a placeholder, is not
+/// dim). Any other screen, and any other provider, is not empty.
+#[must_use]
+pub fn prompt_positively_empty(raw: &str, kind: AgentKind) -> bool {
+    let screen = crate::screen::strip_ansi(raw);
+    if !crate::agent_tui::agent_prompt_visible(&screen) {
+        return false;
+    }
+    match (read_composer(&screen, kind), kind) {
+        (Composer::Empty, AgentKind::ClaudeCode) => true,
+        (Composer::Empty | Composer::Draft, AgentKind::Codex) => codex_placeholder_shown(raw, kind),
+        _ => false,
+    }
+}
+
 /// Quit the agent in `req.pane` if, and only if, its prompt is plainly idle
 /// and empty. Blocking: it waits up to `req.timeout` for the exit.
 pub fn graceful_stop(req: &StopRequest<'_>) -> StopOutcome {

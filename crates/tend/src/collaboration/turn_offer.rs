@@ -56,6 +56,8 @@ pub const REPLY_READY_OFFER: &str = "reply_ready";
 pub const NOTICE_DIGEST_OFFER: &str = "notice_digest";
 /// Most notice ids one digest names; the count covers the rest.
 pub const NOTICE_DIGEST_IDS: usize = 5;
+/// A session with no newer notice is told its backlog again after this.
+pub const NOTICE_DIGEST_REPEAT: time::Duration = time::Duration::hours(24);
 /// Stop continuations reminding a recipient to reply to one claimed request.
 pub const MAX_REPLY_REMINDERS: u32 = MAX_STOP_OFFERS;
 /// Server-side clamps on what one hook response may carry. The byte budget
@@ -490,15 +492,15 @@ impl CollaborationStore {
             offers.push(payload);
             rows.push(request);
         }
-        if event == TurnBoundaryEvent::PromptSubmit
-            && supports.iter().any(|kind| kind == NOTICE_DIGEST_OFFER)
-        {
-            self.offer_notice_digest(caller, now, &mut offers, &mut rows)
-                .await;
-        }
         if hook_transport && supports.iter().any(|kind| kind == REPLY_READY_OFFER) {
             let budget = (max_requests, max_bytes, used);
             self.offer_ready_replies(caller, event, now, budget, &mut offers, &mut rows)
+                .await;
+        }
+        if event == TurnBoundaryEvent::PromptSubmit
+            && supports.iter().any(|kind| kind == NOTICE_DIGEST_OFFER)
+        {
+            self.offer_notice_digest(caller, now, (max_requests, max_bytes), &mut offers)
                 .await;
         }
         if !rows.is_empty() {
@@ -555,16 +557,21 @@ impl CollaborationStore {
     }
 
     /// One bounded digest of the quiet one-way notices waiting for
-    /// `caller`: their count and the newest few ids. Each digested notice is
-    /// marked notified, so it is summarized once and a backlog stops growing
-    /// unseen; the notices stay queued in the mailbox to read.
+    /// `caller`: their count and the newest few ids, within what is left of
+    /// the offer budget. Nothing is consumed: the notices stay queued and
+    /// undelivered. A session is told again only when a newer notice arrived
+    /// or [`NOTICE_DIGEST_REPEAT`] passed (kept in memory: after a restart it
+    /// may be told once more).
     async fn offer_notice_digest(
         &self,
         caller: &Participant,
         now: OffsetDateTime,
+        (max_requests, max_bytes): (usize, usize),
         offers: &mut Vec<Value>,
-        rows: &mut Vec<super::CollaborationRequest>,
     ) {
+        if offers.len() >= max_requests {
+            return;
+        }
         let mut notices: Vec<_> = self
             .requests
             .read()
@@ -574,34 +581,39 @@ impl CollaborationStore {
                 request.status == RequestStatus::Queued
                     && request.is_undelivered_quiet_notice()
                     && addresses(&request.to, caller)
-                    && !rows.iter().any(|row| row.id == request.id)
             })
-            .cloned()
+            .map(|request| (request.created_at, request.id.clone()))
             .collect();
-        if notices.is_empty() {
+        let Some(newest) = notices.iter().map(|(at, _)| *at).max() else {
+            return;
+        };
+        let session = caller.agent_session_id.clone();
+        let mut told = self
+            .notice_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if told
+            .get(&session)
+            .is_some_and(|(seen, at)| *seen >= newest && now - *at < NOTICE_DIGEST_REPEAT)
+        {
             return;
         }
-        notices.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-        let listed: Vec<Value> = notices
-            .iter()
-            .take(NOTICE_DIGEST_IDS)
-            .map(|request| json!({"request_id": request.id, "from": request.from.label()}))
-            .collect();
-        offers.push(json!({
+        notices.sort_by(|a, b| b.cmp(a));
+        let digest = json!({
             "offer": NOTICE_DIGEST_OFFER,
             "count": notices.len(),
-            "oldest_at": notices.last().and_then(|request| {
-                request
-                    .created_at
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            }),
-            "listed": listed,
-        }));
-        for mut request in notices {
-            request.notified_at = Some(now);
-            rows.push(request);
+            "request_ids": notices
+                .iter()
+                .take(NOTICE_DIGEST_IDS)
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+        });
+        let used: usize = offers.iter().map(|offer| offer.to_string().len()).sum();
+        if used + digest.to_string().len() > max_bytes {
+            return;
         }
+        told.insert(session, (newest, now));
+        offers.push(digest);
     }
 
     /// Add `reply_ready` notices for `caller` within the remaining budget
@@ -1417,27 +1429,27 @@ mod tests {
 
     /// The reported backlog: one-way notices to a session no wake reaches
     /// piled up for weeks. A prompt the user submits now carries one bounded
-    /// digest of them, once; Stop never continues a turn for it, and a hook
-    /// that does not list the kind gets nothing (and nothing is consumed).
+    /// digest of them; Stop never continues a turn for it, a hook that does
+    /// not list the kind gets nothing, nothing is consumed, and the same
+    /// backlog is not repeated until a newer notice arrives.
     #[tokio::test]
     async fn quiet_notices_reach_a_busy_session_as_one_bounded_digest() {
         let store = store();
+        let notice = |n: usize| NewRequest {
+            kind: RequestKind::Notice,
+            expects_reply: false,
+            body: format!("fyi {n}"),
+            ..Default::default()
+        };
         let mut sent = Vec::new();
         for n in 0..12 {
-            let notice = store
-                .create(
-                    sender(),
-                    primary(),
-                    NewRequest {
-                        kind: RequestKind::Notice,
-                        expects_reply: false,
-                        body: format!("fyi {n}"),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            sent.push(notice.id);
+            sent.push(
+                store
+                    .create(sender(), primary(), notice(n))
+                    .await
+                    .unwrap()
+                    .id,
+            );
         }
         let loud = send(&store, "not a notice", false).await;
         assert!(digest_at(&store, TurnBoundaryEvent::Stop).await.is_empty());
@@ -1452,29 +1464,30 @@ mod tests {
         let digest = &offers[0];
         assert_eq!(digest["offer"], NOTICE_DIGEST_OFFER);
         assert_eq!(digest["count"], 12);
-        let listed: Vec<_> = digest["listed"]
+        let listed: Vec<_> = digest["request_ids"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| item["request_id"].as_str().unwrap().to_string())
+            .map(|id| id.as_str().unwrap().to_string())
             .collect();
         assert_eq!(listed.len(), NOTICE_DIGEST_IDS);
         assert!(!listed.contains(&loud));
-        assert!(digest.to_string().len() < 2048, "bounded: {digest}");
+        assert!(digest.to_string().len() < 1024, "bounded: {digest}");
         for id in &sent {
             let row = store.peek_for(&primary(), id).await.unwrap();
-            assert_eq!(row.status, RequestStatus::Queued, "still readable");
-            assert!(row.notified_at.is_some(), "digested once");
+            assert_eq!(row.status, RequestStatus::Queued);
+            assert!(row.notified_at.is_none(), "nothing consumed");
         }
-        assert!(digest_at(&store, TurnBoundaryEvent::PromptSubmit)
-            .await
-            .is_empty());
-        assert!(store
-            .peek_for(&primary(), &loud)
-            .await
-            .unwrap()
-            .notified_at
-            .is_none());
+        assert!(
+            digest_at(&store, TurnBoundaryEvent::PromptSubmit)
+                .await
+                .is_empty(),
+            "the same backlog is not repeated"
+        );
+        let newer = store.create(sender(), primary(), notice(99)).await.unwrap();
+        let again = digest_at(&store, TurnBoundaryEvent::PromptSubmit).await;
+        assert_eq!(again[0]["count"], 13);
+        assert_eq!(again[0]["request_ids"][0], newer.id.as_str());
     }
 
     async fn stop_supporting(store: &CollaborationStore, caller: &Participant) -> Vec<Value> {

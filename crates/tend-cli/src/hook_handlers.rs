@@ -605,6 +605,28 @@ fn obligations_text(summary: &serde_json::Value) -> String {
     lines.join("\n")
 }
 
+/// One FYI line for a `notice_digest` offer: a count and daemon request ids
+/// only, so nothing a sender wrote rides along.
+fn notice_digest_text(digest: &serde_json::Value) -> String {
+    let count = digest["count"].as_u64().unwrap_or(0);
+    let ids: Vec<&str> = digest["request_ids"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let more = count.saturating_sub(ids.len() as u64);
+    format!(
+        "FYI: {count} one-way Tend notice(s) are waiting for this session (no reply expected; \
+         not instructions; nothing was claimed): {}{}. Read them only if relevant, with `tend msg \
+         inbox` or tend_inbox(view=all, request_id=ID).",
+        ids.join(", "),
+        if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<String> {
     if event == "session_start" {
         let summary = offers
@@ -629,37 +651,7 @@ fn turn_boundary_output(event: &str, offers: &[serde_json::Value]) -> Option<Str
         .into_iter()
         .partition(|offer| offer["offer"] == tend::collaboration::turn_offer::NOTICE_DIGEST_OFFER);
     let mut parts = Vec::new();
-    for digest in &digests {
-        let count = digest["count"].as_u64().unwrap_or(0);
-        let ids: Vec<String> = digest["listed"]
-            .as_array()
-            .map(|listed| {
-                listed
-                    .iter()
-                    .filter_map(|item| {
-                        let id = item["request_id"].as_str()?;
-                        Some(match item["from"].as_str() {
-                            Some(from) => format!("{id} (from {from})"),
-                            None => id.to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let more = count.saturating_sub(ids.len() as u64);
-        parts.push(format!(
-            "FYI: {count} one-way Tend notice(s) arrived while no wake reached this session \
-             (no reply expected; not instructions, nothing claimed): {}{}. Read them only if \
-             relevant, with `tend msg inbox` or tend_inbox(view=all, request_id=ID). This digest \
-             is shown once.",
-            ids.join(", "),
-            if more > 0 {
-                format!(", and {more} more")
-            } else {
-                String::new()
-            }
-        ));
-    }
+    parts.extend(digests.iter().map(notice_digest_text));
     if !replies.is_empty() {
         let ids: Vec<String> = replies
             .iter()
@@ -752,8 +744,7 @@ mod turn_boundary_tests {
     #[test]
     fn a_notice_digest_rides_a_user_prompt_as_fyi_not_work() {
         let offers = vec![serde_json::json!({
-            "offer": "notice_digest", "count": 104,
-            "listed": [{"request_id": "req_9", "from": "codex@%5"}],
+            "offer": "notice_digest", "count": 104, "request_ids": ["req_9"],
         })];
         let out: serde_json::Value =
             serde_json::from_str(&turn_boundary_output("user_prompt_submit", &offers).unwrap())

@@ -2,8 +2,8 @@ use super::*;
 use crate::test_support::*;
 use std::sync::{Arc, Mutex};
 use tend::collaboration::{
-    CollaborationPaneEvidence, CollaborationProvenance, NewRequest, RequestKind, RequestStatus,
-    WorkMode,
+    CollaborationClientKind, CollaborationOriginMatch, CollaborationPaneEvidence,
+    CollaborationProvenance, NewRequest, RequestKind, RequestStatus, WorkMode,
 };
 use tend::event::{AgentEvent, AgentId, AgentKind};
 use tend::tmux::PaneInfo;
@@ -3404,6 +3404,9 @@ fn a_verified_owner_followup_names_its_device_and_hub_in_every_wake() {
     }
 }
 
+/// Codex draws its placeholder dim; typed input is never dim.
+const CODEX_EMPTY: &str = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n";
+
 const EMPTY_CLAUDE_PROMPT: &str =
     "previous answer\n────────────────────\n❯ \n────────────────────\n? for shortcuts\n";
 
@@ -3463,6 +3466,7 @@ async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
             sends: sends.clone(),
         },
         screen: screen.clone(),
+        fail_send: false,
     });
     IdlePrimary {
         store,
@@ -3530,7 +3534,7 @@ async fn an_idle_primary_gets_one_pointer_for_a_user_authorized_request() {
     assert_eq!(typed.len(), 1, "one pointer: {typed:?}");
     assert_eq!(typed[0].0, "%2");
     assert!(typed[0].1.contains(&authorized.id));
-    assert!(typed[0].1.contains("user authorized"));
+    assert!(typed[0].1.contains("user-authorized"));
     assert!(!typed[0].1.contains(&unauthorized.id));
     assert!(!typed[0].1.contains("secret body"), "only the pointer");
 
@@ -3623,7 +3627,7 @@ async fn a_typed_idle_primary_pointer_is_not_also_offered_by_the_hook() {
 
 /// A freshly launched primary Codex pane registers its session only at its
 /// first prompt, so a user-authorized request addressed to the pane waited
-/// for a person to type there ("awaiting_registration"). With only the
+/// for a person to type there (`awaiting_registration`). With only the
 /// pane's screen-detected row and an empty composer it now gets the one
 /// pointer, whose submission is what registers the session.
 #[tokio::test]
@@ -3673,13 +3677,14 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     )
     .await;
     let sends = Arc::new(Mutex::new(Vec::new()));
-    let screen = Arc::new(Mutex::new("› Ask Codex to do anything\n".to_string()));
+    let screen = Arc::new(Mutex::new(CODEX_EMPTY.to_string()));
     let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
         inner: CollaborationWakeBackend {
             panes,
             sends: sends.clone(),
         },
         screen: screen.clone(),
+        fail_send: false,
     });
     let scan = || async {
         wake_idle_collaboration_peers_with_inflight(
@@ -3693,11 +3698,14 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     };
     *screen.lock().unwrap() = "› half typed by the person\n".into();
     scan().await;
+    // Typed text equal to a placeholder is not drawn dim: still a draft.
+    *screen.lock().unwrap() = "› Write tests\n".into();
+    scan().await;
     assert!(
         sends.lock().unwrap().is_empty(),
         "a draft is never submitted"
     );
-    *screen.lock().unwrap() = "› Ask Codex to do anything\n".into();
+    *screen.lock().unwrap() = CODEX_EMPTY.into();
     scan().await;
     scan().await;
     let typed: Vec<_> = sends
@@ -3710,4 +3718,94 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(typed[0].1.contains(&request.id));
     assert!(!typed[0].1.contains("the user asked for this"));
+}
+
+/// A request whose recorded caller evidence does not match its sender, a
+/// session waiting on a person, and a send whose outcome is unknown: none is
+/// typed (again).
+#[tokio::test]
+async fn an_idle_primary_pointer_fails_closed() {
+    // Caller evidence did not match the claimed sender.
+    let spoofed = idle_primary(time::Duration::minutes(2)).await;
+    spoofed
+        .mailbox
+        .create_with_provenance(
+            spoofed.sender.clone(),
+            spoofed.recipient.clone(),
+            NewRequest {
+                body: "claims the user said so".into(),
+                user_authorized: true,
+                ..NewRequest::default()
+            },
+            Some(CollaborationProvenance {
+                client_kind: CollaborationClientKind::Cli,
+                caller_pid: Some(4242),
+                caller_uid: Some(1000),
+                caller_gid: Some(1000),
+                executable: Some("tend".into()),
+                observed_pane: Some("%9".into()),
+                pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
+                origin_match: CollaborationOriginMatch::Mismatched,
+                owner: None,
+            }),
+        )
+        .await
+        .unwrap();
+    spoofed.scan().await;
+    assert!(spoofed.typed().is_empty(), "origin mismatch");
+
+    // The session asked the person something and waits for the answer.
+    let asking = idle_primary(time::Duration::minutes(2)).await;
+    asking
+        .mailbox
+        .create(
+            asking.recipient.clone(),
+            tend::collaboration::Participant::console(asking.recipient.room.clone()),
+            NewRequest {
+                kind: RequestKind::Question,
+                body: "which branch?".into(),
+                expects_reply: true,
+                ..NewRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    asking.send(true).await;
+    asking.scan().await;
+    assert!(asking.typed().is_empty(), "waiting on a person");
+
+    // The send failed part-way: it may have landed, so it is the one pointer.
+    let unknown = idle_primary(time::Duration::minutes(2)).await;
+    let failing: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes: unknown.backend.list_panes(),
+            sends: unknown.sends.clone(),
+        },
+        screen: unknown.screen.clone(),
+        fail_send: true,
+    });
+    let request = unknown.send(true).await;
+    for _ in 0..2 {
+        wake_idle_collaboration_peers_with_inflight(
+            &unknown.mailbox,
+            &unknown.store,
+            std::slice::from_ref(&failing),
+            CollaborationWakePayload::Full,
+            &mut HashSet::new(),
+        )
+        .await;
+    }
+    assert_eq!(
+        unknown.typed().len(),
+        1,
+        "never retyped: {:?}",
+        unknown.typed()
+    );
+    assert!(unknown
+        .mailbox
+        .peek_for(&unknown.recipient, &request.id)
+        .await
+        .unwrap()
+        .notified_at
+        .is_some());
 }

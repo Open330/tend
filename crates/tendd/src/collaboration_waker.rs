@@ -434,13 +434,10 @@ async fn wake_idle_collaboration_peers_with_inflight(
             if request.idle_primary_pointer_due(time::OffsetDateTime::now_utc())
                 && !wake_inflight.contains(&wake_key)
             {
-                let quiet = collaboration.quiet_notices_waiting(recipient).await;
-                let prompt = with_quiet_notices(idle_primary_pointer_prompt(&request), quiet);
-                if Box::pin(send_mailbox_wake(
+                if Box::pin(send_idle_primary_pointer(
                     collaboration,
                     recipient,
                     &request,
-                    &prompt,
                     backends,
                     store,
                 ))
@@ -1311,20 +1308,9 @@ async fn send_mailbox_wake(
             return false;
         }
     }
-    let idle_primary = request.awaits_turn_boundary(recipient);
-    if idle_primary && !Box::pin(idle_primary_ready(&agents, recipient, request, backends)).await {
-        return false;
-    }
     // Final transport decision under the pane guard: the recipient's own
     // hook may have been offered this request since the scan.
-    let reservation = if idle_primary {
-        collaboration
-            .reserve_idle_primary_pointer(&request.id, recipient)
-            .await
-    } else {
-        collaboration.reserve_typed_wake(&request.id).await
-    };
-    let reserved_at = match reservation {
+    let reserved_at = match collaboration.reserve_typed_wake(&request.id).await {
         Ok(tend::collaboration::turn_offer::TypedWake::Allowed { reserved_at }) => reserved_at,
         Ok(tend::collaboration::turn_offer::TypedWake::Refused) | Err(_) => return false,
     };
@@ -1353,7 +1339,7 @@ async fn send_mailbox_wake(
         .as_ref()
         .is_some_and(|delivery| delivery.submitted);
     if let Some(delivered) = delivered {
-        let marked = if request.protected_review == Some(ReviewRoute::OptedIn) || idle_primary {
+        let marked = if request.protected_review == Some(ReviewRoute::OptedIn) {
             // Opted-in primaries receive one notice. Leave the request in the
             // mailbox if the notice was typed but the agent did not claim it.
             collaboration.mark_notified(&request.id).await
@@ -1440,17 +1426,119 @@ async fn protected_review_ready(
             .await
 }
 
+/// Type the one claim-by-id pointer into an idle human primary for a
+/// user-authorized request. Every check is repeated under the pane input
+/// guard, the reservation is taken atomically against the session's own hook
+/// offer, and only a definite pre-send refusal releases it: a delivery that
+/// may have typed anything counts as the one pointer, so it is never retyped.
+async fn send_idle_primary_pointer(
+    collaboration: &Arc<CollaborationStore>,
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+    store: &tend::Store,
+) -> bool {
+    let Some(prompt) = idle_primary_pointer_prompt(request) else {
+        return false;
+    };
+    if !sender_origin_vouched(request) {
+        return false;
+    }
+    let guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
+    let agents = store.by_pane(&recipient.pane).await;
+    if !collaboration
+        .launch_address_is_current(
+            &request.to,
+            recipient,
+            text_backend(backends, &recipient.pane),
+        )
+        .await
+        || !Box::pin(idle_primary_ready(
+            collaboration,
+            &agents,
+            recipient,
+            request,
+            backends,
+        ))
+        .await
+    {
+        return false;
+    }
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let Ok(tend::collaboration::turn_offer::TypedWake::Allowed {
+        reserved_at: Some(reserved_at),
+    }) = collaboration
+        .reserve_idle_primary_pointer(&request.id, recipient)
+        .await
+    else {
+        return false;
+    };
+    let quiet = collaboration.quiet_notices_waiting(recipient).await;
+    let prompt = with_quiet_notices(prompt, quiet);
+    let delivered = tend::prompt_delivery::deliver_prompt_holding(
+        guard,
+        collaboration,
+        store,
+        &agents,
+        backend,
+        tend::prompt_delivery::PromptDelivery {
+            pane: &recipient.pane,
+            socket: recipient.socket.as_deref(),
+            text: &prompt,
+            submit: true,
+            origin: Some(tend::PromptOrigin::Peer),
+        },
+    )
+    .await;
+    if matches!(
+        delivered,
+        Err(tend::prompt_delivery::DeliveryRefused::NotSent)
+    ) {
+        // Definitely nothing typed: the hook may take it, or a later scan.
+        let _ = collaboration
+            .release_typed_wake(&request.id, reserved_at)
+            .await;
+        return false;
+    }
+    if let Err(error) = collaboration.mark_notified(&request.id).await {
+        tracing::warn!(request_id = request.id, %error, "failed to persist idle primary pointer");
+    }
+    tracing::debug!(
+        request_id = request.id,
+        pane = recipient.pane,
+        submitted = ?delivered.as_ref().map(|delivery| delivery.submitted),
+        "idle primary pointer typed",
+    );
+    true
+}
+
+/// A request whose recorded caller evidence does not match its sender is
+/// never typed into a human primary on the strength of its own
+/// `user_authorized` claim; the session's hook may still offer it.
+fn sender_origin_vouched(request: &CollaborationRequest) -> bool {
+    request
+        .provenance
+        .as_ref()
+        .is_none_or(|p| p.origin_match == CollaborationOriginMatch::Matched)
+}
+
 /// How long a human primary must have sat idle before Tend types its one
 /// pointer: a person who just finished reading or is about to type keeps it.
 const IDLE_PRIMARY_QUIET: time::Duration = time::Duration::seconds(30);
 
-/// A human primary may take a typed pointer: every live row on its pane is
-/// Idle and has been for [`IDLE_PRIMARY_QUIET`], nothing waits on a person,
-/// it is not draining, and its prompt is on screen and empty. A registered
-/// session needs its own hook-reported (deterministic) Idle row; a pane whose
-/// agent has not registered yet (Codex registers only at its first prompt)
-/// has only screen evidence, which the composer read then confirms.
+/// A human primary may take a typed pointer (read under the pane guard):
+/// every live row on its pane is Idle and has been for
+/// [`IDLE_PRIMARY_QUIET`], none waits on a person, it is not draining, the
+/// session it is addressed as is still the pane's occupant, and its prompt
+/// is positively on screen and empty. A registered session needs its own
+/// hook-reported (deterministic) Idle row. A pane whose agent has not
+/// registered yet (Codex registers only at its first prompt) is re-resolved
+/// against the pane as it is now: one live row of the addressed provider in
+/// the addressed room.
 async fn idle_primary_ready(
+    collaboration: &CollaborationStore,
     agents: &[tend::state::Agent],
     recipient: &tend::collaboration::Participant,
     request: &CollaborationRequest,
@@ -1474,33 +1562,106 @@ async fn idle_primary_ready(
         .iter()
         .filter(|agent| agent.state != tend::AgentState::Stopped)
         .collect();
-    let pending = tend::collaboration::is_pending_session(&recipient.agent_session_id)
-        || tend::collaboration::is_pending_session(&request.to.agent_session_id);
-    let registered = live.iter().any(|agent| {
-        agent.session_id == recipient.agent_session_id
-            && agent
-                .state_source
-                .is_some_and(|source| source.source.is_deterministic())
-    });
-    if !(registered || pending)
+    let awaiting_person = collaboration.sessions_awaiting_person().await;
+    if live.is_empty()
         || live.iter().any(|agent| {
             agent.state != tend::AgentState::Idle
                 || now - agent.state_entered_at < IDLE_PRIMARY_QUIET
                 || tend::decision_queue::agent_needs_person(agent)
+                || awaiting_person.contains(&agent.session_id)
         })
     {
         return false;
     }
-    Box::pin(opted_in_review_composer_clear(recipient, backends)).await
+    let occupant = if tend::collaboration::is_pending_session(&recipient.agent_session_id) {
+        Box::pin(pending_occupant_current(
+            live.len(),
+            agents,
+            recipient,
+            request,
+            backends,
+        ))
+        .await
+    } else {
+        live.iter().any(|agent| {
+            agent.session_id == recipient.agent_session_id
+                && agent.kind == recipient.agent_kind
+                && agent
+                    .state_source
+                    .is_some_and(|source| source.source.is_deterministic())
+        })
+    };
+    occupant && Box::pin(idle_primary_prompt_empty(recipient, backends)).await
+}
+
+/// The unregistered pane a `pending-` request addresses, resolved again now:
+/// one live row, of the addressed provider, on a Tend-launched agent pane
+/// still in the addressed room and endpoint.
+async fn pending_occupant_current(
+    live: usize,
+    agents: &[tend::state::Agent],
+    recipient: &tend::collaboration::Participant,
+    request: &CollaborationRequest,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let pane_id = recipient.pane.clone();
+    let Some(pane) = tokio::task::spawn_blocking(move || backend.resolve_pane(&pane_id))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    live == 1
+        && tend::collaboration::pending_recipient_ready(&request.to, agents, &[pane]).is_some_and(
+            |ready| {
+                ready.agent_kind == recipient.agent_kind
+                    && ready.pane == recipient.pane
+                    && ready.socket == recipient.socket
+                    && ready.room == recipient.room
+            },
+        )
+}
+
+/// The pane's raw screen positively shows an empty, idle prompt.
+async fn idle_primary_prompt_empty(
+    recipient: &tend::collaboration::Participant,
+    backends: &[tend::SharedBackend],
+) -> bool {
+    let Some(backend) = text_backend(backends, &recipient.pane) else {
+        return false;
+    };
+    let recipient = recipient.clone();
+    tokio::task::spawn_blocking(move || {
+        backend
+            .capture_pane_on(recipient.socket.as_deref(), &recipient.pane)
+            .is_some_and(|raw| {
+                tend::worker_stop::prompt_positively_empty(&raw, recipient.agent_kind)
+            })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The one line typed into an idle human primary for a user-authorized
-/// request: a claim-by-id pointer, never the request body.
-fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> String {
-    format!(
-        "{} The user authorized delivery to this session; that grants no execute authority.",
-        mailbox_collaboration_request_prompt(request)
-    )
+/// request. Fixed wording around the daemon's own request id: nothing the
+/// sender wrote (body, labels, contract ids) reaches the terminal. `None`
+/// for an id that is not plainly safe to type.
+fn idle_primary_pointer_prompt(request: &CollaborationRequest) -> Option<String> {
+    let id = &request.id;
+    let safe = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    safe.then(|| {
+        format!(
+            "[tend:{id}] A user-authorized request is queued for this session. Claim it before acting: tend_inbox(request_id=\"{id}\") (MCP) or `tend msg accept {id} --json`, and act only on what the claim returns (it grants no execute authority)."
+        )
+    })
 }
 
 /// An opted-in human pane may have a draft even while its hooks report Idle.

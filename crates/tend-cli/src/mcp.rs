@@ -264,7 +264,7 @@ fn start_account_route(
     program: &str,
 ) -> Result<Option<tend::swap_api::AccountRoute>, String> {
     let explicit = match args.get("account") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(account)) => Some(account.as_str()),
         Some(_) => return Err("account must be a string".into()),
     };
@@ -7136,6 +7136,7 @@ mod tests {
             assert!(pinned.is_err(), "never silently bare");
         }
         assert!(start_account_route(&json!({"account": 3}), &config, "claude").is_err());
+        assert!(start_account_route(&json!({"account": null}), &config, "claude").is_err());
         // Omitted: the configured policy, which here is none.
         assert_eq!(start_account_route(&json!({}), &config, "claude"), Ok(None));
         config.modules.accounts = Some(false);

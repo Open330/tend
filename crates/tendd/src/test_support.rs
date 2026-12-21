@@ -96,6 +96,8 @@ impl PaneBackend for CollaborationWakeBackend {
 pub(crate) struct ScreenWakeBackend {
     pub(crate) inner: CollaborationWakeBackend,
     pub(crate) screen: Arc<Mutex<String>>,
+    /// Record the attempt but report the send as failed (outcome unknown).
+    pub(crate) fail_send: bool,
 }
 
 impl PaneBackend for ScreenWakeBackend {
@@ -128,7 +130,7 @@ impl PaneBackend for ScreenWakeBackend {
     }
 
     fn send_text(&self, pane_id: &str, text: &str) -> bool {
-        self.inner.send_text(pane_id, text)
+        self.inner.send_text(pane_id, text) && !self.fail_send
     }
 
     fn caps(&self) -> BackendCaps {

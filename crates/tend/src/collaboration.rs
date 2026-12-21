@@ -1414,10 +1414,12 @@ pub const MAX_REPLY_WAKE_WITHDRAWALS: usize = 16;
 /// to a daemon without it, which would silently ignore the field.
 pub const REPLY_WAKE_WITHDRAW_CAPABILITY: &str = "collaboration_reply_withdraw_v1";
 /// The daemon honours `user_authorized` on a new request: a protected
-/// primary takes it without by-id acceptance, offered at its turn boundary
-/// and never typed into its terminal. `v1` daemons (0.9.7) typed it in, so
-/// clients require `v2`.
-pub const USER_AUTHORIZED_DELIVERY_CAPABILITY: &str = "collaboration_user_authorized_v2";
+/// primary takes it without by-id acceptance, offered at its turn boundary;
+/// its body is never typed into its terminal. A primary idle at an empty
+/// prompt gets one typed claim-by-id pointer (fixed text and the request id)
+/// instead. `v1` daemons (0.9.7) typed the request in; `v2` never typed
+/// anything. Clients require `v3`, so a caller is told the current terms.
+pub const USER_AUTHORIZED_DELIVERY_CAPABILITY: &str = "collaboration_user_authorized_v3";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -4025,6 +4027,9 @@ pub struct CollaborationStore {
     turn_continuation: std::sync::atomic::AtomicBool,
     /// `collaboration.hook_transport = "primary"` (see `turn_offer.rs`).
     hook_transport: std::sync::atomic::AtomicBool,
+    /// Per session: the newest quiet notice its last digest covered, and
+    /// when (`turn_offer::NOTICE_DIGEST_REPEAT`). In memory only.
+    notice_digests: std::sync::Mutex<HashMap<String, (OffsetDateTime, OffsetDateTime)>>,
     /// Pending-pane requests whose recipient the waker found ready on its
     /// last pass, by delivery's own predicate: request id to the ready row's
     /// (pane, socket, session). Only the undelivered-wake bound reads it.
@@ -4094,6 +4099,7 @@ impl CollaborationStore {
             read_validators: Mutex::new(read_validator::ReadValidators::default()),
             turn_continuation: std::sync::atomic::AtomicBool::new(true),
             hook_transport: std::sync::atomic::AtomicBool::new(false),
+            notice_digests: std::sync::Mutex::new(HashMap::new()),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
             external_events: std::sync::Mutex::new(HashMap::new()),
@@ -4238,6 +4244,7 @@ impl CollaborationStore {
             read_validators: Mutex::new(read_validator::ReadValidators::default()),
             turn_continuation: std::sync::atomic::AtomicBool::new(true),
             hook_transport: std::sync::atomic::AtomicBool::new(false),
+            notice_digests: std::sync::Mutex::new(HashMap::new()),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
             external_events: std::sync::Mutex::new(HashMap::new()),
