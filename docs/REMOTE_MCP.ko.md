@@ -39,8 +39,9 @@ allow_session_followup = true   # 기본값 false
   메시지처럼 쉬고 있는 입력창에만 전달합니다. 일하는 중이거나 권한·선택 창이 떠 있으면
   기다립니다.
 - **상태.** `delivered`(전달됨, `delivered_at`), `accepted`(보관 중: `phase`가
-  `reserving` 감사 기록을 쓰는 중, `queued_until_idle` 일하는 중, `host_unreachable`
-  host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
+  `reserving` 감사 기록을 쓰는 중, `queued_until_idle` 일하는 중이거나 같은 session에
+  먼저 보낸 후속 지시를 기다림, `waiting_on_conflict` 다른 agent의 작업과 겹쳐 기다림,
+  `host_unreachable` host 오프라인, `dispatching` host에 넘기는 중이라 답을 기다림, `handed_off` 그
   session의 mailbox에 들어가 다음에 쉴 때 전달), `failed`(아무에게도 안 감,
   `reason`), `unknown`(host에 갔을 수도 있지만 host가 어떻게 됐는지 답하지 못함).
   host에는 한 번만 넘기고 자동으로 다시 보내지 않습니다. host가 요청을 돌려주거나
@@ -52,6 +53,17 @@ allow_session_followup = true   # 기본값 false
   키로 새 후속 지시를 보냅니다.
   질문이 없는 idle session도 바로 받습니다. 보관된 것은 `get_followup`으로 나중에
   확인합니다. 6시간 안에 넘기지 못하면 `expired`로 실패합니다.
+- **다른 agent가 같은 파일을 잡고 있으면 기다립니다.** 후속 지시는 execute 요청이라,
+  다른 agent의 열린 execute 요청이 그 session 폴더의 파일을 잡고 있으면 host mailbox가
+  아무것도 저장하기 전에 거절합니다. 이 거절은 문구가 아니라 종류로 구분하므로 실패로
+  끝내지 않고 `accepted`, `waiting_on_conflict`로 두고 `conflict`(`waiting_since`,
+  `attempts`, `next_retry_at`)를 붙입니다. 30초에서 10분까지 두 배씩 늘어나는 간격(지터
+  포함)으로 원래 `expires_at`까지 Tend가 알아서 다시 넘깁니다. 같은 id·dispatch id·키·
+  본문·session·기기로만 다시 넘기고(host 이름이 다른 기기를 가리키면 `host_refused`),
+  넘길 때마다 권한·설정·session·idle을 다시 확인합니다. 다른 agent의 점유를 무시하지
+  않고, 기기에는 그 요청 id나 경로를 보여 주지 않습니다. 같은 session으로 가는 후속
+  지시는 받은 순서대로 갑니다. 다시 보내지 말고, 재시도할 때는 같은 `idempotency_key`를
+  씁니다. `unknown`은 처음엔 바로, 그다음엔 점점 긴 간격(최대 30분)으로 다시 읽습니다.
 - **기다리는 agent에게 답하기.** `list_decisions`, `get_home`, `get_decision`의 기다리는
   agent 항목(`kind: agent_waiting`, `id`는 `session_id`)에는 `answer_with`로
   `send_followup`과 host, `session_id`가 붙습니다. `answer_decision`으로 답하면 거절하고

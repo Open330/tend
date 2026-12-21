@@ -6179,7 +6179,12 @@ impl CollaborationStore {
     /// Operator housekeeping: mark every request still `Queued` (never
     /// claimed) and created before `cutoff` as `Expired`, and return them.
     /// Human decisions are protected, including recovery questions: expiring
-    /// them would strand their still-open parent without an answer.
+    /// them would strand their still-open parent without an answer. So is an
+    /// actively interrupted original (`binding_unavailable`,
+    /// `worker_launch_closed` after a wake, ...): recovery owns it, and the
+    /// only operator close is `retire_request` with evidence. This matches
+    /// `health().stale_queued`, so the summary never offers an expiry that
+    /// the explicit single or bulk expiry would then refuse, or vice versa.
     /// Covers what nobody else can close: a sender may cancel only its own
     /// request, and the sender of a request stuck for weeks is usually an
     /// agent session that no longer exists. `dry_run` reports without
@@ -6210,6 +6215,7 @@ impl CollaborationStore {
             .filter(|r| {
                 r.status == RequestStatus::Queued
                     && !r.needs_human_response()
+                    && !r.peer_interrupted()
                     && r.created_at < cutoff
                     && (!quiet_only || r.is_undelivered_quiet_notice())
                     && request_id.is_none_or(|id| r.id == id)
@@ -9892,6 +9898,161 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one home, every direction of the rule
+    async fn a_pathless_execute_request_in_home_reserves_nothing_but_checkouts_still_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::paths::canonicalize(dir.path()).unwrap();
+        let tend = home.join("personal/tend");
+        std::fs::create_dir_all(tend.join(".git")).unwrap();
+        std::fs::create_dir_all(tend.join("src")).unwrap();
+        let nested = tend.join(".claude/worktrees/wt");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
+        std::fs::create_dir_all(home.join("notes")).unwrap();
+        std::os::unix::fs::symlink(&tend, home.join("personal/muxa")).unwrap();
+        let _home = execute_overlap::set_test_home(home.clone());
+
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("%1", "lead");
+        let at = |pane: &str, session: &str, cwd: &std::path::Path| {
+            let mut agent = participant(pane, session);
+            agent.cwd = Some(cwd.to_string_lossy().into_owned());
+            agent
+        };
+        let task = |paths: &[&str]| NewRequest {
+            kind: RequestKind::Task,
+            work_mode: WorkMode::Execute,
+            body: "edit".into(),
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            ..NewRequest::default()
+        };
+        let overlap_with = |result: &Result<CollaborationRequest, CollaborationError>, id: &str| matches!(result, Err(CollaborationError::PathOverlap { request_id, .. }) if request_id == id);
+
+        // A checkout under home holds its whole tree.
+        let held = store
+            .create(lead.clone(), at("%2", "tend", &tend.join("src")), task(&[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            held.execute_scope.as_deref(),
+            Some(&[tend.to_string_lossy().into_owned()][..])
+        );
+        // Home itself, a pathless request: no implicit reservation, so the
+        // checkout below does not block it, nor do two home agents each other.
+        let home_a = at("%3", "home-a", &home);
+        let home_b = at("%4", "home-b", &home);
+        let free = store
+            .create(lead.clone(), home_a.clone(), task(&[]))
+            .await
+            .unwrap();
+        assert_eq!(free.execute_scope.as_deref(), Some(&[][..]));
+        store
+            .create(lead.clone(), home_b.clone(), task(&[]))
+            .await
+            .unwrap();
+        // ...and the open home requests block nobody under home.
+        store
+            .create(
+                lead.clone(),
+                at("%5", "notes", &home.join("notes")),
+                task(&[]),
+            )
+            .await
+            .unwrap();
+        // Named paths from home still reserve, through a symlink too.
+        for paths in [["personal/tend/src"], ["personal/muxa/src/lib.rs"]] {
+            let named = store
+                .create(lead.clone(), home_b.clone(), task(&paths))
+                .await;
+            assert!(overlap_with(&named, &held.id), "{paths:?}: {named:?}");
+        }
+        // A cwd inside the checkout, directly or through the symlink, is the
+        // checkout: blocked as before.
+        for cwd in [tend.join("src"), home.join("personal/muxa")] {
+            let inside = store
+                .create(lead.clone(), at("%6", "inside", &cwd), task(&[]))
+                .await;
+            assert!(overlap_with(&inside, &held.id), "{cwd:?}: {inside:?}");
+        }
+        // A linked worktree nested in the checkout is its own checkout.
+        store
+            .create(lead.clone(), at("%7", "nested", &nested), task(&[]))
+            .await
+            .unwrap();
+        // The holder's own queue is never compared.
+        store
+            .create(lead.clone(), at("%2", "tend", &tend), task(&[]))
+            .await
+            .unwrap();
+
+        // A request queued in a home pane reserves nothing; a session in
+        // the held checkout cannot adopt it, one in home can.
+        let queued = store
+            .create(
+                lead.clone(),
+                at("%12", "pending-pane:default:%12", &home),
+                task(&[]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued.execute_scope.as_deref(), Some(&[][..]));
+        assert!(store
+            .claim_for(&at("%12", "in-checkout", &tend))
+            .await
+            .unwrap()
+            .is_empty());
+        let adopted = store.claim_for(&at("%12", "in-home", &home)).await.unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].execute_scope.as_deref(), Some(&[][..]));
+
+        // Rows stored before this rule, one reserving all of home and one
+        // with no stored scope: neither holds anything now.
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let legacy = store
+            .create(lead.clone(), at("%8", "legacy", &home), task(&[]))
+            .await
+            .unwrap();
+        let unscoped = store
+            .create(lead.clone(), at("%9", "unscoped", &home), task(&[]))
+            .await
+            .unwrap();
+        let above = home.parent().unwrap();
+        let ancestor = store
+            .create(lead.clone(), at("%13", "ancestor", above), task(&[]))
+            .await
+            .unwrap();
+        assert_eq!(ancestor.execute_scope.as_deref(), Some(&[][..]));
+        {
+            let mut rows = store.requests.write().await;
+            rows.get_mut(&legacy.id).unwrap().execute_scope =
+                Some(vec![home.to_string_lossy().into_owned()]);
+            rows.get_mut(&unscoped.id).unwrap().execute_scope = None;
+            rows.get_mut(&ancestor.id).unwrap().execute_scope =
+                Some(vec![above.to_string_lossy().into_owned()]);
+        }
+        let fresh = store
+            .create(
+                lead.clone(),
+                at("%10", "fresh", &home.join("notes")),
+                task(&[]),
+            )
+            .await
+            .unwrap();
+        // Home named explicitly, or a glob with no literal prefix, still
+        // reserves it, so it meets that one.
+        for paths in [["."], ["/*"]] {
+            let explicit = store
+                .create(lead.clone(), at("%11", "explicit", &home), task(&paths))
+                .await;
+            assert!(
+                overlap_with(&explicit, &fresh.id),
+                "{paths:?}: {explicit:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_session_adopting_a_pending_execute_request_must_be_able_to_reserve_it() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
@@ -12415,6 +12576,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_skips_active_interrupted_originals_in_preview_execute_single_and_bulk() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let sender = participant("%1", "sender");
+        let recipient = participant("%2", "recipient");
+        let mut make = Vec::new();
+        for body in ["binding gone", "launch closed after wake", "ordinary"] {
+            make.push(
+                mailbox
+                    .create(
+                        sender.clone(),
+                        recipient.clone(),
+                        NewRequest {
+                            body: body.into(),
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let interrupt = |request: &CollaborationRequest, reason: &str, active: bool| {
+            let mut request = request.clone();
+            request.interruption = Some(PeerInterruption {
+                request_id: request.id.clone(),
+                reason: reason.into(),
+                active,
+                observed_at: request.created_at,
+                reset_at: None,
+                action_request_id: None,
+                decision: None,
+                healthy_since: None,
+                reason_since: None,
+            });
+            request
+        };
+        let binding = interrupt(&make[0], "binding_unavailable", true);
+        let launch = interrupt(&make[1], spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE, true);
+        // An inactive (reset) episode is ordinary queued work again.
+        let ordinary = interrupt(&make[2], "binding_unavailable", false);
+        mailbox
+            .commit_request_rows(&[binding.clone(), launch.clone(), ordinary.clone()])
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+        let before = mailbox.requests.read().await.clone();
+
+        for held in [&binding, &launch] {
+            for dry_run in [true, false] {
+                assert!(
+                    mailbox
+                        .expire_queued_filtered(future, dry_run, false, Some(&held.id))
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "explicit expiry must not close {} (dry_run={dry_run})",
+                    held.id
+                );
+            }
+        }
+        assert_eq!(*mailbox.requests.read().await, before);
+
+        let preview = mailbox.expire_queued_before(future, true).await.unwrap();
+        assert_eq!(
+            preview.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            [&ordinary.id]
+        );
+        let expired = mailbox.expire_queued_before(future, false).await.unwrap();
+        assert_eq!(
+            expired.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            [&ordinary.id]
+        );
+        assert_eq!(expired[0].status, RequestStatus::Expired);
+        let rows = mailbox.requests.read().await;
+        assert_eq!(rows[&binding.id], binding);
+        assert_eq!(rows[&launch.id], launch);
+        drop(rows);
+
+        // Retire with evidence stays the operator's close for them.
+        let retired = mailbox
+            .retire_request(&binding.id, "verified handoff", "update:1", false)
+            .await
+            .unwrap();
+        assert_eq!(retired.status, RequestStatus::Cancelled);
+    }
+
+    #[tokio::test]
     async fn sender_can_list_and_cancel_only_unclaimed_requests() {
         let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
         let sender = participant("%1", "sender");
@@ -14399,6 +14646,7 @@ mod purpose_promote_tests;
 mod recipient_slot_tests;
 mod recovery;
 pub mod redact;
+pub mod refusal;
 mod retirement;
 pub mod sender_follow;
 pub mod start_failed;

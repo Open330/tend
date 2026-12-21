@@ -140,7 +140,7 @@ only once it sees the session idle. A host whose tend predates this
 | `state` | Meaning | Also |
 | --- | --- | --- |
 | `delivered` | the session got it | `delivered_at` |
-| `accepted` | kept, not delivered yet | `phase`: `reserving` (stored, its audit line not yet written; never sent from here), `queued_until_idle` (the session is working or waiting on a prompt), `host_unreachable` (offline; delivered after it reconnects), `dispatching` (being handed to the host; the host's answer is not in yet), `handed_off` (in that session's mailbox, delivered at its next idle turn); `expires_at` until it is dispatched |
+| `accepted` | kept, not delivered yet | `phase`: `reserving` (stored, its audit line not yet written; never sent from here), `queued_until_idle` (the session is working or waiting on a prompt, or an earlier follow-up to it goes first), `waiting_on_conflict` (see below), `host_unreachable` (offline; delivered after it reconnects), `dispatching` (being handed to the host; the host's answer is not in yet), `handed_off` (in that session's mailbox, delivered at its next idle turn); `expires_at` until it is dispatched |
 | `failed` | delivered to nobody, by the host's word or before anything was sent | `reason`, `detail`, and for an ended or replaced session `handoff` |
 | `unknown` | it may have reached the host, and the host cannot say what became of it | `detail`; Tend keeps asking the host for a day and moves it to `delivered` or `failed` if the host answers |
 
@@ -150,11 +150,14 @@ handed off within 6 hours), `host_unsupported`, `host_refused`, `revoked`
 (the client lost `operate`, or follow-ups were turned off, before it was
 dispatched), `undeliverable` (the host's mailbox closed it unread) or
 `audit_unavailable`. **A follow-up is handed to the host once and never
-sent again automatically.** Only the host's own answer settles that send:
+sent again automatically**, except after the host's definite conflict
+refusal (below). Only the host's own answer settles that send:
 its request (then `handed_off` or `delivered`) or its refusal (`failed`,
 `host_refused`). A send with any other outcome (an error, a timeout, a lost
 answer, tendd stopping mid-send) may still commit on the host, so it is
-`unknown`: Tend reads the request back by its dispatch id, on the machine
+`unknown`: Tend reads the request back by its dispatch id (at once, then
+after a growing wait: up to a minute for a handed-off one, half an hour for
+an `unknown` one), on the machine
 (Fleet node) the hand-off was authorized for (a remote host that reports no
 node identity is never sent to: `failed`, `host_unsupported`), and moves it
 to `delivered`
@@ -166,6 +169,25 @@ follow-up with a new key. An idle session gets it at once, also one that asked
 no question: `send_followup` then answers `delivered`. Otherwise it answers
 `accepted`; read the state later with `get_followup` (Tend moves queued
 follow-ups every few seconds).
+
+**Another agent's hold: it waits.** A follow-up is an execute request, so
+the host's mailbox refuses it, before storing anything, while another
+agent's open execute request holds files the session's folder covers. That
+refusal is definite and typed (not read from its wording), so the follow-up
+does not fail: it stays `accepted` with phase `waiting_on_conflict` and
+`conflict` (`waiting_since`, `attempts`, `next_retry_at`), and Tend offers
+it again by itself after a wait that doubles from 30 seconds to 10 minutes,
+with jitter, until its original `expires_at` (then `failed`, `expired`).
+Each offer is the same follow-up: same id, dispatch id, key, text, session
+and machine (if the host name now reaches another machine: `failed`,
+`host_refused`), checked again like any hand-off (access, the switch, the
+session still there, still idle). It never overrides the other agent's hold,
+and the device never sees the holder's request or paths. Follow-ups to one
+session go in the order they were accepted, so a later one waits for an
+earlier one waiting on a conflict (or, for ten minutes, for an earlier one
+whose send is `unknown`, which may still commit). Do not send it again; to retry, reuse
+the same `idempotency_key`. A refusal that the host could not reserve the
+session's files at all is `failed`, `host_refused`.
 
 **Ended or replaced: hand it off yourself.** A follow-up is never re-routed.
 The answer's `handoff` says so and lists the ways on: start new work with

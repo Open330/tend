@@ -203,6 +203,17 @@ impl Store {
         )
     }
 
+    /// Whether [`Self::apply`] on any operator board could change `actor`'s
+    /// marks: false only when the actor has no mark either step reads
+    /// ([`evaluation_reads`]), so evaluating them would write nothing.
+    pub(super) async fn needs_evaluation(&self, actor: &str) -> bool {
+        self.operators
+            .lock()
+            .await
+            .get(actor)
+            .is_some_and(|marks| marks.iter().any(|(key, mark)| evaluation_reads(key, mark)))
+    }
+
     fn recent_suggestion(operators: &Operators, actor: &str, now: OffsetDateTime) -> bool {
         operators
             .get(actor)
@@ -432,6 +443,20 @@ fn record_wakes(
         }
     }
     changed
+}
+
+/// Whether an operator board's evaluation ([`Store::apply`]) may read and
+/// change this mark. Only three kinds are known to be left alone: a project
+/// snooze that already woke ([`record_wakes`] skips it; [`rekey_marks`]
+/// never reads a `snooze:` key), a dismissed agent (`seen-agent:`, never a
+/// card's key) and the Older suggestion. Anything else (a waiting snooze, a
+/// Later or Dismiss seen card mark that may hold a pre-keys revision, an
+/// unknown key) reads as needing evaluation.
+fn evaluation_reads(key: &str, mark: &Mark) -> bool {
+    match &mark.snooze {
+        Some(snooze) => !(key.starts_with("snooze:") && snooze.wake.is_some()),
+        None => !(key == "suggest:older" || key.starts_with("seen-agent:")),
+    }
 }
 
 pub(crate) fn cards<'a>(board: &'a Value, lane: &str) -> impl Iterator<Item = &'a Value> {
@@ -3788,6 +3813,106 @@ mod tests {
         assert!(rows
             .iter()
             .any(|card| card["id"] == "remote-approval" && card["mine"] == false));
+    }
+
+    /// The marks an operator board's evaluation is skipped for are exactly
+    /// the ones it leaves unchanged: with only those, evaluating on a board
+    /// with a new card in the snoozed project, a keyed card of a dismissed
+    /// agent's id and every pre-keys revision writes nothing. A waiting
+    /// snooze, a Later or Dismiss seen card mark (which may hold a pre-keys
+    /// revision) or an unknown key needs it.
+    #[tokio::test]
+    async fn an_evaluation_is_skipped_only_when_it_would_change_no_mark() {
+        let stored = |id: &str| {
+            let mut card = keyed_review(id, false, "unused");
+            card["entry"].as_object_mut().unwrap().remove("card_keys");
+            card
+        };
+        let before = Activity::read(&one_lane_board(vec![stored("r")]));
+        let mut woke = before.snooze("p");
+        woke.returned(Wake {
+            reason: "your_turn".into(),
+            at: OffsetDateTime::now_utc(),
+        });
+        let inert = || {
+            HashMap::from([
+                (
+                    format!("snooze:{}", public_id("r")),
+                    Mark {
+                        snooze: Some(woke.clone()),
+                        until: Some(OffsetDateTime::now_utc() - Duration::hours(1)),
+                        ..Mark::default()
+                    },
+                ),
+                (
+                    "seen-agent:s".to_owned(),
+                    Mark {
+                        revision: revision(&stored("s")),
+                        ..Mark::default()
+                    },
+                ),
+                (
+                    "suggest:older".to_owned(),
+                    Mark {
+                        until: Some(OffsetDateTime::now_utc() + Duration::days(1)),
+                        ..Mark::default()
+                    },
+                ),
+            ])
+        };
+        let store = Store::open(None).unwrap();
+        assert!(!store.needs_evaluation("owner").await);
+        store
+            .operators
+            .lock()
+            .await
+            .insert("owner".into(), Marks::new());
+        assert!(!store.needs_evaluation("owner").await);
+        store.operators.lock().await.insert("owner".into(), inert());
+        assert!(!store.needs_evaluation("owner").await);
+        let saved = |store: &Store| {
+            let store = store.clone();
+            async move { serde_json::to_value(&store.operators.lock().await["owner"]).unwrap() }
+        };
+        let kept = saved(&store).await;
+        let mut asked = keyed_review("q", false, "kq");
+        asked["entry"] = json!({"kind": "human_request", "request_id": "q",
+            "from_session_id": "s", "body": "Merge it?",
+            "card_keys": {"revision": "kq", "updates": "uq"}});
+        let changed = one_lane_board(vec![
+            keyed_review("r", false, "k-r"),
+            keyed_review("s", false, "k-s"),
+            asked,
+        ]);
+        store.apply(changed.clone(), "owner", false, None).await;
+        assert_eq!(saved(&store).await, kept);
+
+        // Each mark an evaluation may change needs one, and does change.
+        let waiting = Mark {
+            snooze: Some(before.snooze("p")),
+            ..Mark::default()
+        };
+        let pre_keys = |id: &str| Mark {
+            revision: revision(&stored(id)),
+            ..Mark::default()
+        };
+        for (key, mark, moves) in [
+            (format!("snooze:{}", public_id("r")), waiting.clone(), true),
+            ("r".to_owned(), pre_keys("r"), true),
+            (seen::card_key(&public_id("r")), pre_keys("r"), true),
+            ("r".to_owned(), waiting, true),
+            ("unknown".to_owned(), Mark::default(), false),
+        ] {
+            let store = Store::open(None).unwrap();
+            let mut marks = inert();
+            marks.insert(key.clone(), mark);
+            store.operators.lock().await.insert("owner".into(), marks);
+            assert!(store.needs_evaluation("owner").await, "{key}");
+            assert!(!store.needs_evaluation("other").await, "{key}");
+            let kept = saved(&store).await;
+            store.apply(changed.clone(), "owner", false, None).await;
+            assert_eq!(saved(&store).await != kept, moves, "{key}");
+        }
     }
 }
 

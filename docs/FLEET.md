@@ -391,6 +391,31 @@ sooner. The sender never reads more often than it did at the fixed 15 s.
 Changes that send no signal reach a phone within 60 s instead of 15 s. These
 include a review filed on any host, and a pane title or a working agent's
 progress, which change a host's snapshot but not Your turn.
+Before it counts badges, each read evaluates snoozes on the operator's own
+board, as device Home does. Building that board reads every host's queue again,
+so it is skipped when the operator has no mark an evaluation reads (no waiting
+snooze, no Later or Dismiss seen card mark): that evaluation would write
+nothing. Otherwise it reuses the 100-card board the operator's own Home read
+built within the reuse window, or builds one. The sender
+evaluates once per operator, not once per device scope. If one operator has
+both an operate device and a decide-only device, the read evaluates snoozes
+once and then builds each scope's view. Every view comes after every wake is
+saved, so neither badge misses a woken snooze. The evaluation never stands in
+for the alert page (limit 500).
+
+The push layer itself does not reuse the alert page (limit 500) as the badge's
+page. The manager reuse above already covers that, and only where it is provably
+equivalent. The alert read and the badge board's device read both leave
+external cards out, so they ask for the same filter. When the alert page holds
+the whole queue (nothing cut and every source read) and fits in 100 rows, it
+answers the board's read. That holds only for the same host's connection, within
+the same reuse window, and only until a mailbox revision, agent transition,
+snapshot change or write. A cut page or a partial host means a fresh read at
+100. The board's operator reads (the ordinary-only and external-only pages)
+ask for a different filter, so they are never answered from the alert page. An
+older relay without the decision-queue capability is read from its mailbox on
+every read: nothing is shared, and nothing is missed.
+
 Interactive reads (Home, `/api/decisions`, the apps) are not paced and keep
 the reuse rules above. Neither are failures: an unreadable host is read
 again every 15 s.

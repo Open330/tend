@@ -120,6 +120,14 @@ impl HomeSources {
         self.later.apply(board, actor, decide_only, person).await
     }
 
+    /// Whether [`Self::operator_board`] could change `actor`'s marks on any
+    /// board ([`super::later::Store::needs_evaluation`]). False means an
+    /// evaluation would write nothing, so a reader may skip building the
+    /// board for it.
+    pub(crate) async fn snoozes_need_evaluation(&self, actor: &str) -> bool {
+        self.later.needs_evaluation(actor).await
+    }
+
     pub(crate) async fn suggested_older(&self, actor: &str) -> bool {
         self.later.suggested_older(actor).await
     }

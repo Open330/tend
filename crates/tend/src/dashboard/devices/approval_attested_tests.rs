@@ -58,7 +58,7 @@ async fn approval_card(remote: &CollaborationStore) -> String {
 
 /// `capable`: mini's relay verifies attested approvals. `trusted`: it
 /// trusts this dashboard's hub key.
-async fn rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig {
+async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig {
     let (hub_dir, target_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let hub = TrustPaths::in_dir(hub_dir.path(), hub_dir.path().join("host-id"));
     let hub_node = crate::fleet::load_or_create_node_id(&hub.node_id).unwrap();
@@ -211,7 +211,7 @@ fn key() -> String {
 
 #[tokio::test]
 async fn an_operate_device_approves_a_card_on_another_host_as_the_owner() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
     let submission = key();
     let generation = rig.generation().await;
@@ -248,7 +248,7 @@ async fn an_operate_device_approves_a_card_on_another_host_as_the_owner() {
 
 #[tokio::test]
 async fn a_decline_is_recorded_with_its_reason() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
     let generation = rig.generation().await;
     let (status, out) = rig
@@ -270,13 +270,13 @@ async fn a_decline_is_recorded_with_its_reason() {
 
 #[tokio::test]
 async fn devices_without_operate_and_observe_only_hosts_keep_the_refusal() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (decide, _) = pair_with(&rig.app, "tablet", Some("decide"), Some("decide")).await;
     let (status, out) = rig.approve(&decide, "approved", &key()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
     assert!(out["error"].as_str().unwrap().contains("operate"), "{out}");
 
-    let observe = rig(true, true, HostAccessMode::Observe).await;
+    let observe = approval_rig(true, true, HostAccessMode::Observe).await;
     let (token, _) = pair_with(&observe.app, "phone", Some("operate"), Some("operate")).await;
     let (status, out) = observe.approve(&token, "approved", &key()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
@@ -287,7 +287,7 @@ async fn devices_without_operate_and_observe_only_hosts_keep_the_refusal() {
 
 #[tokio::test]
 async fn an_older_or_untrusting_host_is_told_what_to_do_and_nothing_is_sent() {
-    let older = rig(false, true, HostAccessMode::Control).await;
+    let older = approval_rig(false, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&older.app, "phone", Some("operate"), Some("operate")).await;
     let (status, out) = older.approve(&token, "approved", &key()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
@@ -297,7 +297,7 @@ async fn an_older_or_untrusting_host_is_told_what_to_do_and_nothing_is_sent() {
         .contains("upgrade tend on mini"));
     assert!(older.sent().is_empty());
 
-    let untrusting = rig(true, false, HostAccessMode::Control).await;
+    let untrusting = approval_rig(true, false, HostAccessMode::Control).await;
     let (token, _) = pair_with(&untrusting.app, "phone", Some("operate"), Some("operate")).await;
     let (status, out) = untrusting.approve(&token, "approved", &key()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
@@ -309,7 +309,7 @@ async fn an_older_or_untrusting_host_is_told_what_to_do_and_nothing_is_sent() {
 
 #[tokio::test]
 async fn a_hub_removed_from_the_hosts_trust_is_refused_there() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
     oa::TrustedHubs::default()
         .save(&rig.target.trusted_hubs)
@@ -326,7 +326,7 @@ async fn a_hub_removed_from_the_hosts_trust_is_refused_there() {
 
 #[tokio::test]
 async fn a_plain_answer_or_a_missing_key_is_not_an_approval() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
     let (status, out) = rig
         .answer(&token, json!({"answer": "yes go ahead", "host": "mini"}))
@@ -349,7 +349,7 @@ async fn a_plain_answer_or_a_missing_key_is_not_an_approval() {
 
 #[tokio::test]
 async fn an_answer_at_the_host_first_wins() {
-    let rig = rig(true, true, HostAccessMode::Control).await;
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
     let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
     let generation = rig.generation().await;
     rig.remote

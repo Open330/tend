@@ -8,11 +8,16 @@
 // still leaves what it saw):
 //   <ms> start                 connected, before the first fetch
 //   <ms> loaded                the first fleet snapshot is applied
-//   <ms> shown <n>             bench-answer-<n> is in the chat
+//   <ms> shown <n>             bench-answer-<n> is in the chat (also b<n>)
+//   <ms> shown q<n>            bench-question-<n> is
+//   <ms> shown s<at>           a line that is exactly "bench-same" is; <at>
+//                              is its time in ms (the turn's response time)
+//   <ms> dup <key>             a line it already counted is in the chat twice
+//   <ms> order <key> …         before the stop: every key, in chat order
 //   <ms> link = <state>        the live signal changed (live, off, down N, unsupported)
 //   <ms> problem = <text>      the line over the composer (`= none` when it clears)
 //   <ms> stop <why>            done, signal or not-loaded; the last line
-// Only `shown` has three fields, so a report that reads `<ms> shown <n>` by
+// Only `shown` and `dup` have three fields (`order` has more), so a report that reads `<ms> shown <n>` by
 // field count (the first version) still reads this file.
 // Exit status: 0 when the chat loaded, 2 when it never did, 3 when the out
 // file cannot be written, 128+signal on SIGINT/SIGTERM.
@@ -60,7 +65,8 @@ enum LiveBench {
             let store = ChatStore(prefs: prefs, archive: nil)
             store.connect(Pairing(origin: origin, token: token))
             write("start")
-            var shown = Set<String>()
+            // How many lines carry each key so far.
+            var counted: [String: Int] = [:]
             var loaded = false
             var link = LiveBench.describe(store.link)
             var problem: String?
@@ -78,12 +84,20 @@ enum LiveBench {
                     problem = store.problem
                     write("problem = \(problem.map(LiveBench.oneLine) ?? "none")")
                 }
-                for message in store.messages where message.text.hasPrefix("bench-answer-") && !shown.contains(message.text) {
-                    shown.insert(message.text)
-                    write("shown \(message.text.dropFirst("bench-answer-".count))")
+                var seen: [String: Int] = [:]
+                for message in store.messages {
+                    guard let key = LiveBench.key(message) else { continue }
+                    seen[key, default: 0] += 1
+                }
+                for (key, count) in seen.sorted(by: { $0.key < $1.key }) {
+                    let before = counted[key, default: 0]
+                    if before == 0 { write("shown \(key)") }
+                    if count > max(before, 1) { write("dup \(key)") }
+                    counted[key] = max(before, count)
                 }
                 try? await Task.sleep(for: .milliseconds(20))
             }
+            write("order " + store.messages.compactMap(LiveBench.key).joined(separator: " "))
             store.stop()
             write("stop \(LiveBench.stopSignal != nil ? "signal" : loaded ? "done" : "not-loaded")")
             try? file.close()
@@ -105,6 +119,22 @@ enum LiveBench {
         case .down(let failures): "down \(failures)"
         case .unsupported: "unsupported"
         }
+    }
+
+    /// "bench-answer-7" → "7", "bench-answer-b7" → "b7", "bench-question-3: …"
+    /// → "q3", "bench-same" → "s" and its time in ms.
+    static func key(_ message: ChatMessage) -> String? {
+        let text = message.text
+        if text == "bench-same" { return "s\(Int64((message.at.timeIntervalSince1970 * 1000).rounded()))" }
+        for (prefix, tag) in [("bench-answer-", ""), ("bench-question-", "q")] {
+            guard let range = text.range(of: prefix) else { continue }
+            var rest = text[range.upperBound...]
+            var mark = tag
+            if tag.isEmpty, rest.first == "b" { mark = "b"; rest = rest.dropFirst() }
+            let digits = rest.prefix(while: \.isNumber)
+            if !digits.isEmpty { return mark + digits }
+        }
+        return nil
     }
 
     private static func oneLine(_ text: String) -> String {

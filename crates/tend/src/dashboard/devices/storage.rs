@@ -518,8 +518,9 @@ impl Storage {
         for row in rows {
             let record = row.map_err(io::Error::other)?;
             out.push(
-                serde_json::from_str(&record)
-                    .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?,
+                serde_json::from_str::<super::followup::Followup>(&record)
+                    .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?
+                    .loaded(),
             );
         }
         Ok(out)
@@ -528,7 +529,7 @@ impl Storage {
     /// Write one follow-up as it is now (insert or replace). A new one with
     /// a (device, key) already stored fails.
     pub(super) fn put_followup(&self, followup: &super::followup::Followup) -> io::Result<()> {
-        let record = serde_json::to_string(followup).map_err(io::Error::other)?;
+        let record = serde_json::to_string(&followup.stored()).map_err(io::Error::other)?;
         self.connection()?
             .execute(
                 "INSERT INTO device_followups (id, device_id, key, record, updated_at) \

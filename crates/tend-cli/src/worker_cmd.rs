@@ -791,6 +791,180 @@ mod tests {
     }
 
     #[test]
+    fn json_dry_run_adds_an_exact_bounded_selection_without_changing_the_plan() {
+        use clap::Parser;
+        use tend::collaboration::WorkerDrainPlan;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: Action,
+        }
+        let mut plan = WorkerDrainPlan {
+            candidates: vec![
+                drain_candidate("a", true, "eligible", Some(30)),
+                drain_candidate("b", false, "busy", Some(90)),
+                drain_candidate("c", true, "eligible", None),
+                drain_candidate("d", true, "eligible", Some(70)),
+                drain_candidate("e", false, "primary", Some(99)),
+                drain_candidate("f", true, "eligible", Some(50)),
+            ],
+        };
+        limit_plan(&mut plan, Some(2));
+        let before = serde_json::to_value(&plan).unwrap();
+        let selection = prune_selection(&plan, 24, true, Some(2));
+        assert_eq!(selection.session_ids, ["d", "f"], "longest idle first");
+        assert_eq!(selection.deferred_session_ids, ["a", "c"], "errored last");
+        assert_eq!(
+            (
+                selection.candidates,
+                selection.eligible,
+                selection.deferred_by_limit,
+                selection.kept,
+                selection.primary
+            ),
+            (6, 2, 2, 1, 1)
+        );
+        assert!(selection.dry_run);
+        assert_eq!(
+            selection.execute_argv.as_deref().unwrap(),
+            [
+                "tend",
+                "workers",
+                "prune",
+                "--idle-hours",
+                "24",
+                "--error",
+                "--session-id",
+                "d",
+                "--session-id",
+                "f",
+                "--execute"
+            ]
+        );
+        assert_eq!(
+            selection.execute_command.as_deref(),
+            Some(
+                "tend workers prune --idle-hours 24 --error \
+                 --session-id d --session-id f --execute"
+            )
+        );
+        // Additive: every existing key is still there, byte for byte.
+        let output = serde_json::to_value(PlanOutput {
+            plan: &plan,
+            selection,
+        })
+        .unwrap();
+        assert_eq!(output["candidates"], before["candidates"]);
+        assert_eq!(output["selection"]["eligible"], 2);
+        assert_eq!(output["selection"]["limit"], 2);
+
+        // The printed argv re-parses into exactly the fenced selection, and
+        // never with a limit or anything broader.
+        let argv = prune_selection(&plan, 24, false, Some(2))
+            .execute_argv
+            .unwrap();
+        assert!(!argv.contains(&"--error".to_string()));
+        let Action::Prune {
+            session_ids,
+            limit,
+            execute,
+            error,
+            idle_hours,
+            ..
+        } = TestCli::try_parse_from(&argv[1..]).unwrap().action
+        else {
+            panic!("expected prune")
+        };
+        assert_eq!(
+            (session_ids, limit, execute, error, idle_hours),
+            (
+                vec!["d".to_string(), "f".to_string()],
+                None,
+                true,
+                false,
+                24
+            )
+        );
+    }
+
+    #[test]
+    fn json_dry_run_selection_is_empty_and_inert_when_nothing_is_eligible() {
+        use tend::collaboration::WorkerDrainPlan;
+        let plan = WorkerDrainPlan {
+            candidates: vec![
+                drain_candidate("b", false, "busy", Some(1)),
+                drain_candidate("p", false, "primary", Some(5)),
+            ],
+        };
+        let selection = prune_selection(&plan, 48, false, None);
+        assert!(selection.session_ids.is_empty());
+        assert!(selection.execute_argv.is_none() && selection.execute_command.is_none());
+        assert_eq!((selection.kept, selection.primary), (1, 1));
+        let empty = prune_selection(&WorkerDrainPlan { candidates: vec![] }, 24, false, None);
+        assert_eq!(empty.candidates, 0);
+        assert!(empty.execute_command.is_none());
+    }
+
+    #[test]
+    fn printed_prune_command_quotes_unusual_session_ids() {
+        use tend::collaboration::WorkerDrainPlan;
+        assert_eq!(shell_word("019a-b_c.d:e"), "019a-b_c.d:e");
+        assert_eq!(shell_word("a b"), "'a b'");
+        assert_eq!(shell_word("x';rm -rf ~;'"), "'x'\\'';rm -rf ~;'\\'''");
+        assert_eq!(shell_word("$(id)"), "'$(id)'");
+        assert_eq!(shell_word(""), "''");
+        // zsh expands a leading `=word`; never pass it through bare.
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        let plan = WorkerDrainPlan {
+            candidates: vec![drain_candidate("odd id", true, "eligible", Some(30))],
+        };
+        let selection = prune_selection(&plan, 24, false, None);
+        assert_eq!(selection.execute_argv.unwrap()[6], "odd id", "argv is raw");
+        assert!(selection
+            .execute_command
+            .unwrap()
+            .contains("--session-id 'odd id' --execute"));
+    }
+
+    #[test]
+    fn an_unreplayable_session_id_withholds_the_execute_command() {
+        use tend::collaboration::WorkerDrainPlan;
+        for bad in [
+            "-x",
+            "--execute",
+            "",
+            "  ",
+            "a\nb",
+            "a\u{1b}[2Jb",
+            "tab\there",
+        ] {
+            let plan = WorkerDrainPlan {
+                candidates: vec![
+                    drain_candidate("ok", true, "eligible", Some(40)),
+                    drain_candidate(bad, true, "eligible", Some(30)),
+                ],
+            };
+            let selection = prune_selection(&plan, 24, false, None);
+            assert_eq!(
+                selection.session_ids,
+                ["ok", bad],
+                "still reported: {bad:?}"
+            );
+            assert!(
+                selection.execute_argv.is_none() && selection.execute_command.is_none(),
+                "no command for {bad:?}"
+            );
+        }
+        // An inner hyphen is an ordinary ID and still replays.
+        let plan = WorkerDrainPlan {
+            candidates: vec![drain_candidate("a-b", true, "eligible", Some(30))],
+        };
+        assert!(prune_selection(&plan, 24, false, None)
+            .execute_argv
+            .is_some());
+    }
+
+    #[test]
     fn a_large_plan_reports_candidates_apart_from_eligible_and_stays_bounded() {
         use tend::collaboration::WorkerDrainPlan;
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
@@ -981,6 +1155,132 @@ fn limit_plan(plan: &mut tend::collaboration::WorkerDrainPlan, limit: Option<usi
     }
 }
 
+/// What `tend workers prune --json` prints without `--execute`: the daemon's
+/// plan, unchanged, plus an additive `selection` an automation can act on
+/// without re-deriving the counts. Nothing here runs anything.
+#[derive(Serialize)]
+struct PlanOutput<'a> {
+    #[serde(flatten)]
+    plan: &'a tend::collaboration::WorkerDrainPlan,
+    selection: PruneSelection,
+}
+
+/// The exact, bounded selection a dry run would retire. `session_ids` is in
+/// retirement order (longest idle first). `execute_argv` re-runs the same
+/// policy fenced to exactly those IDs: tendd re-plans and rechecks each one,
+/// a missing ID stops the whole run, and nothing outside the list is touched.
+/// It is `null` when nothing is eligible, or when any selected ID could not
+/// be replayed safely (blank, leading `-`, or a control character).
+#[derive(Debug, Serialize)]
+struct PruneSelection {
+    dry_run: bool,
+    idle_hours: u64,
+    allow_error: bool,
+    limit: Option<usize>,
+    candidates: usize,
+    eligible: usize,
+    deferred_by_limit: usize,
+    kept: usize,
+    primary: usize,
+    session_ids: Vec<String>,
+    deferred_session_ids: Vec<String>,
+    execute_argv: Option<Vec<String>>,
+    execute_command: Option<String>,
+}
+
+/// Candidate indices in retirement order: longest observed idle first, then
+/// the errored ones (no idle age), ties in daemon order.
+fn retirement_order(
+    plan: &tend::collaboration::WorkerDrainPlan,
+    keep: impl Fn(&tend::collaboration::WorkerDrainCandidate) -> bool,
+) -> Vec<&tend::collaboration::WorkerDrainCandidate> {
+    let mut picked: Vec<_> = plan.candidates.iter().filter(|c| keep(c)).collect();
+    picked.sort_by_key(|c| (c.observed_idle_since.is_none(), c.observed_idle_since));
+    picked
+}
+
+/// One shell word: plain when it has only safe characters, else POSIX
+/// single-quoted, so a printed command never splits or expands an ID.
+pub(crate) fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '%' | '@')
+        });
+    if plain {
+        word.to_owned()
+    } else {
+        tend::work_control::shell_quote(word)
+    }
+}
+
+/// Whether `--session-id ID` replays as exactly this ID: clap reads a leading
+/// `-` as a flag, `restrict_plan` refuses a blank ID, and a control character
+/// would garble the printed command. Any such ID withholds the whole command
+/// rather than offer one that fails or selects something else.
+fn replayable_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.starts_with('-') && !id.chars().any(char::is_control)
+}
+
+fn prune_selection(
+    plan: &tend::collaboration::WorkerDrainPlan,
+    idle_hours: u64,
+    allow_error: bool,
+    limit: Option<usize>,
+) -> PruneSelection {
+    let session_ids: Vec<String> = retirement_order(plan, |c| c.eligible)
+        .into_iter()
+        .map(|c| c.target.session_id.clone())
+        .collect();
+    let deferred_session_ids: Vec<String> =
+        retirement_order(plan, |c| !c.eligible && c.reason == DEFERRED_BY_LIMIT)
+            .into_iter()
+            .map(|c| c.target.session_id.clone())
+            .collect();
+    let primary = plan
+        .candidates
+        .iter()
+        .filter(|c| !c.eligible && c.reason == "primary")
+        .count();
+    let kept = plan.candidates.len() - session_ids.len() - deferred_session_ids.len() - primary;
+    let replayable = !session_ids.is_empty() && session_ids.iter().all(|id| replayable_id(id));
+    let execute_argv = replayable.then(|| {
+        let mut argv: Vec<String> = ["tend", "workers", "prune", "--idle-hours"]
+            .map(String::from)
+            .into();
+        argv.push(idle_hours.to_string());
+        if allow_error {
+            argv.push("--error".into());
+        }
+        for id in &session_ids {
+            argv.push("--session-id".into());
+            argv.push(id.clone());
+        }
+        argv.push("--execute".into());
+        argv
+    });
+    let execute_command = execute_argv.as_ref().map(|argv| {
+        argv.iter()
+            .map(|w| shell_word(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    PruneSelection {
+        dry_run: true,
+        idle_hours,
+        allow_error,
+        limit,
+        candidates: plan.candidates.len(),
+        eligible: session_ids.len(),
+        deferred_by_limit: deferred_session_ids.len(),
+        kept,
+        primary,
+        session_ids,
+        deferred_session_ids,
+        execute_argv,
+        execute_command,
+    }
+}
+
 async fn prune(
     client: &Client,
     idle_hours: u64,
@@ -1010,7 +1310,11 @@ async fn prune(
         .count();
     if !execute {
         if json {
-            println!("{}", serde_json::to_string(&plan)?);
+            let output = PlanOutput {
+                plan: &plan,
+                selection: prune_selection(&plan, idle_hours, allow_error, limit),
+            };
+            println!("{}", serde_json::to_string(&output)?);
         } else {
             print!("{}", render_plan(&plan, time::OffsetDateTime::now_utc()));
         }
