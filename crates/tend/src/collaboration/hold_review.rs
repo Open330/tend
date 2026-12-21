@@ -97,9 +97,9 @@ pub struct HoldReview {
     pub interruption: Option<String>,
     pub wake_in_flight: bool,
     pub liveness: HolderLiveness,
-    /// Open follow-on requests to agents (anywhere below this one) whose
-    /// recipient is not established gone or that have a wake in flight:
-    /// work that may still be writing.
+    /// Open follow-on requests to agents anywhere below this one: work that
+    /// may still be writing (or resume) under this reservation. Each must
+    /// end first.
     pub open_follow_on: Vec<String>,
     /// How it would be released, when it can be.
     pub release: Option<HoldRelease>,
@@ -224,8 +224,12 @@ fn sharing_recovery(
         .filter(|other| {
             other.id != original.id
                 && !other.status.is_terminal()
+                // An original pointing at the item, not the item's own copy
+                // of the episode (as `system_asks` counts them).
                 && other.interruption.as_ref().is_some_and(|i| {
-                    i.active && i.action_request_id.as_deref() == Some(action.id.as_str())
+                    i.active
+                        && i.request_id == other.id
+                        && i.action_request_id.as_deref() == Some(action.id.as_str())
                 })
         })
         .map(|other| other.id.clone())
@@ -234,17 +238,16 @@ fn sharing_recovery(
     ids
 }
 
-/// The interrupted original's own recovery item, when it is still the open
-/// choice tend asked about this episode and covers no other open request:
-/// a shared item stays for the others, and tend's own sweep refreshes what
-/// it covers.
+/// The recovery item the interrupted original points at, when it is still
+/// the open choice tend asked and no other open original points at it: a
+/// shared item stays for the others (tend's own sweep refreshes what it
+/// covers), and the last of them closes it.
 fn linked_recovery<'a>(
     original: &CollaborationRequest,
     requests: &'a HashMap<String, CollaborationRequest>,
 ) -> Option<&'a CollaborationRequest> {
     let action = recovery_item(original, requests)?;
     (action.from.agent_session_id == "tend:peer-recovery"
-        && action.parent_request_id.as_deref() == Some(original.id.as_str())
         && action.to.console
         && action.kind == RequestKind::Question
         && action.human_action == Some(super::HumanAction::Choice)
@@ -289,15 +292,7 @@ fn review(
     let children = descendants(request, requests);
     let open_follow_on: Vec<String> = children
         .iter()
-        .filter(|child| {
-            !child.status.is_terminal()
-                && !child.to.console
-                && (child.wake_delivery.is_some()
-                    || !matches!(
-                        judge_holder(child, inputs, facts, now),
-                        HolderLiveness::Gone { .. }
-                    ))
-        })
+        .filter(|child| !child.status.is_terminal() && !child.to.console)
         .map(|child| child.id.clone())
         .collect();
     let interruption = request
@@ -363,7 +358,7 @@ fn blocked_reason(
         ))
     } else if !open_follow_on.is_empty() {
         Some(format!(
-            "follow-on work may still be running or being woken: {}",
+            "follow-on work is still open: {}",
             open_follow_on.join(", ")
         ))
     } else {
@@ -749,7 +744,7 @@ mod tests {
         action.human_action = Some(HumanAction::Choice);
         action.work_mode = WorkMode::ReadOnly;
         action.status = RequestStatus::Queued;
-        action.interruption = None;
+        // As production stores it, the item keeps a copy of the episode.
         store.commit_request_rows(&[parent, action]).await.unwrap();
     }
 
@@ -964,6 +959,11 @@ mod tests {
         let registry = gone();
         resume(&registry, "child").await;
         let review = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(review.open_follow_on, [child.id.clone()]);
+        blocked(&review, "follow-on");
+        // Its recipient gone does not end it: an open child (here with no
+        // reservation of its own) still blocks.
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
         assert_eq!(review.open_follow_on, [child.id.clone()]);
         blocked(&review, "follow-on");
         // Below a finished child, a grandchild still being woken in a gone
@@ -1318,55 +1318,57 @@ mod tests {
     /// recipient: releasing one keeps the item for the others.
     #[tokio::test]
     async fn a_shared_recovery_item_survives_releasing_one_of_its_requests() {
-        let fx = fixture();
-        let store = CollaborationStore::in_memory(CollaborationOptions::default());
-        let lead = agent("%1", "lead", &fx.repo);
-        let holder = agent("%42", "holder", &fx.home);
-        let first = store
-            .create(lead.clone(), holder.clone(), task())
-            .await
-            .unwrap();
-        let second = store
-            .create(lead.clone(), holder.clone(), task())
-            .await
-            .unwrap();
-        store.claim_by_id(&holder, &first.id).await.unwrap();
-        store.claim_by_id(&holder, &second.id).await.unwrap();
-        interrupt(&store, &first, "binding_unavailable").await;
-        let action = format!("action-{}", first.id);
-        let mut covered = get(&store, &second.id).await;
-        let mut info = get(&store, &first.id).await.interruption.unwrap();
-        info.request_id = covered.id.clone();
-        covered.interruption = Some(info);
-        store.commit_request_rows(&[covered]).await.unwrap();
-        let registry = gone();
-        for id in [&first.id, &second.id] {
-            let review = store.review_hold(id, &registry).await.unwrap();
-            assert_eq!(review.release, Some(HoldRelease::Retire), "{review:?}");
-            store
-                .release_hold(
-                    id,
-                    "holder exited",
-                    "pane gone",
-                    Some(&review.revision),
-                    &registry,
-                    false,
-                )
+        for first_released_first in [true, false] {
+            let fx = fixture();
+            let store = CollaborationStore::in_memory(CollaborationOptions::default());
+            let lead = agent("%1", "lead", &fx.repo);
+            let holder = agent("%42", "holder", &fx.home);
+            let first = store
+                .create(lead.clone(), holder.clone(), task())
                 .await
                 .unwrap();
-            if id == &first.id {
-                // The second request still needs the person's choice.
-                assert!(!get(&store, &action).await.status.is_terminal());
+            let second = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            store.claim_by_id(&holder, &first.id).await.unwrap();
+            store.claim_by_id(&holder, &second.id).await.unwrap();
+            interrupt(&store, &first, "binding_unavailable").await;
+            let action = format!("action-{}", first.id);
+            let mut covered = get(&store, &second.id).await;
+            let mut info = get(&store, &first.id).await.interruption.unwrap();
+            info.request_id = covered.id.clone();
+            covered.interruption = Some(info);
+            store.commit_request_rows(&[covered]).await.unwrap();
+            let registry = gone();
+            let order = if first_released_first {
+                [&first.id, &second.id]
+            } else {
+                [&second.id, &first.id]
+            };
+            for (n, id) in order.into_iter().enumerate() {
+                let review = store.review_hold(id, &registry).await.unwrap();
+                assert_eq!(review.release, Some(HoldRelease::Retire), "{review:?}");
+                store
+                    .release_hold(
+                        id,
+                        "holder exited",
+                        "pane gone",
+                        Some(&review.revision),
+                        &registry,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                // Open while another request still needs the person's
+                // choice; closed with the last of them.
+                assert_eq!(
+                    get(&store, &action).await.status.is_terminal(),
+                    n == 1,
+                    "order {first_released_first}, step {n}"
+                );
             }
         }
-        assert_eq!(
-            get(&store, &first.id).await.status,
-            RequestStatus::Cancelled
-        );
-        assert_eq!(
-            get(&store, &second.id).await.status,
-            RequestStatus::Cancelled
-        );
     }
 
     #[tokio::test]
