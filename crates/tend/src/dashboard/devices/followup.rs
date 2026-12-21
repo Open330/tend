@@ -393,6 +393,11 @@ impl Devices {
             }
             old.into_iter().map(|f| f.id).collect()
         };
+        // Its place in its session's order is taken here, under the lock
+        // every reservation takes, so it matches the order they were stored.
+        let mut followup = followup;
+        followup.accepted_ns =
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(0);
         if let Some(storage) = self.storage()? {
             if !pruned.is_empty() {
                 let _ = storage.remove_followups(&pruned);
@@ -798,6 +803,11 @@ fn locate(
             Located::Unknown
         };
     };
+    // A relay that just reconnected holds an empty placeholder until its
+    // first snapshot: that says nothing about which sessions are there.
+    if !host.local && remote.revision == 0 && remote.agents.is_empty() && remote.panes.is_empty() {
+        return Located::Unknown;
+    }
     let live =
         |agent: &&crate::Agent| agent.state != crate::AgentState::Stopped && agent.pane.is_some();
     if let Some(agent) = remote

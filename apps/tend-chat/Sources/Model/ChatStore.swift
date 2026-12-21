@@ -1603,7 +1603,13 @@ final class ChatStore {
                     }
                 }
                 guard let id = state.id, Date() < deadline else { return }
-                try await waitForChange(upTo: state.phase == "waiting_on_conflict" || Date().timeIntervalSince(started) > 300 ? 30 : 5)
+                if state.phase == "waiting_on_conflict" || Date().timeIntervalSince(started) > 300 {
+                    // A long wait: at most one look every 30 seconds,
+                    // whatever else changes meanwhile.
+                    try await Task.sleep(for: .seconds(30))
+                } else {
+                    try await waitForChange(upTo: 5)
+                }
                 state = try await client.followupState(id: id)
             }
         } catch is CancellationError {

@@ -1522,3 +1522,32 @@ async fn a_stored_conflict_wait_is_never_sent_by_an_older_tendd() {
     let back: super::followup::Followup = serde_json::from_value(stored).unwrap();
     assert_eq!(back.loaded(), row);
 }
+
+/// A relay that just reconnected holds an empty placeholder until its first
+/// snapshot: a waiting follow-up does not take that as its session ending.
+#[tokio::test]
+async fn a_reconnecting_host_does_not_end_a_conflict_wait() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "across a reconnect").await;
+    let mut host = rig
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    let remote = host.remote.as_mut().unwrap();
+    remote.revision = 0;
+    remote.agents.clear();
+    remote.panes.clear();
+    rig.store.upsert_host(host).await;
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "accepted", "{now}");
+    assert_eq!(rig.attempts(), 1);
+    rig.refuse(None);
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &out["id"])["state"], "delivered");
+}

@@ -194,7 +194,11 @@ struct ChatClient: Sendable {
     struct FollowupState: Decodable, Sendable {
         struct Conflict: Decodable, Sendable {
             let next_retry_at: String?
-            var nextRetryAt: Date? { next_retry_at.flatMap { try? Date($0, strategy: .iso8601) } }
+            /// Past its wait: it goes when the helper is next idle.
+            let waits_for_idle: Bool?
+            var nextRetryAt: Date? {
+                waits_for_idle == true ? nil : next_retry_at.flatMap { try? Date($0, strategy: .iso8601) }
+            }
         }
         let id: String?
         let state: String
