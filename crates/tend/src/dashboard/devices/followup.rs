@@ -1397,10 +1397,9 @@ fn route(
         let Some(node) = followup.node.clone() else {
             return Route::Unverified("host_unsupported");
         };
-        let Some(host) = hosts
-            .iter()
-            .find(|host| !host.local && host.node_id.as_ref() == Some(&node))
-        else {
+        let Some(host) = hosts.iter().find(|host| {
+            !host.local && host.alias == followup.host && host.node_id.as_ref() == Some(&node)
+        }) else {
             return Route::Unverified("host_unsupported");
         };
         if !host

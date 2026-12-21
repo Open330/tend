@@ -1358,3 +1358,24 @@ async fn a_recovered_followup_is_verified_by_the_hosts_stamp() {
     super::followup::confirm_provenance(&mut recovered, &request, Some(&other));
     assert_eq!(recovered.provenance, None);
 }
+
+#[tokio::test]
+async fn a_stale_alias_of_the_same_node_does_not_decide_the_route() {
+    let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    // An older alias of the same machine, offline, from before enrolment.
+    let mut stale = rig
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    stale.alias = "a-old-mini".into();
+    stale.trusted_hubs.clear();
+    stale.state = crate::fleet::FleetHostState::Offline;
+    rig.store.upsert_host(stale).await;
+    let (status, out) = rig.send(&key(), "s1", "to the live alias").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["provenance"], "verified", "{out}");
+}
