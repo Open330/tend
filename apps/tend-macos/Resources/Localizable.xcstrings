@@ -41,12 +41,52 @@
         }
       }
     },
+    "Could not tell whether the LaunchAgent %@ runs tendd. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LaunchAgent %1$@이(가) tendd를 실행하는지 확인하지 못했습니다. %2$@"
+          }
+        }
+      }
+    },
+    "It is run by the LaunchAgent %@; upgrade that install (tend upgrade, or brew upgrade tend for Homebrew), then reload. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LaunchAgent %1$@이(가) 실행하는 tendd입니다. 해당 설치를 업그레이드(tend upgrade, Homebrew는 brew upgrade tend)한 뒤 다시 불러오세요. %2$@"
+          }
+        }
+      }
+    },
     "Keep this tab open after the dialog is answered" : {
       "localizations" : {
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "대화상자에 답한 뒤에도 이 탭에 머뭅니다"
+          }
+        }
+      }
+    },
+    "launchctl kickstart exited with status %d." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "launchctl kickstart가 상태 %d로 종료되었습니다."
+          }
+        }
+      }
+    },
+    "launchctl print exited with status %d." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "launchctl print가 상태 %d로 종료되었습니다."
           }
         }
       }
@@ -197,6 +237,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "여기 머물기"
+          }
+        }
+      }
+    },
+    "The LaunchAgent %@ owns tendd on this Mac. %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이 Mac에서는 LaunchAgent %1$@이(가) tendd를 실행합니다. %2$@"
+          }
+        }
+      }
+    },
+    "The tendd on the socket did not restart: another tendd that launchd does not manage is holding it. Quit that tendd, then reload." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "소켓의 tendd가 다시 시작되지 않았습니다. launchd가 관리하지 않는 다른 tendd가 소켓을 쥐고 있습니다. 그 tendd를 종료한 뒤 다시 불러오세요."
           }
         }
       }
