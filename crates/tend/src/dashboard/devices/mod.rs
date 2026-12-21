@@ -52,6 +52,9 @@
 mod approval_attested_tests;
 mod events;
 mod followup;
+mod followup_outcome;
+#[cfg(test)]
+mod followup_outcome_tests;
 #[cfg(test)]
 pub(in crate::dashboard) mod followup_tests;
 mod operate;

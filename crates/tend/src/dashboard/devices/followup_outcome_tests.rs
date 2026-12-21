@@ -1,0 +1,353 @@
+//! Follow-up outcomes: delivery and the linked reply apart, missing evidence
+//! labelled, repeats told from new work, and one alert that survives a
+//! restart and never resends.
+use super::followup_tests::{agent, app_state, config, fleet, set_host, Host};
+use super::tests::{call, pair_with};
+use super::Devices;
+use crate::collaboration::{
+    CollaborationOptions, CollaborationReply, CollaborationStore, RequestStatus,
+};
+use crate::dashboard::server::{router, AppState};
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Hub {
+    devices_path: std::path::PathBuf,
+    mailbox: CollaborationOptions,
+    runtime: crate::fleet::FleetRuntime,
+    store: Arc<crate::fleet::FleetStore>,
+    host: Host,
+    _dir: tempfile::TempDir,
+}
+
+impl Hub {
+    async fn new(agents: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, store, host) = fleet(agents).await;
+        Self {
+            devices_path: dir.path().join("devices.sqlite3"),
+            mailbox: CollaborationOptions {
+                path: Some(dir.path().join("mailbox.sqlite3")),
+                ..CollaborationOptions::default()
+            },
+            runtime,
+            store,
+            host,
+            _dir: dir,
+        }
+    }
+
+    /// The dashboard as it opens at a (re)start: devices and its own
+    /// mailbox read back from disk.
+    async fn start(&self) -> AppState {
+        let devices = Devices::open(Some(self.devices_path.clone()))
+            .await
+            .unwrap();
+        let mailbox = CollaborationStore::load(self.mailbox.clone())
+            .await
+            .unwrap();
+        app_state(config(true), self.runtime.clone(), None, Some(devices))
+            .with_collaboration(mailbox)
+    }
+}
+
+async fn send(app: &axum::Router, token: &str, key: &str, text: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        "/api/device/followup",
+        Some(token),
+        Some(json!({"host": "mini", "session_id": "s1", "text": text, "idempotency_key": key})),
+    )
+    .await
+}
+
+fn view(state: &AppState, id: &Value) -> Value {
+    super::followup::view(&state.devices.followup(id.as_str().unwrap()).unwrap())
+}
+
+/// The host's copy of a follow-up, as the session answered it.
+fn reply(host: &Host, id: &Value, status: RequestStatus, body: &str, artifacts: &[&str]) {
+    let request_id = format!("dispatch-{}", id.as_str().unwrap());
+    let mut host = host.lock().unwrap();
+    let row = host.requests.get_mut(&request_id).unwrap();
+    row.status = status;
+    row.claimed_at = Some(time::OffsetDateTime::now_utc());
+    row.reply = Some(CollaborationReply {
+        status,
+        body: body.into(),
+        report: None,
+        operator_approval: None,
+        artifacts: artifacts.iter().map(|a| (*a).to_owned()).collect(),
+        at: time::OffsetDateTime::now_utc(),
+        submission: None,
+    });
+}
+
+/// The alerts in this dashboard's own Your turn.
+async fn alerts(state: &AppState, id: &Value) -> Vec<Value> {
+    let board = crate::dashboard::home::scoped_board(state, 500, "owner", false, None).await;
+    crate::home_board::cards(&board, "needs_you")
+        .filter(|card| card.to_string().contains(id.as_str().unwrap()))
+        .cloned()
+        .collect()
+}
+
+async fn pair(state: &AppState) -> (axum::Router, String) {
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    (app, token)
+}
+
+#[tokio::test]
+async fn after_a_restart_delivery_and_the_reply_read_apart_and_missing_evidence_is_labelled() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (status, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "ship it").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["delivery"]["state"], "delivered");
+    assert_eq!(out["reply"]["state"], "awaiting", "{out}");
+    assert_eq!(out["reply"]["evidence"]["missing"], true);
+    assert_eq!(out["next"]["actor"], "agent");
+    assert!(out["next"]["check_at"].is_string());
+    drop((app, state));
+
+    // The hub restarts; the session replies meanwhile, naming nothing.
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[],
+    );
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["state"], "delivered", "delivery is unchanged: {now}");
+    assert_eq!(now["delivery"]["state"], "delivered");
+    assert_eq!(now["reply"]["state"], "replied");
+    assert_eq!(now["reply"]["reported_status"], "completed");
+    assert_eq!(now["reply"]["evidence"]["count"], 0);
+    assert_eq!(now["reply"]["evidence"]["missing"], true);
+    assert!(now["reply"]["evidence"]["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("missing"));
+    assert_eq!(now["next"]["actor"], "person");
+    assert!(
+        now.get("alert").is_none(),
+        "a completed reply alerts nobody"
+    );
+    assert!(alerts(&state, &out["id"]).await.is_empty());
+    assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
+}
+
+#[tokio::test]
+async fn a_reply_shows_links_and_evidence_but_never_paths_or_hidden_ids() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "open a PR").await;
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Blocked,
+        "Blocked on /Users/june/secret/repo by req_hidden_7\nsecond line",
+        &["https://github.com/o/r/pull/9", "/Users/june/out.log"],
+    );
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    let reply = &now["reply"];
+    assert_eq!(reply["reported_status"], "blocked");
+    assert_eq!(reply["links"], json!(["https://github.com/o/r/pull/9"]));
+    assert_eq!(reply["withheld_artifacts"], 1);
+    assert_eq!(reply["evidence"]["artifacts"], 2);
+    assert_eq!(reply["evidence"]["missing"], false);
+    let excerpt = reply["excerpt"].as_str().unwrap();
+    assert_eq!(excerpt, "Blocked on [path] by [request]");
+    let all = now.to_string();
+    assert!(
+        !all.contains("/Users/june") && !all.contains("req_hidden_7"),
+        "{all}"
+    );
+    // Not completed: one alert.
+    assert_eq!(now["alert"]["cause"], "not_completed");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_with_the_same_key_is_not_new_work_and_the_same_text_under_a_new_key_names_the_first(
+) {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let first_key = uuid::Uuid::new_v4().to_string();
+    let (_, first) = send(&app, &token, &first_key, "run the tests").await;
+    let (_, again) = send(&app, &token, &first_key, "run the tests").await;
+    assert_eq!(again["id"], first["id"]);
+    assert_eq!(again["repeats"]["same_key_resends"], 1, "{again}");
+    assert_eq!(again["repeats"]["earlier_same_text"], 0);
+
+    let (_, other) = send(
+        &app,
+        &token,
+        &uuid::Uuid::new_v4().to_string(),
+        "run the tests",
+    )
+    .await;
+    assert_ne!(other["id"], first["id"], "a new key is a new follow-up");
+    assert_eq!(other["repeats"]["earlier_same_text"], 1, "{other}");
+    assert_eq!(other["repeats"]["same_text_as"], first["id"]);
+    assert_eq!(other["repeats"]["same_key_resends"], 0);
+    let (_, different) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "then lint").await;
+    assert_eq!(different["repeats"]["earlier_same_text"], 0);
+
+    // Counted durably.
+    drop((app, state));
+    let state = hub.start().await;
+    assert_eq!(view(&state, &first["id"])["repeats"]["same_key_resends"], 1);
+    assert_eq!(
+        view(&state, &other["id"])["repeats"]["same_text_as"],
+        first["id"]
+    );
+}
+
+#[tokio::test]
+async fn an_expired_follow_up_raises_one_alert_across_restarts_and_is_never_resent() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    assert_eq!(out["state"], "accepted");
+    let id = out["id"].as_str().unwrap();
+    state.devices.age_followup(id, super::followup::TTL + 1);
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reason"], "expired", "{now}");
+    assert_eq!(now["alert"]["cause"], "expired");
+    assert_eq!(now["alert"]["raised"], true);
+    let first = alerts(&state, &out["id"]).await;
+    assert_eq!(first.len(), 1, "one alert");
+    let body = first[0].to_string();
+    assert!(body.contains("did not send it again"), "{body}");
+    assert!(body.contains("get_followup"), "actionable: {body}");
+
+    // Restarts and more passes raise nothing more, and nothing is sent.
+    for _ in 0..2 {
+        super::followup::reconcile(&state).await;
+    }
+    drop((app, state));
+    set_host(&hub.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert_eq!(hub.host.lock().unwrap().attempts, 0, "never sent");
+}
+
+#[tokio::test]
+async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_item() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "merge it").await;
+    assert_eq!(out["state"], "delivered");
+    let id = out["id"].as_str().unwrap();
+    state
+        .devices
+        .age_followup(id, super::followup_outcome::REPLY_WAIT + 1);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["state"], "overdue", "{now}");
+    assert_eq!(now["alert"]["cause"], "no_reply");
+    assert_eq!(now["next"]["actor"], "person");
+    let item = now["alert"]["item_id"].clone();
+    assert!(item.is_string());
+
+    // A tendd that stopped after raising and before recording it raises
+    // again at its next start: the same item, not a second one.
+    state.devices.forget_alert_item(id);
+    drop((app, state));
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["item_id"], item);
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+
+    // A late reply still shows; no second alert.
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Failed,
+        "could not",
+        &[],
+    );
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let late = view(&state, &out["id"]);
+    assert_eq!(late["reply"]["reported_status"], "failed", "{late}");
+    assert_eq!(late["alert"]["cause"], "no_reply", "the one alert stands");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
+}
+
+#[tokio::test]
+async fn a_row_stored_before_outcomes_is_never_tracked_or_alerted() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "old").await;
+    let id = out["id"].as_str().unwrap();
+    state.devices.untrack_followup(id);
+    state
+        .devices
+        .age_followup(id, super::followup_outcome::REPLY_WAIT + 1);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["state"], "not_tracked");
+    assert!(now.get("alert").is_none());
+    assert!(alerts(&state, &out["id"]).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_alert_the_mailbox_refuses_waits_and_is_raised_once_it_takes_it() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    let id = out["id"].as_str().unwrap();
+    state.devices.age_followup(id, super::followup::TTL + 1);
+    drop((app, state));
+
+    // This dashboard's mailbox is off: the alert stays recorded, waits.
+    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
+    let off = CollaborationStore::load(CollaborationOptions {
+        enabled: false,
+        ..hub.mailbox.clone()
+    })
+    .await
+    .unwrap();
+    let down =
+        app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(off);
+    super::followup::reconcile(&down).await;
+    let waiting = view(&down, &out["id"]);
+    assert_eq!(waiting["alert"]["cause"], "expired", "{waiting}");
+    assert_eq!(waiting["alert"]["raised"], false);
+    let stored = down.devices.followup(id).unwrap();
+    let alert = stored.outcome.alert.unwrap();
+    assert_eq!(alert.tries, 1);
+    assert!(alert.retry_at > alert.at, "not tried again every tick");
+    drop(down);
+
+    // Back: raised once.
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}

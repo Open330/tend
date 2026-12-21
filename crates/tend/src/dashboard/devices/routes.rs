@@ -22,7 +22,7 @@
 //! | `GET /api/device/work-options` | that device, `operate` | a host's pipelines and projects |
 //! | `POST /api/device/work` | that device, `operate` | start new work (create-only) |
 //! | `POST /api/device/followup` | that device, `operate` | a follow-up to one existing session (`allow_session_followup`) |
-//! | `GET /api/device/followup/{id}` | that device, `operate` | one of its follow-ups: `accepted`, `delivered` or `failed` |
+//! | `GET /api/device/followup/{id}` | that device, `operate` | one of its follow-ups: `accepted`, `delivered` or `failed`, with its reply, next step and alert |
 //! | `POST /api/device/home/reviewed` | that device, `operate` | Looks Good on a finished unit, checked against the board |
 //!
 //! The decision routes accept a device token through the dashboard's

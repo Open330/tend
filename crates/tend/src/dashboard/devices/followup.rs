@@ -42,8 +42,13 @@
 //!   `audit_unavailable`. A failed follow-up was delivered to nobody else;
 //!   `handoff` says how to continue.
 //!
+//! Delivered is not done: a follow-up is then tracked to its reply, and
+//! the person is alerted once if it expires, fails, is not completed or
+//! gets no reply ([`super::followup_outcome`]).
+//!
 //! The text is kept (in the owner-only device store) only until it is
 //! handed off; the audit names its size, never the text.
+use super::followup_outcome as outcome;
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
 use crate::collaboration::refusal::SendRefusal;
 use crate::collaboration::{NewRequest, RequestStatus};
@@ -88,6 +93,8 @@ const CONFLICT_MOST: i64 = 10 * 60;
 /// waits doubling from the first value to the second, in seconds.
 const HANDED_OFF_CHECKS: (i64, i64) = (3, 60);
 const UNKNOWN_CHECKS: (i64, i64) = (15, 30 * 60);
+/// Retries of an alert that could not be raised: first wait, longest wait.
+const ALERT_RETRIES: (i64, i64) = (30, 30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +216,10 @@ pub(in crate::dashboard) struct Followup {
     /// session in order (0 in a row stored before it existed).
     #[serde(default)]
     pub accepted_ns: u64,
+    /// What came of it after delivery, repeats and the one alert
+    /// ([`super::followup_outcome`]).
+    #[serde(default)]
+    pub outcome: super::followup_outcome::Outcome,
 }
 
 /// A follow-up waiting on another agent's hold on the same files.
@@ -252,11 +263,13 @@ impl Followup {
 
     /// Still to be moved by the reconciler: accepted past its audit line, or
     /// unknown for up to a day.
-    fn open(&self, now: i64) -> bool {
+    pub(super) fn open(&self, now: i64) -> bool {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
             FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
-            _ => false,
+            // Delivered, and its reply is still read back.
+            FollowupState::Delivered => outcome::awaiting(self, now),
+            FollowupState::Failed => false,
         }
     }
 
@@ -420,9 +433,21 @@ impl Devices {
             }
             old.into_iter().map(|f| f.id).collect()
         };
+        // The same text to the same session under another key is new work
+        // that repeats an earlier follow-up: counted, and the first named.
+        let mut followup = followup;
+        {
+            let list = self.followup_list();
+            let mut same: Vec<&Followup> = list
+                .iter()
+                .filter(|f| f.device == followup.device && f.fingerprint == followup.fingerprint)
+                .collect();
+            same.sort_by_key(|f| (f.accepted_ns, f.created_at));
+            followup.outcome.repeats = u32::try_from(same.len()).unwrap_or(u32::MAX);
+            followup.outcome.repeat_of = same.first().map(|f| f.id.clone());
+        }
         // Its place in its session's order is taken here, under the lock
         // every reservation takes, so it matches the order they were stored.
-        let mut followup = followup;
         followup.accepted_ns =
             u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(0);
         if let Some(storage) = self.storage()? {
@@ -455,12 +480,30 @@ impl Devices {
         let Some(slot) = list.iter_mut().find(|f| f.id == followup.id) else {
             return;
         };
+        // A resend counted while this copy was being moved stays counted.
+        let mut followup = followup.clone();
+        followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
         if let Ok(Some(storage)) = self.storage() {
-            if let Err(error) = storage.put_followup(followup) {
+            if let Err(error) = storage.put_followup(&followup) {
                 tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
             }
         }
-        *slot = followup.clone();
+        *slot = followup;
+    }
+
+    /// Count a send repeated with a follow-up's own key, durably.
+    fn note_resend(&self, id: &str) {
+        let _transition = self.transition();
+        let mut list = self.followup_list();
+        let Some(slot) = list.iter_mut().find(|f| f.id == id) else {
+            return;
+        };
+        slot.outcome.resends = slot.outcome.resends.saturating_add(1);
+        if let Ok(Some(storage)) = self.storage() {
+            if let Err(error) = storage.put_followup(slot) {
+                tracing::warn!(%error, followup = %id, "could not record a follow-up");
+            }
+        }
     }
 
     /// Move a `reserving` follow-up on once its accepted line is written:
@@ -639,6 +682,43 @@ impl Devices {
         }
     }
 
+    /// Test-only: a follow-up as if accepted (and delivered) `by` seconds
+    /// earlier, stored so.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn age_followup(&self, id: &str, by: i64) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.created_at -= by;
+        followup.updated_at -= by;
+        followup.expires_at -= by;
+        followup.delivered_at = followup.delivered_at.map(|at| at - by);
+        self.put_followup(&followup);
+    }
+
+    /// Test-only: as if tendd stopped after raising the alert and before
+    /// recording that it did.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn forget_alert_item(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        if let Some(alert) = followup.outcome.alert.as_mut() {
+            alert.item = None;
+        }
+        self.put_followup(&followup);
+    }
+
+    /// Test-only: a row as a tendd that predates outcomes stored it.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn untrack_followup(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.outcome = outcome::Outcome::default();
+        self.put_followup(&followup);
+    }
+
     /// Test-only: every wait (a conflict's retry, a read-back) is over now.
     #[cfg(test)]
     pub(in crate::dashboard) fn followups_due(&self) {
@@ -648,6 +728,9 @@ impl Devices {
                 conflict.retry_at = conflict.retry_at.min(now);
             }
             followup.next_check_at = None;
+            if let Some(alert) = followup.outcome.alert.as_mut() {
+                alert.retry_at = alert.retry_at.min(now);
+            }
         }
     }
 }
@@ -978,7 +1061,7 @@ fn gone_detail(reason: Reason, replacement: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 // The answer.
 
-fn rfc3339(at: i64) -> Option<String> {
+pub(super) fn rfc3339(at: i64) -> Option<String> {
     time::OffsetDateTime::from_unix_timestamp(at)
         .ok()?
         .format(&time::format_description::well_known::Rfc3339)
@@ -1072,6 +1155,7 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
     if let Some(handoff) = handoff(followup) {
         out["handoff"] = handoff;
     }
+    outcome::describe(followup, now_unix(), &mut out);
     out
 }
 
@@ -1147,6 +1231,7 @@ async fn record(state: &AppState, followup: &Followup) {
 
 /// Store and audit a change, if there was one.
 async fn settle(state: &AppState, before: &Followup, mut after: Followup) -> Followup {
+    outcome::flag(before, &mut after, now_unix());
     if &after == before {
         return after;
     }
@@ -1243,6 +1328,8 @@ async fn accept(
     let print = fingerprint(&body.host, &body.session_id, &text);
     if let Some(found) = existing {
         return if found.fingerprint == print {
+            state.devices.note_resend(&found.id);
+            let found = state.devices.followup(&found.id).unwrap_or(found);
             Ok(advance(state, &found.id, None).await.unwrap_or(found))
         } else {
             Err((
@@ -1268,7 +1355,10 @@ async fn accept(
     }
     let followup = match state.devices.reserve_followup(followup) {
         Ok(Reserved::New(followup)) => followup,
-        Ok(Reserved::Replay(found)) => return Ok(found),
+        Ok(Reserved::Replay(found)) => {
+            state.devices.note_resend(&found.id);
+            return Ok(state.devices.followup(&found.id).unwrap_or(found));
+        }
         Ok(Reserved::Conflict) => {
             return Err((
                 StatusCode::CONFLICT,
@@ -1396,6 +1486,10 @@ fn new_followup(
         checks: 0,
         accepted_ns: u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
             .unwrap_or(0),
+        outcome: outcome::Outcome {
+            tracked: true,
+            ..outcome::Outcome::default()
+        },
     };
     match located {
         Located::NoHost => return Err((StatusCode::NOT_FOUND, "no such host".into())),
@@ -1456,7 +1550,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
-    if after.maybe_on_host() {
+    if after.maybe_on_host() || outcome::awaiting(&after, now_unix()) {
         if before.next_check_at.is_some_and(|at| now_unix() < at) {
             return Some(before);
         }
@@ -1609,9 +1703,9 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
 /// ([`crate::owner_attestation::followup_request`]): the person's
 /// instruction to the session that already owns its folder, an ordinary
 /// execute request that expects a reply, so it takes the normal reservation
-/// path and never overrides another agent's hold. The follow-up succeeds
-/// once it is delivered (claimed or woken); the dashboard does not wait for
-/// the reply. A verified one is built by the host's daemon from the same
+/// path and never overrides another agent's hold. The follow-up is
+/// delivered once it is claimed or woken; its reply is then read back
+/// ([`super::followup_outcome`]), never waited on by the send. A verified one is built by the host's daemon from the same
 /// function, with its verified sender in the body.
 fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
     crate::owner_attestation::followup_request(
@@ -1848,7 +1942,8 @@ fn wait_on_conflict(followup: &mut Followup, text: String) {
 /// changed, then after a growing wait (longer for `unknown`), so one the
 /// host cannot place is not asked about every tick for a day.
 fn schedule_check(before: &Followup, after: &mut Followup) {
-    if !after.open(now_unix()) || !after.maybe_on_host() {
+    let awaiting = outcome::awaiting(after, now_unix());
+    if !after.open(now_unix()) || !(after.maybe_on_host() || awaiting) {
         after.next_check_at = None;
         after.checks = 0;
         return;
@@ -1859,6 +1954,8 @@ fn schedule_check(before: &Followup, after: &mut Followup) {
     after.checks = after.checks.saturating_add(1);
     let waits = if after.state == FollowupState::Unknown {
         UNKNOWN_CHECKS
+    } else if awaiting {
+        outcome::REPLY_CHECKS
     } else {
         HANDED_OFF_CHECKS
     };
@@ -1944,6 +2041,7 @@ fn observe(followup: &mut Followup, request: &crate::collaboration::Collaboratio
         followup.phase = None;
         followup.delivered_at = Some(at.unix_timestamp());
         followup.detail = None;
+        outcome::capture(followup, request);
     } else if matches!(
         request.status,
         RequestStatus::Cancelled | RequestStatus::Expired | RequestStatus::Failed
@@ -2052,6 +2150,18 @@ async fn follow(
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
 ) {
+    if followup.state == FollowupState::Delivered {
+        // Delivered: only its reply is read back. A request that names
+        // another session concludes nothing.
+        match lookup(fleet, followup).await {
+            Lookup::Found(request) if request.to.agent_session_id == followup.session_id => {
+                outcome::capture(followup, &request);
+            }
+            Lookup::Absent => outcome::lost(followup),
+            Lookup::Found(_) | Lookup::Unreachable => {}
+        }
+        return;
+    }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
     match lookup(fleet, followup).await {
@@ -2098,12 +2208,102 @@ pub(in crate::dashboard) async fn reconcile(state: &AppState) {
     for followup in state.devices.open_followups() {
         let _ = advance(state, &followup.id, None).await;
     }
+    raise_alerts(state).await;
+}
+
+impl Devices {
+    /// Tracked follow-ups whose one alert is recorded but not yet raised,
+    /// or that Tend stopped asking about while `unknown`.
+    fn alerts_owed(&self) -> Vec<String> {
+        let now = now_unix();
+        self.followup_list()
+            .iter()
+            .filter(|f| f.outcome.tracked)
+            .filter(|f| match &f.outcome.alert {
+                Some(alert) => alert.item.is_none() && now >= alert.retry_at,
+                None => f.state == FollowupState::Unknown && !f.open(now),
+            })
+            .map(|f| f.id.clone())
+            .collect()
+    }
+}
+
+/// Raise each owed alert once: recorded first, then created in this
+/// dashboard's own mailbox under a dispatch id derived from the follow-up
+/// (a retry or a restart finds the same item), then marked raised. The
+/// follow-up itself is never sent again.
+async fn raise_alerts(state: &AppState) {
+    for id in state.devices.alerts_owed() {
+        let Some(_busy) = busy(&state.devices, &id) else {
+            continue;
+        };
+        let Some(mut followup) = state.devices.followup(&id) else {
+            continue;
+        };
+        if !followup.open(now_unix()) && outcome::flag_unconfirmed(&mut followup, now_unix()) {
+            state.devices.put_followup(&followup);
+        }
+        let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
+            continue;
+        };
+        match raise(state, &followup, &alert).await {
+            Ok(item) => {
+                if let Some(recorded) = followup.outcome.alert.as_mut() {
+                    recorded.item = Some(item.clone());
+                }
+                state.devices.put_followup(&followup);
+                let mut entry = line(state, "device_followup_alerted", &followup);
+                entry["alert_cause"] = json!(alert.cause);
+                entry["alert_item"] = json!(item);
+                super::routes::audit_entry(state, entry).await;
+            }
+            Err(error) => {
+                if let Some(recorded) = followup.outcome.alert.as_mut() {
+                    recorded.tries = recorded.tries.saturating_add(1);
+                    recorded.retry_at = now_unix() + backoff(recorded.tries, ALERT_RETRIES);
+                }
+                state.devices.put_followup(&followup);
+                tracing::warn!(%error, followup = %id, "could not raise a follow-up alert; will retry");
+            }
+        }
+    }
+}
+
+/// The alert as a question to the person in this dashboard's Your turn.
+async fn raise(
+    state: &AppState,
+    followup: &Followup,
+    alert: &outcome::OwnerAlert,
+) -> Result<String, String> {
+    use crate::collaboration::{HumanAction, Participant, RoomId, WorkMode, CONSOLE_PANE};
+    let console = Participant::console(RoomId {
+        host: CONSOLE_PANE.into(),
+        socket: None,
+        window_id: CONSOLE_PANE.into(),
+    });
+    let request = NewRequest {
+        dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
+        human_action: Some(HumanAction::Information),
+        body: outcome::alert_body(followup, alert),
+        expects_reply: true,
+        work_mode: WorkMode::ReadOnly,
+        ..NewRequest::default()
+    };
+    state
+        .collaboration
+        .create(console.clone(), console, request)
+        .await
+        .map(|row| row.id)
+        .map_err(|error| error.to_string())
 }
 
 /// The background task: every [`TICK`], advance what is open. Dropping the
 /// worker stops it.
 pub(in crate::dashboard) fn spawn(state: AppState) -> Option<crate::dashboard::push::Worker> {
-    if !state.config.allow_session_followup && state.devices.open_followups().is_empty() {
+    if !state.config.allow_session_followup
+        && state.devices.open_followups().is_empty()
+        && state.devices.alerts_owed().is_empty()
+    {
         return None;
     }
     Some(crate::dashboard::push::Worker::new(tokio::spawn(
