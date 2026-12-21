@@ -292,6 +292,7 @@ fn web_link(artifact: &str) -> Option<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             && !part.starts_with('.')
+            && !names_request(part)
     };
     match parts.as_slice() {
         [owner, repo, kind, id]
@@ -306,6 +307,11 @@ fn web_link(artifact: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether text names a mailbox request (another agent's work).
+fn names_request(text: &str) -> bool {
+    text.contains("req_") || text.contains("dispatch-")
 }
 
 /// The host answered it has no such request after delivery.
@@ -332,8 +338,7 @@ fn cause(
     let outcome = &followup.outcome;
     match followup.state {
         FollowupState::Failed => match followup.reason {
-            // The person (or the operator) turned it off.
-            Some(Reason::Revoked) | None => None,
+            None => None,
             Some(Reason::Expired) => Some((AlertCause::Expired, None)),
             Some(reason) => Some((
                 AlertCause::Failed,
@@ -431,12 +436,12 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
         AlertCause::Unconfirmed => "was never confirmed by its host".into(),
         AlertCause::Closed => format!("was closed ({what}) without a reply from the session"),
     };
-    let accepted = super::followup::rfc3339(followup.created_at).unwrap_or_default();
+    // Kept to about 200 bytes: it has to fit a mailbox's message limit
+    // (16 KiB by default; one below 256 bytes is not supported, and the
+    // alert then stays recorded on the follow-up, unraised).
     format!(
-        "Your follow-up {id} to a session on {host} (accepted {accepted}) {happened}. \
-         Tend did not send it again. Read it with get_followup {id} from the device that sent it: delivery, the reply and its \
-         evidence are shown separately. If you still want it done, send it again with a new \
-         idempotency_key or start new work; answer here to close this.",
+        "Follow-up {id} on {host} {happened}; not resent. See get_followup. \
+         To still do it, send it again with a new key. Answer to close.",
         id = followup.id,
         host = followup.host,
     )
@@ -592,9 +597,6 @@ fn next_view(followup: &Followup, now: i64) -> Value {
             ),
             None => ("none", "delivered", None),
         },
-        FollowupState::Failed if followup.reason == Some(Reason::Revoked) => {
-            ("none", "turned off before it was sent", None)
-        }
         FollowupState::Failed | FollowupState::Unknown => (
             "person",
             "decide whether to send it again with a new key or start new work",
@@ -621,6 +623,7 @@ mod unit {
             "https://github.com/org/repo/blob/main/Users/june/private/report.txt",
             "https://gitlab.com/o/r/-/merge_requests/1",
             "https://github.com/o/r/pull/9/files",
+            "https://github.com/org/req_18e7f3fc81ee47e8_36/pull/9",
             "https://build.corp.internal/logs/result",
             "https://files.example.org/mnt/private-project/results.log",
             "https://localhost:8000/r.html",
@@ -677,5 +680,38 @@ mod unit {
         };
         keep_alert(&stored, &mut other);
         assert_eq!(other.alert, Some(alert), "the first words stand");
+    }
+}
+
+#[cfg(test)]
+mod body {
+    #[test]
+    fn the_longest_alert_fits_a_256_byte_limit() {
+        let mut followup: super::Followup = serde_json::from_value(serde_json::json!({
+            "id": "0b7c2a51-2f0e-4c49-9a0e-5f3c1d2e4b6a", "device": "d", "key": "k",
+            "fingerprint": "f", "host": "a-long-host-alias", "session_id": "s",
+            "state": "failed", "text_bytes": 1, "created_at": 0, "updated_at": 0,
+            "expires_at": 0
+        }))
+        .unwrap();
+        followup.outcome.tracked = true;
+        for (cause, what) in [
+            (super::AlertCause::NoReply, None),
+            (super::AlertCause::Failed, Some("audit_unavailable")),
+            (super::AlertCause::Closed, Some("cancelled")),
+        ] {
+            let alert = super::OwnerAlert {
+                cause,
+                at: 0,
+                what: what.map(str::to_owned),
+                item: None,
+                raised_at: None,
+                tries: 0,
+                retry_at: 0,
+            };
+            let body = super::alert_body(&followup, &alert);
+            assert!(body.len() <= 256, "{} bytes: {body}", body.len());
+            assert!(body.contains(&followup.id) && body.contains("get_followup"));
+        }
     }
 }

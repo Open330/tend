@@ -873,7 +873,9 @@ async fn a_device_limited_while_its_hand_off_is_audited_sends_nothing() {
         [
             "device_followup_accepted",
             "device_followup_handoff",
-            "device_followup_failed"
+            "device_followup_failed",
+            // The person is told once that it will not run.
+            "device_followup_alerted"
         ]
     );
 }

@@ -237,7 +237,7 @@ async fn an_expired_follow_up_raises_one_alert_across_restarts_and_is_never_rese
     let first = alerts(&state, &out["id"]).await;
     assert_eq!(first.len(), 1, "one alert");
     let body = first[0].to_string();
-    assert!(body.contains("did not send it again"), "{body}");
+    assert!(body.contains("not resent"), "{body}");
     assert!(body.contains("get_followup"), "actionable: {body}");
 
     // Restarts and more passes raise nothing more, and nothing is sent.
