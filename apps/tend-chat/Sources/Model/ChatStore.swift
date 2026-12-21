@@ -1228,7 +1228,7 @@ final class ChatStore {
         return ChatMessage(id: id, author: message.author, text: message.text, at: message.at, kind: message.kind, attachments: message.attachments,
                            thread: message.thread, recipients: message.recipients, replyTo: message.replyTo, inMain: message.inMain,
                            delivery: message.delivery, answered: message.answered, line: message.line, settled: message.settled,
-                           payload: message.payload, room: message.room, seq: message.seq)
+                           payload: message.payload, followupKeys: message.followupKeys, room: message.room, seq: message.seq)
     }
 
     /// New sessions' rooms go on the right; rooms whose helpers all left go.
@@ -1564,8 +1564,9 @@ final class ChatStore {
             setDelivery(messageID, helper.id, .failed(String(localized: "replies are off on this dashboard (allow_session_followup)")))
             return
         }
+        let key = followupKey(messageID, helper.id)
         do {
-            var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: UUID().uuidString)
+            var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: key)
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
                 switch state.state {
@@ -1573,6 +1574,8 @@ final class ChatStore {
                     setDelivery(messageID, helper.id, .delivered)
                     return
                 case "failed":
+                    // Settled: a new try is a new follow-up.
+                    forgetFollowupKey(messageID, helper.id)
                     setDelivery(messageID, helper.id, .failed(state.reason ?? "failed"))
                     return
                 case "unknown":
@@ -1589,6 +1592,19 @@ final class ChatStore {
         } catch {
             setDelivery(messageID, helper.id, .failed(error.localizedDescription))
         }
+    }
+
+    private func followupKey(_ messageID: String, _ helperID: String) -> String {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return UUID().uuidString }
+        if let key = messages[index].followupKeys?[helperID] { return key }
+        let key = UUID().uuidString
+        messages[index].followupKeys = (messages[index].followupKeys ?? [:]).merging([helperID: key]) { _, new in new }
+        return key
+    }
+
+    private func forgetFollowupKey(_ messageID: String, _ helperID: String) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        messages[index].followupKeys?[helperID] = nil
     }
 
     /// The person picked a computer for a new task.

@@ -316,6 +316,47 @@ impl Client {
         .await
     }
 
+    /// [`Self::collaboration_send`], with the mailbox's definite refusal
+    /// typed: `Ok(Err((refusal, message)))` when the daemon refused it
+    /// before storing anything ([`collaboration::refusal::SendRefusal`]).
+    /// Every other failure is the outer `Err`, as from `collaboration_send`.
+    pub async fn collaboration_send_or_refusal(
+        &self,
+        origin: &CollaborationOrigin,
+        target: &str,
+        request: &NewRequest,
+    ) -> Result<
+        Result<CollaborationRequest, (collaboration::refusal::SendRefusal, String)>,
+        RuntimeError,
+    > {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "view": collaboration::CollaborationReadView::Full,
+            "kind": if request.task_contract.is_some() || request.supersedes_request_id.is_some() { "collaboration_send_contract" } else { "collaboration_send" },
+            "origin": origin,
+            "target": target,
+            "request": request,
+        });
+        let resp = self.call(&req).await?;
+        if !resp["ok"].as_bool().unwrap_or(false) {
+            // A daemon that predates `error_code` is read by the exact start
+            // of its own message.
+            let refusal = match resp["error_code"].as_str() {
+                Some(code) => collaboration::refusal::SendRefusal::from_code(code),
+                None => resp["error"]
+                    .as_str()
+                    .and_then(collaboration::refusal::SendRefusal::from_daemon_message),
+            };
+            return match refusal {
+                Some(refusal) => Ok(Err((refusal, response_error(&resp).to_string()))),
+                None => Err(response_error(&resp)),
+            };
+        }
+        serde_json::from_value(resp["collaboration_request"].clone())
+            .map(Ok)
+            .map_err(RuntimeError::Json)
+    }
+
     pub async fn collaboration_send_view(
         &self,
         origin: &CollaborationOrigin,

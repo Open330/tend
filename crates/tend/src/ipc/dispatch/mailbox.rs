@@ -412,7 +412,7 @@ async fn collaboration_send(
                     .await
                 {
                     Ok(request) => Response::with_collaboration_request(request),
-                    Err(error) => Response::err(error.to_string()),
+                    Err(error) => Response::collaboration_err(&error),
                 }
             }
             Err(error) => Response::err(error.to_string()),
