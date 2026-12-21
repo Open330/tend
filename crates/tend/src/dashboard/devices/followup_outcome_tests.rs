@@ -643,3 +643,52 @@ async fn a_reply_after_the_alert_while_the_hub_was_stopped_is_still_read() {
     assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1, "still one alert");
 }
+
+#[tokio::test]
+async fn a_mailbox_with_a_small_message_limit_still_gets_the_alert_in_brief() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), super::followup::TTL + 1);
+    drop((app, state));
+    let devices = Devices::open(Some(hub.devices_path.clone())).await.unwrap();
+    let small = CollaborationStore::load(CollaborationOptions {
+        max_message_bytes: 120,
+        ..hub.mailbox.clone()
+    })
+    .await
+    .unwrap();
+    let state =
+        app_state(config(true), hub.runtime.clone(), None, Some(devices)).with_collaboration(small);
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
+    let items = alerts(&state, &out["id"]).await;
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0].to_string().contains("needs you (expired)"),
+        "{}",
+        items[0]
+    );
+}
+
+#[tokio::test]
+async fn an_unconfirmed_alert_does_not_hold_later_follow_ups_to_its_session() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, lost) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    assert_eq!(lost["state"], "unknown", "{lost}");
+    state
+        .devices
+        .age_followup(lost["id"].as_str().unwrap(), 24 * 3600 + 1);
+    super::followup::reconcile(&state).await;
+    let alerted = view(&state, &lost["id"]);
+    assert_eq!(alerted["alert"]["cause"], "unconfirmed", "{alerted}");
+    hub.host.lock().unwrap().fail_send = false;
+    let (_, next) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "b").await;
+    assert_eq!(next["state"], "delivered", "not held behind it: {next}");
+}

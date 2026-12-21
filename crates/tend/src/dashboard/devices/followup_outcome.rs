@@ -273,36 +273,35 @@ pub(in crate::dashboard) fn from_agent(
         )
 }
 
-/// Code hosts whose links a device is shown; any other locator is counted,
-/// not shown.
-const LINK_HOSTS: [&str; 5] = [
-    "github.com",
-    "gist.github.com",
-    "gitlab.com",
-    "bitbucket.org",
-    "codeberg.org",
-];
-
-/// An artifact a device may follow: an `https` link to a known code host,
-/// without its query or fragment, that names no request.
+/// An artifact a device may follow: a GitHub pull request, commit or
+/// issue, exactly `https://github.com/{owner}/{repo}/{pull|commit|issues}/{id}`
+/// (query and fragment dropped). Every other locator is counted, not shown:
+/// a longer path may name files.
 fn web_link(artifact: &str) -> Option<String> {
-    let rest = artifact.trim().strip_prefix("https://")?;
-    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
-    let rest = &rest[..cut];
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = host.to_ascii_lowercase();
-    let link = format!("https://{host}{path}");
-    let clean = LINK_HOSTS.contains(&host.as_str())
-        && link.len() <= 500
-        && !link
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '%' | '\\' | '~' | '@'))
-        && !names_request(&link);
-    clean.then_some(link)
-}
-
-fn names_request(text: &str) -> bool {
-    text.contains("req_") || text.contains("dispatch-")
+    let rest = artifact.trim().strip_prefix("https://github.com/")?;
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    let name = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !part.starts_with('.')
+    };
+    match parts.as_slice() {
+        [owner, repo, kind, id]
+            if name(owner)
+                && name(repo)
+                && matches!(*kind, "pull" | "commit" | "issues")
+                && !id.is_empty()
+                && id.len() <= 40
+                && id.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            Some(format!("https://github.com/{owner}/{repo}/{kind}/{id}"))
+        }
+        _ => None,
+    }
 }
 
 /// The host answered it has no such request after delivery.
@@ -411,6 +410,23 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
     uuid::Builder::from_random_bytes(bytes)
         .into_uuid()
         .to_string()
+}
+
+/// The alert in the fewest words, for a mailbox whose message limit the
+/// full words exceed.
+pub(in crate::dashboard) fn alert_brief(followup: &Followup, alert: &OwnerAlert) -> String {
+    format!(
+        "Follow-up {} needs you ({}).",
+        followup.id,
+        status_word_of(alert.cause)
+    )
+}
+
+fn status_word_of(cause: AlertCause) -> String {
+    serde_json::to_value(cause)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// A caller-given name as one short line.
@@ -623,6 +639,9 @@ mod unit {
         for hidden in [
             "http://github.com/o/r",
             "https://localhost.localdomain/reports/result",
+            "https://github.com/org/repo/blob/main/Users/june/private/report.txt",
+            "https://gitlab.com/o/r/-/merge_requests/1",
+            "https://github.com/o/r/pull/9/files",
             "https://build.corp.internal/logs/result",
             "https://files.example.org/mnt/private-project/results.log",
             "https://localhost:8000/r.html",

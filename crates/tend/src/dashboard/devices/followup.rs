@@ -427,6 +427,9 @@ impl Devices {
                         && at - f.updated_at >= SETTLED_KEPT
                         && !f.open(at)
                         && !outcome::owes_alert(f, at, false)
+                        // Kept a full period after its alert, for the
+                        // person to read it back.
+                        && f.outcome.alert.as_ref().is_none_or(|a| at - a.at >= SETTLED_KEPT)
                 });
             *list = kept;
             if let Some(found) = list
@@ -2337,9 +2340,6 @@ async fn raise_alerts(state: &AppState) {
                 if let Some(recorded) = followup.outcome.alert.as_mut() {
                     recorded.item = Some(item.clone());
                 }
-                // Kept a full retention period from its alert, for the
-                // person to read it back.
-                followup.updated_at = now_unix();
                 state.devices.put_followup(&followup);
                 let mut entry = line(state, "device_followup_alerted", &followup);
                 entry["alert_cause"] = json!(alert.cause);
@@ -2370,20 +2370,38 @@ async fn raise(
         socket: None,
         window_id: CONSOLE_PANE.into(),
     });
-    let request = NewRequest {
+    let request = |body| NewRequest {
         dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
         human_action: Some(HumanAction::Information),
-        body: outcome::alert_body(followup, alert),
+        body,
         expects_reply: true,
         work_mode: WorkMode::ReadOnly,
         ..NewRequest::default()
     };
-    state
+    let full = state
         .collaboration
-        .create(console.clone(), console, request)
-        .await
-        .map(|row| row.id)
-        .map_err(|error| error.to_string())
+        .create(
+            console.clone(),
+            console.clone(),
+            request(outcome::alert_body(followup, alert)),
+        )
+        .await;
+    // Too long for this mailbox's limit (nothing was stored): the brief
+    // words, the same every time.
+    let created = match full {
+        Err(crate::collaboration::CollaborationError::MessageTooLarge(_)) => {
+            state
+                .collaboration
+                .create(
+                    console.clone(),
+                    console,
+                    request(outcome::alert_brief(followup, alert)),
+                )
+                .await
+        }
+        other => other,
+    };
+    created.map(|row| row.id).map_err(|error| error.to_string())
 }
 
 /// The background task: every [`TICK`], advance what is open. Dropping the
