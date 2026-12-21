@@ -26,6 +26,10 @@ struct Rig {
     target: TrustPaths,
     /// Fleet operations the host was asked.
     sent: Arc<Mutex<Vec<&'static str>>>,
+    /// The node each Fleet command was pinned to (`None`: alias only).
+    pins: Arc<Mutex<Vec<Option<crate::fleet::NodeId>>>>,
+    /// mini's node.
+    node: crate::fleet::NodeId,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
@@ -91,6 +95,7 @@ async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig
     here.local = true;
     let mut mini = host("mini");
     mini.mode = mode;
+    let target_node_id = target_node.clone();
     mini.node_id = Some(target_node);
     mini.capabilities = vec![crate::fleet::FLEET_DEVICE_DECISIONS_CAPABILITY.into()];
     if capable {
@@ -103,10 +108,13 @@ async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig
     store.upsert_host(mini).await;
     let (runtime, mut commands) = crate::fleet::FleetRuntime::new(Arc::clone(&store));
     let sent: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let pins: Arc<Mutex<Vec<Option<crate::fleet::NodeId>>>> = Arc::default();
     let (seen, host_store, paths) = (Arc::clone(&sent), Arc::clone(&remote), target.clone());
+    let pinned = Arc::clone(&pins);
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             let console = Participant::operator_console();
+            pinned.lock().unwrap().push(command.expected_node.clone());
             let result = match command.operation {
                 FleetOperation::Refresh => {
                     seen.lock().unwrap().push("refresh");
@@ -160,6 +168,8 @@ async fn approval_rig(capable: bool, trusted: bool, mode: HostAccessMode) -> Rig
         store,
         target,
         sent,
+        pins,
+        node: target_node_id,
         _dirs: (hub_dir, target_dir),
     }
 }
@@ -440,4 +450,30 @@ async fn a_racing_local_answer_and_device_decision_have_exactly_one_winner() {
             assert_eq!(status, StatusCode::CONFLICT, "{out}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_devices_reads_and_writes_on_another_host_are_pinned_to_its_node() {
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
+    let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
+    let generation = rig.generation().await;
+    // A plain answer (read, refused) and a declined:true decline (read,
+    // then the attested write): every command names mini's node.
+    let _ = rig
+        .answer(&token, json!({"answer": "sure", "host": "mini"}))
+        .await;
+    let (status, out) = rig
+        .answer(
+            &token,
+            json!({"answer": "", "host": "mini", "declined": true,
+                "submission": key(), "generation": generation}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let pins = rig.pins.lock().unwrap().clone();
+    assert!(pins.len() >= 3, "{pins:?}");
+    assert!(
+        pins.iter().all(|pin| pin.as_ref() == Some(&rig.node)),
+        "{pins:?}"
+    );
 }

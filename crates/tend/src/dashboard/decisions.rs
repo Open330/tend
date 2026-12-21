@@ -2843,20 +2843,36 @@ async fn answer_remote(
     if device && !device_decisions(host) {
         return unknown();
     }
+    // A paired device's read and write go to the machine the snapshot
+    // named, so a card classified there (an approval card's decline goes
+    // the attested way) is answered there and nowhere else.
+    let pinned = host.node_id.clone().filter(|_| device);
+    let run = |operation: FleetOperation| {
+        let pinned = pinned.clone();
+        async move {
+            match pinned {
+                Some(node) => {
+                    fleet
+                        .execute_on_node(alias.to_owned(), node, operation, FLEET_WRITE_TIMEOUT)
+                        .await
+                }
+                None => {
+                    fleet
+                        .execute(alias.to_owned(), operation, FLEET_WRITE_TIMEOUT)
+                        .await
+                }
+            }
+        }
+    };
     let read_back = || async {
-        fleet
-            .execute(
-                alias.to_owned(),
-                FleetOperation::CollaborationGet {
-                    pane: console_route(),
-                    request_id: id.to_owned(),
-                    peek: device,
-                    device,
-                },
-                FLEET_WRITE_TIMEOUT,
-            )
-            .await
-            .map(|result| result.collaboration_request)
+        run(FleetOperation::CollaborationGet {
+            pane: console_route(),
+            request_id: id.to_owned(),
+            peek: device,
+            device,
+        })
+        .await
+        .map(|result| result.collaboration_request)
     };
     let stored = match read_back().await {
         // A paired device reads an external participant's card on that host
@@ -2987,20 +3003,15 @@ async fn answer_remote(
     if let (Some(submission), true) = (mine, checks_submissions(host)) {
         // The host checks the generation and the key in its own reply
         // transaction; what it then holds is the answer.
-        let result = fleet
-            .execute(
-                alias.to_owned(),
-                FleetOperation::DecisionAnswer {
-                    request_id: id.to_owned(),
-                    status,
-                    body: body.to_owned(),
-                    generation,
-                    submission: submission.clone(),
-                    device,
-                },
-                FLEET_WRITE_TIMEOUT,
-            )
-            .await;
+        let result = run(FleetOperation::DecisionAnswer {
+            request_id: id.to_owned(),
+            status,
+            body: body.to_owned(),
+            generation,
+            submission: submission.clone(),
+            device,
+        })
+        .await;
         return match result {
             Ok(result) => {
                 let proven = result
@@ -3077,20 +3088,15 @@ async fn answer_remote(
             }),
         );
     }
-    match fleet
-        .execute(
-            alias.to_owned(),
-            FleetOperation::CollaborationReply {
-                pane: console_route(),
-                request_id: id.to_owned(),
-                status,
-                body: body.to_owned(),
-                report: None,
-                device,
-            },
-            FLEET_WRITE_TIMEOUT,
-        )
-        .await
+    match run(FleetOperation::CollaborationReply {
+        pane: console_route(),
+        request_id: id.to_owned(),
+        status,
+        body: body.to_owned(),
+        report: None,
+        device,
+    })
+    .await
     {
         Ok(_) => recorded(receipt),
         Err(error) if device && device_unknown_message(&error, id) => unknown(),
