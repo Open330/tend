@@ -1020,6 +1020,7 @@ async fn build_collaboration(cfg: &Config) -> Result<Arc<CollaborationStore>> {
             store.set_turn_continuation(cfg.collaboration.wake != CollaborationWake::Never);
             store.set_close_unanswerable(cfg.review.close_unanswerable);
             store.set_close_unanswerable_after(cfg.collaboration.close_unanswerable_after.0);
+            store.set_expire_queued_after(cfg.collaboration.expire_queued_after.0);
             store.set_hook_transport(
                 cfg.collaboration.hook_transport
                     == tend::config::CollaborationHookTransport::Primary,
@@ -1354,6 +1355,19 @@ async fn sweep_storage(
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "collaboration retention sweep failed"),
+    }
+    match collaboration
+        .expire_stale_queued(time::OffsetDateTime::now_utc())
+        .await
+    {
+        Ok(expired) if !expired.is_empty() => {
+            tracing::info!(
+                expired = expired.len(),
+                "expired requests queued past expire_queued_after"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "queued request expiry sweep failed"),
     }
     if !owns_data_dir {
         return;

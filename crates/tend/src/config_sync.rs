@@ -72,7 +72,12 @@ const COLLABORATION_KEYS: &[&str] = &[
 ];
 /// `hook_transport` is a per-host rollout choice, never copied to another;
 /// so is `close_unanswerable_after`, which a host older than it would refuse.
-const COLLABORATION_LOCAL: &[&str] = &["path", "hook_transport", "close_unanswerable_after"];
+const COLLABORATION_LOCAL: &[&str] = &[
+    "path",
+    "hook_transport",
+    "close_unanswerable_after",
+    "expire_queued_after",
+];
 
 /// `[ticket]` scalars; `source.<name>` entries travel whole. The working
 /// directory and extra roots are paths on this machine.

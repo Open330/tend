@@ -1715,6 +1715,142 @@ pub(super) fn operator_identity(
     }
 }
 
+/// Mask every email address in `value`: a field named `email` entirely,
+/// and any `local@domain.tld` inside other strings, keeping the first
+/// character of the local part and the domain (`k***@example.com`).
+fn mask_emails(value: &mut serde_json::Value) {
+    // A known address is masked wherever it is repeated (the `web:<email>`
+    // label), whatever its syntax; then the scan below catches the rest.
+    let mut known = Vec::new();
+    collect_email_fields(value, &mut known);
+    known.retain(|email| !email.is_empty());
+    known.sort_by_key(|email| std::cmp::Reverse(email.len()));
+    known.dedup();
+    mask_known_and_free(value, &known);
+}
+
+/// A field that holds one address: `email`, or an email-shaped `subject`
+/// (a provider without an email claim may use the address as subject).
+fn holds_address(key: &str, text: &str) -> bool {
+    key.eq_ignore_ascii_case("email") || (key.eq_ignore_ascii_case("subject") && text.contains('@'))
+}
+
+fn collect_email_fields(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_email_fields(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, field) in map {
+                match field {
+                    serde_json::Value::String(text) if holds_address(key, text) => {
+                        out.push(text.clone());
+                    }
+                    _ => collect_email_fields(field, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mask_known_and_free(value: &mut serde_json::Value, known: &[String]) {
+    match value {
+        serde_json::Value::String(text) => {
+            // An operator label is `web:<email or subject>`: mask the rest
+            // whole, whatever the address's syntax.
+            if let Some(address) = text.strip_prefix("web:").filter(|a| a.contains('@')) {
+                *text = format!("web:{}", mask_whole_email(address));
+                return;
+            }
+            if text.contains('@') {
+                let mut masked = text.clone();
+                for email in known {
+                    masked = masked.replace(email.as_str(), &mask_whole_email(email));
+                }
+                *text = mask_emails_in(&masked);
+            }
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| mask_known_and_free(item, known)),
+        serde_json::Value::Object(map) => {
+            for (key, field) in map.iter_mut() {
+                match field {
+                    serde_json::Value::String(text) if holds_address(key, text) => {
+                        *text = mask_whole_email(text);
+                    }
+                    _ => mask_known_and_free(field, known),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A field that holds one address: nothing of the local part past its
+/// first character is kept, whatever its syntax.
+fn mask_whole_email(text: &str) -> String {
+    match text.rsplit_once('@') {
+        Some((local, domain)) => {
+            let first: String = local.chars().take(1).collect();
+            format!("{first}***@{domain}")
+        }
+        None if text.is_empty() => String::new(),
+        None => "***".into(),
+    }
+}
+
+/// Mask addresses inside free text (a device name, a label). The local part
+/// runs back from `@` to whitespace or a delimiter that cannot sit in an
+/// unquoted address, or is a whole quoted string, so non-ASCII and unusual
+/// local parts are masked whole. Any domain counts, `localhost` included:
+/// over-masking a log line costs nothing.
+pub(in crate::dashboard) fn mask_emails_in(text: &str) -> String {
+    let delimiter = |c: char| c.is_whitespace() || "\"<>()[]{},;:\\".contains(c);
+    let domain_char = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let (before, after) = rest.split_at(at);
+        let after = &after[1..];
+        let quoted_start = before.strip_suffix('"').and_then(|inner| inner.rfind('"'));
+        let local_start = quoted_start.unwrap_or_else(|| {
+            before
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| !delimiter(*c) && *c != '@')
+                .last()
+                .map_or(before.len(), |(index, _)| index)
+        });
+        let domain_len = after
+            .char_indices()
+            .find(|(_, c)| !domain_char(*c))
+            .map_or(after.len(), |(index, _)| index);
+        let local = &before[local_start..];
+        let domain = after[..domain_len].trim_end_matches('.');
+        // Already masked (a known address above) or not an address.
+        if local.is_empty()
+            || local.ends_with("***")
+            || !domain.starts_with(|c: char| c.is_alphanumeric())
+        {
+            out.push_str(before);
+            out.push('@');
+            rest = after;
+            continue;
+        }
+        out.push_str(&before[..local_start]);
+        out.extend(local.chars().next());
+        out.push_str("***@");
+        out.push_str(domain);
+        rest = &after[domain.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One audit line per decision written from the web: when, who, what, and
 /// how it ended. Appended to `path` (owner-only, rotated once at 4 MiB)
 /// and always logged.
@@ -1727,7 +1863,11 @@ pub(in crate::dashboard) async fn audit(path: Option<&PathBuf>, entry: serde_jso
 /// [`audit`], saying whether the line was written (or, without an audit
 /// file, logged). For actions that must not happen unrecorded.
 pub(crate) async fn try_audit(path: Option<&PathBuf>, entry: serde_json::Value) -> bool {
-    tracing::info!(target: "tend::dashboard::decisions", entry = %entry, "web decision");
+    // The daemon log is not owner-only like the audit file: it carries the
+    // entry with every email address masked.
+    let mut logged = entry.clone();
+    mask_emails(&mut logged);
+    tracing::info!(target: "tend::dashboard::decisions", entry = %logged, "web decision");
     let Some(path) = path else {
         return true;
     };
@@ -3861,5 +4001,112 @@ mod per_view_page_tests {
         assert_eq!(host(&owner), true, "{}", owner["decision_hosts"]);
         let (device, _) = crate::dashboard::home::device_raw_board(&state, 300, false).await;
         assert_eq!(host(&device), false, "{}", device["decision_hosts"]);
+    }
+}
+
+#[cfg(test)]
+mod mask_email_tests {
+    use super::{mask_emails, mask_emails_in};
+
+    #[test]
+    fn masks_emails_in_logged_audit_entries() {
+        assert_eq!(
+            mask_emails_in("web:jane.doe@example.com"),
+            "web:j***@example.com"
+        );
+        assert_eq!(
+            mask_emails_in("a@b.co and x+y@mail.example.org."),
+            "a***@b.co and x***@mail.example.org."
+        );
+        assert_eq!(mask_emails_in("no address @ here"), "no address @ here");
+        assert_eq!(mask_emails_in("user@localhost"), "u***@localhost");
+        assert_eq!(mask_emails_in("claude@%22"), "claude@%22");
+        assert_eq!(
+            mask_emails_in("phone \"alice smith\"@example.com"),
+            "phone \"***@example.com"
+        );
+        assert_eq!(
+            mask_emails_in("by 홍길동@example.com"),
+            "by 홍***@example.com"
+        );
+        assert_eq!(mask_emails_in("alice!@example.com"), "a***@example.com");
+        assert_eq!(mask_emails_in("o'brien@example.com"), "o***@example.com");
+        assert_eq!(mask_emails_in("<x.y@메일.한국>"), "<x***@메일.한국>");
+        let mut entry = serde_json::json!({
+            "operator": "web:owner@example.com",
+            "account": {"approved_by": {"email": "owner@example.com", "subject": "abc"}},
+            "items": ["x@y.io", 3],
+        });
+        mask_emails(&mut entry);
+        assert_eq!(entry["operator"], "web:o***@example.com");
+        assert_eq!(entry["account"]["approved_by"]["email"], "o***@example.com");
+        assert_eq!(entry["account"]["approved_by"]["subject"], "abc");
+        assert_eq!(entry["items"][0], "x***@y.io");
+        let mut odd = serde_json::json!({"email": "\"weird local\"@host"});
+        mask_emails(&mut odd);
+        assert_eq!(odd["email"], "\"***@host");
+        // No email claim: the provider's subject is the address.
+        for subject in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "operator": format!("web:{subject}"),
+                "account": {"issuer": "https://id.example", "subject": subject, "email": null},
+            });
+            mask_emails(&mut entry);
+            assert_eq!(
+                entry["account"]["subject"],
+                super::mask_whole_email(subject)
+            );
+            assert!(!entry.to_string().contains("lice"), "{subject}: {entry}");
+        }
+        let mut opaque = serde_json::json!({"account": {"subject": "1234567890"}});
+        mask_emails(&mut opaque);
+        assert_eq!(opaque["account"]["subject"], "1234567890");
+        // A device pairing audit: the person-chosen device name is free text.
+        for name in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "action": "device_paired",
+                "name": name,
+                "by": format!("app:{name}#abcd"),
+            });
+            mask_emails(&mut entry);
+            assert!(!entry.to_string().contains("lice"), "{name}: {entry}");
+        }
+        // The provider-permission audit carries only the label (`by`).
+        for email in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "at": "2026-12-21T00:00:00Z",
+                "by": format!("web:{email}"),
+                "pane": "%1",
+                "outcome": "allowed",
+            });
+            mask_emails(&mut entry);
+            assert_eq!(
+                entry["by"],
+                format!("web:{}", super::mask_whole_email(email))
+            );
+            assert!(!entry.to_string().contains("lice"), "{email}: {entry}");
+        }
+        // The whole entry as `operator_identity` and the audit build it: the
+        // account email is repeated in the operator label.
+        for email in [
+            "alice@localhost",
+            "\"alice smith\"@example.com",
+            "bob@example.com",
+        ] {
+            let mut entry = serde_json::json!({
+                "operator": format!("web:{email}"),
+                "account": {"issuer": "https://id.example", "subject": "s1", "email": email},
+                "request_id": "req_1",
+            });
+            mask_emails(&mut entry);
+            let logged = entry.to_string();
+            let local = email.rsplit_once('@').unwrap().0;
+            assert!(!logged.contains(&local[1..]), "{email} leaked: {logged}");
+            assert_eq!(
+                entry["operator"],
+                format!("web:{}", super::mask_whole_email(email))
+            );
+        }
+        assert!(!entry.to_string().contains("owner@"));
     }
 }

@@ -273,6 +273,10 @@ const ENTER_CAPTURE_TIMEOUT: &str = "capture_timeout";
 const ENTER_CAPTURE_TASK_FAILED: &str = "capture_task_failed";
 const ENTER_CAPTURE_UNAVAILABLE: &str = "capture_unavailable";
 const ENTER_SEND_FAILED: &str = "send_failed";
+/// Any keystroke action: a worker drain holds the pane's input.
+const ACTION_INPUT_BLOCKED: &str = "worker_input_blocked";
+/// `send_prompt` with no text to send.
+const ACTION_TEXT_MISSING: &str = "text_missing";
 
 /// The ledger detail for an action that failed at `code`.
 fn action_failed_detail(code: &str) -> String {
@@ -622,6 +626,12 @@ impl AutomationEngine {
                     pane = %confirmed.pane,
                     action = %confirmed.action,
                     %outcome,
+                    // A fired detail is the typed text: never logged.
+                    failure = if outcome == AutomationOutcome::Fired {
+                        ""
+                    } else {
+                        detail.as_deref().unwrap_or_default()
+                    },
                     "automation acted",
                 );
                 ledger
@@ -843,6 +853,16 @@ impl AutomationEngine {
                 Err(reason) => execution = reason,
             }
         }
+        if outcome != AutomationOutcome::Judged {
+            tracing::info!(
+                rule = %completed.firing.rule,
+                pane = %completed.firing.pane,
+                action = %completed.firing.action,
+                %outcome,
+                %execution,
+                "automation acted after judgment",
+            );
+        }
         let detail = judgment_detail(&completed, &execution);
         self.automation
             .ledger()
@@ -950,7 +970,7 @@ impl AutomationEngine {
                 .worker_input_blocked(&firing.pane, firing.socket.as_deref())
                 .await
             {
-                return Performed::Failed;
+                return Performed::FailedAt(ACTION_INPUT_BLOCKED);
             }
             Some(Arc::new(gate))
         } else {
@@ -962,10 +982,10 @@ impl AutomationEngine {
             }
             AutomationAction::SendPrompt => {
                 let Some(text) = firing.text.as_deref() else {
-                    return Performed::Failed;
+                    return Performed::FailedAt(ACTION_TEXT_MISSING);
                 };
                 if !send_automation_text(&self.backends, firing, text, io_guard.clone()).await {
-                    return Performed::Failed;
+                    return Performed::FailedAt(ENTER_SEND_FAILED);
                 }
                 if !firing.submit {
                     return Performed::Done;
@@ -985,7 +1005,7 @@ impl AutomationEngine {
         if done {
             Performed::Done
         } else {
-            Performed::Failed
+            Performed::FailedAt(ENTER_SEND_FAILED)
         }
     }
 
