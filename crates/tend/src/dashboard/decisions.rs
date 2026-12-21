@@ -1753,6 +1753,12 @@ fn collect_email_fields(value: &serde_json::Value, out: &mut Vec<String>) {
 fn mask_known_and_free(value: &mut serde_json::Value, known: &[String]) {
     match value {
         serde_json::Value::String(text) => {
+            // An operator label is `web:<email or subject>`: mask the rest
+            // whole, whatever the address's syntax.
+            if let Some(address) = text.strip_prefix("web:").filter(|a| a.contains('@')) {
+                *text = format!("web:{}", mask_whole_email(address));
+                return;
+            }
             if text.contains('@') {
                 let mut masked = text.clone();
                 for email in known {
@@ -4020,6 +4026,21 @@ mod mask_email_tests {
         let mut odd = serde_json::json!({"email": "\"weird local\"@host"});
         mask_emails(&mut odd);
         assert_eq!(odd["email"], "\"***@host");
+        // The provider-permission audit carries only the label (`by`).
+        for email in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "at": "2026-12-21T00:00:00Z",
+                "by": format!("web:{email}"),
+                "pane": "%1",
+                "outcome": "allowed",
+            });
+            mask_emails(&mut entry);
+            assert_eq!(
+                entry["by"],
+                format!("web:{}", super::mask_whole_email(email))
+            );
+            assert!(!entry.to_string().contains("lice"), "{email}: {entry}");
+        }
         // The whole entry as `operator_identity` and the audit build it: the
         // account email is repeated in the operator label.
         for email in [

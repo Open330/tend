@@ -498,12 +498,10 @@ fn weekly_outcomes<'a>(
                 .record(request, now, &mut primary_claims[week]);
         }
         bucket.requests += 1;
-        // Expired first: an automatic expiry tells its sender with a reply
-        // (`queue_expiry.rs`), which is not an answer.
-        if request.status == RequestStatus::Expired {
-            bucket.expired += 1;
-        } else if request.reply.is_some() {
+        if request.reply.is_some() {
             bucket.replied += 1;
+        } else if request.status == RequestStatus::Expired {
+            bucket.expired += 1;
         } else if request.status.is_terminal() {
             bucket.cancelled += 1;
         } else {

@@ -2880,7 +2880,7 @@ async fn newest_peer_report(
             let selected = legacy
                 .into_iter()
                 .filter(|request| {
-                    is_peer_report(request) && peer_report_target_matches(&request.to, target)
+                    request.reply.is_some() && peer_report_target_matches(&request.to, target)
                 })
                 .max_by_key(|request| request.created_at);
             return Ok(selected.map(|mut request| {
@@ -2890,7 +2890,7 @@ async fn newest_peer_report(
         }
         let page = result.page;
         if let Some(request) = page.requests.into_iter().find(|request| {
-            is_peer_report(request) && peer_report_target_matches(&request.to, target)
+            request.reply.is_some() && peer_report_target_matches(&request.to, target)
         }) {
             return Ok(Some(request));
         }
@@ -2902,15 +2902,6 @@ async fn newest_peer_report(
                 .ok_or("report page omitted its continuation cursor")?,
         );
     }
-}
-
-/// A reply the peer gave: tend's own expiry of a request nobody claimed
-/// carries a reply too, and is not a report.
-fn is_peer_report(request: &CollaborationRequest) -> bool {
-    request
-        .reply
-        .as_ref()
-        .is_some_and(|reply| reply.status != RequestStatus::Expired)
 }
 
 fn peer_report_target_matches(peer: &Participant, target: &str) -> bool {

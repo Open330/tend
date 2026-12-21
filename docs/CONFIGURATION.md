@@ -572,11 +572,11 @@ which refuses keys it does not know.
 `expire_queued_after` expires a request that is still queued (never
 claimed) this long after it was sent, checked hourly. A request a recipient
 claimed is never expired, nor are human decisions, interrupted originals
-waiting on recovery, execute reservations, console-addressed items and
-external rows. Each expired row records why (`expired by tend: ...` in its
-updates), and a sender owed an answer — a request expecting a reply, or one
-sent `user_authorized` — gets the expiry as its terminal reply, so it is
-woken and told instead of waiting. At least `1h`; `"off"` leaves them for
+waiting on recovery, execute reservations, requests sent `user_authorized`
+(the user's to close), console-addressed items and external rows. Each
+expired row records why (`expired by tend: ...` in its updates) and shows
+as `expired` to its sender, whose `tend msg wait` on it returns, as after
+`tend msg expire`. At least `1h`; `"off"` leaves them for
 `tend msg expire`. Like `close_unanswerable_after`, the key stays on this
 host and an older tend refuses it.
 

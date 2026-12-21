@@ -950,9 +950,9 @@ pub struct CollaborationConfig {
     pub close_unanswerable_after: CloseAfter,
     /// Expire a request still queued (never claimed) after this long
     /// (`7d` default; `off` keeps them until someone expires them). Human
-    /// decisions, interrupted originals and execute reservations are never
-    /// expired by age, and a claimed request never is. A sender owed an
-    /// answer gets the expiry as its reply. At least `1h`.
+    /// decisions, interrupted originals, execute reservations and
+    /// user-authorized requests are never expired by age, and a claimed
+    /// request never is. The sender sees it `expired`. At least `1h`.
     pub expire_queued_after: ExpireQueuedAfter,
 }
 

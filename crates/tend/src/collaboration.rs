@@ -6153,9 +6153,7 @@ impl CollaborationStore {
                             && request.status.is_terminal()
                             && request.wake_delivery.is_none()
                             && request.reply.as_ref().is_none_or(|_| {
-                                request.reply_read_at.is_some()
-                                    || request.from.console
-                                    || queue_expiry::is_queue_expiry(request)
+                                request.reply_read_at.is_some() || request.from.console
                             })
                     }) && thread
                         .iter()

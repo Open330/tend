@@ -3,18 +3,17 @@
 //! months of notices nobody will take. Only what the operator's own `tend
 //! msg expire` would expire is touched: human decisions, interrupted
 //! originals and execute reservations are left for their own reviewed
-//! closes, and a claimed request is never expired. Each row records why, and
-//! a sender owed an answer (a request expecting a reply, or one the user
-//! authorized) gets the expiry as its terminal reply, so it is told rather
-//! than left waiting.
+//! closes, and a claimed request is never expired. Nor is one the user
+//! authorized: it is the user's to close, so it stays for `tend msg expire`.
+//! Each expired row records why in a console update; its sender sees it
+//! `expired` (a `tend msg wait` on it returns), as with `tend msg expire`.
 
 use std::sync::atomic::Ordering;
 
 use time::OffsetDateTime;
 
 use super::{
-    CollaborationError, CollaborationReply, CollaborationRequest, CollaborationStore, Participant,
-    RequestStatus,
+    CollaborationError, CollaborationRequest, CollaborationStore, Participant, RequestStatus,
 };
 
 /// The default of `[collaboration] expire_queued_after`.
@@ -39,6 +38,7 @@ fn expirable(request: &CollaborationRequest, cutoff: OffsetDateTime) -> bool {
         && !request.to.is_external()
         && !request.from.is_external()
         && request.system_ask.is_none()
+        && !request.user_authorized
 }
 
 fn reason(after: time::Duration) -> String {
@@ -46,17 +46,6 @@ fn reason(after: time::Duration) -> String {
         "queued and never claimed for longer than [collaboration] expire_queued_after ({})",
         crate::automation::render_duration(after)
     )
-}
-
-/// Whether `request` was expired by [`CollaborationStore::expire_stale_queued`]:
-/// its reply is tend's notice, not an answer, so it does not hold the thread
-/// back from retention once that is due.
-#[must_use]
-pub fn is_queue_expiry(request: &CollaborationRequest) -> bool {
-    request.status == RequestStatus::Expired
-        && request.reply.as_ref().is_some_and(|reply| {
-            reply.status == RequestStatus::Expired && reply.body.starts_with(QUEUE_EXPIRED_PREFIX)
-        })
 }
 
 impl CollaborationStore {
@@ -109,22 +98,6 @@ impl CollaborationStore {
                     format!("{QUEUE_EXPIRED_PREFIX}{why}"),
                     now,
                 );
-                // A sender waiting on an answer, or one the user told to
-                // deliver this, is told: the expiry is its terminal reply.
-                if (request.expects_reply || request.user_authorized)
-                    && !request.from.console
-                    && request.reply.is_none()
-                {
-                    request.reply = Some(CollaborationReply {
-                        status: RequestStatus::Expired,
-                        body: format!("{QUEUE_EXPIRED_PREFIX}{why}"),
-                        report: None,
-                        operator_approval: None,
-                        artifacts: Vec::new(),
-                        at: now,
-                        submission: None,
-                    });
-                }
                 request
             })
             .collect();
@@ -152,7 +125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expires_only_old_unclaimed_requests_and_tells_owed_senders() {
+    async fn expires_only_old_unclaimed_requests_visibly_to_the_sender() {
         let store = CollaborationStore::in_memory(CollaborationOptions::default());
         store.set_expire_queued_after(Some(EXPIRE_QUEUED_AFTER));
         let sender = participant("%1", "sender");
@@ -193,33 +166,39 @@ mod tests {
         let later = now + EXPIRE_QUEUED_AFTER + time::Duration::hours(1);
         let expired = store.expire_stale_queued(later).await.unwrap();
         let ids: Vec<_> = expired.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(expired.len(), 3, "{ids:?}");
-        assert!(
-            !ids.contains(&claimed.id.as_str()),
-            "a claim is never expired"
-        );
+        assert_eq!(ids, [notice.id.as_str(), ask.id.as_str()]);
         for request in &expired {
             assert_eq!(request.status, RequestStatus::Expired);
+            assert!(request.reply.is_none(), "nobody answered it");
             assert!(request
                 .updates
                 .iter()
                 .any(|u| u.author.console && u.body.starts_with(QUEUE_EXPIRED_PREFIX)));
         }
-        let by_id = |id: &str| expired.iter().find(|r| r.id == id).unwrap().clone();
-        assert!(
-            by_id(&notice.id).reply.is_none(),
-            "a one-way notice owes nobody"
+        let outbox = store
+            .list_for(
+                &sender,
+                crate::collaboration::RequestMailbox::Sent,
+                crate::collaboration::MailboxScope::Caller,
+            )
+            .await
+            .unwrap();
+        let status = |id: &str| outbox.iter().find(|r| r.id == id).unwrap().status;
+        assert_eq!(
+            status(&ask.id),
+            RequestStatus::Expired,
+            "the sender sees it"
         );
-        for owed in [&ask.id, &authorized.id] {
-            let row = by_id(owed);
-            assert_eq!(row.reply.as_ref().unwrap().status, RequestStatus::Expired);
-            assert!(row.reply_wake_owed(), "the sender is woken with the expiry");
-            assert!(is_queue_expiry(&row));
-        }
-        assert!(!is_queue_expiry(&by_id(&notice.id)));
-        // Health counts the expiry as expired, not as an answer.
-        let week = &store.health().await.unwrap().weekly_outcomes[0];
-        assert_eq!((week.expired, week.replied), (1, 0), "{week:?}");
+        assert_eq!(
+            status(&authorized.id),
+            RequestStatus::Queued,
+            "a user-authorized request is the user's to close"
+        );
+        assert_eq!(
+            status(&claimed.id),
+            RequestStatus::Claimed,
+            "a claim is never expired"
+        );
 
         store.set_expire_queued_after(None);
         let much_later = later + time::Duration::days(365);
