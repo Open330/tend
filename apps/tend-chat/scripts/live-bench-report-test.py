@@ -140,6 +140,15 @@ class Report(unittest.TestCase):
                                           event(40, "stop done")])
         self.assertEqual(failures, ["out of order in the chat"])
 
+    def test_the_final_chat_holds_each_line_once(self):
+        log = fleet(*range(0, 40, 2)) + [answer("s3000", 3), answer("s15000", 15)]
+        seen = [event(0, "start"), event(0.5, "loaded"), shown("s3000", 3.1), shown("s15000", 15.1)]
+        _, failures = report(log, seen + [event(39, "order s3000 s3000"), event(40, "stop done")])
+        self.assertIn("in the final chat more than once: ['s3000']", failures)
+        self.assertIn("shown but not in the final chat: ['s15000']", failures)
+        _, failures = report(log, seen + [event(39, "order s3000 s15000"), event(40, "stop done")])
+        self.assertEqual(failures, [])
+
     def test_a_cover_needs_no_fetch_between(self):
         log = fleet(0, 2, 4.4, 6, 20) + [answer("1", 4.3), answer("b1", 4.6), "%d cover 1 b1" % at(4.6)]
         seen = [event(0, "start"), event(0.5, "loaded"), shown("1", 6.1), shown("b1", 6.1),

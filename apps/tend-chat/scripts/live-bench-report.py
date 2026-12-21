@@ -172,7 +172,16 @@ def report(name, log_lines, shown_lines):
         failures.append(f"shown before it was sent: {early_shown}")
     order = next((rest.split() for _, kind, rest in reversed(events) if kind == "order"), None)
     if order is not None:
-        firsts = list(dict.fromkeys(k for k in order if k in answers))
+        # The final chat holds every sent line it showed exactly once.
+        listed = [k for k in order if k in answers]
+        counts = {k: listed.count(k) for k in set(listed)}
+        twice = by_number(k for k, n in counts.items() if n > 1)
+        gone = by_number(k for k in shown if k in answers and k not in counts)
+        if twice:
+            failures.append(f"in the final chat more than once: {twice}")
+        if gone:
+            failures.append(f"shown but not in the final chat: {gone}")
+        firsts = list(dict.fromkeys(listed))
         expected = sorted(firsts, key=lambda k: answers[k])
         if firsts != expected:
             out.append(f"  chat order {firsts} != sent order {expected}")
