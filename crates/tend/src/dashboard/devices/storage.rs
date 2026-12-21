@@ -509,19 +509,25 @@ impl Storage {
     pub(super) fn followups(&self) -> io::Result<Vec<super::followup::Followup>> {
         let connection = self.connection()?;
         let mut statement = connection
-            .prepare("SELECT record FROM device_followups ORDER BY updated_at, id")
+            .prepare("SELECT record, outcome FROM device_followups ORDER BY updated_at, id")
             .map_err(io::Error::other)?;
         let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .map_err(io::Error::other)?;
         let mut out = Vec::new();
         for row in rows {
-            let record = row.map_err(io::Error::other)?;
-            out.push(
-                serde_json::from_str::<super::followup::Followup>(&record)
-                    .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?
-                    .loaded(),
-            );
+            let (record, outcome) = row.map_err(io::Error::other)?;
+            let mut followup = serde_json::from_str::<super::followup::Followup>(&record)
+                .map_err(|_| io::Error::other("device storage holds an invalid follow-up"))?;
+            // Rewritten by an older tendd: its outcome is in its own column.
+            if !followup.outcome.tracked {
+                if let Some(kept) = outcome.and_then(|o| serde_json::from_str(&o).ok()) {
+                    followup.outcome = kept;
+                }
+            }
+            out.push(followup.loaded());
         }
         Ok(out)
     }
@@ -530,18 +536,46 @@ impl Storage {
     /// a (device, key) already stored fails.
     pub(super) fn put_followup(&self, followup: &super::followup::Followup) -> io::Result<()> {
         let record = serde_json::to_string(&followup.stored()).map_err(io::Error::other)?;
+        let outcome = followup
+            .outcome
+            .tracked
+            .then(|| serde_json::to_string(&followup.outcome))
+            .transpose()
+            .map_err(io::Error::other)?;
         self.connection()?
             .execute(
-                "INSERT INTO device_followups (id, device_id, key, record, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET \
-                 record = excluded.record, updated_at = excluded.updated_at",
+                "INSERT INTO device_followups (id, device_id, key, record, updated_at, outcome) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET \
+                 record = excluded.record, updated_at = excluded.updated_at, \
+                 outcome = excluded.outcome",
                 params![
                     followup.id,
                     followup.device,
                     followup.key,
                     record,
-                    followup.updated_at
+                    followup.updated_at,
+                    outcome
                 ],
+            )
+            .map(drop)
+            .map_err(io::Error::other)
+    }
+
+    /// Test-only: write a follow-up as a tendd that predates outcomes
+    /// does: the record without its outcome, the rest of the row untouched.
+    #[cfg(test)]
+    pub(super) fn put_followup_as_older(
+        &self,
+        followup: &super::followup::Followup,
+    ) -> io::Result<()> {
+        let mut record = serde_json::to_value(followup.stored()).map_err(io::Error::other)?;
+        if let Some(fields) = record.as_object_mut() {
+            fields.remove("outcome");
+        }
+        self.connection()?
+            .execute(
+                "UPDATE device_followups SET record = ?2, updated_at = ?3 WHERE id = ?1",
+                params![followup.id, record.to_string(), followup.updated_at],
             )
             .map(drop)
             .map_err(io::Error::other)
@@ -614,6 +648,22 @@ fn migrate(connection: &Connection) -> io::Result<()> {
                 .execute_batch(&format!("ALTER TABLE devices ADD COLUMN {column} {kind};"))
                 .map_err(io::Error::other)?;
         }
+    }
+    // A follow-up's outcome, apart from its record: an older tendd rewrites
+    // the record without it but never touches this column, so tracking
+    // (and the alert it owes) survives a downgrade and upgrade.
+    let has_outcome: bool = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('device_followups') WHERE name = 'outcome'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(io::Error::other)?
+        > 0;
+    if !has_outcome {
+        connection
+            .execute_batch("ALTER TABLE device_followups ADD COLUMN outcome TEXT;")
+            .map_err(io::Error::other)?;
     }
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))

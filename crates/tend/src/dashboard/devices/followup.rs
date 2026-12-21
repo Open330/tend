@@ -771,6 +771,19 @@ impl Devices {
         self.put_followup(&followup);
     }
 
+    /// Test-only: as if a tendd that predates outcomes (after a downgrade)
+    /// expired it and stored it so.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn expire_as_older(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.fail(Reason::Expired, EXPIRED);
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup_as_older(&followup).unwrap();
+        }
+    }
+
     /// Test-only: a row as a tendd that predates outcomes stored it.
     #[cfg(test)]
     pub(in crate::dashboard) fn untrack_followup(&self, id: &str) {

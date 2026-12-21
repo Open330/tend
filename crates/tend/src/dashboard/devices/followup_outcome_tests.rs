@@ -1007,3 +1007,20 @@ async fn a_month_old_unconfirmed_hand_off_stops_after_a_silent_day_and_holds_not
     assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
 }
+
+#[tokio::test]
+async fn a_follow_up_an_older_tendd_expired_after_a_downgrade_still_gets_its_alert() {
+    let hub = Hub::new(json!([agent("s1", "%3", "working")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "deploy").await;
+    assert_eq!(out["state"], "accepted", "{out}");
+    state.devices.expire_as_older(out["id"].as_str().unwrap());
+    drop((app, state));
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["alert"]["cause"], "expired", "{now}");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert_eq!(hub.host.lock().unwrap().attempts, 0, "never sent");
+}

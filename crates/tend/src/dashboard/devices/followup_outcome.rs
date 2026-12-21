@@ -345,6 +345,8 @@ fn web_link(artifact: &str) -> Option<String> {
 
 /// Whether text names a mailbox request (another agent's work).
 fn names_request(text: &str) -> bool {
+    // ASCII case ignored, as the mailbox's own external-id check does.
+    let text = text.to_ascii_lowercase();
     text.contains("req_") || text.contains("dispatch-")
 }
 
@@ -681,6 +683,8 @@ mod unit {
             "https://gitlab.com/o/r/-/merge_requests/1",
             "https://github.com/o/r/pull/9/files",
             "https://github.com/org/req_18e7f3fc81ee47e8_36/pull/9",
+            "https://github.com/org/XREQ_18e7f3fc81ee47e8_36_x/pull/9",
+            "https://github.com/Dispatch-1/repo/pull/9",
             "https://build.corp.internal/logs/result",
             "https://files.example.org/mnt/private-project/results.log",
             "https://localhost:8000/r.html",
