@@ -717,6 +717,7 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
                     "kind": "claude_code", "agent_session_id": "s1", "pane": "%1",
                     "tmux_socket": "/tmp/x", "pid": 42, "cwd": "/w/tend", "state": "working",
                     "last_response": "x".repeat(40_000), "workload": {"cpu": 1},
+                    "last_response_at": "2026-11-16T00:00:01Z",
                     "awaiting_reply": {"question": "q".repeat(50_000), "since": "t", "extra": {"a": 1}},
                     "model": {"nested": "not a scalar"},
                 }],
@@ -741,6 +742,8 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
         assert!(agent.get(gone).is_none(), "{gone}");
     }
     assert!(agent["last_response"].as_str().unwrap().len() <= 16 * 1024 + 4);
+    // The app tells a repeated answer from the one it showed by this stamp.
+    assert_eq!(agent["last_response_at"], "2026-11-16T00:00:01Z");
     // Nested text is bounded too, and only listed nested fields pass.
     assert!(agent["awaiting_reply"]["question"].as_str().unwrap().len() <= 16 * 1024 + 4);
     assert_eq!(agent["awaiting_reply"]["since"], "t");
@@ -2880,6 +2883,21 @@ async fn the_device_list_tells_only_the_operator_about_remote_mcp() {
     }
 }
 
+/// `alias` as a host that classifies its own agents, each listing nothing to
+/// omit: a device reads their free text (an answer, a notification), as
+/// [`crate::fleet::public_remote_agents`] lets through.
+async fn public_view(store: &crate::fleet::FleetStore, alias: &str) {
+    store
+        .mutate_host(alias, |host| {
+            host.capabilities
+                .push(crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY.into());
+            for agent in &mut host.remote.as_mut().unwrap().agents {
+                agent.public_omit = Some(Vec::new());
+            }
+        })
+        .await;
+}
+
 /// `GET /api/device/events` with `bearer`: the response, unread.
 async fn open_events(app: &Router, bearer: Option<&str>) -> axum::response::Response {
     let mut request = Request::builder().uri("/api/device/events");
@@ -2903,6 +2921,18 @@ impl Frames {
         Self {
             body: response.into_body().into_data_stream(),
             buffer: String::new(),
+        }
+    }
+
+    /// Reads frames until none comes within `quiet`; the stream ending
+    /// meanwhile is a failure.
+    async fn drain(&mut self, quiet: Duration) {
+        loop {
+            match self.next(quiet).await {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the stream ended"),
+                Err(()) => return,
+            }
         }
     }
 
@@ -2975,6 +3005,7 @@ async fn device_events_need_an_operate_device_and_a_fleet() {
 async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
     let (runtime, _) = fleet_with_an_agent().await;
     let store = runtime.store.clone();
+    public_view(&store, "mini").await;
     let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
     let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     let mut frames = Frames::new(open_events(&app, Some(&token)).await);
@@ -2998,13 +3029,13 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
 
     // A mailbox notice changes nothing the device reads: no signal.
     store.notify_mailbox("mini", 7).await;
-    // A burst right after: folded into one signal at the window's end.
+    // A burst right after (an answer being written): folded into one
+    // signal at the window's end.
     let burst_at = std::time::Instant::now();
     for i in 0..50 {
         store
             .mutate_host("mini", |host| {
-                let agent = &mut host.remote.as_mut().unwrap().agents[0];
-                agent.last_activity_at += time::Duration::seconds(i + 1);
+                host.remote.as_mut().unwrap().agents[0].last_response = Some(format!("part {i}"));
             })
             .await;
     }
@@ -3044,6 +3075,431 @@ async fn device_events_signal_a_fleet_change_at_once_and_coalesce_bursts() {
         })
         .await;
     assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_stay_quiet_while_only_clocks_and_pings_move() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    public_view(&store, "mini").await;
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+
+    // What moves on its own in a busy Fleet: an agent's activity clock,
+    // the host's last contact and relay latency, a pane the device never
+    // reads. None of it is a signal.
+    for i in 0..40i64 {
+        store
+            .mutate_host("mini", |host| {
+                let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000 + i);
+                host.remote.as_mut().unwrap().agents[0].last_activity_at = at;
+                host.last_seen_at = Some(at);
+                host.latency_ms = Some(i.unsigned_abs());
+            })
+            .await;
+    }
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+
+    // An answer arriving is signalled once; the same answer upserted again
+    // (a relay resending the host) is not.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("done".into());
+        })
+        .await;
+    let first = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(first, "event: changed\ndata: 1");
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("done".into());
+        })
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+
+    // A state change and a question are real changes too.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].state = crate::event::AgentState::Idle;
+        })
+        .await;
+    let second = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(second, "event: changed\ndata: 2");
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_notification =
+                Some("Claude is waiting for your input".into());
+        })
+        .await;
+    let third = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(third, "event: changed\ndata: 3");
+}
+
+#[tokio::test]
+async fn device_events_signal_a_new_host_and_a_host_gone() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+
+    let mut other = store.host_snapshot("mini").await.unwrap();
+    other.alias = "rtzr".into();
+    store.upsert_host(other).await;
+    let added = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert_eq!(added, "event: changed\ndata: 1");
+    // The same host sent again reads the same: nothing.
+    let same = store.host_snapshot("rtzr").await.unwrap();
+    store.upsert_host(same).await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_events_signal_a_state_that_came_and_went_while_unread() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    public_view(&store, "mini").await;
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // The stream is not read meanwhile: a question comes and goes (a fetch
+    // may have shown it), and the host ends as it began.
+    let set = |question: Option<&str>| {
+        let question = question.map(str::to_owned);
+        move |host: &mut crate::fleet::FleetHostSnapshot| {
+            host.remote.as_mut().unwrap().agents[0].last_notification = question;
+        }
+    };
+    store.mutate_host("mini", set(Some("Merge now?"))).await;
+    store.mutate_host("mini", set(None)).await;
+    let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // At least once (the reversal may land in the next window and be
+    // signalled again).
+    assert_eq!(signal, "event: changed\ndata: 1");
+    frames.drain(Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn device_events_after_a_lag_signal_and_look_again() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    public_view(&store, "mini").await;
+    let mut other = store.host_snapshot("mini").await.unwrap();
+    other.alias = "mbp".into();
+    store.upsert_host(other).await;
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // More updates than the broadcast keeps (512), unread: an answer on
+    // mini falls out of it, and what is kept is only mbp's clocks. Only the
+    // lag says something was missed (it signals), and only looking again
+    // learns the answer.
+    let tick = |i: i64| {
+        move |host: &mut crate::fleet::FleetHostSnapshot| {
+            host.remote.as_mut().unwrap().agents[0].last_activity_at =
+                time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(i);
+        }
+    };
+    for i in 0..600i64 {
+        store.mutate_host("mini", tick(i)).await;
+    }
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());
+        })
+        .await;
+    for i in 600..1200i64 {
+        store.mutate_host("mbp", tick(i)).await;
+    }
+    let signal = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(signal.starts_with("event: changed"), "{signal}");
+    frames.drain(Duration::from_millis(300)).await;
+    // Looked again, answer included: the same answer sent again and the
+    // clocks alone stay quiet afterwards.
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("late".into());
+            host.latency_ms = Some(1);
+        })
+        .await;
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+#[tokio::test]
+async fn device_digests_match_the_look_and_stop_with_the_last_stream() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    // What the store sends with a change equals what a stream works out
+    // from the host it reads.
+    let host = store.host_snapshot("mini").await.unwrap();
+    let agents = host.remote.as_ref().unwrap().agents.clone();
+    let mut shell = host.clone();
+    shell.remote = None;
+    assert_eq!(
+        super::events::device_digest(&shell, &agents),
+        super::events::host_digest(Some(&host))
+    );
+
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut updates = store.subscribe();
+    let frames = Frames::new(open_events(&app, Some(&token)).await);
+    store
+        .mutate_host("mini", |host| host.latency_ms = Some(2))
+        .await;
+    let update = updates.recv().await.unwrap();
+    assert_eq!(
+        update.device_digest,
+        Some(super::events::host_digest(Some(&host)))
+    );
+    // The last stream gone: no digest work for nobody.
+    drop(frames);
+    store
+        .mutate_host("mini", |host| host.latency_ms = Some(3))
+        .await;
+    assert_eq!(updates.recv().await.unwrap().device_digest, None);
+}
+
+#[tokio::test]
+async fn device_events_a_change_before_ready_is_in_the_first_fetch() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    public_view(&store, "mini").await;
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    // Subscribed when the response is made; the first frame (and its look
+    // at the Fleet) only when the body is read.
+    let response = open_events(&app, Some(&token)).await;
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_response = Some("early".into());
+        })
+        .await;
+    let mut frames = Frames::new(response);
+    let ready = frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    assert!(ready.contains("event: ready"), "{ready}");
+    // The app fetches after `ready` and sees it: no second signal for it.
+    assert!(frames.next(Duration::from_millis(500)).await.is_err());
+}
+
+/// How long a reader waits for its next frame: a short step while `done`
+/// is unset, then whatever is left of one quiet second from when it is
+/// first seen set; `None` once that second is over.
+fn quiet_second(
+    done: &std::sync::atomic::AtomicBool,
+    until: &mut Option<std::time::Instant>,
+) -> Option<Duration> {
+    let now = std::time::Instant::now();
+    if until.is_none() && done.load(std::sync::atomic::Ordering::SeqCst) {
+        *until = Some(now + Duration::from_secs(1));
+    }
+    match until {
+        None => Some(Duration::from_millis(100)),
+        Some(until) => until
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero()),
+    }
+}
+
+/// A busy synthetic Fleet (4 hosts, 200 agents) whose agents tick their
+/// activity clocks nonstop, with three real changes in it: how many
+/// signals a device gets, with the old rule (any host update) beside it.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one measured scenario, read top to bottom
+async fn device_events_in_a_busy_fleet_signal_only_real_changes() {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    // Every host below is cloned from this one: their answers are read.
+    public_view(&store, "mini").await;
+    let template = store.host_snapshot("mini").await.unwrap();
+    let agent = template.remote.as_ref().unwrap().agents[0].clone();
+    for (h, alias) in ["mini", "mbp", "rtzr", "local"].iter().enumerate() {
+        let mut host = template.clone();
+        host.alias = (*alias).into();
+        let remote = host.remote.as_mut().unwrap();
+        remote.agents = (0..50)
+            .map(|i| {
+                let mut agent = agent.clone();
+                agent.session_id = format!("s-{h}-{i}");
+                agent
+            })
+            .collect();
+        store.upsert_host(host).await;
+    }
+    // What a fingerprint costs per update: one host of 50 agents, each
+    // with a 2 KiB answer.
+    store
+        .mutate_host("mini", |host| {
+            for agent in &mut host.remote.as_mut().unwrap().agents {
+                agent.last_response = Some("x".repeat(2048));
+            }
+        })
+        .await;
+    let host = store.host_snapshot("mini").await.unwrap();
+    let timed = std::time::Instant::now();
+    for _ in 0..100 {
+        std::hint::black_box(super::events::host_digest(Some(&host)));
+    }
+    eprintln!(
+        "fingerprint of a 50-agent host: {:?} each",
+        timed.elapsed() / 100
+    );
+
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let mut frames = Frames::new(open_events(&app, Some(&token)).await);
+    frames.next(Duration::from_secs(1)).await.unwrap().unwrap();
+    // Three more streams (four is a device's most): a digest is worked out
+    // once per change, whatever the number of listeners.
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        let mut other = Frames::new(open_events(&app, Some(&token)).await);
+        other.next(Duration::from_secs(1)).await.unwrap().unwrap();
+        others.push(other);
+    }
+    let timed = std::time::Instant::now();
+    for _ in 0..20 {
+        store
+            .mutate_host("mbp", |host| host.latency_ms = Some(1))
+            .await;
+    }
+    eprintln!(
+        "a change to a 50-agent host with digests on: {:?} each (store side, once for all streams)",
+        timed.elapsed() / 20
+    );
+    for other in &mut others {
+        other.drain(Duration::from_millis(100)).await;
+    }
+    // Each read alongside, as an app would, until the churn is over and a
+    // quiet second has passed.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others: Vec<_> = others
+        .into_iter()
+        .map(|mut other| {
+            let done = done.clone();
+            tokio::spawn(async move {
+                let mut got = 0u32;
+                let mut until = None;
+                while let Some(wait) = quiet_second(&done, &mut until) {
+                    match other.next(wait).await {
+                        Ok(Some(frame)) => got += u32::from(frame.starts_with("event: changed")),
+                        Ok(None) => panic!("the stream ended"),
+                        Err(()) => {}
+                    }
+                }
+                got
+            })
+        })
+        .collect();
+
+    // The old rule's count: every visible host update, coalesced the same.
+    let mut updates = store.subscribe();
+    let old_signals = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = old_signals.clone();
+    let old = tokio::spawn(async move {
+        let mut last: Option<tokio::time::Instant> = None;
+        let mut pending: Option<tokio::time::Instant> = None;
+        loop {
+            let wait = pending.map(tokio::time::sleep_until);
+            tokio::select! {
+                () = async { wait.unwrap().await }, if pending.is_some() => {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    last = Some(tokio::time::Instant::now());
+                    pending = None;
+                }
+                update = updates.recv() => match update {
+                    Ok(update) if update.mailbox_revision.is_some() && !update.resync => {}
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if pending.is_none() {
+                            pending = Some(super::events::due(last, tokio::time::Instant::now()));
+                        }
+                    }
+                    Err(_) => return,
+                },
+            }
+        }
+    });
+
+    // 6 s: every 50 ms one host's agents tick their clocks; at 1, 3 and
+    // 5 s an agent answers.
+    let churn = {
+        let store = store.clone();
+        let done = done.clone();
+        tokio::spawn(async move {
+            let hosts = ["mini", "mbp", "rtzr", "local"];
+            let mut answered = Vec::new();
+            for tick in 0..120i64 {
+                let alias = hosts[usize::try_from(tick % 4).unwrap()];
+                store
+                    .mutate_host(alias, |host| {
+                        let at = time::OffsetDateTime::UNIX_EPOCH
+                            + time::Duration::milliseconds(tick * 50);
+                        for agent in &mut host.remote.as_mut().unwrap().agents {
+                            agent.last_activity_at = at;
+                        }
+                        host.last_seen_at = Some(at);
+                    })
+                    .await;
+                if tick % 40 == 20 {
+                    store
+                        .mutate_host(alias, |host| {
+                            host.remote.as_mut().unwrap().agents[7].last_response =
+                                Some(format!("answer {tick}"));
+                        })
+                        .await;
+                    answered.push(std::time::Instant::now());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            answered
+        })
+    };
+    let mut latencies = Vec::new();
+    let mut new_signals = 0u32;
+    let mut until = None;
+    while let Some(wait) = quiet_second(&done, &mut until) {
+        match frames.next(wait).await {
+            Ok(Some(frame)) if frame.starts_with("event: changed") => {
+                new_signals += 1;
+                latencies.push(std::time::Instant::now());
+            }
+            Ok(None) => panic!("the stream ended"),
+            Ok(Some(_)) | Err(()) => {}
+        }
+    }
+    let answered = churn.await.unwrap();
+    // From each answer's publication to its signal.
+    let latencies: Vec<Duration> = latencies
+        .iter()
+        .zip(&answered)
+        .map(|(signal, answer)| {
+            assert!(signal >= answer, "a signal before its answer");
+            signal.duration_since(*answer)
+        })
+        .collect();
+    old.abort();
+    for other in others {
+        assert_eq!(other.await.unwrap(), 3, "every stream sees the same three");
+    }
+    let old_signals = old_signals.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "busy fleet 200 agents, 6 s: new rule {new_signals} signals, each {latencies:?} after its answer; old rule {old_signals} signals"
+    );
+    assert_eq!(new_signals, 3, "{latencies:?}");
+    assert_eq!(answered.len(), 3);
+    // Each well inside a coalescing window or two.
+    assert!(
+        latencies
+            .iter()
+            .all(|latency| *latency < Duration::from_millis(600)),
+        "{latencies:?}"
+    );
 }
 
 #[tokio::test]
@@ -3116,4 +3572,322 @@ async fn device_events_are_bounded_per_device_and_free_their_slot_on_disconnect(
         open_events(&app, Some(&token)).await.status(),
         StatusCode::OK
     );
+}
+
+// Live benches (ignored): a dashboard on 127.0.0.1 with a busy synthetic
+// fleet, for Tend Chat to connect to. apps/tend-chat/PERFORMANCE.md tells
+// how to run them.
+
+/// 4 hosts of 50 agents each, named after projects.
+async fn busy_fleet() -> crate::fleet::FleetRuntime {
+    let (runtime, _) = fleet_with_an_agent().await;
+    let store = runtime.store.clone();
+    public_view(&store, "mini").await;
+    let template = store.host_snapshot("mini").await.unwrap();
+    let agent = template.remote.as_ref().unwrap().agents[0].clone();
+    let projects = ["tend", "tend-chat", "haejo", "blog", "infra"];
+    for (h, alias) in BENCH_HOSTS.iter().enumerate() {
+        let mut host = template.clone();
+        host.alias = (*alias).into();
+        host.remote.as_mut().unwrap().agents = (0..50)
+            .map(|i| {
+                let mut agent = agent.clone();
+                agent.session_id = format!("s-{h}-{i}");
+                agent.cwd = Some(format!("/work/{}", projects[i % projects.len()]));
+                agent.ai_title = Some(format!("{} {i}", projects[i % projects.len()]));
+                agent
+            })
+            .collect();
+        store.upsert_host(host).await;
+    }
+    runtime
+}
+
+const BENCH_HOSTS: [&str; 4] = ["mini", "mbp", "rtzr", "local"];
+
+fn bench_env(name: &str) -> Option<u64> {
+    std::env::var(name).ok().map(|value| value.parse().unwrap())
+}
+
+/// One host's agents tick their clocks: what a busy fleet does nonstop.
+async fn bench_tick(store: &crate::fleet::FleetStore, tick: usize) {
+    store
+        .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+            let at = time::OffsetDateTime::now_utc();
+            for agent in &mut host.remote.as_mut().unwrap().agents {
+                agent.last_activity_at = at;
+            }
+            host.last_seen_at = Some(at);
+        })
+        .await;
+}
+
+/// Measures a client: serves on `BENCH_PORT` for `BENCH_SECONDS`, a clock
+/// tick every 50 ms and an answer ("bench-answer-N") every `BENCH_EVERY`
+/// s. Writes the device token to `BENCH_DIR/token`, and each request and
+/// answer, with its time in ms, to `BENCH_DIR/log`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live bench, run by hand"]
+async fn live_bench_serve() {
+    use std::io::Write as _;
+    fn ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+    let port = u16::try_from(bench_env("BENCH_PORT").unwrap()).unwrap();
+    let seconds = bench_env("BENCH_SECONDS").unwrap();
+    let every = bench_env("BENCH_EVERY").unwrap_or(15);
+    let dir = std::path::PathBuf::from(std::env::var("BENCH_DIR").unwrap());
+    let log = Arc::new(std::sync::Mutex::new(
+        std::fs::File::create(dir.join("log")).unwrap(),
+    ));
+    let runtime = busy_fleet().await;
+    let store = runtime.store.clone();
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "bench", Some("operate"), Some("operate")).await;
+    // The port first: the token file is the script's sign the server is up.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    std::fs::write(dir.join("token"), &token).unwrap();
+    let logged = log.clone();
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let line = format!(
+                "{} req {} {}\n",
+                ms(),
+                request.method(),
+                request.uri().path()
+            );
+            logged.lock().unwrap().write_all(line.as_bytes()).unwrap();
+            next.run(request)
+        },
+    ));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let started = std::time::Instant::now();
+    let (mut tick, mut answers) = (0usize, 0u64);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        bench_tick(&store, tick).await;
+        if started.elapsed().as_secs() >= every * (answers + 1) {
+            answers += 1;
+            let index = usize::try_from(answers % 50).unwrap();
+            store
+                .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+                    let agent = &mut host.remote.as_mut().unwrap().agents[index];
+                    agent.state = crate::event::AgentState::Idle;
+                    agent.last_response = Some(format!("bench-answer-{answers}"));
+                    agent.last_response_at = Some(time::OffsetDateTime::now_utc());
+                })
+                .await;
+            let line = format!("{} answer {answers}\n", ms());
+            log.lock().unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        tick += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}
+
+/// For a person to pair Tend Chat with by hand: serves on `DEV_PORT` for
+/// `DEV_SECONDS`, approves each pairing request at once (operate), ticks
+/// clocks every 50 ms, and every `DEV_EVERY` s a helper asks, answers or
+/// starts work, in turn.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "dev server, run by hand"]
+async fn dev_serve() {
+    use crate::event::AgentState;
+    let port = u16::try_from(bench_env("DEV_PORT").unwrap()).unwrap();
+    let seconds = bench_env("DEV_SECONDS").unwrap();
+    let every = bench_env("DEV_EVERY").unwrap_or(30);
+    let runtime = busy_fleet().await;
+    let store = runtime.store.clone();
+    let inner = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let approver = inner.clone();
+    let app = inner.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let approver = approver.clone();
+            async move {
+                let asks = request.uri().path() == "/auth/devices/request";
+                let response = next.run(request).await;
+                if !asks {
+                    return response;
+                }
+                let (parts, body) = response.into_parts();
+                let bytes = to_bytes(body, usize::MAX).await.unwrap();
+                if let Some(code) = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|asked| asked["user_code"].as_str().map(str::to_owned))
+                {
+                    let approval = json!({"user_code": code, "scope": "operate"});
+                    let (status, _) = call(
+                        &approver,
+                        "POST",
+                        "/api/devices/approve",
+                        Some(TOKEN),
+                        Some(approval),
+                    )
+                    .await;
+                    eprintln!("pairing {code} approved: {status}");
+                }
+                axum::response::Response::from_parts(parts, Body::from(bytes))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    eprintln!("dev server on http://127.0.0.1:{port}");
+    let started = std::time::Instant::now();
+    let (mut tick, mut events) = (0usize, 0u64);
+    while started.elapsed() < Duration::from_secs(seconds) {
+        bench_tick(&store, tick).await;
+        if started.elapsed().as_secs() >= every * (events + 1) {
+            events += 1;
+            let index = usize::try_from((events * 7) % 50).unwrap();
+            store
+                .mutate_host(BENCH_HOSTS[tick % 4], |host| {
+                    let now = time::OffsetDateTime::now_utc();
+                    let agent = &mut host.remote.as_mut().unwrap().agents[index];
+                    agent.state_entered_at = now;
+                    match events % 3 {
+                        1 => {
+                            agent.state = AgentState::WaitingInput;
+                            agent.last_notification =
+                                Some(format!("Question {events}: may I run the tests again?"));
+                        }
+                        2 => {
+                            agent.state = AgentState::Idle;
+                            agent.last_response =
+                                Some(format!("Answer {events}: built and tested, all green."));
+                            agent.last_response_at = Some(now);
+                        }
+                        _ => {
+                            agent.state = AgentState::Working;
+                            agent.last_prompt = Some(format!("Task {events}: tidy the logs"));
+                            agent.last_prompt_at = Some(now);
+                        }
+                    }
+                })
+                .await;
+        }
+        tick += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}
+
+/// `?chat_since=` opts into the chat journal: `start` is the snapshot and a
+/// cursor, a cursor is the snapshot and every answer or question since, cut
+/// as the snapshot's agents are. No query is the answer it always was.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one client walked from start to a gap
+async fn the_device_fleet_hands_out_missed_answers_after_a_cursor() {
+    // A host that classifies its own agents, this one listing nothing to
+    // omit: a device reads its answers ([`crate::fleet::public_remote_agents`]).
+    let mini = |response: &str, at: &str| -> crate::fleet::FleetHostSnapshot {
+        serde_json::from_value(json!({
+            "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {},
+            "annotations": {}, "mode": "control", "state": "online",
+            "capabilities": [crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY],
+            "remote": {
+                "revision": 1, "observed_at": at, "sessions": [], "backends": [], "panes": [],
+                "agents": [{
+                    "kind": "claude_code", "agent_session_id": "s1", "pane": "%3",
+                    "tmux_socket": "/tmp/secret.sock", "pid": 42, "state": "idle",
+                    "started_at": at, "last_activity_at": at, "state_entered_at": at,
+                    "last_response": response, "last_response_at": at,
+                    "public_omit": [],
+                }]
+            }
+        }))
+        .unwrap()
+    };
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    store.upsert_host(mini("A", "2026-12-17T00:00:01Z")).await;
+    let (runtime, _commands) = crate::fleet::FleetRuntime::new(store.clone());
+    let app = router(state(Some(TOKEN)).with_fleet(Some(runtime)));
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (decide, _) = pair_with(&app, "decide", Some("decide"), Some("decide")).await;
+    let fleet = |since: String| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let uri = format!("/api/device/fleet?chat_since={since}");
+            call(&app, "GET", &uri, Some(&token), None).await
+        }
+    };
+
+    // An older client: no query, no chat fields.
+    let (status, plain) = call(&app, "GET", "/api/device/fleet", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plain.get("chat_cursor").is_none());
+    assert!(plain.get("chat_events").is_none());
+    // The device scope is the route's own.
+    let uri = "/api/device/fleet?chat_since=start";
+    let (status, _) = call(&app, "GET", uri, Some(&decide), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, start) = fleet("start".into()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(start["chat_events"], json!([]));
+    assert_eq!(start["chat_gap"], false);
+    assert_eq!(
+        start["hosts"][0]["remote"]["agents"][0]["last_response"],
+        "A"
+    );
+    let cursor = start["chat_cursor"].as_str().unwrap().to_owned();
+
+    // B overwritten by A again before the app looks, then a clock tick.
+    store.upsert_host(mini("B", "2026-12-17T00:00:02Z")).await;
+    store.upsert_host(mini("A", "2026-12-17T00:00:03Z")).await;
+    store
+        .mutate_host("mini", |host| {
+            host.remote.as_mut().unwrap().agents[0].last_activity_at =
+                time::macros::datetime!(2026-12-17 01:00 UTC);
+        })
+        .await;
+    let (status, next) = fleet(cursor).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next["chat_gap"], false);
+    let events = next["chat_events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["host"], "mini");
+    assert_eq!(events[0]["agent"]["last_response"], "B");
+    assert_eq!(events[1]["agent"]["last_response"], "A");
+    assert_eq!(
+        events[1]["agent"]["last_response_at"],
+        "2026-12-17T00:00:03Z"
+    );
+    assert!(events[0]["seq"].as_u64().unwrap() < events[1]["seq"].as_u64().unwrap());
+    // Cut as the snapshot's agents: nothing the app does not read.
+    for gone in ["tmux_socket", "pid"] {
+        assert!(events[0]["agent"].get(gone).is_none(), "{gone}");
+    }
+    assert!(!next.to_string().contains("secret.sock"));
+    // The snapshot read with the cursor already shows the last event.
+    assert_eq!(
+        next["hosts"][0]["remote"]["agents"][0]["last_response"],
+        "A"
+    );
+    let cursor = next["chat_cursor"].as_str().unwrap().to_owned();
+    let (_, again) = fleet(cursor.clone()).await;
+    assert_eq!(again["chat_events"], json!([]));
+    assert_eq!(again["chat_gap"], false);
+    assert_eq!(again["chat_cursor"], cursor.as_str());
+
+    // A cursor from before a restart (another epoch) or made up: a gap and
+    // the current cursor, no history.
+    for stale in ["00000000000000000000000000000000.1", "nope"] {
+        let (status, gap) = fleet(stale.into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(gap["chat_gap"], true, "{stale}");
+        assert_eq!(gap["chat_events"], json!([]), "{stale}");
+        assert_eq!(gap["chat_cursor"], cursor.as_str());
+    }
+    // The plain answer is unchanged once the journal is on.
+    let (_, plain) = call(&app, "GET", "/api/device/fleet", Some(&token), None).await;
+    assert!(plain.get("chat_cursor").is_none());
 }

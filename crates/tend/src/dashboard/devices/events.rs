@@ -6,20 +6,31 @@
 //! `/api/device/fleet` reads may have changed, numbered per connection.
 //! The source is the same `FleetStore` that route reads, through its own
 //! broadcast (`FleetStore::subscribe`): every host insert or visible change
-//! publishes there. Mailbox-only notices (no host content changed) are
-//! skipped, and timestamp-only changes are never published (a host's
-//! `last_seen_at` moving alone, the snapshot's `generated_at`): a poll picks
-//! those up. A due signal is sent only when the device's answer itself
-//! changed since the last frame (a digest of it, those two moments left
-//! out), so an external participant's agent moving only a moment that
-//! answer hides signals nothing. On the wire (`text/event-stream`):
+//! publishes there. Once a device has opened a stream, every published
+//! change carries a fingerprint of what a device reads of that host (the
+//! route's own answer, [`super::operate::device_fleet`], without the fields
+//! that move on their own: the host's `last_seen_at` and each agent's
+//! `last_activity_at`), computed once by the store for all streams
+//! ([`device_digest`]). Since that answer hides an external participant's
+//! agent's moments and another host's free text, an external participant's
+//! agent moving only a moment it hides signals nothing. Each stream remembers the
+//! fingerprint per host and signals an update whose fingerprint differs,
+//! so a busy Fleet whose agents only tick their activity clocks (and hosts
+//! their relay pings, latency, panes the device never sees) is quiet; a
+//! question, an answer, a state, an agent coming or going is signalled. An
+//! update carries the host as it was then, so a state that came and went
+//! again (one a fetch may have caught) is signalled too. Mailbox-only
+//! notices are skipped without a look; the app's slow poll picks up the
+//! timestamps, and timestamp-only changes are never published (a host's
+//! `last_seen_at` moving alone, the snapshot's `generated_at`). On the wire
+//! (`text/event-stream`):
 //!
 //! - `event: ready` / `data: 0`, once, first: the stream is up; fetch once
 //!   now, since a change may have landed before it.
 //! - `event: changed` / `data: <n>`: fetch again. Bursts are coalesced: the
 //!   first change after a quiet [`COALESCE`] is sent at once, later ones in
 //!   the same window are folded into one signal at its end. A lagged
-//!   receiver is a change too.
+//!   receiver (or a resync) is a change, and every host is looked at again.
 //! - `:` comment lines every [`HEARTBEAT`], so proxies (a Cloudflare
 //!   tunnel) keep the connection open and the client notices a dead one.
 //!
@@ -39,7 +50,8 @@
 //! yielded without the authorization check right before it.
 use super::{DeviceAuth, Devices, Scope};
 use crate::dashboard::server::AppState;
-use crate::fleet::FleetUpdate;
+use crate::fleet::{FleetHostSnapshot, FleetStore, FleetUpdate};
+use crate::state::Agent;
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -129,6 +141,78 @@ fn visible(update: &FleetUpdate) -> bool {
     update.resync || update.mailbox_revision.is_none()
 }
 
+/// What a device reads of one host (absent counts too), less the fields
+/// that move on their own: two equal fingerprints answer the same to
+/// `/api/device/fleet` but for timestamps. The host's own fields come from
+/// its whole serialization (its remote observation, if any, is replaced by
+/// `agents`), so the route's own projection decides what counts.
+pub(super) fn fingerprint(host: Option<(&FleetHostSnapshot, &[Agent])>) -> u64 {
+    let seen = host.and_then(|(host, agents)| {
+        let mut host = serde_json::to_value(host).ok()?;
+        let agents = serde_json::to_value(agents).ok()?;
+        host.as_object_mut()?
+            .insert("remote".into(), json!({ "agents": agents }));
+        Some(json!({ "hosts": [host] }))
+    });
+    if let Some(seen) = seen {
+        answer_digest(seen)
+    } else {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "absent".hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+/// A digest of `/api/device/fleet`'s hosts for a serialized snapshot
+/// ([`super::operate::device_fleet`], which hides an external
+/// participant's agent's moments and another host's free text), without
+/// the moments that move on their own (`generated_at`, a host's
+/// `last_seen_at`, an agent's `last_activity_at`).
+pub(super) fn answer_digest(snapshot: Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut answer = super::operate::device_fleet(snapshot);
+    for host in answer
+        .get_mut("hosts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        host.remove("last_seen_at");
+        for agent in host
+            .get_mut("remote")
+            .and_then(|remote| remote.get_mut("agents"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            agent.remove("last_activity_at");
+        }
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    answer["hosts"].to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// [`fingerprint`] of a host as the store keeps it.
+pub(super) fn host_digest(host: Option<&FleetHostSnapshot>) -> u64 {
+    fingerprint(host.map(|host| {
+        let agents = host
+            .remote
+            .as_ref()
+            .map_or(&[][..], |remote| remote.agents.as_slice());
+        (host, agents)
+    }))
+}
+
+/// What the store works out for each published change while a device
+/// stream is open.
+pub(super) fn device_digest(host: &FleetHostSnapshot, agents: &[Agent]) -> u64 {
+    fingerprint(Some((host, agents)))
+}
+
 /// When to send a `changed` signal for a change seen at `now`: at once
 /// after a quiet window, else at the end of the current one.
 pub(super) fn due(last_signal: Option<Instant>, now: Instant) -> Instant {
@@ -138,12 +222,35 @@ pub(super) fn due(last_signal: Option<Instant>, now: Instant) -> Instant {
     }
 }
 
+/// Per host, what was last seen (newest stamp, its fingerprint, the one
+/// before it) against an update's stamp and fingerprint: what is seen
+/// after it, and whether it shows the device something new.
+fn compare(
+    seen: Option<(u64, u64, u64)>,
+    stamp: Option<u64>,
+    digest: u64,
+) -> ((u64, u64, u64), bool) {
+    let Some((newest, last, before)) = seen else {
+        return ((stamp.unwrap_or_default(), digest, digest), true);
+    };
+    if stamp.is_none_or(|stamp| stamp > newest) {
+        return ((stamp.unwrap_or(newest), digest, last), last != digest);
+    }
+    ((newest, last, before), last != digest && before != digest)
+}
+
 struct Watch {
     state: AppState,
     /// Only the `Authorization` header, to authorize each frame again.
     credential: HeaderMap,
     device: String,
     updates: broadcast::Receiver<FleetUpdate>,
+    store: Arc<FleetStore>,
+    /// Per host: the content stamp and fingerprint looked at before
+    /// `ready` (updates up to that stamp are in what the app fetches after
+    /// it), and the newest stamp and fingerprint since.
+    baseline: HashMap<String, u64>,
+    seen: HashMap<String, (u64, u64, u64)>,
     /// A change not yet signalled, and when its signal is due.
     pending: Option<Instant>,
     last_signal: Option<Instant>,
@@ -151,41 +258,24 @@ struct Watch {
     ends_at: Instant,
     sent: u64,
     started: bool,
-    /// What the device's Fleet answer was at the last frame
-    /// ([`answer_digest`]): a change that leaves it the same (a moment the
-    /// answer hides moving alone) sends nothing.
-    shown: Option<u64>,
     _slot: Slot,
+    _listening: Listening,
 }
 
-/// A digest of `/api/device/fleet`'s answer for a serialized snapshot
-/// ([`super::operate::device_fleet`]), without the moments a poll picks up
-/// anyway (`generated_at`, a host's `last_seen_at`).
-pub(super) fn answer_digest(snapshot: Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut answer = super::operate::device_fleet(snapshot);
-    if let Some(fields) = answer.as_object_mut() {
-        fields.remove("generated_at");
+/// The store computes device digests while one of these lives.
+struct Listening(Arc<FleetStore>);
+
+impl Listening {
+    fn start(store: Arc<FleetStore>) -> Self {
+        store.listen_for_devices(device_digest);
+        Self(store)
     }
-    for host in answer
-        .get_mut("hosts")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object_mut)
-    {
-        host.remove("last_seen_at");
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    answer.to_string().hash(&mut hasher);
-    hasher.finish()
 }
 
-/// [`answer_digest`] of the Fleet store now, when it can be read.
-async fn current_digest(state: &AppState) -> Option<u64> {
-    let fleet = state.fleet.as_ref()?;
-    let snapshot = fleet.store.snapshot_selected(None).await;
-    serde_json::to_value(&snapshot).ok().map(answer_digest)
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.stop_listening_for_devices();
+    }
 }
 
 impl Watch {
@@ -195,6 +285,48 @@ impl Watch {
             .is_some_and(|auth| auth.id == self.device && auth.scope == Scope::Operate)
     }
 
+    /// Whether this update shows the device something other than what it
+    /// last showed for its host. An update from before `ready` is in the
+    /// first fetch already. One older than the newest seen (published out
+    /// of order) counts only when it differs from both the newest and the
+    /// one before it: a fetch may have caught a state that came and went,
+    /// but a late clock tick is not a reversal. Past that it errs toward a
+    /// signal (one more coalesced fetch), never toward a missed state.
+    async fn host_changed(&mut self, update: &FleetUpdate) -> bool {
+        let stamp = update.content_revision;
+        if let (Some(stamp), Some(baseline)) = (stamp, self.baseline.get(&update.host)) {
+            if stamp <= *baseline {
+                return false;
+            }
+        }
+        let digest = match update.device_digest {
+            Some(digest) => digest,
+            // Published before the store computed digests: as it is now.
+            None => host_digest(self.store.host_snapshot(&update.host).await.as_ref()),
+        };
+        let (seen, changed) = compare(self.seen.get(&update.host).copied(), stamp, digest);
+        self.seen.insert(update.host.clone(), seen);
+        changed
+    }
+
+    /// Every host looked at (first, and after a lag or a resync), with
+    /// each one's stamp read under the same lock.
+    async fn look_at_all(&mut self) {
+        let (snapshot, stamps) = self.store.snapshot_with_revisions(None, None).await;
+        self.seen.clear();
+        for host in &snapshot.hosts {
+            let stamp = stamps.get(&host.alias).copied().unwrap_or_default();
+            let digest = host_digest(Some(host));
+            self.seen
+                .insert(host.alias.clone(), (stamp, digest, digest));
+        }
+        self.baseline = self
+            .seen
+            .iter()
+            .map(|(host, (stamp, _, _))| (host.clone(), *stamp))
+            .collect();
+    }
+
     /// The next frame, or `None` when the stream ends.
     async fn next(&mut self) -> Option<Event> {
         if !self.started {
@@ -202,7 +334,13 @@ impl Watch {
             if Instant::now() >= self.ends_at || !self.authorized() {
                 return None;
             }
-            self.shown = current_digest(&self.state).await;
+            // Before `ready`: the app fetches after it, so it holds at
+            // least this, and a change after it differs from it.
+            self.look_at_all().await;
+            // That took a moment: authorized right before the frame.
+            if Instant::now() >= self.ends_at || !self.authorized() {
+                return None;
+            }
             return Some(Event::default().event("ready").data("0").retry(RETRY));
         }
         loop {
@@ -215,14 +353,6 @@ impl Watch {
                         return None;
                     }
                     self.pending = None;
-                    // Only a change the device's answer shows: an external
-                    // participant's agent moving a moment the answer hides
-                    // never signals the device.
-                    let digest = current_digest(&self.state).await;
-                    if digest.is_some() && digest == self.shown {
-                        continue;
-                    }
-                    self.shown = digest;
                     self.last_signal = Some(Instant::now());
                     self.next_heartbeat = Instant::now() + HEARTBEAT;
                     self.sent += 1;
@@ -235,15 +365,26 @@ impl Watch {
                     self.next_heartbeat = Instant::now() + HEARTBEAT;
                     return Some(Event::default().comment(""));
                 }
-                received = self.updates.recv() => match received {
-                    Ok(update) if !visible(&update) => {}
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if self.pending.is_none() {
-                            self.pending = Some(due(self.last_signal, Instant::now()));
-                        }
+                received = self.updates.recv() => {
+                    // Any update: a device that lost access ends here, as
+                    // soon as it would have with a signal.
+                    if !self.authorized() {
+                        return None;
                     }
-                    Err(RecvError::Closed) => return None,
-                },
+                    let changed = match received {
+                        Ok(update) if !visible(&update) => false,
+                        Ok(update) if !update.resync => self.host_changed(&update).await,
+                        // What was missed is unknown: a fetch, and a new look.
+                        Ok(_) | Err(RecvError::Lagged(_)) => {
+                            self.look_at_all().await;
+                            true
+                        }
+                        Err(RecvError::Closed) => return None,
+                    };
+                    if changed && self.pending.is_none() {
+                        self.pending = Some(due(self.last_signal, Instant::now()));
+                    }
+                }
             }
         }
     }
@@ -274,8 +415,14 @@ pub(super) async fn events(
         credential.insert(header::AUTHORIZATION, value.clone());
     }
     let now = Instant::now();
+    // While this stream is open, every change published carries a
+    // device's view of it.
+    let listening = Listening::start(fleet.store.clone());
     let watch = Watch {
         updates: fleet.store.subscribe(),
+        store: fleet.store.clone(),
+        baseline: HashMap::new(),
+        seen: HashMap::new(),
         state: state.clone(),
         credential,
         device: device.id,
@@ -285,8 +432,8 @@ pub(super) async fn events(
         ends_at: now + LIFETIME,
         sent: 0,
         started: false,
-        shown: None,
         _slot: slot,
+        _listening: listening,
     };
     let frames = stream::unfold(watch, |mut watch| async move {
         let frame = watch.next().await?;
@@ -369,6 +516,23 @@ mod tests {
     }
 
     #[test]
+    fn a_late_update_counts_only_as_a_state_that_came_and_went() {
+        // 10: A; 12: an answer (B); then 11, a clock tick (A), late.
+        let (seen, changed) = compare(Some((10, 1, 1)), Some(12), 2);
+        assert!(changed);
+        let (seen, changed) = compare(Some(seen), Some(11), 1);
+        assert!(!changed, "a late tick is not a reversal");
+        assert_eq!(seen, (12, 2, 1));
+        // 10: A; 12: back to A; then 11 (B), late: a fetch may have caught it.
+        let (seen, changed) = compare(Some((10, 1, 1)), Some(12), 1);
+        assert!(!changed);
+        assert!(compare(Some(seen), Some(11), 2).1);
+        // In order, the same fingerprint again is quiet.
+        assert!(!compare(Some((10, 1, 1)), Some(11), 1).1);
+        assert!(compare(None, Some(3), 1).1);
+    }
+
+    #[test]
     fn mailbox_notices_are_not_fleet_changes() {
         let update = |mailbox: Option<u64>, resync: bool| FleetUpdate {
             host: "h".into(),
@@ -377,6 +541,7 @@ mod tests {
             resync,
             mailbox_revision: mailbox,
             content_revision: Some(1),
+            device_digest: None,
         };
         assert!(visible(&update(None, false)));
         assert!(!visible(&update(Some(3), false)));

@@ -13,6 +13,8 @@
 //! lookup and `[fleet] capture_policy` are the operators' own. The answer is
 //! the sanitized text only, bounded; one capture per device at a time; each
 //! one, refused or not, is an audit line.
+mod chat_cursor;
+
 use super::DeviceAuth;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
@@ -55,6 +57,9 @@ const AGENT_FIELDS: &[&str] = &[
     "awaiting_reply",
     "last_prompt",
     "last_response",
+    // When that response landed: tells a repeated answer ("Done.") from
+    // the one already shown, and orders it in the chat.
+    "last_response_at",
     "last_notification",
     "recap",
     "ai_title",
@@ -228,7 +233,94 @@ pub(super) async fn hosts(State(state): State<AppState>) -> Response {
     }
 }
 
-pub(super) async fn fleet(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+pub(super) struct FleetQuery {
+    /// `start`, or the `chat_cursor` of the last answer: opts into the chat
+    /// journal (`FleetStore::snapshot_with_chat`). Absent: the plain cut.
+    chat_since: Option<String>,
+}
+
+/// Each chat event as `{seq, host, agent}`, the agent projected exactly as
+/// the snapshot's ([`device_fleet`]), under a host trusted only as far as
+/// both the event (as recorded) and `snapshot` (the serialized snapshot read
+/// with the journal) agree: an alias may since name another host, or a host
+/// may since have gained the public view, and neither may open an earlier
+/// record. So an event's own row's scrub only when it was and is this
+/// host's; its own `public_omit` only when it was recorded from, and is
+/// still, another host that classifies its own
+/// ([`crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY`]); otherwise (a host
+/// the snapshot no longer has included) structure only, no free text. An
+/// event that does not serialize fails the whole answer: dropping it would
+/// hide a missed answer behind a cursor that has moved past it.
+pub(super) fn chat_events(
+    events: &[crate::fleet::ChatEvent],
+    snapshot: &Value,
+) -> Result<Vec<Value>, String> {
+    let hosts = snapshot
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    events
+        .iter()
+        .map(|event| {
+            let agent = serde_json::to_value(&event.agent).map_err(|error| error.to_string())?;
+            if !agent.is_object() {
+                return Err(format!("chat event {} is not an object", event.seq));
+            }
+            let current = hosts
+                .iter()
+                .find(|host| host.get("alias").and_then(Value::as_str) == Some(&event.host));
+            let now_local =
+                current.is_some_and(|host| host.get("local") == Some(&Value::Bool(true)));
+            let now_public_view = current
+                .and_then(|host| host.get("capabilities"))
+                .and_then(Value::as_array)
+                .is_some_and(|capabilities| {
+                    capabilities.iter().any(|capability| {
+                        capability.as_str()
+                            == Some(crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY)
+                    })
+                });
+            let local = event.local && now_local;
+            let public_view = !event.local && event.public_view && !now_local && now_public_view;
+            let capabilities: &[&str] = if public_view {
+                &[crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY]
+            } else {
+                &[]
+            };
+            let host = json!({
+                "alias": event.host,
+                "local": local,
+                "capabilities": capabilities,
+                "remote": { "agents": [agent] },
+            });
+            let projected = device_fleet(json!({ "hosts": [host] }));
+            let agent = projected
+                .pointer("/hosts/0/remote/agents/0")
+                .cloned()
+                .ok_or_else(|| format!("chat event {} has no projected agent", event.seq))?;
+            Ok(json!({ "seq": event.seq, "host": event.host, "agent": agent }))
+        })
+        .collect()
+}
+
+/// The journal cursor a device's `chat_since` stands for: `None` for
+/// `start`, else the cursor sealed for this device, or, when it does not
+/// open (edited, another device's, from before a restart), `""`, which the
+/// journal reads as unknown: `chat_gap` and a fresh baseline, no events.
+fn journal_since(device_id: &str, chat_since: &str) -> Option<String> {
+    if chat_since == "start" {
+        return None;
+    }
+    Some(chat_cursor::open(device_id, chat_since).unwrap_or_default())
+}
+
+pub(super) async fn fleet(
+    State(state): State<AppState>,
+    Extension(device): Extension<DeviceAuth>,
+    query: axum::extract::Query<FleetQuery>,
+) -> Response {
     let Some(fleet) = &state.fleet else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -236,11 +328,33 @@ pub(super) async fn fleet(State(state): State<AppState>) -> Response {
         )
             .into_response();
     };
-    let snapshot = fleet.store.snapshot_selected(None).await;
+    let (snapshot, chat) = match query.0.chat_since.as_deref() {
+        None => (fleet.store.snapshot_selected(None).await, None),
+        Some(since) => {
+            let since = journal_since(&device.id, since);
+            let (snapshot, chat) = fleet.store.snapshot_with_chat(since.as_deref()).await;
+            (snapshot, Some(chat))
+        }
+    };
     match serde_json::to_value(&snapshot) {
-        // Every host's agents combined: projected here, never read back by
-        // the redactor (whose read-back limit would refuse a large one).
-        Ok(value) => crate::dashboard::server::projected_json(device_fleet(value)),
+        Ok(value) => {
+            // Chat events are projected under their hosts as this snapshot
+            // has them, before it is consumed.
+            let events = match chat.as_ref().map(|chat| chat_events(&chat.events, &value)) {
+                Some(Err(error)) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, &error),
+                Some(Ok(events)) => Some(events),
+                None => None,
+            };
+            let mut out = device_fleet(value);
+            if let (Some(chat), Some(events)) = (chat, events) {
+                out["chat_cursor"] = json!(chat_cursor::seal(&device.id, &chat.cursor));
+                out["chat_events"] = Value::Array(events);
+                out["chat_gap"] = json!(chat.gap);
+            }
+            // Every host's agents combined: projected here, never read back
+            // by the redactor (whose read-back limit would refuse a large one).
+            crate::dashboard::server::projected_json(out)
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
@@ -1456,7 +1570,24 @@ mod projected_tests {
             crate::session::PtySessionBackend::shared(),
         )
         .with_fleet(Some(runtime));
-        let response = super::fleet(axum::extract::State(state)).await;
+        let device = crate::dashboard::devices::DeviceAuth {
+            id: "dev-a".into(),
+            name: "phone".into(),
+            approved_by: crate::dashboard::devices::ApprovedBy {
+                credential: "token".into(),
+                issuer: None,
+                subject: None,
+                email: None,
+            },
+            scope: crate::dashboard::devices::Scope::Operate,
+            client: None,
+        };
+        let response = super::fleet(
+            axum::extract::State(state),
+            axum::Extension(device),
+            axum::extract::Query(super::FleetQuery { chat_since: None }),
+        )
+        .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert!(response
             .extensions()
@@ -1525,5 +1656,184 @@ mod target_tests {
             folders("2026-11-15T11:00:00Z", false),
             ["/w/plain", "/w/woken"]
         );
+    }
+}
+
+#[cfg(test)]
+mod chat_route_tests {
+    use super::*;
+
+    #[test]
+    fn chat_since_opens_only_this_devices_sealed_cursor() {
+        assert_eq!(journal_since("dev-a", "start"), None);
+        let sealed = chat_cursor::seal("dev-a", "e.3");
+        assert_eq!(journal_since("dev-a", &sealed).as_deref(), Some("e.3"));
+        // Another device's, or the journal's own unsealed: unknown, so gap.
+        assert_eq!(journal_since("dev-b", &sealed).as_deref(), Some(""));
+        assert_eq!(journal_since("dev-a", "e.0").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn chat_events_are_cut_like_the_snapshot() {
+        let agent: crate::state::Agent = serde_json::from_value(json!({
+            "kind": "claude_code", "agent_session_id": "s1", "pane": "%1",
+            "state": "idle", "pid": 42, "cwd": "/w",
+            "started_at": "2026-12-17T00:00:00Z",
+            "state_entered_at": "2026-12-17T00:00:00Z",
+            "last_activity_at": "2026-12-17T00:00:00Z",
+            "last_response": "x".repeat(40_000),
+            "last_response_at": "2026-12-17T00:00:01Z",
+        }))
+        .unwrap();
+        let event = |host: &str| crate::fleet::ChatEvent {
+            seq: 7,
+            host: host.into(),
+            local: true,
+            public_view: false,
+            agent: agent.clone(),
+        };
+        let snapshot = json!({ "hosts": [{ "alias": "mini", "local": true, "state": "online" }] });
+        let events = chat_events(&[event("mini")], &snapshot).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["seq"], 7);
+        assert_eq!(events[0]["host"], "mini");
+        let shown = &events[0]["agent"];
+        assert_eq!(shown["agent_session_id"], "s1");
+        assert_eq!(shown["last_response_at"], "2026-12-17T00:00:01Z");
+        assert!(shown["last_response"].as_str().unwrap().len() <= 16 * 1024 + 4);
+        assert!(shown.get("pid").is_none());
+
+        // A host that does not classify its own agents (or one the snapshot
+        // no longer has): structure only, no free text, as in the snapshot.
+        let events = chat_events(&[event("gone")], &snapshot).unwrap();
+        let shown = &events[0]["agent"];
+        assert_eq!(shown["agent_session_id"], "s1");
+        assert!(shown.get("last_response").is_none());
+    }
+
+    /// An agent recorded from another host, carrying its host's own
+    /// `public_omit` list (`last_prompt` private, `last_response` public).
+    fn remote_event(local: bool, public_view: bool) -> crate::fleet::ChatEvent {
+        let agent: crate::state::Agent = serde_json::from_value(json!({
+            "kind": "claude_code", "agent_session_id": "s1", "pane": "%1",
+            "state": "idle", "cwd": "/w",
+            "started_at": "2026-12-17T00:00:00Z",
+            "state_entered_at": "2026-12-17T00:00:00Z",
+            "last_activity_at": "2026-12-17T00:00:00Z",
+            "last_prompt": "private prompt",
+            "last_response": "public answer",
+            "last_response_at": "2026-12-17T00:00:01Z",
+            "public_omit": ["last_prompt"],
+        }))
+        .unwrap();
+        crate::fleet::ChatEvent {
+            seq: 9,
+            host: "mini".into(),
+            local,
+            public_view,
+            agent,
+        }
+    }
+
+    fn mini(local: bool, public_view: bool) -> Value {
+        let capabilities: &[&str] = if public_view {
+            &[crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY]
+        } else {
+            &[]
+        };
+        json!({ "hosts": [{
+            "alias": "mini", "local": local, "state": "online",
+            "capabilities": capabilities,
+        }] })
+    }
+
+    fn shown(event: crate::fleet::ChatEvent, snapshot: &Value) -> Value {
+        let events = chat_events(&[event], snapshot).unwrap();
+        assert_eq!(events.len(), 1);
+        let agent = events[0]["agent"].clone();
+        assert_eq!(agent["agent_session_id"], "s1");
+        assert!(agent.get("public_omit").is_none());
+        agent
+    }
+
+    fn structure_only(agent: &Value) -> bool {
+        agent.get("last_prompt").is_none() && agent.get("last_response").is_none()
+    }
+
+    #[test]
+    fn a_public_view_events_own_list_applies_only_while_both_agree() {
+        // Recorded from and still a classifying remote host: its own list.
+        let agent = shown(remote_event(false, true), &mini(false, true));
+        assert!(agent.get("last_prompt").is_none());
+        assert_eq!(agent["last_response"], "public answer");
+
+        // A remote record never shows a field its list omits, whatever the
+        // snapshot now says of its alias.
+        for snapshot in [
+            mini(false, true),
+            mini(false, false),
+            mini(true, true),
+            mini(true, false),
+        ] {
+            for public_view in [true, false] {
+                let agent = shown(remote_event(false, public_view), &snapshot);
+                assert!(
+                    agent.get("last_prompt").is_none(),
+                    "{snapshot} {public_view}"
+                );
+            }
+        }
+
+        // The host has since lost the public view: structure only.
+        assert!(structure_only(&shown(
+            remote_event(false, true),
+            &mini(false, false)
+        )));
+        // The alias is gone: structure only.
+        assert!(structure_only(&shown(
+            remote_event(false, true),
+            &json!({ "hosts": [] })
+        )));
+    }
+
+    #[test]
+    fn a_later_grant_or_alias_reuse_never_opens_an_earlier_record() {
+        // Recorded before the host classified its own agents, which it does
+        // now: still structure only, its list was never that host's view.
+        assert!(structure_only(&shown(
+            remote_event(false, false),
+            &mini(false, true)
+        )));
+
+        // Recorded from a remote host whose alias now names this host: not
+        // this host's row, so structure only (not the local scrub).
+        assert!(structure_only(&shown(
+            remote_event(false, false),
+            &mini(true, false)
+        )));
+        assert!(structure_only(&shown(
+            remote_event(false, true),
+            &mini(true, true)
+        )));
+
+        // Recorded from this host whose alias now names a remote one, with
+        // or without the public view: neither the local scrub nor a list.
+        assert!(structure_only(&shown(
+            remote_event(true, false),
+            &mini(false, false)
+        )));
+        assert!(structure_only(&shown(
+            remote_event(true, false),
+            &mini(false, true)
+        )));
+        assert!(structure_only(&shown(
+            remote_event(true, true),
+            &mini(false, true)
+        )));
+
+        // Was and is this host: its own row's scrub, free text kept.
+        let agent = shown(remote_event(true, false), &mini(true, false));
+        assert_eq!(agent["last_prompt"], "private prompt");
+        assert_eq!(agent["last_response"], "public answer");
     }
 }

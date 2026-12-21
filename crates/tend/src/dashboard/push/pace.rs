@@ -491,6 +491,7 @@ mod tests {
             resync: false,
             mailbox_revision: mailbox,
             content_revision: Some(1),
+            device_digest: None,
         };
         let mut seen = HashMap::new();
         // First sight of a host.
