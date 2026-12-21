@@ -63,6 +63,8 @@ pub(in crate::dashboard) struct FakeHost {
     pub trust_on_refresh: Option<crate::fleet::NodeId>,
     /// Fleet refreshes asked of the host.
     pub refreshes: usize,
+    /// Attested follow-ups the host's mailbox refused (`refuse`).
+    pub attested_refused: usize,
     /// The host's mailbox refuses each send before storing it, as this
     /// error (another agent's hold, or no reservation at all).
     pub refuse: Option<String>,
@@ -256,6 +258,11 @@ pub(in crate::dashboard) async fn fleet(
                         "{}this host does not trust hub x",
                         crate::owner_attestation::REFUSED
                     ))
+                }
+                // The daemon's mailbox refuses it as it would a send.
+                FleetOperation::CollaborationFollowupAttested { .. } if host.refuse.is_some() => {
+                    host.attested_refused += 1;
+                    Err(host.refuse.clone().unwrap())
                 }
                 // The host's daemon verified it: the row carries the stamp.
                 FleetOperation::CollaborationFollowupAttested {
@@ -1854,4 +1861,41 @@ async fn a_reconnecting_host_does_not_end_a_conflict_wait() {
     set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
     rig.reconcile_due().await;
     assert_eq!(stored(&rig, &out["id"])["state"], "delivered");
+}
+
+#[tokio::test]
+async fn an_attested_followup_refused_for_a_hold_waits_and_is_signed_afresh() {
+    let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    rig.refuse(Some(overlap_refusal()));
+    let (status, out) = rig.send(&key(), "s1", "after their hold").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+    assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+    assert!(
+        out.get("provenance").is_none(),
+        "nothing pending while it waits: {out}"
+    );
+    assert_eq!(rig.host.lock().unwrap().attested_refused, 1);
+
+    rig.refuse(None);
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!(now["provenance"], "verified", "{now}");
+    assert_eq!(rig.sends(), 0, "never sent unverified");
+    assert_eq!(rig.host.lock().unwrap().attested.len(), 1);
+}
+
+#[tokio::test]
+async fn a_device_limited_while_its_attested_followup_waits_sends_nothing() {
+    let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    rig.refuse(Some(overlap_refusal()));
+    let (_, out) = rig.send(&key(), "s1", "after their hold").await;
+    assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+    rig.refuse(None);
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["reason"], "revoked", "{now}");
+    assert!(rig.host.lock().unwrap().attested.is_empty());
+    assert_eq!(rig.sends(), 0);
 }

@@ -1801,7 +1801,12 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         // The host's mailbox refused it before storing anything: definite.
         // Another agent's hold may end, so it waits; never past it.
         Err(error) => match SendRefusal::from_fleet_error(&error) {
-            Some(SendRefusal::PathOverlap) => wait_on_conflict(followup, text),
+            Some(SendRefusal::PathOverlap) => {
+                // Routed (and signed, if attested) afresh when offered again.
+                followup.provenance = None;
+                followup.provenance_reason = None;
+                wait_on_conflict(followup, text);
+            }
             Some(SendRefusal::ExecuteUnreserved) => followup.fail(
                 Reason::HostRefused,
                 "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",

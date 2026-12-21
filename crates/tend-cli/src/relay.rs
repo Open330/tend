@@ -990,10 +990,24 @@ async fn answer_request(
             // As the console, as any follow-up; the daemon verifies the
             // hub's attestation and builds the request itself.
             let origin = collaboration_origin(&pane, true);
-            let request = client
-                .collaboration_followup_attested(&origin, &input, &attestation)
+            let request = match client
+                .collaboration_followup_attested_or_refusal(&origin, &input, &attestation)
                 .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+            {
+                Ok(request) => request,
+                // A definite mailbox refusal keeps its type, as for a send.
+                Err((refusal, message)) => {
+                    return Ok(RelayFrame::Error {
+                        request_id,
+                        code: refusal.relay_code().into(),
+                        message: format!(
+                            "sending collaboration request: {}",
+                            refusal.fleet_message(&message)
+                        ),
+                    })
+                }
+            };
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),

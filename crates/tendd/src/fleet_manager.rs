@@ -747,11 +747,17 @@ impl LocalTask {
                     input.text.len(),
                 );
                 let origin = fleet_collaboration_origin(&pane, true);
-                self.client
-                    .collaboration_followup_attested(&origin, &input, &attestation)
+                match self
+                    .client
+                    .collaboration_followup_attested_or_refusal(&origin, &input, &attestation)
                     .await
-                    .map(FleetCommandResult::collaboration_request)
-                    .map_err(|error| error.to_string())
+                {
+                    Ok(Ok(request)) => Ok(FleetCommandResult::collaboration_request(request)),
+                    Ok(Err((refusal, message))) => {
+                        Err(refusal.fleet_error(&refusal.fleet_message(&message)))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             }
             FleetOperation::CollaborationMailbox {
                 pane,
