@@ -475,6 +475,8 @@ fn route<'a>(
         | RequestBody::CollaborationExpireSummary { .. }
         | RequestBody::CollaborationExpireQuietGroup { .. }
         | RequestBody::CollaborationRetire { .. }
+        | RequestBody::CollaborationHoldReview { .. }
+        | RequestBody::CollaborationHoldRelease { .. }
         | RequestBody::CollaborationCancel { .. }
         | RequestBody::CollaborationWithdrawReplyWakes { .. }
         | RequestBody::ExternalEvents { .. }

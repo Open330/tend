@@ -26,6 +26,33 @@ impl CollaborationStore {
         evidence: &str,
         dry_run: bool,
     ) -> Result<CollaborationRequest, CollaborationError> {
+        self.retire(request_id, reason, evidence, dry_run, false)
+            .await
+    }
+
+    /// [`Self::retire_request`] for the operator's `tend msg retire`: an
+    /// open execute reservation held by a session is refused, checked under
+    /// the same transaction lock as the retirement, and released only by
+    /// the reviewed `tend msg release-hold`.
+    pub async fn retire_request_by_operator(
+        &self,
+        request_id: &str,
+        reason: &str,
+        evidence: &str,
+        dry_run: bool,
+    ) -> Result<CollaborationRequest, CollaborationError> {
+        self.retire(request_id, reason, evidence, dry_run, true)
+            .await
+    }
+
+    async fn retire(
+        &self,
+        request_id: &str,
+        reason: &str,
+        evidence: &str,
+        dry_run: bool,
+        operator: bool,
+    ) -> Result<CollaborationRequest, CollaborationError> {
         self.ensure_enabled()?;
         if reason.trim().is_empty()
             || evidence.trim().is_empty()
@@ -49,6 +76,11 @@ impl CollaborationStore {
         }
         if original.status.is_terminal() {
             return Err(CollaborationError::AlreadyTerminal(request_id.into()));
+        }
+        if operator && super::hold_review::needs_reviewed_release(original) {
+            return Err(CollaborationError::InvalidRetirement(format!(
+                "request {request_id} holds an execute reservation; review it with `tend msg hold {request_id}` and release it with `tend msg release-hold`"
+            )));
         }
         if original.human_action.is_some()
             || original.to.console

@@ -5653,10 +5653,14 @@ impl CollaborationStore {
             }
             // A submission that lands after an external request was cancelled
             // is recorded as history, never promoted to a reply/review.
-            let late = request.status == RequestStatus::Cancelled
+            // An operator's release of a stale execute hold expires a queued
+            // request with a retirement record: a report arriving after it
+            // is kept the same way, without reopening it.
+            let late = (request.status == RequestStatus::Cancelled
                 && (request.superseded_by.is_some()
                     || request.retirement.is_some()
                     || request.to.is_external())
+                || request.status == RequestStatus::Expired && request.retirement.is_some())
                 && request.reply.is_none();
             if request.status.is_terminal() && !late {
                 return Err(CollaborationError::AlreadyTerminal(request_id.to_string()));
@@ -6216,6 +6220,9 @@ impl CollaborationStore {
                 r.status == RequestStatus::Queued
                     && !r.needs_human_response()
                     && !r.peer_interrupted()
+                    // An open execute reservation is released only by the
+                    // reviewed `tend msg release-hold`, never by age.
+                    && !hold_review::is_execute_hold(r)
                     && r.created_at < cutoff
                     && (!quiet_only || r.is_undelivered_quiet_notice())
                     && request_id.is_none_or(|id| r.id == id)
@@ -14637,6 +14644,7 @@ mod tests {
 
 #[cfg(test)]
 mod database_tests;
+pub mod hold_review;
 pub mod older;
 pub mod outside;
 pub mod protected_review;

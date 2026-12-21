@@ -2536,6 +2536,48 @@ fn retirement_defaults_to_preview_and_requires_exact_id_reason_and_evidence() {
 }
 
 #[test]
+fn releasing_a_hold_previews_unless_executed_with_the_previews_revision() {
+    let base = [
+        "tend",
+        "msg",
+        "release-hold",
+        "req-exact",
+        "--reason",
+        "holder exited",
+        "--evidence",
+        "pane gone",
+    ];
+    assert!(matches!(
+        Args::try_parse_from(base).unwrap().cmd,
+        Some(Cmd::Msg {
+            action: MsgCmd::ReleaseHold {
+                execute: false,
+                revision: None,
+                ..
+            }
+        })
+    ));
+    let mut execute = base.to_vec();
+    execute.push("--execute");
+    assert!(Args::try_parse_from(execute.clone()).is_err());
+    execute.extend(["--revision", "hold_abc"]);
+    assert!(matches!(
+        Args::try_parse_from(execute).unwrap().cmd,
+        Some(Cmd::Msg {
+            action: MsgCmd::ReleaseHold { execute: true, revision: Some(r), .. }
+        }) if r == "hold_abc"
+    ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "msg", "hold", "req-exact", "--json"])
+            .unwrap()
+            .cmd,
+        Some(Cmd::Msg {
+            action: MsgCmd::Hold { json: true, .. }
+        })
+    ));
+}
+
+#[test]
 fn inbox_json_is_compact_by_default_and_full_records_are_explicit() {
     for (args, expected_full) in [
         (vec!["tend", "msg", "inbox", "--json"], false),

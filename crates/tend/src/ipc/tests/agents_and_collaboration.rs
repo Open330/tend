@@ -783,6 +783,110 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
     serving.await.unwrap();
 }
 
+/// An overlap refusal names its holder for this host's caller; the hold is
+/// reviewed and released only by the operator console, never through the
+/// unguarded retirement, and an unknown holder stays held.
+#[tokio::test]
+async fn an_overlap_refusal_names_its_holder_and_only_the_operator_reviews_it() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("hold.sock");
+    let store = Store::shared();
+    add_collaboration_agent(&store, "%1", "caller", AgentKind::Codex).await;
+    add_collaboration_agent(&store, "%2", "peer", AgentKind::ClaudeCode).await;
+    add_collaboration_agent(&store, "%3", "other", AgentKind::Codex).await;
+    let backend: SharedBackend = CountingPaneBackend::new(
+        HostKind::Tmux,
+        vec![
+            collaboration_test_pane("%1", "0"),
+            collaboration_test_pane("%2", "1"),
+            collaboration_test_pane("%3", "2"),
+        ],
+    );
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let server = Server::new(socket.clone(), store.clone())
+        .with_backends(vec![backend])
+        .with_collaboration(mailbox.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let client = Client::new(socket);
+    let origin = CollaborationOrigin {
+        pane: "%1".into(),
+        socket: Some("default".into()),
+        console: false,
+        agent_session_id: None,
+        exact_session: false,
+    };
+    let task = || collaboration::NewRequest {
+        kind: collaboration::RequestKind::Task,
+        work_mode: collaboration::WorkMode::Execute,
+        expects_reply: true,
+        body: "edit".into(),
+        paths: vec!["src".into()],
+        ..Default::default()
+    };
+    let held = client
+        .collaboration_send(&origin, "pane:%2", &task())
+        .await
+        .unwrap();
+    let refused = client
+        .collaboration_send(&origin, "pane:%3", &task())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(&format!(
+            "execute paths overlap open execute request {}",
+            held.id
+        )) && refused.contains("held by")
+            && refused.contains("queued")
+            && refused.contains("recipient alive")
+            && refused.contains(&format!("tend msg hold {}", held.id)),
+        "{refused}"
+    );
+    assert!(client
+        .collaboration_hold_review(&origin, &held.id)
+        .await
+        .is_err());
+    let operator = CollaborationOrigin {
+        console: true,
+        agent_session_id: None,
+        ..origin.clone()
+    };
+    let review = client
+        .collaboration_hold_review(&operator, &held.id)
+        .await
+        .unwrap();
+    assert_eq!(review.recipient_session, "peer");
+    assert_eq!(
+        review.liveness,
+        collaboration::hold_review::HolderLiveness::Alive
+    );
+    assert!(review.release.is_none());
+    let refused = client
+        .collaboration_hold_release(&operator, &held.id, "r", "e", Some(&review.revision), false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("alive"), "{refused}");
+    let refused = client
+        .collaboration_retire(&operator, &held.id, "r", "e", false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("release-hold"), "{refused}");
+    assert_eq!(
+        client
+            .collaboration_hold_review(&operator, &held.id)
+            .await
+            .unwrap()
+            .status,
+        collaboration::RequestStatus::Queued
+    );
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 #[tokio::test]
 async fn the_socket_refuses_the_mutating_external_ops_and_only_inspects() {
     // Stream C calls the mutating external_* ops in-process after the owner

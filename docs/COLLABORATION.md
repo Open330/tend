@@ -893,6 +893,26 @@ the paths, wait for the open request to finish, give the work its own
 worktree, or set `allow_path_overlap` (`tend msg send --execute
 --allow-path-overlap`) when sharing the files is intended.
 
+Neither age nor a lost binding releases a reservation. On the host, an overlap
+refusal names its holder: recipient, status, age, and whether the recipient is
+alive, judged as the subject check judges it (a live session anywhere on the
+host is alive; a pending launch, a partial or stale scan, or a pane id reused
+by a restarted server is unknown; only an end hook, a replacement, a pane gone
+from a complete scan or an exited agent is gone). A paired device's follow-up
+gets only a generic conflict, never the holder's id, recipient or paths.
+`tend msg hold <request>` shows the same review with a revision.
+`tend msg release-hold <request> --reason ... --evidence ...` previews a
+release, and `--execute --revision <revision>` commits it under the mailbox
+lock only if nothing the review read has changed (session, launch, status,
+interruption episode, wake, activity, recovery item, follow-on work, the
+verdict). Only a recipient established gone, with no wake in flight and no
+open follow-on work to a recipient that is not gone, is released: an
+interrupted original is retired (`cancelled`, its recovery item closed), a
+queued request nobody claimed is expired; claimed work that tend has not
+marked interrupted is never released here. Nothing is stopped, and a late
+report is kept on the row without reopening it. `tend msg retire` refuses an
+open execute reservation held by a session and points to `release-hold`.
+
 ## Indexed history, migration, and retention
 
 The mailbox is persisted to an owner-only SQLite database before delivery.
