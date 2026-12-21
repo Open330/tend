@@ -915,6 +915,17 @@ the paths, wait for the open request to finish, give the work its own
 worktree, or set `allow_path_overlap` (`tend msg send --execute
 --allow-path-overlap`) when sharing the files is intended.
 
+A lead whose workers all start in the main checkout and each move into a
+linked worktree names that worktree as the request's path
+(`paths=["../tend-wt-api"]`), whether or not it exists yet: the reservation is
+that directory, not the main checkout, so tasks for different worktrees go
+through side by side, while a second task for the same worktree, or files in
+it, is refused. A pathless task holds only the checkout it runs in, so it does
+not conflict with a task naming a sibling worktree. A worktree kept inside the
+repository (`.claude/worktrees/x`) counts as part of the checkout until its
+`.git` file exists. `allow_path_overlap` is for files that really are shared,
+not for separate worktrees.
+
 Neither age nor a lost binding releases a reservation. On the host, an overlap
 refusal names its holder: recipient, status, age, and whether the recipient is
 alive, judged as the subject check judges it (a live session anywhere on the

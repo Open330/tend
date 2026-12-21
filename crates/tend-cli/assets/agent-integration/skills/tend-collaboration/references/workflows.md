@@ -18,7 +18,10 @@ Give each worker one bounded deliverable and its file ownership, e.g. API
 regression tests under `tests/api/` while you implement the handler:
 `intent="task"`, `execute=true`, `paths=["tests/api/"]`, and the scope stated in
 the body too (paths are advisory). When workers must edit the same files, give
-each its own worktree and cwd; integrate commits explicitly. A successful
+each its own worktree and cwd, and name that worktree in `paths`
+(`paths=["../repo-wt-api"]`, even before it exists) so the reservation covers
+it instead of the shared checkout; never reach for `allow_path_overlap` just
+because workers start in one checkout. Integrate commits explicitly. A successful
 reply does not mean your checkout changed.
 
 ## Human decision during peer work

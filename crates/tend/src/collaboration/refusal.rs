@@ -30,7 +30,7 @@ const LEGACY_PREFIX: &str = "remote request_failed: sending collaboration reques
 const LEGACY_OVERLAP: &str = "execute paths overlap open execute request ";
 const LEGACY_UNRESERVED: &str = "execute request refused: ";
 /// The rest of an overlap refusal as it crosses Fleet.
-const OVERLAP_REST: &str = "held by another agent's open work on this host; narrow paths, wait for it, use a separate worktree, or set allow_path_overlap";
+const OVERLAP_REST: &str = "held by another agent's open work on this host; narrow paths, wait for it, name the task's own worktree in paths, or set allow_path_overlap";
 
 /// A device-visible detail an older dashboard stored with the host's whole
 /// overlap message in it: shown without that message.

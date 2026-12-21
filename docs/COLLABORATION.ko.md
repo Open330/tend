@@ -559,6 +559,16 @@ agent가 상당한 작업을 시작할 때 권장 순서는 다음과 같습니�
 관계없이 `tend_reply`로 terminal 상태를 남겨야 합니다. 두 agent가 같은 파일을
 동시에 수정해야 한다면 별도 worktree를 사용하세요.
 
+worker가 모두 main checkout에서 시작해 각자 linked worktree로 옮겨 가는 경우,
+lead는 요청의 path에 그 worktree를 적습니다(`paths=["../tend-wt-api"]`, 아직
+만들기 전이어도 됨). 그러면 reservation이 main checkout이 아니라 그 디렉터리를
+잡으므로 서로 다른 worktree의 작업은 함께 진행되고, 같은 worktree(또는 그 안의
+파일)를 잡는 두 번째 작업은 거절됩니다. path가 없는 작업은 자기가 실행되는
+checkout만 잡으므로 옆 worktree를 적은 작업과 충돌하지 않습니다. 저장소 안에 둔
+worktree(`.claude/worktrees/x`)는 `.git` 파일이 생기기 전까지 그 checkout의
+일부로 봅니다. `allow_path_overlap`은 정말 파일을 공유할 때만 쓰고, 별도
+worktree 때문에 켜지 마세요.
+
 `tend_send_message`와 `tend_call_peer`는 동일한 causal/Work metadata인
 `thread_id`, `parent_request_id`, `workspace_id`, `work_id`, `run_id`와
 `artifacts`, `links`를 optional 입력으로 받습니다. Mutation receipt는 model이 방금

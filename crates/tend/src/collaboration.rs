@@ -2762,7 +2762,7 @@ pub enum CollaborationError {
     #[error("request {0} does not accept a recorded operator approval")]
     InvalidOperatorApproval(String),
     #[error(
-        "execute paths overlap open execute request {request_id} held by another agent at {path}; narrow paths, wait for it, use a separate worktree, or set allow_path_overlap"
+        "execute paths overlap open execute request {request_id} held by another agent at {path}; narrow paths, wait for it, name the task's own worktree in paths (e.g. ../<repo>-wt-<task>), or set allow_path_overlap"
     )]
     PathOverlap { request_id: String, path: String },
     #[error("execute request refused: {0}")]
@@ -9929,6 +9929,109 @@ mod tests {
             matches!(&refused, Err(CollaborationError::PathOverlap { request_id, .. }) if *request_id == held.id),
             "{refused:?}"
         );
+    }
+
+    /// A lead in the main checkout hands each worker its own linked
+    /// worktree, often one not created yet. Naming that worktree as the
+    /// request's path reserves the worktree, not the main checkout, so the
+    /// workers do not block each other; two tasks for one worktree, or two
+    /// pathless tasks in one checkout, still do.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one repository, every pairing
+    async fn tasks_naming_their_own_worktrees_do_not_block_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("%1", "lead");
+        // Every worker starts in the main checkout.
+        let worker = |pane: &str, session: &str| {
+            let mut agent = participant(pane, session);
+            agent.cwd = Some(repo.to_string_lossy().into_owned());
+            agent
+        };
+        let task = |paths: &[&str]| NewRequest {
+            kind: RequestKind::Task,
+            work_mode: WorkMode::Execute,
+            body: "edit in your worktree".into(),
+            paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            ..NewRequest::default()
+        };
+        let overlap_with = |result: &Result<CollaborationRequest, CollaborationError>, id: &str| matches!(result, Err(CollaborationError::PathOverlap { request_id, .. }) if request_id == id);
+
+        // Sibling worktrees that do not exist yet: each reserves only itself.
+        let first = store
+            .create(lead.clone(), worker("%2", "a"), task(&["../repo-wt-a"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.execute_scope.as_deref(),
+            Some(&[root.join("repo-wt-a").to_string_lossy().into_owned()][..])
+        );
+        store
+            .create(lead.clone(), worker("%3", "b"), task(&["../repo-wt-b"]))
+            .await
+            .unwrap();
+        // The same worktree, or files inside it, is still a conflict.
+        for paths in [["../repo-wt-a"], ["../repo-wt-a/src/lib.rs"]] {
+            let again = store
+                .create(lead.clone(), worker("%4", "c"), task(&paths))
+                .await;
+            assert!(overlap_with(&again, &first.id), "{paths:?}: {again:?}");
+        }
+        // Once the worktree exists, a pathless task from inside it claims
+        // the same directory and is refused too.
+        let wt_a = root.join("repo-wt-a");
+        std::fs::create_dir_all(wt_a.join("src")).unwrap();
+        std::fs::write(wt_a.join(".git"), "gitdir: ../repo/.git/worktrees/a").unwrap();
+        let mut inside_a = participant("%5", "d");
+        inside_a.cwd = Some(wt_a.join("src").to_string_lossy().into_owned());
+        let pathless_in_a = store.create(lead.clone(), inside_a, task(&[])).await;
+        assert!(overlap_with(&pathless_in_a, &first.id), "{pathless_in_a:?}");
+
+        // A pathless task holds the main checkout only; it neither blocks
+        // nor is blocked by tasks in sibling worktrees.
+        let main = store
+            .create(lead.clone(), worker("%6", "main"), task(&[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            main.execute_scope.as_deref(),
+            Some(&[repo.to_string_lossy().into_owned()][..])
+        );
+        store
+            .create(lead.clone(), worker("%7", "e"), task(&["../repo-wt-e"]))
+            .await
+            .unwrap();
+        // A second pathless task in the same checkout is still refused.
+        let second_main = store
+            .create(lead.clone(), worker("%8", "f"), task(&[]))
+            .await;
+        assert!(overlap_with(&second_main, &main.id), "{second_main:?}");
+        // A worktree kept inside the repository that does not exist yet is
+        // part of the held checkout until its `.git` file marks it as its
+        // own: refused rather than guessed separate.
+        let nested = store
+            .create(
+                lead.clone(),
+                worker("%9", "g"),
+                task(&[".claude/worktrees/g"]),
+            )
+            .await;
+        assert!(overlap_with(&nested, &main.id), "{nested:?}");
+        let made = repo.join(".claude/worktrees/g");
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(made.join(".git"), "gitdir: ../../../.git/worktrees/g").unwrap();
+        store
+            .create(
+                lead.clone(),
+                worker("%9", "g"),
+                task(&[".claude/worktrees/g"]),
+            )
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]
