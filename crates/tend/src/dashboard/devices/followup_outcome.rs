@@ -206,7 +206,7 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
     let Some(reply) = request
         .reply
         .as_ref()
-        .filter(|_| request.retirement.is_none())
+        .filter(|reply| from_agent(request, reply))
     else {
         followup.outcome.closed = Some(request.status);
         return;
@@ -246,21 +246,55 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
     });
 }
 
-/// An artifact a device may follow: an `http(s)` link without its query or
-/// fragment, and none that names a request.
+/// Whether a terminal reply is the agent's own: not an operator
+/// retirement, and a status only the agent gives (a mailbox closing it
+/// unread says cancelled or expired, or failed with no report).
+pub(in crate::dashboard) fn from_agent(
+    request: &CollaborationRequest,
+    reply: &crate::collaboration::CollaborationReply,
+) -> bool {
+    request.retirement.is_none()
+        && match reply.status {
+            RequestStatus::Completed | RequestStatus::Blocked | RequestStatus::Declined => true,
+            RequestStatus::Failed => reply.report.is_some(),
+            _ => false,
+        }
+}
+
+/// An artifact a device may follow: an `https` link to a public host name,
+/// without its query or fragment, whose path names no request and no home
+/// or temporary folder. Anything else is counted, not shown.
 fn web_link(artifact: &str) -> Option<String> {
-    let artifact = artifact.trim();
-    let rest = artifact
-        .strip_prefix("https://")
-        .or_else(|| artifact.strip_prefix("http://"))?;
+    let rest = artifact.trim().strip_prefix("https://")?;
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
-    let link = &artifact[..artifact.len() - rest.len() + cut];
-    let clean = link.len() <= 500
+    let rest = &rest[..cut];
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.to_ascii_lowercase();
+    let public = host.contains('.')
+        && !host.contains(['@', ':', '[', ']'])
+        && !matches!(host.rsplit('.').next(), Some("local" | "localhost"))
+        && !host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let lower = path.to_ascii_lowercase();
+    let private_path = [
+        "/users/",
+        "/home/",
+        "/private/",
+        "/tmp/",
+        "/var/",
+        "/volumes/",
+        "/root/",
+    ]
+    .iter()
+    .any(|folder| lower.contains(folder));
+    let link = format!("https://{host}{path}");
+    let clean = public
+        && !private_path
+        && link.len() <= 500
         && !link
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '%' || c == '\\')
-        && !names_request(link);
-    clean.then(|| link.to_owned())
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '%' | '\\' | '~'))
+        && !names_request(&link);
+    clean.then_some(link)
 }
 
 fn names_request(text: &str) -> bool {
@@ -363,6 +397,22 @@ pub(in crate::dashboard) fn flag(
     true
 }
 
+/// Keep an alert already recorded (alerts are written once): a copy taken
+/// before it was recorded or raised never erases it or its item.
+pub(in crate::dashboard) fn keep_alert(stored: &Outcome, incoming: &mut Outcome) {
+    let Some(kept) = &stored.alert else {
+        return;
+    };
+    match &mut incoming.alert {
+        Some(alert) if alert.cause == kept.cause && alert.at == kept.at => {
+            if alert.item.is_none() {
+                alert.item.clone_from(&kept.item);
+            }
+        }
+        other => *other = Some(kept.clone()),
+    }
+}
+
 /// Whether a follow-up has an alert to record or raise.
 pub(in crate::dashboard) fn owes_alert(followup: &Followup, now: i64, asked: bool) -> bool {
     match &followup.outcome.alert {
@@ -381,6 +431,15 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
     uuid::Builder::from_random_bytes(bytes)
         .into_uuid()
         .to_string()
+}
+
+/// A caller-given name as one short line.
+fn bounded(text: &str) -> String {
+    let mut out: String = text.chars().filter(|c| !c.is_control()).take(80).collect();
+    if text.chars().count() > 80 {
+        out.push('…');
+    }
+    out
 }
 
 /// The alert's words: what happened, that nothing was sent again, and what
@@ -403,7 +462,7 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
          evidence are shown separately. If you still want it done, send it again with a new \
          idempotency_key or start new work; answer here to close this.",
         id = followup.id,
-        session = followup.session_id,
+        session = bounded(&followup.session_id),
         host = followup.host,
     )
 }
@@ -488,7 +547,7 @@ fn reply_view(followup: &Followup, now: i64) -> Value {
     if outcome.host_lost {
         return json!({ "state": "host_lost", "evidence": { "missing": true, "label": "missing: no reply" } });
     }
-    let state = if overdue(followup, now) {
+    let state = if overdue(followup, now) && reading(followup, now) {
         "overdue"
     } else if awaiting(followup, now) {
         "awaiting"
@@ -526,7 +585,7 @@ fn next_view(followup: &Followup, now: i64) -> Value {
             "reads it back from its host; it is never sent again",
             check(followup.next_check_at.or(Some(now))),
         ),
-        FollowupState::Delivered if overdue(followup, now) => (
+        FollowupState::Delivered if overdue(followup, now) && reading(followup, now) => (
             "person",
             "no reply yet: look at the session, or send it again with a new key",
             check(followup.next_check_at.or(Some(now))),
@@ -571,4 +630,81 @@ fn next_view(followup: &Followup, now: i64) -> Value {
         ),
     };
     json!({ "actor": actor, "action": action, "check_at": at })
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn only_public_https_links_without_private_paths_reach_a_device() {
+        let shown = |a: &str| web_link(a);
+        assert_eq!(
+            shown("https://github.com/o/r/pull/9?x=/Users/j#f").as_deref(),
+            Some("https://github.com/o/r/pull/9")
+        );
+        for hidden in [
+            "http://github.com/o/r",
+            "https://localhost:8000/r.html",
+            "https://127.0.0.1/r",
+            "https://mac.local/r",
+            "https://[::1]/r",
+            "https://user@github.com/r",
+            "https://files.example.org/Users/june/r.html",
+            "https://files.example.org/home/june/r",
+            "https://example.org/log/req_1_2",
+            "https://example.org/a%2Fb",
+            "file:///Users/june/r",
+            "/Users/june/r",
+        ] {
+            assert_eq!(shown(hidden), None, "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_alert_is_never_erased_by_an_older_copy() {
+        let alert = OwnerAlert {
+            cause: AlertCause::Failed,
+            at: 10,
+            what: Some("session_ended".into()),
+            item: Some("dispatch-x".into()),
+            tries: 0,
+            retry_at: 0,
+        };
+        let stored = Outcome {
+            alert: Some(alert.clone()),
+            ..Outcome::default()
+        };
+        let mut older = Outcome::default();
+        keep_alert(&stored, &mut older);
+        assert_eq!(older.alert, Some(alert.clone()));
+        let mut unraised = Outcome {
+            alert: Some(OwnerAlert {
+                item: None,
+                ..alert.clone()
+            }),
+            ..Outcome::default()
+        };
+        keep_alert(&stored, &mut unraised);
+        assert_eq!(unraised.alert, Some(alert.clone()));
+        let mut other = Outcome {
+            alert: Some(OwnerAlert {
+                what: Some("audit_unavailable".into()),
+                at: 11,
+                item: None,
+                ..alert.clone()
+            }),
+            ..Outcome::default()
+        };
+        keep_alert(&stored, &mut other);
+        assert_eq!(other.alert, Some(alert), "the first words stand");
+    }
+
+    #[test]
+    fn a_caller_given_session_is_one_short_line() {
+        let long = format!("a\nb{}", "x".repeat(20_000));
+        let out = bounded(&long);
+        assert!(!out.contains('\n'));
+        assert!(out.chars().count() <= 81);
+    }
 }

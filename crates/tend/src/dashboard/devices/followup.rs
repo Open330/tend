@@ -419,9 +419,15 @@ impl Devices {
         }
         let pruned: Vec<String> = {
             let mut list = self.followup_list();
-            let (old, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
-                .into_iter()
-                .partition(|f| f.settled() && at - f.updated_at >= SETTLED_KEPT);
+            let (old, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *list).into_iter().partition(|f| {
+                    // Never one whose reply is still read back or whose
+                    // alert is still owed.
+                    f.settled()
+                        && at - f.updated_at >= SETTLED_KEPT
+                        && !f.open(at)
+                        && !outcome::owes_alert(f, at, false)
+                });
             *list = kept;
             if let Some(found) = list
                 .iter()
@@ -482,9 +488,11 @@ impl Devices {
         let Some(slot) = list.iter_mut().find(|f| f.id == followup.id) else {
             return;
         };
-        // A resend counted while this copy was being moved stays counted.
+        // A resend counted while this copy was being moved stays counted,
+        // and an alert recorded meanwhile stays as it was recorded.
         let mut followup = followup.clone();
         followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
+        outcome::keep_alert(&slot.outcome, &mut followup.outcome);
         if let Ok(Some(storage)) = self.storage() {
             if let Err(error) = storage.put_followup(&followup) {
                 tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
@@ -2056,7 +2064,15 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
 /// the mailbox closed it before either; otherwise waiting in the mailbox.
 fn observe(followup: &mut Followup, request: &crate::collaboration::CollaborationRequest) {
     followup.text = None;
-    if let Some(at) = request.notified_at.or(request.claimed_at) {
+    // A reply the agent wrote shows it read the request, even unclaimed.
+    let replied = || {
+        request
+            .reply
+            .as_ref()
+            .filter(|reply| outcome::from_agent(request, reply))
+            .map(|reply| reply.at)
+    };
+    if let Some(at) = request.notified_at.or(request.claimed_at).or_else(replied) {
         followup.state = FollowupState::Delivered;
         followup.phase = None;
         followup.delivered_at = Some(at.unix_timestamp());

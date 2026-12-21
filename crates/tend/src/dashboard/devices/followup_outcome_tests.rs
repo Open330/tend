@@ -289,14 +289,14 @@ async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_i
     reply(
         &hub.host,
         &out["id"],
-        RequestStatus::Failed,
+        RequestStatus::Blocked,
         "could not",
         &[],
     );
     state.devices.followups_due();
     super::followup::reconcile(&state).await;
     let late = view(&state, &out["id"]);
-    assert_eq!(late["reply"]["reported_status"], "failed", "{late}");
+    assert_eq!(late["reply"]["reported_status"], "blocked", "{late}");
     assert_eq!(late["alert"]["cause"], "no_reply", "the one alert stands");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
     assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
@@ -408,6 +408,51 @@ async fn after_a_week_stopped_the_reply_is_read_once_and_the_overdue_alert_raise
     assert!(done.get("alert").is_none());
     super::followup::reconcile(&state).await;
     assert_eq!(alerts(&state, &unanswered["id"]).await.len(), 1);
+    // Past the read-back window with its alert raised: no more checks.
+    let ended = view(&state, &unanswered["id"]);
+    assert_eq!(ended["reply"]["state"], "no_reply", "{ended}");
+    assert!(ended["next"]["check_at"].is_null());
+
+    // A new follow-up's reservation prunes week-old settled rows, never one
+    // still owed a read-back or an alert.
+    let (app, token) = pair(&state).await;
+    let (_, waiting) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "c").await;
+    state
+        .devices
+        .age_followup(waiting["id"].as_str().unwrap(), 8 * 24 * 3600);
+    send(&app, &token, &uuid::Uuid::new_v4().to_string(), "d").await;
+    assert!(state
+        .devices
+        .followup(waiting["id"].as_str().unwrap())
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_reply_without_a_claim_or_a_wake_still_counts_as_delivered_and_answered() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().deliver = false;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    assert_eq!(out["phase"], "handed_off", "{out}");
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Blocked,
+        "need a key",
+        &[],
+    );
+    {
+        let request_id = format!("dispatch-{}", out["id"].as_str().unwrap());
+        let mut host = hub.host.lock().unwrap();
+        host.requests.get_mut(&request_id).unwrap().claimed_at = None;
+    }
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!(now["reply"]["reported_status"], "blocked");
+    assert_eq!(now["alert"]["cause"], "not_completed");
 }
 
 #[tokio::test]
