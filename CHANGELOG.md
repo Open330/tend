@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.83] - 2026-12-21
+
 ### Fixed
 - An agent working in the home directory, or a directory above it, outside any checkout no longer reserves all of home with an execute request that names no paths, so owner follow-ups to it are no longer refused because another agent holds a checkout under home, and its open requests no longer block every agent under home. Such a request reserves nothing, a reservation stored that way before releases home too, and named paths, a working directory inside a checkout (through a symlink too) and linked worktrees keep the existing overlap rule.
 - Keep and Close all on another host, and Seen, no longer refuse a person with "could not tell whether an agent runs this" when a process above the caller has a word ending in non-ASCII text (a Korean argument) on its command line: reading the program name no longer splits inside a character.
