@@ -11,7 +11,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use tend::config::Config;
 use tend::owner_attestation::{fingerprint, plausible_public_key, TrustPaths};
 
@@ -65,18 +65,48 @@ fn ask_token() -> Result<String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         bail!(
             "tend fleet trust-hub asks for the dashboard token on a terminal; run it yourself \
-             (over `ssh -t` for another host), or use the dashboard's Access page"
+             (over `ssh -t` for another host)"
         );
     }
-    eprint!("This host's dashboard token (input is shown): ");
+    eprint!("This host's dashboard token (not shown): ");
     std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    let token = line.trim().to_owned();
+    let token = read_hidden()?;
+    eprintln!();
     if token.is_empty() {
         bail!("no token given; nothing changed");
     }
     Ok(token)
+}
+
+/// One line from the terminal without echoing it, so the token never lands
+/// in the pane's scrollback (which Tend's capture tools can read).
+fn read_hidden() -> Result<String> {
+    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    crossterm::terminal::enable_raw_mode()?;
+    let result = (|| -> Result<String> {
+        let mut token = String::new();
+        loop {
+            if let Event::Key(key) = read()? {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Enter => return Ok(token.trim().to_owned()),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        bail!("cancelled; nothing changed")
+                    }
+                    KeyCode::Char(c) => token.push(c),
+                    KeyCode::Backspace => {
+                        token.pop();
+                    }
+                    KeyCode::Esc => bail!("cancelled; nothing changed"),
+                    _ => {}
+                }
+            }
+        }
+    })();
+    crossterm::terminal::disable_raw_mode()?;
+    result
 }
 
 fn print_hubs(value: &Value) {

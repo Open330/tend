@@ -59,10 +59,13 @@ ids. Unverified paths keep today's evidence labels unchanged.
   - `tend fleet trust-hub add <node-id> <public-key> [--label]`, which
     **asks for the dashboard token on the terminal** (it never reads it from
     `config.toml` or the environment), and `list` / `remove <node-id>`
-    likewise. Typing into a pane through Tend (`send_prompt`, keys) cannot
-    supply a secret Tend never shows; an agent would first have to read the
-    token file itself, which is the accepted same-UID residual below.
-  - The web dashboard's Access panel (operator session), where available.
+    likewise. The token is read without echo, so it never reaches the
+    pane's scrollback that Tend's capture tools can read. Typing into a pane
+    through Tend (`send_prompt`, keys) cannot supply a secret Tend never
+    shows; an agent would first have to read the token file itself, which is
+    the accepted same-UID residual below.
+  - A web dashboard control on the operator session is a follow-up (not in
+    C1); the route already accepts an operator sign-in session.
   `tend fleet hub-key` on the hub prints its node id, public key, fingerprint
   and the `add` line. The daemon re-reads the file on every verification, so
   a removal takes effect at once. A daemon trusts its own dashboard's key for
@@ -206,10 +209,18 @@ refusal:
   says `provenance: unverified` with the reason (`host_unsupported`,
   `hub_not_trusted`) so the person can enrol the hub there.
 
-An attested send that is refused (trust removed since the hello, clock) is
-`failed` with reason `provenance_refused` and the host's reason; it is never
-resent unverified. Ambiguous outcomes stay `unknown` and are never resent,
-as today. Every send and read-back is pinned to the node id, as today.
+The follow-up's `provenance` is `pending` while the attested send is
+outstanding, and becomes `verified` only when the host's request (the send's
+receipt or a later read-back) carries the stamp for this attestation: its id
+is the follow-up id, its hub is this dashboard's node, its device is the
+sending device. A receipt without that stamp makes it `unverified`
+(`host_did_not_record`). A device that loses `operate` between authorization
+and signing gets nothing signed and nothing sent: the follow-up fails
+`revoked`. An attested send that errors (including a refused attestation:
+trust removed since the hello, clock) stays `unknown`, as any unconfirmed
+hand-off does, and is never resent unverified; no new persisted failure
+reason is added, so an older dashboard still reads the store. Every send
+and read-back is pinned to the node id, as today.
 
 ### Remote approvals (C2)
 
@@ -261,10 +272,12 @@ so it adds friction without a real boundary.
 
 ### UI surfaces
 
-The request JSON carries `owner_command`; the web dashboard shows "verified:
-device X via hub Y" on the request and on recorded approvals (C1/C2). The
-macOS app, iOS app and Tend Chat render the request's `from` label and do
-not yet show the verified sender: a follow-up gap to file.
+The request JSON carries `owner_command`, and the agent's wake and
+instruction name the verified device and hub. The follow-up view (device
+API) carries `provenance` and `provenance_reason`. No client renders them
+yet: the web dashboard, macOS app, iOS app and Tend Chat show the request's
+`from` label and not the verified sender, and the web dashboard has no
+trusted-hubs control. These are follow-up gaps to file, not part of C1.
 
 ### Tests
 

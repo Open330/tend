@@ -65,7 +65,10 @@ pub enum Action {
     SourceTmuxConf { path: PathBuf },
     /// Print the dashboard URL + token at the end. Captured here so
     /// apply.rs can render it as a final "info" line.
-    PrintDashboard { token: String, bind: String },
+    /// `token` only when this run generated it: a token already in
+    /// `config.toml` is not printed again (any process could run `tend init`
+    /// to read it back from a pane).
+    PrintDashboard { token: Option<String>, bind: String },
 }
 
 #[derive(Debug)]
@@ -152,8 +155,9 @@ pub fn build(
                             after,
                             outcome,
                         });
+                        let fresh = !original.contains(&token);
                         actions.push(Action::PrintDashboard {
-                            token,
+                            token: fresh.then_some(token),
                             bind: "127.0.0.1:7878".into(),
                         });
                     }

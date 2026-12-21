@@ -381,6 +381,9 @@ pub(in crate::dashboard) struct Devices {
     /// Test-only: holds hand-offs between their audit and authorization.
     #[cfg(test)]
     followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
+    /// Test-only: holds authorized hand-offs before they are signed.
+    #[cfg(test)]
+    attest_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -475,6 +478,8 @@ impl Devices {
             streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
+            #[cfg(test)]
+            attest_gate: Mutex::default(),
         })
     }
 
@@ -496,6 +501,8 @@ impl Devices {
             streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
+            #[cfg(test)]
+            attest_gate: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =

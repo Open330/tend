@@ -201,7 +201,7 @@ pub fn final_summary(
     mode: Mode,
     edited: usize,
     backups: usize,
-    dashboard: Option<(&str, &str)>,
+    dashboard: Option<(&str, Option<&str>)>,
     extra_lines: &[String],
 ) {
     let mut body = Vec::new();
@@ -209,9 +209,17 @@ pub fn final_summary(
     for l in extra_lines {
         body.push(l.clone());
     }
-    if let Some((bind, token)) = dashboard {
-        body.push(format!("Dashboard: {}", dashboard_url(bind, token)));
-        body.push("Token also stored in your config.toml.".into());
+    match dashboard {
+        Some((bind, Some(token))) => {
+            body.push(format!("Dashboard: {}", dashboard_url(bind, token)));
+            body.push("Token also stored in your config.toml.".into());
+        }
+        Some((bind, None)) => {
+            body.push(format!(
+                "Dashboard: http://{bind}/ (sign in with the token in your config.toml)"
+            ));
+        }
+        None => {}
     }
     body.push(
         "Use `prefix+s` for local watch, `prefix+S` for Fleet, `prefix+e` for the sidebar, and `prefix+D` for the dashboard."

@@ -55,6 +55,9 @@ pub(in crate::dashboard) struct FakeHost {
     )>,
     /// The host's daemon refuses every attestation (its trust was removed).
     pub refuse_attestation: bool,
+    /// The host stores an attested follow-up without its stamp (an older
+    /// or misbehaving daemon).
+    pub drop_stamp: bool,
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -210,20 +213,29 @@ pub(in crate::dashboard) async fn fleet(
                     input,
                     attestation,
                 } => {
+                    use base64::Engine as _;
                     let id = format!("dispatch-{}", input.dispatch_id);
                     let mut row = mailbox_request(&id, &input.session, &input.text);
                     row.dispatch_id = Some(input.dispatch_id.clone());
-                    row.provenance = Some(
-                        serde_json::from_value(json!({
-                            "client_kind": "cli", "origin_match": "unverifiable",
-                            "owner": {"op": "followup", "request_id": id,
-                                "attestation_id": input.dispatch_id,
-                                "hub_node": "00000000-0000-4000-8000-000000000001",
-                                "hub_label": "hub", "device_id": "dev", "device_label": "app:phone",
-                                "owner": "owner", "verified_at": "2026-12-21T00:00:00Z"}
-                        }))
-                        .unwrap(),
-                    );
+                    let claims: crate::owner_attestation::Claims = serde_json::from_slice(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(&attestation.payload)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let mut provenance = json!({
+                        "client_kind": "cli", "origin_match": "unverifiable",
+                        "owner": {"op": "followup", "request_id": id,
+                            "attestation_id": claims.jti,
+                            "hub_node": claims.issuer_node,
+                            "hub_label": claims.issuer_label, "device_id": claims.device_id,
+                            "device_label": claims.device_label,
+                            "owner": claims.owner, "verified_at": "2026-12-21T00:00:00Z"}
+                    });
+                    if host.drop_stamp {
+                        provenance["owner"] = Value::Null;
+                    }
+                    row.provenance = Some(serde_json::from_value(provenance).unwrap());
                     if host.deliver {
                         row.notified_at = Some(time::OffsetDateTime::now_utc());
                     }
@@ -1128,21 +1140,7 @@ async fn hub_rig(agents: Value, capable: bool, trusted: bool) -> (Rig, crate::fl
         crate::owner_attestation::TrustPaths::in_dir(dir.path(), dir.path().join("host-id"));
     let hub_node = crate::fleet::load_or_create_node_id(&paths.node_id).unwrap();
     state.owner_trust = Some(Arc::new(paths));
-    let mut mini = store
-        .snapshot_selected(None)
-        .await
-        .hosts
-        .into_iter()
-        .find(|host| host.alias == "mini")
-        .unwrap();
-    if capable {
-        mini.capabilities
-            .push(crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY.to_owned());
-    }
-    if trusted {
-        mini.trusted_hubs.push(hub_node.clone());
-    }
-    store.upsert_host(mini).await;
+    hub_host(&store, &hub_node, capable, trusted).await;
     let app = router(state.clone());
     let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
     (
@@ -1157,6 +1155,30 @@ async fn hub_rig(agents: Value, capable: bool, trusted: bool) -> (Rig, crate::fl
         },
         hub_node,
     )
+}
+
+/// Make `mini` relay attested follow-ups (`capable`) and trust `hub`.
+async fn hub_host(
+    store: &crate::fleet::FleetStore,
+    hub: &crate::fleet::NodeId,
+    capable: bool,
+    trusted: bool,
+) {
+    let mut mini = store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    if capable {
+        mini.capabilities
+            .push(crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY.to_owned());
+    }
+    if trusted {
+        mini.trusted_hubs.push(hub.clone());
+    }
+    store.upsert_host(mini).await;
 }
 
 #[tokio::test]
@@ -1218,13 +1240,44 @@ async fn a_host_that_cannot_verify_or_does_not_trust_gets_it_unverified() {
 }
 
 #[tokio::test]
-async fn a_refused_attestation_fails_and_is_never_resent_unverified() {
+async fn a_refused_attestation_is_unknown_and_never_resent_unverified() {
     let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
     rig.host.lock().unwrap().refuse_attestation = true;
-    let (status, out) = rig.send(&key(), "s1", "push the branch").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{out}");
-    assert_eq!(out["state"], "failed");
-    assert_eq!(out["reason"], "provenance_refused");
+    let (_, out) = rig.send(&key(), "s1", "push the branch").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    assert_eq!(out["provenance"], "pending");
     super::followup::reconcile(&rig.state).await;
     assert_eq!(rig.sends(), 0, "no unverified fallback");
+    assert_eq!(rig.host.lock().unwrap().attested.len(), 0);
+}
+
+#[tokio::test]
+async fn a_receipt_without_the_matching_stamp_is_not_called_verified() {
+    let (rig, _) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    rig.host.lock().unwrap().drop_stamp = true;
+    let (status, out) = rig.send(&key(), "s1", "push the branch").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["provenance"], "unverified");
+    assert_eq!(out["provenance_reason"], "host_did_not_record");
+}
+
+#[tokio::test]
+async fn a_device_limited_after_authorization_sends_no_attested_followup() {
+    let (rig, hub) = hub_rig(json!([agent("s1", "%3", "working")]), true, true).await;
+    let (_, out) = rig.send(&key(), "s1", "authorized, then limited").await;
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    hub_host(&rig.store, &hub, true, true).await;
+    let gate = rig.state.devices.hold_followup_attestations();
+    let state = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&state).await });
+    gate.reached.notified().await;
+    assert_eq!(stored(&rig, &out["id"])["phase"], "dispatching");
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    gate.release.notify_one();
+    task.await.unwrap();
+    assert_eq!(rig.sends(), 0, "never sent unverified");
+    assert!(rig.host.lock().unwrap().attested.is_empty(), "never signed");
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "failed", "{now}");
+    assert_eq!(now["reason"], "revoked");
 }

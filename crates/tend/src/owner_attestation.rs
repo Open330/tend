@@ -612,15 +612,17 @@ mod crypto {
         key.verify(&payload, &signature)
             .map_err(|_| format!("{REFUSED}the signature does not match the hub's key"))?;
         let at = now.unix_timestamp();
-        if claims.exp <= claims.iat || claims.exp - claims.iat > MAX_LIFETIME_SECS {
+        // Checked arithmetic: a signed but absurd `iat`/`exp` never wraps.
+        let lifetime = claims.exp.checked_sub(claims.iat);
+        if !lifetime.is_some_and(|span| span > 0 && span <= MAX_LIFETIME_SECS) {
             return Err(format!("{REFUSED}its validity window is not allowed"));
         }
-        if claims.iat > at + CLOCK_SKEW_SECS {
+        if claims.iat > at.saturating_add(CLOCK_SKEW_SECS) {
             return Err(format!(
                 "{REFUSED}it was issued in the future (check the clocks)"
             ));
         }
-        if at > claims.exp + CLOCK_SKEW_SECS {
+        if at > claims.exp.saturating_add(CLOCK_SKEW_SECS) {
             return Err(format!("{REFUSED}it expired"));
         }
         if claims.scope != "operate" {
