@@ -99,6 +99,66 @@ class Report(unittest.TestCase):
                                    event(125, "stop done")])
         self.assertEqual(failures, ["answers never shown: ['2', '3', '4']"])
 
+    def test_mixed_keys_are_timed_and_a_dup_fails(self):
+        log = fleet(*range(0, 40, 2)) + [answer("1", 3), answer("q3", 10), answer("s1", 15), answer("s2", 25)]
+        seen = [event(0, "start"), event(0.5, "loaded"), shown("1", 3.5), shown("q3", 10.5),
+                shown("s1", 15.2), shown("s2", 25.3)]
+        text, failures = report(log, seen + [event(40, "stop done")])
+        self.assertIn("4 of 4 answers shown", text)
+        self.assertEqual(failures, [])
+        text, failures = report(log, seen + [event(26, "dup q3"), event(40, "stop done")])
+        self.assertIn("shown twice: ['q3']", text)
+        self.assertEqual(failures, ["answers shown twice: ['q3']"])
+
+    def test_mixed_failures_are_caught(self):
+        log = fleet(*range(0, 40, 2)) + [answer("1", 3), answer("q3", 10), answer("s1", 15), answer("s2", 25)]
+        base = [event(0, "start"), event(0.5, "loaded")]
+        stop = [event(40, "stop done")]
+        # A question that never showed.
+        _, failures = report(log, base + [shown("1", 3.5), shown("s1", 15.2), shown("s2", 25.3)] + stop)
+        self.assertEqual(failures, ["answers never shown: ['q3']"])
+        # A same-words line the server never sent.
+        _, failures = report(log, base + [shown("1", 3.5), shown("q3", 10.5), shown("s1", 15.2),
+                                          shown("s2", 25.3), shown("s9", 26)] + stop)
+        self.assertEqual(failures, ["shown but never sent: ['s9']"])
+
+    def test_dup_and_missing_do_not_cancel(self):
+        # One turn shown twice and the next never: both fail, by turn time.
+        log = fleet(*range(0, 40, 2)) + [answer("s3000", 3), answer("s15000", 15)]
+        _, failures = report(log, [event(0, "start"), event(0.5, "loaded"), shown("s3000", 3.1),
+                                   event(3.2, "dup s3000"), event(40, "stop done")])
+        self.assertIn("answers never shown: ['s15000']", failures)
+        self.assertIn("answers shown twice: ['s3000']", failures)
+
+    def test_early_and_reordered_lines_fail(self):
+        log = fleet(*range(0, 40, 2)) + [answer("4", 3), answer("8", 15)]
+        base = [event(0, "start"), event(0.5, "loaded")]
+        _, failures = report(log, base + [shown("4", 3.1), shown("8", 14), event(40, "stop done")])
+        self.assertEqual(failures, ["shown before it was sent: ['8']"])
+        # Shown in one batch, but standing in the chat the wrong way round.
+        _, failures = report(log, base + [shown("4", 15.1), shown("8", 15.1), event(39, "order 8 4"),
+                                          event(40, "stop done")])
+        self.assertEqual(failures, ["out of order in the chat"])
+
+    def test_the_final_chat_holds_each_line_once(self):
+        log = fleet(*range(0, 40, 2)) + [answer("s3000", 3), answer("s15000", 15)]
+        seen = [event(0, "start"), event(0.5, "loaded"), shown("s3000", 3.1), shown("s15000", 15.1)]
+        _, failures = report(log, seen + [event(39, "order s3000 s3000"), event(40, "stop done")])
+        self.assertIn("in the final chat more than once: ['s3000']", failures)
+        self.assertIn("shown but not in the final chat: ['s15000']", failures)
+        _, failures = report(log, seen + [event(39, "order s3000 s15000"), event(40, "stop done")])
+        self.assertEqual(failures, [])
+
+    def test_a_cover_needs_no_fetch_between(self):
+        log = fleet(0, 2, 4.4, 6, 20) + [answer("1", 4.3), answer("b1", 4.6), "%d cover 1 b1" % at(4.6)]
+        seen = [event(0, "start"), event(0.5, "loaded"), shown("1", 6.1), shown("b1", 6.1),
+                event(39, "order 1 b1"), event(40, "stop done")]
+        _, failures = report(log, seen)
+        self.assertEqual(failures, ["cover 1/b1 not a journal test: a fetch came between"])
+        log = fleet(0, 2, 6, 20) + [answer("1", 4.3), answer("b1", 4.6), "%d cover 1 b1" % at(4.6)]
+        _, failures = report(log, seen)
+        self.assertEqual(failures, [])
+
     def test_answer_before_first_fetch_is_not_timed(self):
         # It is in the first snapshot: its delay is the connect, not an update.
         log = [*fleet(5, 15, 25, 35), answer(1, 2), answer(2, 20)]

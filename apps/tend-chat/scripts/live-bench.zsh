@@ -19,7 +19,9 @@ src=${1:A}; app=$2; seconds=$3; out=${4:A}; port=${5:-18790}
 tail_seconds=5
 mkdir -p $out; rm -f $out/token $out/log $out/shown
 here=${0:A:h}
-(cd $src && BENCH_PORT=$port BENCH_SECONDS=$((seconds + 25)) BENCH_EVERY=15 BENCH_DIR=$out \
+# BENCH_MIX=1 and BENCH_PHASE_MS from the environment pass through (see
+# live_bench_serve); a checkout without them ignores them.
+(cd $src && BENCH_PORT=$port BENCH_SECONDS=$((seconds + 25)) BENCH_EVERY=${BENCH_EVERY:-15} BENCH_DIR=$out \
   cargo test -q --release -p tend --features dashboard --lib live_bench_serve -- --ignored --nocapture \
   > $out/server.txt 2>&1) &
 server=$!
