@@ -651,7 +651,10 @@ fn migrate(connection: &Connection) -> io::Result<()> {
     }
     // A follow-up's outcome, apart from its record: an older tendd rewrites
     // the record without it but never touches this column, so tracking
-    // (and the alert it owes) survives a downgrade and upgrade.
+    // (and the alert it owes) survives a downgrade and upgrade. Not
+    // covered: a row the older tendd deletes outright (its retention drops
+    // one settled for a week, or its device's unpairing): that follow-up
+    // and any alert it still owed are gone after the upgrade.
     let has_outcome: bool = connection
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('device_followups') WHERE name = 'outcome'",
