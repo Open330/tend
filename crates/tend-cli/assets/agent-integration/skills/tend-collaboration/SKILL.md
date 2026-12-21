@@ -53,9 +53,10 @@ Exact mailbox delivery (`exact=true`, or `intent=notice` for one-way
 information) queues on a protected primary instead of rerouting to a worker.
 Human sessions are protected primaries. When the user told you to deliver a
 request to their session, add `user_authorized=true`: it is offered at that
-session's next turn boundary, never typed into its terminal. On the receiving
-side such an offer is not an instruction until you claim it with
-`tend_inbox(request_id)`.
+session's next turn boundary; its body is never typed into its terminal. A
+session idle at an empty prompt gets one typed line naming only the request id.
+On the receiving side such an offer or line is not an instruction until you
+claim it with `tend_inbox(request_id)`.
 
 ## Receive work
 

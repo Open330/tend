@@ -1,10 +1,13 @@
 //! The Fleet hubs this host accepts owner attestations from
 //! (`docs/design/paired-device-provenance.md`): listed, added and removed
-//! only by an authenticated operator of this host's own dashboard (the
-//! dashboard token or an operator session). No Fleet operation, relay
-//! request, IPC request or MCP tool changes them.
+//! here by an authenticated operator of this host's own dashboard (the
+//! dashboard token or an operator session). A host without a dashboard
+//! uses the local `trusted_hub_*` IPC requests, which take a one-time
+//! enrolment code instead (`trust_enrolment`). No Fleet operation, relay
+//! request or MCP tool changes them.
 use super::server::AppState;
-use crate::owner_attestation::{self as oa, TrustedHub, TrustedHubs};
+use crate::owner_attestation::{self as oa, TrustedHubs};
+use crate::trust_enrolment as enrol;
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
@@ -14,9 +17,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-
-/// One writer at a time for the file.
-static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn refuse(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
@@ -41,19 +41,6 @@ fn paths(state: &AppState) -> Result<&oa::TrustPaths, Box<Response>> {
     })
 }
 
-fn view(hubs: &TrustedHubs) -> serde_json::Value {
-    json!(hubs
-        .hubs
-        .iter()
-        .map(|hub| json!({
-            "node_id": hub.node_id,
-            "label": hub.label,
-            "fingerprint": oa::fingerprint(&hub.public_key),
-            "added_at": hub.added_at,
-        }))
-        .collect::<Vec<_>>())
-}
-
 async fn list(State(state): State<AppState>) -> Response {
     let paths = match paths(&state) {
         Ok(paths) => paths,
@@ -66,7 +53,7 @@ async fn list(State(state): State<AppState>) -> Response {
                 .map(|key| key.trim().to_owned());
             let node = crate::fleet::load_or_create_node_id(&paths.node_id).ok();
             Json(json!({
-                "hubs": view(&hubs),
+                "hubs": enrol::view(&hubs),
                 "this_hub": own.map(|key| json!({
                     "node_id": node,
                     "public_key": key,
@@ -87,11 +74,25 @@ async fn list(State(state): State<AppState>) -> Response {
 struct AddHub {
     node_id: String,
     public_key: String,
-    /// The fingerprint the person read on the hub, typed back: a pasted key
+    /// The fingerprint the person compared with the hub's: a pasted key
     /// that is not the one they meant is refused.
     fingerprint: String,
     #[serde(default)]
     label: Option<String>,
+    /// Changing the key of a hub already trusted must be asked for.
+    #[serde(default)]
+    replace: bool,
+}
+
+fn refused(error: &enrol::TrustError) -> Response {
+    let status = match error.kind {
+        enrol::TrustErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        enrol::TrustErrorKind::Conflict => StatusCode::CONFLICT,
+        enrol::TrustErrorKind::NotFound => StatusCode::NOT_FOUND,
+        enrol::TrustErrorKind::Unauthorized => StatusCode::FORBIDDEN,
+        enrol::TrustErrorKind::Unavailable => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    refuse(status, &error.message)
 }
 
 async fn add(State(state): State<AppState>, Json(body): Json<AddHub>) -> Response {
@@ -99,76 +100,28 @@ async fn add(State(state): State<AppState>, Json(body): Json<AddHub>) -> Respons
         Ok(paths) => paths,
         Err(response) => return *response,
     };
-    let Ok(node) = crate::fleet::NodeId::parse(body.node_id.trim()) else {
-        return refuse(StatusCode::BAD_REQUEST, "node_id is not a Fleet node id");
-    };
-    let key = body.public_key.trim().to_owned();
-    if !oa::valid_public_key(&key) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "public_key is not a P-256 public key",
-        );
-    }
-    if !body
-        .fingerprint
-        .trim()
-        .eq_ignore_ascii_case(&oa::fingerprint(&key))
-    {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "the fingerprint does not match that key",
-        );
-    }
-    if crate::fleet::load_or_create_node_id(&paths.node_id).is_ok_and(|own| own == node) {
-        return refuse(
-            StatusCode::BAD_REQUEST,
-            "this host already trusts its own dashboard",
-        );
-    }
-    let label: String = body
-        .label
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(80)
-        .collect();
-    let _write = WRITE.lock().await;
-    let mut hubs = match TrustedHubs::load(&paths.trusted_hubs) {
-        Ok(hubs) => hubs,
-        Err(error) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("the trusted hubs file is unreadable: {error}"),
-            )
-        }
-    };
-    hubs.hubs.retain(|hub| hub.node_id != node);
-    hubs.hubs.push(TrustedHub {
-        node_id: node.clone(),
-        public_key: key.clone(),
-        label: if label.trim().is_empty() {
-            node.to_string()
-        } else {
-            label.trim().to_owned()
+    let change = match enrol::add(
+        paths,
+        enrol::AddHub {
+            node_id: body.node_id,
+            public_key: body.public_key,
+            fingerprint: body.fingerprint,
+            label: body.label,
+            replace: body.replace,
         },
-        added_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-    });
-    if let Err(error) = hubs.save(&paths.trusted_hubs) {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not write the trusted hubs file: {error}"),
-        );
-    }
-    super::decisions::audit(
-        state.decision_audit.as_ref(),
-        json!({
-            "action": "fleet_hub_trusted",
-            "node_id": node,
-            "fingerprint": oa::fingerprint(&key),
-        }),
+        enrol::Authority::Operator,
     )
-    .await;
-    (StatusCode::CREATED, Json(json!({ "hubs": view(&hubs) }))).into_response()
+    .await
+    {
+        Ok(change) => change,
+        Err(error) => return refused(&error),
+    };
+    super::decisions::audit(state.decision_audit.as_ref(), change.audit).await;
+    (
+        StatusCode::CREATED,
+        Json(json!({ "hubs": enrol::view(&change.hubs) })),
+    )
+        .into_response()
 }
 
 async fn remove(State(state): State<AppState>, Path(node): Path<String>) -> Response {
@@ -176,33 +129,12 @@ async fn remove(State(state): State<AppState>, Path(node): Path<String>) -> Resp
         Ok(paths) => paths,
         Err(response) => return *response,
     };
-    let _write = WRITE.lock().await;
-    let mut hubs = match TrustedHubs::load(&paths.trusted_hubs) {
-        Ok(hubs) => hubs,
-        Err(error) => {
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("the trusted hubs file is unreadable: {error}"),
-            )
-        }
+    let change = match enrol::remove(paths, &node, enrol::Authority::Operator).await {
+        Ok(change) => change,
+        Err(error) => return refused(&error),
     };
-    let before = hubs.hubs.len();
-    hubs.hubs.retain(|hub| hub.node_id.as_str() != node.trim());
-    if hubs.hubs.len() == before {
-        return refuse(StatusCode::NOT_FOUND, "no such trusted hub");
-    }
-    if let Err(error) = hubs.save(&paths.trusted_hubs) {
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("could not write the trusted hubs file: {error}"),
-        );
-    }
-    super::decisions::audit(
-        state.decision_audit.as_ref(),
-        json!({ "action": "fleet_hub_untrusted", "node_id": node.trim() }),
-    )
-    .await;
-    Json(json!({ "hubs": view(&hubs) })).into_response()
+    super::decisions::audit(state.decision_audit.as_ref(), change.audit).await;
+    Json(json!({ "hubs": enrol::view(&change.hubs) })).into_response()
 }
 
 #[cfg(test)]
@@ -308,6 +240,22 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{out}");
         assert_eq!(out["hubs"][0]["fingerprint"], good.as_str());
+        let trusted = crate::owner_attestation::TrustedHubs::load(&paths.trusted_hubs).unwrap();
+        assert_eq!(trusted.find(&node).unwrap().public_key, hub.public_key());
+
+        // Another key for the same hub is a conflict unless asked for.
+        let other = crate::owner_attestation::HubKey::from_seed(6).public_key();
+        let swap = json!({"node_id": node, "public_key": other,
+            "fingerprint": crate::owner_attestation::fingerprint(&other)});
+        let (status, out) = call(
+            &app,
+            "POST",
+            "/api/fleet/trusted-hubs",
+            Some(TOKEN),
+            Some(swap),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{out}");
         let trusted = crate::owner_attestation::TrustedHubs::load(&paths.trusted_hubs).unwrap();
         assert_eq!(trusted.find(&node).unwrap().public_key, hub.public_key());
 

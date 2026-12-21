@@ -78,8 +78,12 @@ fn has_turn_offer(request: &CollaborationRequest) -> bool {
 }
 
 pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> &'static str {
-    if has_turn_offer(request) {
+    if request.notified_at.is_some() {
+        "Tend attempted its one claim-by-id pointer into the idle primary (or the primary was notified); delivery is unverified and a claim is still pending. Do not resend it."
+    } else if has_turn_offer(request) {
         "The primary hook recorded an offer. A claim is still pending. Do not resend it."
+    } else if request.user_authorized {
+        "Waiting for the primary's turn to end or its next prompt; once it sits idle at an empty prompt, Tend types one claim-by-id pointer. Do not resend it."
     } else {
         "Waiting for the primary's turn to end or its next prompt. Do not resend it."
     }
@@ -109,7 +113,7 @@ pub(crate) fn launch_closed_after_wake(request: &CollaborationRequest) -> bool {
 
 pub(crate) const LAUNCH_CLOSED_AFTER_WAKE_HINT: &str = "The worker launch closed after delivery began and before any claim; delivery is uncertain. Inspect the work (pane output, branch, files) for this request ID before any retry, and continue through its recovery request. Never blindly resend.";
 
-pub(crate) const REGISTRATION_HINT: &str = "The addressed pane's agent has not registered a session yet; delivery waits for that registration, not for a primary turn. Check the pane. This does not show the process is gone. Do not resend it.";
+pub(crate) const REGISTRATION_HINT: &str = "The addressed pane's agent has not registered a session yet; delivery waits for that registration, not for a primary turn. A user-authorized request gets one claim-by-id pointer once the pane sits idle at an empty prompt, which registers it. Check the pane. This does not show the process is gone. Do not resend it.";
 
 pub(crate) fn receipt(request: &CollaborationRequest) -> Value {
     let mut value = mutation_receipt(request);

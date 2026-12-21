@@ -122,6 +122,62 @@ fn is_version_named(cmd: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// Whether `pane`'s foreground program is positively the `kind` agent: its
+/// own binary by name (tmux's `pane_current_command` is the terminal's
+/// foreground process), or, for an ambiguous name (a loader or account
+/// wrapper such as `node`/`aas`/`python3`, Claude's version-named native
+/// install, Tend's Codex relay), only when the agent process is in the
+/// terminal's *foreground* process group. A background or suspended agent
+/// below a shell does not count, nor does a shell or unrelated program.
+/// Without a terminal to ask, an ambiguous name is refused.
+#[must_use]
+pub fn foreground_is_agent(pane: &PaneInfo, kind: AgentKind) -> bool {
+    let cmd = pane.current_command.as_str();
+    if classify_command(cmd) == Some(kind) {
+        return true;
+    }
+    let ambiguous = is_wrapper_command(cmd)
+        || (kind == AgentKind::ClaudeCode && is_version_named(cmd))
+        || (kind == AgentKind::Codex && command_name(cmd) == "tend");
+    let tty = pane.tty.strip_prefix("/dev/").unwrap_or(&pane.tty);
+    if !ambiguous || tty.is_empty() || cfg!(windows) {
+        return false;
+    }
+    std::process::Command::new("ps")
+        .args(["-o", "pid=,pgid=,tpgid=,args=", "-t", tty])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| foreground_group_runs(&String::from_utf8_lossy(&out.stdout), kind))
+}
+
+/// On `ps -o pid=,pgid=,tpgid=,args=` output for one terminal: some process
+/// in the terminal's foreground group is the `kind` agent, by its program or,
+/// behind a loader/wrapper, by the script it runs.
+fn foreground_group_runs(ps: &str, kind: AgentKind) -> bool {
+    let names_it = |arg: &str| {
+        classify_command(arg) == Some(kind)
+            || (kind == AgentKind::ClaudeCode
+                && std::path::Path::new(arg)
+                    .parent()
+                    .is_some_and(|dir| dir.ends_with("claude/versions")))
+    };
+    ps.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(_pid), Some(group), Some(terminal_group), Some(program)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let foreground = group
+            .parse::<i64>()
+            .is_ok_and(|group| terminal_group.parse::<i64>().ok() == Some(group));
+        foreground
+            && (names_it(program)
+                || (is_wrapper_command(program) && fields.next().is_some_and(names_it)))
+    })
+}
+
 // The private Codex approval relay remains the pane process while its TUI
 // runs as a child. Other Tend commands may spawn headless agents.
 fn is_agent_wrapper(pane: &PaneInfo) -> bool {
@@ -661,6 +717,47 @@ mod tests {
             pane_pid: 0,
             current_path: String::new(),
         }
+    }
+
+    #[test]
+    fn a_foreground_is_the_agent_only_by_name_or_process_evidence() {
+        assert!(foreground_is_agent(
+            &pane("%1", "claude"),
+            AgentKind::ClaudeCode
+        ));
+        assert!(!foreground_is_agent(
+            &pane("%1", "claude"),
+            AgentKind::Codex
+        ));
+        for other in ["zsh", "python3", "node", "aas", "2.1.333", "vim"] {
+            // No pane pid: an ambiguous name has no process evidence.
+            assert!(
+                !foreground_is_agent(&pane("%1", other), AgentKind::ClaudeCode),
+                "{other}"
+            );
+        }
+        // No terminal to ask.
+        let mut interpreter = pane("%1", "python3");
+        interpreter.tty = String::new();
+        assert!(!foreground_is_agent(&interpreter, AgentKind::Codex));
+    }
+
+    #[test]
+    fn only_the_foreground_group_can_vouch_for_a_wrapper() {
+        // A suspended Claude below the shell; python3 in the foreground.
+        let background = "  100   100   300 -zsh\n  200   200   300 /Users/me/.local/share/claude/versions/2.1.3\n  300   300   300 python3 -q\n";
+        assert!(!foreground_group_runs(background, AgentKind::ClaudeCode));
+        // Claude itself in the foreground group (native install, or aas).
+        let native = "  100   100   200 -zsh\n  200   200   200 /Users/me/.local/share/claude/versions/2.1.3\n";
+        assert!(foreground_group_runs(native, AgentKind::ClaudeCode));
+        let wrapped = "  100   100   200 -zsh\n  200   200   200 aas e work@claude\n  210   200   200 claude --resume\n";
+        assert!(foreground_group_runs(wrapped, AgentKind::ClaudeCode));
+        // npm codex: node running the codex script, in the foreground.
+        let npm = "  100   100   200 -zsh\n  200   200   200 node /opt/homebrew/bin/codex\n";
+        assert!(foreground_group_runs(npm, AgentKind::Codex));
+        assert!(!foreground_group_runs(npm, AgentKind::ClaudeCode));
+        let node_repl = "  100   100   200 -zsh\n  200   200   200 node\n";
+        assert!(!foreground_group_runs(node_repl, AgentKind::Codex));
     }
 
     #[test]

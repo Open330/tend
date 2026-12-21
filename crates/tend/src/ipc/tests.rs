@@ -760,5 +760,7 @@ mod mutation_views;
 #[cfg(feature = "dashboard")]
 mod owner_attestation;
 mod swift_fixtures;
+#[cfg(feature = "dashboard")]
+mod trusted_hubs;
 mod turn_boundary;
 mod work_queue;

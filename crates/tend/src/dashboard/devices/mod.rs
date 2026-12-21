@@ -51,6 +51,8 @@
 #[cfg(test)]
 mod approval_attested_tests;
 mod events;
+#[cfg(test)]
+mod fleet_journey_tests;
 mod followup;
 mod followup_outcome;
 #[cfg(test)]
