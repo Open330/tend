@@ -26,6 +26,7 @@ pub(super) async fn handle(
 }
 
 #[cfg(not(feature = "dashboard"))]
+#[allow(clippy::unused_async)] // the same shape as the dashboard build's
 async fn respond(_ctx: &ServerCtx, _conn: &mut Conn, _body: RequestBody) -> Response {
     Response::err("this tendd was built without Fleet hub trust")
 }

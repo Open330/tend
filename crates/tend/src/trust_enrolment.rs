@@ -578,6 +578,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_code_that_cannot_be_replaced_changes_nothing() {
         let (dir, paths) = paths();
