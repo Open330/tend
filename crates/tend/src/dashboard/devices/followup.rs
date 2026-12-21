@@ -42,8 +42,13 @@
 //!   `audit_unavailable`. A failed follow-up was delivered to nobody else;
 //!   `handoff` says how to continue.
 //!
+//! Delivered is not done: a follow-up is then tracked to its reply, and
+//! the person is alerted once if it expires, fails, is not completed or
+//! gets no reply ([`super::followup_outcome`]).
+//!
 //! The text is kept (in the owner-only device store) only until it is
 //! handed off; the audit names its size, never the text.
+use super::followup_outcome as outcome;
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
 use crate::collaboration::refusal::SendRefusal;
 use crate::collaboration::{NewRequest, RequestStatus};
@@ -76,7 +81,7 @@ const DELIVERY_WAIT: Duration = Duration::from_secs(3);
 /// How often queued follow-ups are looked at.
 const TICK: Duration = Duration::from_secs(3);
 /// How long an `unknown` follow-up is still asked about.
-const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
+pub(super) const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
 /// How long an earlier follow-up that turned `unknown` still keeps later
 /// ones to its session waiting (its send may commit late).
 const UNKNOWN_HOLDS_ORDER: i64 = 10 * 60;
@@ -88,6 +93,10 @@ const CONFLICT_MOST: i64 = 10 * 60;
 /// waits doubling from the first value to the second, in seconds.
 const HANDED_OFF_CHECKS: (i64, i64) = (3, 60);
 const UNKNOWN_CHECKS: (i64, i64) = (15, 30 * 60);
+/// Follow-ups advanced at once by one pass (each may wait on its host).
+const ADVANCING: usize = 8;
+/// Retries of an alert that could not be raised: first wait, longest wait.
+const ALERT_RETRIES: (i64, i64) = (30, 30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +218,10 @@ pub(in crate::dashboard) struct Followup {
     /// session in order (0 in a row stored before it existed).
     #[serde(default)]
     pub accepted_ns: u64,
+    /// What came of it after delivery, repeats and the one alert
+    /// ([`super::followup_outcome`]).
+    #[serde(default)]
+    pub outcome: super::followup_outcome::Outcome,
 }
 
 /// A follow-up waiting on another agent's hold on the same files.
@@ -252,11 +265,18 @@ impl Followup {
 
     /// Still to be moved by the reconciler: accepted past its audit line, or
     /// unknown for up to a day.
-    fn open(&self, now: i64) -> bool {
+    pub(super) fn open(&self, now: i64) -> bool {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
+            // Read back for a day; a tracked one, alert or not, until its
+            // host answers a read made after six days (so a hand-off that
+            // landed while tendd was stopped is still found), at most
+            // [`outcome::MAX_TRACKED`] (then once more, answered or not).
+            FollowupState::Unknown if self.outcome.tracked => !self.outcome.final_read,
             FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
-            _ => false,
+            // Delivered, and its reply is still read back.
+            FollowupState::Delivered => outcome::reading(self, now),
+            FollowupState::Failed => false,
         }
     }
 
@@ -351,7 +371,7 @@ pub(in crate::dashboard) enum Reserved {
     Conflict,
 }
 
-fn now_unix() -> i64 {
+pub(super) fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
@@ -404,9 +424,21 @@ impl Devices {
         }
         let pruned: Vec<String> = {
             let mut list = self.followup_list();
-            let (old, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
-                .into_iter()
-                .partition(|f| f.settled() && at - f.updated_at >= SETTLED_KEPT);
+            let (old, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut *list).into_iter().partition(|f| {
+                    // Never one whose reply is still read back or whose
+                    // alert is still owed.
+                    f.settled()
+                        && at - f.updated_at >= SETTLED_KEPT
+                        && !f.open(at)
+                        && !outcome::owes_alert(f, at)
+                        // Kept a full period after its alert, for the
+                        // person to read it back.
+                        && f.outcome
+                            .alert
+                            .as_ref()
+                            .is_none_or(|a| at - a.raised_at.unwrap_or(a.at) >= SETTLED_KEPT)
+                });
             *list = kept;
             if let Some(found) = list
                 .iter()
@@ -420,9 +452,21 @@ impl Devices {
             }
             old.into_iter().map(|f| f.id).collect()
         };
+        // The same text to the same session under another key is new work
+        // that repeats an earlier follow-up: counted, and the first named.
+        let mut followup = followup;
+        {
+            let list = self.followup_list();
+            let mut same: Vec<&Followup> = list
+                .iter()
+                .filter(|f| f.device == followup.device && f.fingerprint == followup.fingerprint)
+                .collect();
+            same.sort_by_key(|f| (f.accepted_ns, f.created_at));
+            followup.outcome.repeats = u32::try_from(same.len()).unwrap_or(u32::MAX);
+            followup.outcome.repeat_of = same.first().map(|f| f.id.clone());
+        }
         // Its place in its session's order is taken here, under the lock
         // every reservation takes, so it matches the order they were stored.
-        let mut followup = followup;
         followup.accepted_ns =
             u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(0);
         if let Some(storage) = self.storage()? {
@@ -450,17 +494,50 @@ impl Devices {
     /// meanwhile stays removed. A store that cannot be written keeps its
     /// last durable state (a hand-off is idempotent on the host).
     fn put_followup(&self, followup: &Followup) {
+        self.record_followup(followup);
+    }
+
+    /// [`Self::put_followup`], and whether it is durably stored (true with
+    /// no store at all; false when it is gone).
+    fn record_followup(&self, followup: &Followup) -> bool {
         let _transition = self.transition();
         let mut list = self.followup_list();
         let Some(slot) = list.iter_mut().find(|f| f.id == followup.id) else {
+            return false;
+        };
+        // A resend counted while this copy was being moved stays counted,
+        // and an alert recorded meanwhile stays as it was recorded.
+        let mut followup = followup.clone();
+        followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
+        outcome::keep_alert(&slot.outcome, &mut followup.outcome);
+        let stored = match self.storage() {
+            Ok(Some(storage)) => match storage.put_followup(&followup) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
+                    false
+                }
+            },
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        *slot = followup;
+        stored
+    }
+
+    /// Count a send repeated with a follow-up's own key, durably.
+    fn note_resend(&self, id: &str) {
+        let _transition = self.transition();
+        let mut list = self.followup_list();
+        let Some(slot) = list.iter_mut().find(|f| f.id == id) else {
             return;
         };
+        slot.outcome.resends = slot.outcome.resends.saturating_add(1);
         if let Ok(Some(storage)) = self.storage() {
-            if let Err(error) = storage.put_followup(followup) {
-                tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
+            if let Err(error) = storage.put_followup(slot) {
+                tracing::warn!(%error, followup = %id, "could not record a follow-up");
             }
         }
-        *slot = followup.clone();
     }
 
     /// Move a `reserving` follow-up on once its accepted line is written:
@@ -477,6 +554,10 @@ impl Devices {
         else {
             return Ok(false);
         };
+        // A retry counted while its line was written stays counted.
+        let mut followup = followup.clone();
+        followup.outcome.resends = followup.outcome.resends.max(slot.outcome.resends);
+        let followup = &followup;
         if let Some(storage) = storage {
             if let Err(error) = storage.put_followup(followup) {
                 tracing::warn!(%error, followup = %followup.id, "could not record a follow-up");
@@ -505,7 +586,9 @@ impl Devices {
             .iter_mut()
             .find(|f| f.id == failed.id && f.phase == Some(Phase::Reserving))
         {
+            let resends = slot.outcome.resends;
             *slot = failed.clone();
+            slot.outcome.resends = slot.outcome.resends.max(resends);
         }
     }
 
@@ -639,6 +722,78 @@ impl Devices {
         }
     }
 
+    /// Test-only: a follow-up as if accepted (and delivered) `by` seconds
+    /// earlier, stored so.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn age_followup(&self, id: &str, by: i64) {
+        let _transition = self.transition();
+        let mut list = self.followup_list();
+        let Some(followup) = list.iter_mut().find(|f| f.id == id) else {
+            return;
+        };
+        followup.created_at -= by;
+        followup.updated_at -= by;
+        followup.expires_at -= by;
+        followup.delivered_at = followup.delivered_at.map(|at| at - by);
+        followup.outcome.silent_since = followup.outcome.silent_since.map(|at| at - by);
+        if let Some(alert) = followup.outcome.alert.as_mut() {
+            alert.at -= by;
+            alert.retry_at -= by;
+        }
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup(followup).unwrap();
+        }
+    }
+
+    /// Test-only: as if tendd stopped after raising the alert and before
+    /// recording that it did: the stored row has no item.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn forget_alert_item(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        if let Some(alert) = followup.outcome.alert.as_mut() {
+            alert.item = None;
+        }
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup(&followup).unwrap();
+        }
+    }
+
+    /// Test-only: as if tendd stopped after storing a follow-up expired and
+    /// before recording its alert.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn expire_without_alert(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.fail(Reason::Expired, EXPIRED);
+        self.put_followup(&followup);
+    }
+
+    /// Test-only: as if a tendd that predates outcomes (after a downgrade)
+    /// expired it and stored it so.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn expire_as_older(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.fail(Reason::Expired, EXPIRED);
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup_as_older(&followup).unwrap();
+        }
+    }
+
+    /// Test-only: a row as a tendd that predates outcomes stored it.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn untrack_followup(&self, id: &str) {
+        let Some(mut followup) = self.followup(id) else {
+            return;
+        };
+        followup.outcome = outcome::Outcome::default();
+        self.put_followup(&followup);
+    }
+
     /// Test-only: every wait (a conflict's retry, a read-back) is over now.
     #[cfg(test)]
     pub(in crate::dashboard) fn followups_due(&self) {
@@ -648,6 +803,9 @@ impl Devices {
                 conflict.retry_at = conflict.retry_at.min(now);
             }
             followup.next_check_at = None;
+            if let Some(alert) = followup.outcome.alert.as_mut() {
+                alert.retry_at = alert.retry_at.min(now);
+            }
         }
     }
 }
@@ -978,7 +1136,7 @@ fn gone_detail(reason: Reason, replacement: Option<&str>) -> String {
 // ---------------------------------------------------------------------------
 // The answer.
 
-fn rfc3339(at: i64) -> Option<String> {
+pub(super) fn rfc3339(at: i64) -> Option<String> {
     time::OffsetDateTime::from_unix_timestamp(at)
         .ok()?
         .format(&time::format_description::well_known::Rfc3339)
@@ -1072,16 +1230,32 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
     if let Some(handoff) = handoff(followup) {
         out["handoff"] = handoff;
     }
+    outcome::describe(followup, now_unix(), &mut out);
     out
 }
 
-fn answer(followup: &Followup) -> Response {
+fn answer(state: &AppState, followup: &Followup) -> Response {
     let status = match followup.state {
         FollowupState::Delivered => StatusCode::OK,
         FollowupState::Accepted | FollowupState::Unknown => StatusCode::ACCEPTED,
         FollowupState::Failed => StatusCode::CONFLICT,
     };
-    (status, Json(view(followup))).into_response()
+    (status, Json(shown(state, followup))).into_response()
+}
+
+/// The view, plus where its owner alert would go: `your_turn`, or `off`
+/// while this dashboard's mailbox is off (the alert then stays recorded
+/// here, unraised, until it is on).
+pub(in crate::dashboard) fn shown(state: &AppState, followup: &Followup) -> Value {
+    let mut out = view(followup);
+    if followup.outcome.tracked {
+        out["owner_alerts"] = json!(if state.collaboration.enabled() {
+            "your_turn"
+        } else {
+            "off"
+        });
+    }
+    out
 }
 
 fn refuse(status: StatusCode, message: &str) -> Response {
@@ -1146,17 +1320,33 @@ async fn record(state: &AppState, followup: &Followup) {
 }
 
 /// Store and audit a change, if there was one.
-async fn settle(state: &AppState, before: &Followup, mut after: Followup) -> Followup {
+/// `read`: this pass looked its request up on its host (`Some`), and
+/// whether the host answered.
+async fn settle(
+    state: &AppState,
+    before: &Followup,
+    mut after: Followup,
+    read: Option<bool>,
+) -> Followup {
+    let now = now_unix();
+    // A no-reply or unconfirmed alert is judged only right after a lookup:
+    // what it would report may have changed while tendd was stopped.
+    outcome::flag(&mut after, now, read);
     if &after == before {
         return after;
     }
     // A read-back that only moved its own schedule changed nothing a
     // device sees, nor how long an `unknown` one is still asked about.
-    let rescheduled = Followup {
+    // Nor did recording its alert or its host's silence (which must not
+    // reopen an `unknown` one's read-backs or order hold).
+    let mut rescheduled = Followup {
         next_check_at: before.next_check_at,
         checks: before.checks,
         ..after.clone()
     };
+    rescheduled.outcome.alert.clone_from(&before.outcome.alert);
+    rescheduled.outcome.final_read = before.outcome.final_read;
+    rescheduled.outcome.silent_since = before.outcome.silent_since;
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
@@ -1207,7 +1397,7 @@ pub(super) async fn send(
         }
     };
     match accept(&state, &device, &body).await {
-        Ok(followup) => answer(&followup),
+        Ok(followup) => answer(&state, &followup),
         Err((status, message)) => {
             super::routes::audit_entry(&state, refused(status, &message, Some(&body.host))).await;
             refuse(status, &message)
@@ -1243,6 +1433,8 @@ async fn accept(
     let print = fingerprint(&body.host, &body.session_id, &text);
     if let Some(found) = existing {
         return if found.fingerprint == print {
+            state.devices.note_resend(&found.id);
+            let found = state.devices.followup(&found.id).unwrap_or(found);
             Ok(advance(state, &found.id, None).await.unwrap_or(found))
         } else {
             Err((
@@ -1268,7 +1460,10 @@ async fn accept(
     }
     let followup = match state.devices.reserve_followup(followup) {
         Ok(Reserved::New(followup)) => followup,
-        Ok(Reserved::Replay(found)) => return Ok(found),
+        Ok(Reserved::Replay(found)) => {
+            state.devices.note_resend(&found.id);
+            return Ok(state.devices.followup(&found.id).unwrap_or(found));
+        }
         Ok(Reserved::Conflict) => {
             return Err((
                 StatusCode::CONFLICT,
@@ -1396,6 +1591,10 @@ fn new_followup(
         checks: 0,
         accepted_ns: u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
             .unwrap_or(0),
+        outcome: outcome::Outcome {
+            tracked: true,
+            ..outcome::Outcome::default()
+        },
     };
     match located {
         Located::NoHost => return Err((StatusCode::NOT_FOUND, "no such host".into())),
@@ -1451,16 +1650,23 @@ fn new_followup(
 async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<Followup> {
     let _busy = busy(&state.devices, id)?;
     let mut before = state.devices.followup(id)?;
-    if !before.open(now_unix()) {
+    let now = now_unix();
+    if !before.open(now) {
         return Some(before);
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
-    if after.maybe_on_host() {
-        if before.next_check_at.is_some_and(|at| now_unix() < at) {
+    // The host answered about its request this pass.
+    let mut read = None;
+    // A delivered one is only ever read back, never handed off again.
+    if after.maybe_on_host()
+        || after.state == FollowupState::Delivered
+        || outcome::reading(&after, now)
+    {
+        if before.next_check_at.is_some_and(|at| now < at) {
             return Some(before);
         }
-        follow(fleet, &mut after, hub_node(state).as_ref()).await;
+        read = Some(follow(fleet, &mut after, hub_node(state).as_ref()).await);
         schedule_check(&before, &mut after);
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
@@ -1498,7 +1704,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
             }
         }
     }
-    Some(settle(state, &before, after).await)
+    Some(settle(state, &before, after, read).await)
 }
 
 /// Whether a follow-up not yet handed off may go now: the pane to send it
@@ -1609,9 +1815,9 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
 /// ([`crate::owner_attestation::followup_request`]): the person's
 /// instruction to the session that already owns its folder, an ordinary
 /// execute request that expects a reply, so it takes the normal reservation
-/// path and never overrides another agent's hold. The follow-up succeeds
-/// once it is delivered (claimed or woken); the dashboard does not wait for
-/// the reply. A verified one is built by the host's daemon from the same
+/// path and never overrides another agent's hold. The follow-up is
+/// delivered once it is claimed or woken; its reply is then read back
+/// ([`super::followup_outcome`]), never waited on by the send. A verified one is built by the host's daemon from the same
 /// function, with its verified sender in the body.
 fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
     crate::owner_attestation::followup_request(
@@ -1848,7 +2054,8 @@ fn wait_on_conflict(followup: &mut Followup, text: String) {
 /// changed, then after a growing wait (longer for `unknown`), so one the
 /// host cannot place is not asked about every tick for a day.
 fn schedule_check(before: &Followup, after: &mut Followup) {
-    if !after.open(now_unix()) || !after.maybe_on_host() {
+    let awaiting = outcome::reading(after, now_unix());
+    if !after.open(now_unix()) || !(after.maybe_on_host() || awaiting) {
         after.next_check_at = None;
         after.checks = 0;
         return;
@@ -1859,6 +2066,8 @@ fn schedule_check(before: &Followup, after: &mut Followup) {
     after.checks = after.checks.saturating_add(1);
     let waits = if after.state == FollowupState::Unknown {
         UNKNOWN_CHECKS
+    } else if awaiting {
+        outcome::REPLY_CHECKS
     } else {
         HANDED_OFF_CHECKS
     };
@@ -1910,18 +2119,21 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
         return Lookup::Unreachable;
     };
     let request_id = followup.request_id();
-    let read = on_node(
-        fleet,
-        followup,
-        FleetOperation::CollaborationGet {
-            pane,
-            request_id: request_id.clone(),
-            peek: false,
-            device: false,
-        },
-        READ_TIMEOUT,
-    )
-    .await;
+    let get = |peek| FleetOperation::CollaborationGet {
+        pane: pane.clone(),
+        request_id: request_id.clone(),
+        peek,
+        device: false,
+    };
+    // A reply is the person's to read: never marked read from here, except
+    // through a relay too old for a non-acknowledging read.
+    let mut read = on_node(fleet, followup, get(true), READ_TIMEOUT).await;
+    if read
+        .as_ref()
+        .is_err_and(|error| error.contains(crate::fleet::DEVICE_DECISION_REFUSED))
+    {
+        read = on_node(fleet, followup, get(false), READ_TIMEOUT).await;
+    }
     let absent = |message: &str| message.contains(&format!("request not found: {request_id}"));
     match read {
         Ok(result) => match result.collaboration_request {
@@ -1939,11 +2151,20 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
 /// the mailbox closed it before either; otherwise waiting in the mailbox.
 fn observe(followup: &mut Followup, request: &crate::collaboration::CollaborationRequest) {
     followup.text = None;
-    if let Some(at) = request.notified_at.or(request.claimed_at) {
+    // A reply the agent wrote shows it read the request, even unclaimed.
+    let replied = || {
+        request
+            .reply
+            .as_ref()
+            .filter(|reply| outcome::from_agent(request, reply))
+            .map(|reply| reply.at)
+    };
+    if let Some(at) = request.notified_at.or(request.claimed_at).or_else(replied) {
         followup.state = FollowupState::Delivered;
         followup.phase = None;
         followup.delivered_at = Some(at.unix_timestamp());
         followup.detail = None;
+        outcome::capture(followup, request);
     } else if matches!(
         request.status,
         RequestStatus::Cancelled | RequestStatus::Expired | RequestStatus::Failed
@@ -2051,10 +2272,38 @@ async fn follow(
     fleet: &crate::fleet::FleetRuntime,
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
-) {
+) -> bool {
+    let said = look(fleet, followup, hub).await;
+    outcome::looked(followup, now_unix(), said);
+    said
+}
+
+async fn look(
+    fleet: &crate::fleet::FleetRuntime,
+    followup: &mut Followup,
+    hub: Option<&crate::fleet::NodeId>,
+) -> bool {
+    if followup.state == FollowupState::Delivered {
+        // Delivered: only its reply is read back. A request that names
+        // another session concludes nothing.
+        return match lookup(fleet, followup).await {
+            Lookup::Found(request) if request.to.agent_session_id == followup.session_id => {
+                outcome::capture(followup, &request);
+                outcome::answered(followup, now_unix());
+                true
+            }
+            Lookup::Absent => {
+                outcome::lost(followup);
+                true
+            }
+            Lookup::Found(_) | Lookup::Unreachable => false,
+        };
+    }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
-    match lookup(fleet, followup).await {
+    let looked = lookup(fleet, followup).await;
+    let host_said = matches!(looked, Lookup::Found(_) | Lookup::Absent);
+    match looked {
         Lookup::Found(request) => {
             read_back(followup, &request, hub);
             if followup.state == FollowupState::Accepted {
@@ -2084,6 +2333,14 @@ async fn follow(
         ),
         Lookup::Absent | Lookup::Unreachable => {}
     }
+    // Still unknown when its host answered past six days: the last read.
+    if followup.state == FollowupState::Unknown
+        && host_said
+        && now_unix() - followup.updated_at >= outcome::LATE_REPLY_KEPT
+    {
+        followup.outcome.final_read = true;
+    }
+    host_said
 }
 
 /// Possibly on the host, and the host cannot say: never called failed.
@@ -2095,15 +2352,141 @@ fn unknown(followup: &mut Followup, detail: &str) {
 
 /// Advance every open follow-up once.
 pub(in crate::dashboard) async fn reconcile(state: &AppState) {
-    for followup in state.devices.open_followups() {
-        let _ = advance(state, &followup.id, None).await;
+    use futures::StreamExt as _;
+    // Alerts already recorded first, so slow read-backs never hold one; new
+    // ones are judged after this pass's reads.
+    raise_alerts(state, false).await;
+    futures::stream::iter(state.devices.open_followups())
+        .for_each_concurrent(ADVANCING, |followup| async move {
+            let _ = advance(state, &followup.id, None).await;
+        })
+        .await;
+    raise_alerts(state, true).await;
+}
+
+impl Devices {
+    /// Tracked follow-ups whose one alert is to be recorded, or recorded
+    /// and not yet raised (`due_only`: and not waiting to be tried again).
+    /// Read from each row's state, so one stored without its alert (tendd
+    /// stopped between the two) still gets it.
+    fn alerts_owed(&self, due_only: bool) -> Vec<String> {
+        let now = now_unix();
+        self.followup_list()
+            .iter()
+            .filter(|f| outcome::owes_alert(f, now))
+            .filter(|f| {
+                !due_only
+                    || f.outcome
+                        .alert
+                        .as_ref()
+                        .is_none_or(|alert| now >= alert.retry_at)
+            })
+            .map(|f| f.id.clone())
+            .collect()
     }
+}
+
+/// Raise each owed alert once: recorded first, then created in this
+/// dashboard's own mailbox under a dispatch id derived from the follow-up
+/// (a retry or a restart finds the same item), then marked raised. The
+/// follow-up itself is never sent again.
+async fn raise_alerts(state: &AppState, flag_new: bool) {
+    for id in state.devices.alerts_owed(true) {
+        let Some(_busy) = busy(&state.devices, &id) else {
+            continue;
+        };
+        let Some(mut followup) = state.devices.followup(&id) else {
+            continue;
+        };
+        // Mailbox off: an alert already recorded waits as it is (shown as
+        // owner_alerts: off), not written again every tick.
+        let mailbox_on = state.collaboration.enabled();
+        if !mailbox_on && followup.outcome.alert.is_some() {
+            continue;
+        }
+        let now = now_unix();
+        if flag_new {
+            outcome::flag(&mut followup, now, None);
+        }
+        let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
+            continue;
+        };
+        // Its cause is on disk before the item exists, so a raise after a
+        // restart sends the same words under the same dispatch id. (A
+        // mailbox whose message limit is below these few hundred bytes
+        // refuses it: the alert then stays recorded on the follow-up,
+        // unraised, and logged.)
+        if !state.devices.record_followup(&followup) {
+            tracing::warn!(followup = %id, "could not record a follow-up alert; not raised yet");
+            continue;
+        }
+        let Some(followup) = state.devices.followup(&id) else {
+            continue;
+        };
+        let mut followup = followup;
+        // Mailbox off: kept recorded and shown (owner_alerts: off), raised
+        // once it is on.
+        if !mailbox_on {
+            continue;
+        }
+        match raise(state, &followup, &alert).await {
+            Ok(item) => {
+                if let Some(recorded) = followup.outcome.alert.as_mut() {
+                    recorded.item = Some(item.clone());
+                    recorded.raised_at = Some(now_unix());
+                }
+                state.devices.put_followup(&followup);
+                let mut entry = line(state, "device_followup_alerted", &followup);
+                entry["alert_cause"] = json!(alert.cause);
+                entry["alert_item"] = json!(item);
+                super::routes::audit_entry(state, entry).await;
+            }
+            Err(error) => {
+                if let Some(recorded) = followup.outcome.alert.as_mut() {
+                    recorded.tries = recorded.tries.saturating_add(1);
+                    recorded.retry_at = now_unix() + backoff(recorded.tries, ALERT_RETRIES);
+                }
+                state.devices.put_followup(&followup);
+                tracing::warn!(%error, followup = %id, "could not raise a follow-up alert; will retry");
+            }
+        }
+    }
+}
+
+/// The alert as a question to the person in this dashboard's Your turn.
+async fn raise(
+    state: &AppState,
+    followup: &Followup,
+    alert: &outcome::OwnerAlert,
+) -> Result<String, String> {
+    use crate::collaboration::{HumanAction, Participant, RoomId, WorkMode, CONSOLE_PANE};
+    let console = Participant::console(RoomId {
+        host: CONSOLE_PANE.into(),
+        socket: None,
+        window_id: CONSOLE_PANE.into(),
+    });
+    let request = NewRequest {
+        dispatch_id: Some(outcome::alert_dispatch_id(&followup.id)),
+        human_action: Some(HumanAction::Information),
+        body: outcome::alert_body(followup, alert),
+        expects_reply: true,
+        work_mode: WorkMode::ReadOnly,
+        ..NewRequest::default()
+    };
+    let created = state
+        .collaboration
+        .create(console.clone(), console, request)
+        .await;
+    created.map(|row| row.id).map_err(|error| error.to_string())
 }
 
 /// The background task: every [`TICK`], advance what is open. Dropping the
 /// worker stops it.
 pub(in crate::dashboard) fn spawn(state: AppState) -> Option<crate::dashboard::push::Worker> {
-    if !state.config.allow_session_followup && state.devices.open_followups().is_empty() {
+    if !state.config.allow_session_followup
+        && state.devices.open_followups().is_empty()
+        && state.devices.alerts_owed(false).is_empty()
+    {
         return None;
     }
     Some(crate::dashboard::push::Worker::new(tokio::spawn(
@@ -2133,7 +2516,7 @@ pub(super) async fn get(
         return refuse(StatusCode::NOT_FOUND, "no follow-up with that id");
     };
     let now = advance(&state, &found.id, None).await.unwrap_or(found);
-    Json(view(&now)).into_response()
+    Json(shown(&state, &now)).into_response()
 }
 
 #[cfg(test)]

@@ -70,6 +70,10 @@ pub(in crate::dashboard) struct FakeHost {
     pub refuse: Option<String>,
     /// Reads of a request (`CollaborationGet`) that reached the host.
     pub gets: usize,
+    /// Those of them that would mark a reply read (not `peek`).
+    pub acking_gets: usize,
+    /// The relay predates non-acknowledging reads and refuses them.
+    pub refuse_peek: bool,
 }
 
 /// How a current host's overlap refusal reaches the dashboard: the typed
@@ -233,8 +237,11 @@ pub(in crate::dashboard) async fn fleet(
             if matches!(command.operation, FleetOperation::CollaborationSend { .. }) {
                 host.attempts += 1;
             }
-            if matches!(command.operation, FleetOperation::CollaborationGet { .. }) {
+            if let FleetOperation::CollaborationGet { peek, .. } = &command.operation {
                 host.gets += 1;
+                if !peek {
+                    host.acking_gets += 1;
+                }
             }
             let pinned = command
                 .expected_node
@@ -339,6 +346,12 @@ pub(in crate::dashboard) async fn fleet(
                     } else {
                         Ok(FleetCommandResult::collaboration_request(row))
                     }
+                }
+                FleetOperation::CollaborationGet { peek: true, .. } if host.refuse_peek => {
+                    Err(format!(
+                        "{}: host 'mini' does not take a paired device's decisions",
+                        crate::fleet::DEVICE_DECISION_REFUSED
+                    ))
                 }
                 FleetOperation::CollaborationGet { .. } if host.get_fails => {
                     Err("host is not connected".to_owned())
@@ -860,7 +873,9 @@ async fn a_device_limited_while_its_hand_off_is_audited_sends_nothing() {
         [
             "device_followup_accepted",
             "device_followup_handoff",
-            "device_followup_failed"
+            "device_followup_failed",
+            // The person is told once that it will not run.
+            "device_followup_alerted"
         ]
     );
 }
