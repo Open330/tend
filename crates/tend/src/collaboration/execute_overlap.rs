@@ -16,7 +16,11 @@
 //!   are one path;
 //! - a glob counts from its literal prefix (`src/**/*.rs` holds `src`);
 //! - no paths means the whole checkout: the nearest directory holding a
-//!   `.git` entry, else the working directory itself.
+//!   `.git` entry, else the working directory itself — except that a
+//!   directory outside any checkout that holds the home directory (home
+//!   itself, or one above it) reserves nothing: it is not a checkout, and
+//!   claiming it would block every agent under home. Named paths from
+//!   there still reserve.
 //!
 //! The resolved paths are stored on the request (`execute_scope`) when it is
 //! accepted, so the reservation does not drift when its recipient session is
@@ -122,7 +126,7 @@ fn check<'a>(
         {
             continue;
         }
-        let held = match &request.execute_scope {
+        let mut held = match &request.execute_scope {
             Some(scope) => scope.clone(),
             // Accepted before reservations existed: derive it the same way
             // when its recipient's directory is known.
@@ -131,6 +135,12 @@ fn check<'a>(
                 Err(_) => continue,
             },
         };
+        // Stored before a pathless request in or above home stopped
+        // reserving: it holds nothing now either.
+        if names_no_path(&request.paths) {
+            let home = home();
+            held.retain(|path| !home_wide(Path::new(path), home.as_deref()));
+        }
         for mine in wanted {
             if let Some(other) = held.iter().find(|other| overlaps(mine, other)) {
                 return Err(CollaborationError::PathOverlap {
@@ -148,8 +158,13 @@ fn check<'a>(
     Ok(())
 }
 
-/// Absolute paths a request claims. Empty means the whole checkout.
+/// Absolute paths a request claims. No paths means the whole checkout,
+/// or nothing from a directory in or above home outside any checkout.
 fn scope(cwd: &Path, paths: &[String]) -> Vec<PathBuf> {
+    scope_with_home(cwd, paths, home().as_deref())
+}
+
+fn scope_with_home(cwd: &Path, paths: &[String], home: Option<&Path>) -> Vec<PathBuf> {
     let base = resolve(cwd);
     let claimed: Vec<PathBuf> = paths
         .iter()
@@ -157,11 +172,49 @@ fn scope(cwd: &Path, paths: &[String]) -> Vec<PathBuf> {
         .filter(|path| !path.is_empty())
         .map(|path| resolve(&base.join(path)))
         .collect();
-    if claimed.is_empty() {
-        vec![checkout_root(&base).unwrap_or(base)]
-    } else {
-        claimed
+    if !claimed.is_empty() {
+        return claimed;
     }
+    let root = checkout_root(&base).unwrap_or(base);
+    if home_wide(&root, home) {
+        Vec::new()
+    } else {
+        vec![root]
+    }
+}
+
+fn names_no_path(paths: &[String]) -> bool {
+    paths
+        .iter()
+        .all(|path| literal_prefix(path.trim()).is_empty())
+}
+
+/// The home directory, resolved the way claims are.
+fn home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with(|home| home.borrow().clone()) {
+        return Some(home);
+    }
+    dirs::home_dir()
+        .filter(|home| home.is_absolute())
+        .map(|home| resolve(&home))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Stand in for the home directory on this test thread.
+#[cfg(test)]
+pub(super) fn set_test_home(home: Option<PathBuf>) {
+    TEST_HOME.with(|slot| *slot.borrow_mut() = home);
+}
+
+/// `dir` holds all of home (home itself or a directory above it) and is
+/// not inside a checkout: too wide for a claim nobody named.
+fn home_wide(dir: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| home.starts_with(dir)) && checkout_root(dir).is_none()
 }
 
 /// Resolve `path` the way the filesystem would: each existing component is

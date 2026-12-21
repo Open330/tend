@@ -867,7 +867,11 @@ resolved, so `../shared` from two sibling directories, or a symlinked
 directory and its target, are one path); a glob counts from its literal prefix
 (`src/**/*.rs` holds `src`); no paths means the whole checkout, the nearest
 directory with a `.git` entry (a linked worktree inside the repository is
-its own checkout). No git is run. When a session adopts a request queued
+its own checkout). A recipient working outside any checkout in the home
+directory or above it (`~`, `/`) has no checkout, so a request with no paths
+reserves nothing there (a reservation stored that way before reserves nothing
+either); named paths still reserve, and a directory inside a checkout, through
+a symlink too, is that checkout. No git is run. When a session adopts a request queued
 for its pane before it registered, the reservation is rechecked in that
 session's directory; one that would overlap stays queued. Requests queued for the same agent are
 not compared, since it takes them in turn. The reservation lasts while the
