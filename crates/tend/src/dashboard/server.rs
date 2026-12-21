@@ -1951,7 +1951,9 @@ fn redact_collaboration_details(request: &mut serde_json::Value) {
         .get_mut("reply")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for field in ["body", "artifacts"] {
+        // `submission`: the decision's client key, which is also the
+        // attestation id of a paired device's attested decision.
+        for field in ["body", "artifacts", "submission"] {
             reply.remove(field);
         }
         // A paired device's attested decision: the raw stamp names who
@@ -4021,6 +4023,7 @@ mod tests {
             card.reply = Some(
                 serde_json::from_value(json!({
                     "status": "completed", "body": "Approved.", "at": "2026-12-21T00:01:00Z",
+                    "submission": {"key": "sub-1", "actor": "device:dev-1", "by": "app:Muse#1a2b3c4d"},
                     "operator_approval": {"decision": "approved", "recorded_by": "app:Muse#1a2b3c4d",
                         "credential": "paired_device", "attested": {
                             "op": "approval", "request_id": stamped, "attestation_id": "sub-1",
