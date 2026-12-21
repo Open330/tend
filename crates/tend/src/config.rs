@@ -948,6 +948,46 @@ pub struct CollaborationConfig {
     /// Dismiss sends, recorded as closed by tend in `tend review history`.
     /// `tend review keep` wins. At least `1h`.
     pub close_unanswerable_after: CloseAfter,
+    /// Expire a request still queued (never claimed) after this long
+    /// (`7d` default; `off` keeps them until someone expires them). Human
+    /// decisions, interrupted originals and execute reservations are never
+    /// expired by age, and a claimed request never is. A sender owed an
+    /// answer gets the expiry as its reply. At least `1h`.
+    pub expire_queued_after: ExpireQueuedAfter,
+}
+
+/// `[collaboration] expire_queued_after`: a duration (`7d`, `36h`) or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpireQueuedAfter(pub Option<time::Duration>);
+
+impl Default for ExpireQueuedAfter {
+    fn default() -> Self {
+        Self(Some(
+            crate::collaboration::queue_expiry::EXPIRE_QUEUED_AFTER,
+        ))
+    }
+}
+
+impl Serialize for ExpireQueuedAfter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CloseAfter(self.0).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExpireQueuedAfter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.trim().eq_ignore_ascii_case("off") {
+            return Ok(Self(None));
+        }
+        let after = crate::automation::parse_duration(&text).map_err(serde::de::Error::custom)?;
+        if after < CloseAfter::MIN {
+            return Err(serde::de::Error::custom(format!(
+                "expire_queued_after {text:?} is shorter than 1h; use a longer duration or \"off\""
+            )));
+        }
+        Ok(Self(Some(after)))
+    }
 }
 
 /// `[collaboration] close_unanswerable_after`: a duration (`7d`, `36h`) or
@@ -1015,6 +1055,7 @@ impl Default for CollaborationConfig {
             retention_days: default_collaboration_retention_days(),
             hook_transport: CollaborationHookTransport::Off,
             close_unanswerable_after: CloseAfter::default(),
+            expire_queued_after: ExpireQueuedAfter::default(),
         }
     }
 }

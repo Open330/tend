@@ -556,6 +556,7 @@ max_message_bytes = 16384
 retention_days = 90 # default; 0 retains indefinitely
 hook_transport = "off" # off | primary (per host; never synced)
 close_unanswerable_after = "7d" # default; "off" keeps them (per host)
+expire_queued_after = "7d" # default; "off" keeps them (per host)
 ```
 
 `close_unanswerable_after` closes an agent's own question once its asker
@@ -567,6 +568,17 @@ At least `1h`; `"off"` leaves them for a person to close. The key is new
 in this release and stays on this host (`tend config sync` does not copy
 it); remove it before running an older tend against the same config,
 which refuses keys it does not know.
+
+`expire_queued_after` expires a request that is still queued (never
+claimed) this long after it was sent, checked hourly. A request a recipient
+claimed is never expired, nor are human decisions, interrupted originals
+waiting on recovery, execute reservations, console-addressed items and
+external rows. Each expired row records why (`expired by tend: ...` in its
+updates), and a sender owed an answer — a request expecting a reply, or one
+sent `user_authorized` — gets the expiry as its terminal reply, so it is
+woken and told instead of waiting. At least `1h`; `"off"` leaves them for
+`tend msg expire`. Like `close_unanswerable_after`, the key stays on this
+host and an older tend refuses it.
 
 `auto_spawn_workers` lets high-level peer calls reuse a worker or create one
 when missing. `worker_bypass_permissions` defaults to false: worker launches

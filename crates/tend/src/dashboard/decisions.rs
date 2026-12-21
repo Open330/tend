@@ -1715,6 +1715,57 @@ pub(super) fn operator_identity(
     }
 }
 
+/// Mask every email address in `value`'s strings, keeping the first
+/// character of the local part and the domain: `k***@example.com`.
+fn mask_emails(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains('@') {
+                *text = mask_emails_in(text);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_emails),
+        serde_json::Value::Object(map) => map.values_mut().for_each(mask_emails),
+        _ => {}
+    }
+}
+
+fn mask_emails_in(text: &str) -> String {
+    let local_char = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let domain_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let (before, after) = rest.split_at(at);
+        let after = &after[1..];
+        let local_start = before
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| local_char(*c))
+            .last()
+            .map_or(before.len(), |(index, _)| index);
+        let domain_len = after
+            .char_indices()
+            .find(|(_, c)| !domain_char(*c))
+            .map_or(after.len(), |(index, _)| index);
+        let local = &before[local_start..];
+        let domain = after[..domain_len].trim_end_matches('.');
+        if local.is_empty() || !domain.contains('.') {
+            out.push_str(before);
+            out.push('@');
+            rest = after;
+            continue;
+        }
+        out.push_str(&before[..local_start]);
+        out.extend(local.chars().next());
+        out.push_str("***@");
+        out.push_str(domain);
+        rest = &after[domain.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// One audit line per decision written from the web: when, who, what, and
 /// how it ended. Appended to `path` (owner-only, rotated once at 4 MiB)
 /// and always logged.
@@ -1727,7 +1778,11 @@ pub(in crate::dashboard) async fn audit(path: Option<&PathBuf>, entry: serde_jso
 /// [`audit`], saying whether the line was written (or, without an audit
 /// file, logged). For actions that must not happen unrecorded.
 pub(crate) async fn try_audit(path: Option<&PathBuf>, entry: serde_json::Value) -> bool {
-    tracing::info!(target: "tend::dashboard::decisions", entry = %entry, "web decision");
+    // The daemon log is not owner-only like the audit file: it carries the
+    // entry with every email address masked.
+    let mut logged = entry.clone();
+    mask_emails(&mut logged);
+    tracing::info!(target: "tend::dashboard::decisions", entry = %logged, "web decision");
     let Some(path) = path else {
         return true;
     };
@@ -3861,5 +3916,35 @@ mod per_view_page_tests {
         assert_eq!(host(&owner), true, "{}", owner["decision_hosts"]);
         let (device, _) = crate::dashboard::home::device_raw_board(&state, 300, false).await;
         assert_eq!(host(&device), false, "{}", device["decision_hosts"]);
+    }
+}
+
+#[cfg(test)]
+mod mask_email_tests {
+    use super::{mask_emails, mask_emails_in};
+
+    #[test]
+    fn masks_emails_in_logged_audit_entries() {
+        assert_eq!(
+            mask_emails_in("web:jane.doe@example.com"),
+            "web:j***@example.com"
+        );
+        assert_eq!(
+            mask_emails_in("a@b.co and x+y@mail.example.org."),
+            "a***@b.co and x***@mail.example.org."
+        );
+        assert_eq!(mask_emails_in("no address @ here"), "no address @ here");
+        assert_eq!(mask_emails_in("user@localhost"), "user@localhost");
+        let mut entry = serde_json::json!({
+            "operator": "web:owner@example.com",
+            "account": {"approved_by": {"email": "owner@example.com", "subject": "abc"}},
+            "items": ["x@y.io", 3],
+        });
+        mask_emails(&mut entry);
+        assert_eq!(entry["operator"], "web:o***@example.com");
+        assert_eq!(entry["account"]["approved_by"]["email"], "o***@example.com");
+        assert_eq!(entry["account"]["approved_by"]["subject"], "abc");
+        assert_eq!(entry["items"][0], "x***@y.io");
+        assert!(!entry.to_string().contains("owner@"));
     }
 }
