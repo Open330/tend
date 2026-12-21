@@ -155,11 +155,12 @@ fn is_hold(request: &CollaborationRequest) -> bool {
         && !request.to.is_external()
 }
 
-/// Whether the unguarded operator retirement or a legacy expiry would end
-/// `request`'s execute reservation without the reviewed release. The one
-/// exception is the recovery tend itself raised for a row still addressed
-/// to a closed worker launch (`worker_launch_closed`), retired with `tend
-/// msg retire` after the person inspected the launch.
+/// Whether the unguarded operator retirement would end `request`'s execute
+/// reservation without the reviewed release. The one exception is the
+/// recovery tend itself raised for a row still addressed to a closed worker
+/// launch (`worker_launch_closed`), retired with `tend msg retire` after the
+/// person inspected the launch. Legacy expiry has no exception: it skips
+/// every execute reservation ([`is_hold`]).
 pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
     is_hold(request)
         && !(request
@@ -169,6 +170,11 @@ pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
             && request.interruption.as_ref().is_some_and(|i| {
                 i.active && i.reason == super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE
             }))
+}
+
+/// Whether legacy age-based expiry must leave `request` alone.
+pub(super) fn is_execute_hold(request: &CollaborationRequest) -> bool {
+    is_hold(request)
 }
 
 fn judge_holder(
@@ -191,24 +197,60 @@ fn judge_holder(
     }
 }
 
+/// The recovery item `original`'s interruption points at, as stored: it may
+/// be shared with other interrupted requests to the same recipient.
+fn recovery_item<'a>(
+    original: &CollaborationRequest,
+    requests: &'a HashMap<String, CollaborationRequest>,
+) -> Option<&'a CollaborationRequest> {
+    original
+        .interruption
+        .as_ref()
+        .and_then(|i| i.action_request_id.as_ref())
+        .and_then(|id| requests.get(id))
+}
+
+/// Other open requests whose interruption shares `original`'s recovery
+/// item, sorted.
+fn sharing_recovery(
+    original: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+) -> Vec<String> {
+    let Some(action) = recovery_item(original, requests) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = requests
+        .values()
+        .filter(|other| {
+            other.id != original.id
+                && !other.status.is_terminal()
+                && other.interruption.as_ref().is_some_and(|i| {
+                    i.active && i.action_request_id.as_deref() == Some(action.id.as_str())
+                })
+        })
+        .map(|other| other.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// The interrupted original's own recovery item, when it is still the open
-/// choice tend asked about this episode.
+/// choice tend asked about this episode and covers no other open request:
+/// a shared item stays for the others, and tend's own sweep refreshes what
+/// it covers.
 fn linked_recovery<'a>(
     original: &CollaborationRequest,
     requests: &'a HashMap<String, CollaborationRequest>,
 ) -> Option<&'a CollaborationRequest> {
-    let action = original
-        .interruption
-        .as_ref()
-        .and_then(|i| i.action_request_id.as_ref())
-        .and_then(|id| requests.get(id))?;
+    let action = recovery_item(original, requests)?;
     (action.from.agent_session_id == "tend:peer-recovery"
         && action.parent_request_id.as_deref() == Some(original.id.as_str())
         && action.to.console
         && action.kind == RequestKind::Question
         && action.human_action == Some(super::HumanAction::Choice)
         && action.reply.is_none()
-        && !action.status.is_terminal())
+        && !action.status.is_terminal()
+        && sharing_recovery(original, requests).is_empty())
     .then_some(action)
 }
 
@@ -357,7 +399,8 @@ fn revision(
     let mut hash = Sha256::new();
     for part in [
         serde_json::to_vec(request).unwrap_or_default(),
-        serde_json::to_vec(&linked_recovery(request, requests)).unwrap_or_default(),
+        serde_json::to_vec(&recovery_item(request, requests)).unwrap_or_default(),
+        serde_json::to_vec(&sharing_recovery(request, requests)).unwrap_or_default(),
         serde_json::to_vec(children).unwrap_or_default(),
         serde_json::to_vec(liveness).unwrap_or_default(),
         format!("{agents:?}").into_bytes(),
@@ -1245,6 +1288,85 @@ mod tests {
         assert!(!needs_reviewed_release(&launch));
         launch.to.agent_session_id = "pending-pane:%42".into();
         assert!(needs_reviewed_release(&launch));
+        // Legacy expiry, exact or by age, leaves even a closed launch's row
+        // whose delivery began (notified, or a wake in flight) alone.
+        for wake in [false, true] {
+            let mut row = launch.clone();
+            row.id = format!("launch-{wake}");
+            row.to.agent_session_id = format!("{}l{wake}", super::super::PENDING_LAUNCH_PREFIX);
+            row.status = RequestStatus::Queued;
+            row.claimed_at = None;
+            row.interruption.as_mut().unwrap().action_request_id = None;
+            if wake {
+                row.wake_delivery = Some(WakeDeliveryState::Prepared);
+            } else {
+                row.notified_at = Some(OffsetDateTime::now_utc());
+            }
+            store.commit_request_rows(&[row.clone()]).await.unwrap();
+            for exact in [Some(row.id.as_str()), None] {
+                assert!(store
+                    .expire_queued_filtered(future, false, false, exact)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(get(&store, &row.id).await.status, RequestStatus::Queued);
+        }
+    }
+
+    /// One recovery item can cover several interrupted requests to the same
+    /// recipient: releasing one keeps the item for the others.
+    #[tokio::test]
+    async fn a_shared_recovery_item_survives_releasing_one_of_its_requests() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let first = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        let second = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        store.claim_by_id(&holder, &first.id).await.unwrap();
+        store.claim_by_id(&holder, &second.id).await.unwrap();
+        interrupt(&store, &first, "binding_unavailable").await;
+        let action = format!("action-{}", first.id);
+        let mut covered = get(&store, &second.id).await;
+        let mut info = get(&store, &first.id).await.interruption.unwrap();
+        info.request_id = covered.id.clone();
+        covered.interruption = Some(info);
+        store.commit_request_rows(&[covered]).await.unwrap();
+        let registry = gone();
+        for id in [&first.id, &second.id] {
+            let review = store.review_hold(id, &registry).await.unwrap();
+            assert_eq!(review.release, Some(HoldRelease::Retire), "{review:?}");
+            store
+                .release_hold(
+                    id,
+                    "holder exited",
+                    "pane gone",
+                    Some(&review.revision),
+                    &registry,
+                    false,
+                )
+                .await
+                .unwrap();
+            if id == &first.id {
+                // The second request still needs the person's choice.
+                assert!(!get(&store, &action).await.status.is_terminal());
+            }
+        }
+        assert_eq!(
+            get(&store, &first.id).await.status,
+            RequestStatus::Cancelled
+        );
+        assert_eq!(
+            get(&store, &second.id).await.status,
+            RequestStatus::Cancelled
+        );
     }
 
     #[tokio::test]

@@ -6176,7 +6176,7 @@ impl CollaborationStore {
                     && !r.needs_human_response()
                     // An open execute reservation is released only by the
                     // reviewed `tend msg release-hold`, never by age.
-                    && !hold_review::needs_reviewed_release(r)
+                    && !hold_review::is_execute_hold(r)
                     && r.created_at < cutoff
                     && (!quiet_only || r.is_undelivered_quiet_notice())
                     && request_id.is_none_or(|id| r.id == id)
