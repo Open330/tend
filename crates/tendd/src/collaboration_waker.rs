@@ -433,8 +433,7 @@ async fn wake_idle_collaboration_peers_with_inflight(
             let wake_key = collaboration_wake_key(recipient);
             if request.idle_primary_pointer_due(time::OffsetDateTime::now_utc())
                 && !wake_inflight.contains(&wake_key)
-            {
-                if Box::pin(send_idle_primary_pointer(
+                && Box::pin(send_idle_primary_pointer(
                     collaboration,
                     recipient,
                     &request,
@@ -442,9 +441,8 @@ async fn wake_idle_collaboration_peers_with_inflight(
                     store,
                 ))
                 .await
-                {
-                    wake_inflight.insert(wake_key);
-                }
+            {
+                wake_inflight.insert(wake_key);
             }
             continue;
         }
