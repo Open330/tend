@@ -480,6 +480,13 @@ struct TenddLaunchdProbeError: LocalizedError {
 final class DaemonManager {
     /// Starts tendd on a socket and returns a probe for whether it still runs.
     typealias Spawner = @MainActor (_ socketPath: String) throws -> @MainActor () -> Bool
+    /// The pid serving a socket, or nil when it cannot be told. Names a
+    /// tendd too old to send a boot id.
+    typealias SocketOwnerPID = @Sendable (_ socketPath: String) async -> Int32?
+
+    static let systemSocketOwnerPID: SocketOwnerPID = { socketPath in
+        try? await DaemonSocketOwner.find(socketPath: socketPath).pid
+    }
 
     private var launchedProcess: Process?
     /// False: only connect to a tendd that is already running, never start
@@ -488,6 +495,7 @@ final class DaemonManager {
     private let launchctl: TendLaunchctl
     private let uid: uid_t
     private let spawner: Spawner?
+    private let socketOwnerPID: SocketOwnerPID
     /// Readiness polling: attempts and the pause between them.
     private let readyAttempts: Int
     private let readyInterval: Duration
@@ -498,8 +506,10 @@ final class DaemonManager {
         uid: uid_t = getuid(),
         readyAttempts: Int = 30,
         readyInterval: Duration = .milliseconds(100),
+        socketOwnerPID: @escaping SocketOwnerPID = DaemonManager.systemSocketOwnerPID,
         spawner: Spawner? = nil
     ) {
+        self.socketOwnerPID = socketOwnerPID
         self.launchesDaemon = launchesDaemon
         self.launchctl = launchctl
         self.uid = uid
@@ -582,7 +592,7 @@ final class DaemonManager {
         // On a restart the answer must come from a new process: a tendd that
         // launchd does not control (one an older app spawned, say) would
         // keep the socket, and its `hello` would pass for the restarted job.
-        let previousBootID = restart ? (try? await client.hello())?.bootID : nil
+        let previous = restart ? await daemonIdentity(client: client) : nil
         TendLog.daemon.info("asking launchd to \(restart ? "restart" : "start", privacy: .public) \(label, privacy: .public)")
         var arguments = ["kickstart"]
         if restart { arguments.append("-k") }
@@ -601,7 +611,12 @@ final class DaemonManager {
                 client: client,
                 isRunning: nil,
                 attempts: readyAttempts * 3,
-                accept: { hello in previousBootID == nil || hello.bootID != previousBootID }
+                accept: { [self] hello in
+                    guard let previous else { return true }
+                    let current = await daemonIdentity(hello: hello, socketPath: client.socketPath)
+                    // An identity that cannot be read is not proof of a stray.
+                    return current == nil || current != previous
+                }
             )
         } catch is TenddDidNotRestart {
             throw TenddLaunchAgentError(
@@ -659,18 +674,30 @@ final class DaemonManager {
     /// that already exited end the wait early.
     private struct TenddDidNotRestart: Error {}
 
+    /// Which process answers on the socket: the boot id, or for a tendd too
+    /// old to send one, the socket owner's pid. Nil when neither is known.
+    private func daemonIdentity(client: TendIPCClient) async -> String? {
+        guard let hello = try? await client.hello() else { return nil }
+        return await daemonIdentity(hello: hello, socketPath: client.socketPath)
+    }
+
+    private func daemonIdentity(hello: TendDaemonHello, socketPath: String) async -> String? {
+        if let bootID = hello.bootID { return "boot:\(bootID)" }
+        return await socketOwnerPID(socketPath).map { "pid:\($0)" }
+    }
+
     /// Polls `hello` until tendd answers and `accept` takes the answer.
     private func waitUntilReady(
         client: TendIPCClient,
         isRunning: (@MainActor () -> Bool)?,
         attempts: Int,
-        accept: (TendDaemonHello) -> Bool = { _ in true }
+        accept: (TendDaemonHello) async -> Bool = { _ in true }
     ) async throws {
         var lastError: Error?
         for attempt in 0..<attempts {
             do {
                 let hello = try await client.hello()
-                guard accept(hello) else { throw TenddDidNotRestart() }
+                guard await accept(hello) else { throw TenddDidNotRestart() }
                 TendLog.daemon.info("tendd is ready")
                 return
             } catch {

@@ -43,12 +43,12 @@ private final class SocketProbe: @unchecked Sendable {
     private var up = false
     private var helloAnswer: [String: Any] = [:]
 
-    func bringUp(minProtocol: Int = 1, maxProtocol: Int = 6, bootID: String = "boot-1") {
+    func bringUp(minProtocol: Int = 1, maxProtocol: Int = 6, bootID: String? = "boot-1") {
         lock.withLock {
             up = true
             helloAnswer = [
                 "ok": true,
-                "boot_id": bootID,
+                "boot_id": bootID ?? "",
                 "min_protocol": minProtocol,
                 "max_protocol": maxProtocol,
                 "capabilities": [
@@ -336,5 +336,51 @@ private let agentSocket = TenddOwner.launchAgentSocketPath(uid: testUID)
         try await manager.replaceRunningDaemon(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
     }
     #expect(spawned == 0)
+    #expect(launchctl.kickstarts == [["kickstart", "-k", "gui/501/dev.open330.tendd"]])
+}
+
+@MainActor
+@Test func reloadFailsWhenALegacyTenddWithoutBootIDKeepsTheSocket() async throws {
+    let launchctl = LaunchctlProbe(loaded: ["dev.open330.tendd"])
+    let socket = SocketProbe()
+    socket.bringUp(bootID: nil)
+    let manager = DaemonManager(
+        launchctl: launchctl.launchctl,
+        uid: testUID,
+        readyAttempts: 2,
+        readyInterval: .milliseconds(1),
+        socketOwnerPID: { _ in 4242 },
+        spawner: { _ in { true } }
+    )
+
+    await #expect(throws: TenddLaunchAgentError.self) {
+        try await manager.replaceRunningDaemon(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
+    }
+}
+
+@MainActor
+@Test func reloadOfALegacyTenddSucceedsOnceTheSocketOwnerChanges() async throws {
+    final class PID: @unchecked Sendable {
+        let lock = NSLock()
+        var value: Int32 = 100
+    }
+    let pid = PID()
+    let launchctl = LaunchctlProbe(loaded: ["dev.open330.tendd"])
+    let socket = SocketProbe()
+    socket.bringUp(bootID: nil)
+    let manager = DaemonManager(
+        launchctl: TendLaunchctl { arguments in
+            let status = try await launchctl.launchctl.run(arguments)
+            if arguments.first == "kickstart" { pid.lock.withLock { pid.value = 200 } }
+            return status
+        },
+        uid: testUID,
+        readyAttempts: 2,
+        readyInterval: .milliseconds(1),
+        socketOwnerPID: { _ in pid.lock.withLock { pid.value } },
+        spawner: { _ in { true } }
+    )
+
+    try await manager.replaceRunningDaemon(client: TendIPCClient(socketPath: agentSocket, request: socket.request))
     #expect(launchctl.kickstarts == [["kickstart", "-k", "gui/501/dev.open330.tendd"]])
 }
