@@ -1625,31 +1625,9 @@ async fn pending_occupant_current(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
-    // On the addressed server only: one pane id can exist on several.
-    let (pane_id, socket) = (recipient.pane.clone(), recipient.socket.clone());
-    let listed = tokio::task::spawn_blocking(move || {
-        backend
-            .list_panes()
-            .into_iter()
-            .filter(|pane| {
-                pane.pane_id == pane_id
-                    && endpoint_matches(&pane_id, pane.socket.as_deref(), socket.as_deref())
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-    let Some(pane) = listed.first().cloned() else {
+    let Some(pane) = Box::pin(addressed_pane(backend, recipient)).await else {
         return false;
     };
-    // A grouped session lists one pane several times; anything else is
-    // ambiguity, not evidence.
-    if listed
-        .iter()
-        .any(|other| other.window_id != pane.window_id || other.socket != pane.socket)
-    {
-        return false;
-    }
     occupant.kind == request.to.agent_kind
         && tend::collaboration::pending_recipient_ready(
             &request.to,
@@ -1664,7 +1642,37 @@ async fn pending_occupant_current(
         })
 }
 
-/// The pane's raw screen positively shows an empty, idle prompt.
+/// `recipient`'s pane as listed now on its own server (one pane id can exist
+/// on several), or `None` when it is missing or ambiguous.
+async fn addressed_pane(
+    backend: tend::SharedBackend,
+    recipient: &tend::collaboration::Participant,
+) -> Option<tend::tmux::PaneInfo> {
+    let (pane_id, socket) = (recipient.pane.clone(), recipient.socket.clone());
+    let listed = tokio::task::spawn_blocking(move || {
+        backend
+            .list_panes()
+            .into_iter()
+            .filter(|pane| {
+                pane.pane_id == pane_id
+                    && endpoint_matches(&pane_id, pane.socket.as_deref(), socket.as_deref())
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let pane = listed.first().cloned()?;
+    // A grouped session lists one pane several times; anything else is
+    // ambiguity, not evidence.
+    (!listed
+        .iter()
+        .any(|other| other.window_id != pane.window_id || other.socket != pane.socket))
+    .then_some(pane)
+}
+
+/// The pane's foreground program can be the agent itself (not a shell left
+/// behind under its old screen), and its raw screen positively shows an
+/// empty, idle prompt at the bottom.
 async fn idle_primary_prompt_empty(
     recipient: &tend::collaboration::Participant,
     backends: &[tend::SharedBackend],
@@ -1672,6 +1680,14 @@ async fn idle_primary_prompt_empty(
     let Some(backend) = text_backend(backends, &recipient.pane) else {
         return false;
     };
+    if !Box::pin(addressed_pane(backend.clone(), recipient))
+        .await
+        .is_some_and(|pane| {
+            tend::discovery::foreground_may_be_agent(&pane.current_command, recipient.agent_kind)
+        })
+    {
+        return false;
+    }
     let recipient = recipient.clone();
     tokio::task::spawn_blocking(move || {
         backend

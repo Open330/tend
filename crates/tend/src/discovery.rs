@@ -122,6 +122,18 @@ fn is_version_named(cmd: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
 }
 
+/// Whether the pane's foreground command (`#{pane_current_command}`) can be
+/// the `kind` agent itself: its own binary, a loader or account wrapper it
+/// runs behind (`node`, `aas`, …), Claude's version-named native install, or
+/// Tend's Codex relay. A shell or any other program is not.
+#[must_use]
+pub fn foreground_may_be_agent(cmd: &str, kind: AgentKind) -> bool {
+    classify_command(cmd) == Some(kind)
+        || is_wrapper_command(cmd)
+        || (kind == AgentKind::ClaudeCode && is_version_named(cmd))
+        || (kind == AgentKind::Codex && command_name(cmd) == "tend")
+}
+
 // The private Codex approval relay remains the pane process while its TUI
 // runs as a child. Other Tend commands may spawn headless agents.
 fn is_agent_wrapper(pane: &PaneInfo) -> bool {

@@ -3447,7 +3447,9 @@ async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
     let store = tend::Store::shared();
     add_agent(&store, "%1", "lead", AgentKind::ClaudeCode).await;
     add_agent_idle_since(&store, "%2", "human", AgentKind::ClaudeCode, idle_for).await;
-    let panes = vec![collaboration_pane("%1", "0"), collaboration_pane("%2", "1")];
+    let mut human = collaboration_pane("%2", "1");
+    human.current_command = "claude".into();
+    let panes = vec![collaboration_pane("%1", "0"), human];
     let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
     let find = |pane: &str| {
         participants
@@ -3684,6 +3686,7 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     let mut launched = collaboration_pane("%2", "1");
     launched.agent_role = Some("peer".into());
     launched.agent_program = Some("codex".into());
+    launched.current_command = "node".into();
     let panes = vec![collaboration_pane("%1", "0"), launched];
     let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
     let sender = participants
@@ -3893,6 +3896,7 @@ async fn a_pending_primary_pane_taken_over_by_another_provider_gets_nothing() {
     .await;
     let mut relaunched = launched;
     relaunched.agent_program = Some("claude".into());
+    relaunched.current_command = "claude".into();
     let sends = Arc::new(Mutex::new(Vec::new()));
     let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
         inner: CollaborationWakeBackend {
@@ -3917,4 +3921,31 @@ async fn a_pending_primary_pane_taken_over_by_another_provider_gets_nothing() {
         "{:?}",
         sends.lock().unwrap()
     );
+}
+
+/// The agent exited and a shell now runs under its old, empty-looking
+/// screen: the foreground program is not the agent, so nothing is typed.
+#[tokio::test]
+async fn an_old_prompt_over_a_shell_gets_no_pointer() {
+    let fixture = idle_primary(time::Duration::minutes(2)).await;
+    let mut panes = fixture.backend.list_panes();
+    panes[1].current_command = "zsh".into();
+    let shell: tend::SharedBackend = Arc::new(ScreenWakeBackend {
+        inner: CollaborationWakeBackend {
+            panes,
+            sends: fixture.sends.clone(),
+        },
+        screen: fixture.screen.clone(),
+        fail_send: false,
+    });
+    fixture.send(true).await;
+    wake_idle_collaboration_peers_with_inflight(
+        &fixture.mailbox,
+        &fixture.store,
+        std::slice::from_ref(&shell),
+        CollaborationWakePayload::Full,
+        &mut HashSet::new(),
+    )
+    .await;
+    assert!(fixture.typed().is_empty());
 }

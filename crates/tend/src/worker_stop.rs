@@ -168,9 +168,25 @@ pub fn prompt_positively_empty(raw: &str, kind: AgentKind) -> bool {
     }
     match (read_composer(&screen, kind), kind) {
         (Composer::Empty, AgentKind::ClaudeCode) => claude_box_unambiguous(&screen),
-        (Composer::Empty | Composer::Draft, AgentKind::Codex) => codex_placeholder_shown(raw, kind),
+        (Composer::Empty | Composer::Draft, AgentKind::Codex) => {
+            codex_placeholder_shown(raw, kind) && codex_composer_at_bottom(&screen)
+        }
         _ => false,
     }
+}
+
+/// Codex's composer is the live input surface only with nothing but its
+/// key-hint and status lines below it.
+fn codex_composer_at_bottom(screen: &str) -> bool {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines
+        .iter()
+        .rposition(|line| line.starts_with('›'))
+        .is_some_and(|at| lines.len() - at - 1 <= 3)
 }
 
 /// Claude's prompt box, read strictly: its own rules start at the left edge,
@@ -364,6 +380,9 @@ mod tests {
             AgentKind::Codex
         ));
         assert!(!prompt_positively_empty(claude, AgentKind::Copilot));
+        // An old prompt with something else's input below it is not live.
+        let shell_below = format!("{codex_dim}  ⏎ send\nexited\n$ \n$ partially typed\n");
+        assert!(!prompt_positively_empty(&shell_below, AgentKind::Codex));
     }
 
     const CLAUDE_IDLE: &str =
