@@ -81,7 +81,7 @@ const DELIVERY_WAIT: Duration = Duration::from_secs(3);
 /// How often queued follow-ups are looked at.
 const TICK: Duration = Duration::from_secs(3);
 /// How long an `unknown` follow-up is still asked about.
-const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
+pub(super) const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
 /// How long an earlier follow-up that turned `unknown` still keeps later
 /// ones to its session waiting (its send may commit late).
 const UNKNOWN_HOLDS_ORDER: i64 = 10 * 60;
@@ -268,17 +268,16 @@ impl Followup {
     pub(super) fn open(&self, now: i64) -> bool {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
-            // Read back for a day; a tracked one once more after (answered,
-            // or tried for a day from its first try) before its alert.
+            // Read back for a day; a tracked one for as long as a delivered
+            // one's reply is, alert or not, so a hand-off that landed while
+            // tendd was stopped is still found.
             FollowupState::Unknown => {
-                now - self.updated_at < UNKNOWN_KEPT_ASKING
-                    || (self.outcome.tracked
-                        && self.outcome.alert.is_none()
-                        && !self.outcome.final_read
-                        && self
-                            .outcome
-                            .final_since
-                            .is_none_or(|since| now - since < UNKNOWN_KEPT_ASKING))
+                let kept = if self.outcome.tracked {
+                    outcome::LATE_REPLY_KEPT
+                } else {
+                    UNKNOWN_KEPT_ASKING
+                };
+                now - self.updated_at < kept
             }
             // Delivered, and its reply is still read back.
             FollowupState::Delivered => outcome::reading(self, now),
@@ -437,7 +436,7 @@ impl Devices {
                     f.settled()
                         && at - f.updated_at >= SETTLED_KEPT
                         && !f.open(at)
-                        && !outcome::owes_alert(f, at, false)
+                        && !outcome::owes_alert(f, at)
                         // Kept a full period after its alert, for the
                         // person to read it back.
                         && f.outcome
@@ -745,7 +744,6 @@ impl Devices {
             alert.at -= by;
             alert.retry_at -= by;
         }
-        followup.outcome.final_since = followup.outcome.final_since.map(|at| at - by);
         if let Ok(Some(storage)) = self.storage() {
             storage.put_followup(followup).unwrap();
         }
@@ -1300,10 +1298,9 @@ async fn record(state: &AppState, followup: &Followup) {
 /// Store and audit a change, if there was one.
 async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: bool) -> Followup {
     let now = now_unix();
-    let asked = after.open(now);
-    // An overdue alert only after the host answered: a reply may have come
-    // while it could not be reached.
-    outcome::flag(&mut after, now, asked, read);
+    // A no-reply or unconfirmed alert waits for the host to answer (or
+    // long enough): what it would report may have changed meanwhile.
+    outcome::flag(&mut after, now, read);
     if &after == before {
         return after;
     }
@@ -1318,7 +1315,6 @@ async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: 
     };
     rescheduled.outcome.alert.clone_from(&before.outcome.alert);
     rescheduled.outcome.final_read = before.outcome.final_read;
-    rescheduled.outcome.final_since = before.outcome.final_since;
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
@@ -2256,16 +2252,9 @@ async fn follow(
             Lookup::Found(_) | Lookup::Unreachable => false,
         };
     }
-    if followup.state == FollowupState::Unknown
-        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
-        && followup.outcome.final_since.is_none()
-    {
-        followup.outcome.final_since = Some(now_unix());
-    }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
     let looked = lookup(fleet, followup).await;
-    let answered = matches!(looked, Lookup::Found(_));
     let host_said = matches!(looked, Lookup::Found(_) | Lookup::Absent);
     match looked {
         Lookup::Found(request) => {
@@ -2297,15 +2286,7 @@ async fn follow(
         ),
         Lookup::Absent | Lookup::Unreachable => {}
     }
-    // Still unknown after its host answered past the day of read-backs: the
-    // last one owed. (One that turned delivered starts its reply's own.)
-    if followup.state == FollowupState::Unknown
-        && host_said
-        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
-    {
-        followup.outcome.final_read = true;
-    }
-    answered
+    host_said
 }
 
 /// Possibly on the host, and the host cannot say: never called failed.
@@ -2318,14 +2299,15 @@ fn unknown(followup: &mut Followup, detail: &str) {
 /// Advance every open follow-up once.
 pub(in crate::dashboard) async fn reconcile(state: &AppState) {
     use futures::StreamExt as _;
-    // Alerts first, so slow read-backs never hold one already owed.
-    raise_alerts(state).await;
+    // Alerts already recorded first, so slow read-backs never hold one; new
+    // ones are judged after this pass's reads.
+    raise_alerts(state, false).await;
     futures::stream::iter(state.devices.open_followups())
         .for_each_concurrent(ADVANCING, |followup| async move {
             let _ = advance(state, &followup.id, None).await;
         })
         .await;
-    raise_alerts(state).await;
+    raise_alerts(state, true).await;
 }
 
 impl Devices {
@@ -2337,7 +2319,7 @@ impl Devices {
         let now = now_unix();
         self.followup_list()
             .iter()
-            .filter(|f| outcome::owes_alert(f, now, f.open(now)))
+            .filter(|f| outcome::owes_alert(f, now))
             .filter(|f| {
                 !due_only
                     || f.outcome
@@ -2354,7 +2336,7 @@ impl Devices {
 /// dashboard's own mailbox under a dispatch id derived from the follow-up
 /// (a retry or a restart finds the same item), then marked raised. The
 /// follow-up itself is never sent again.
-async fn raise_alerts(state: &AppState) {
+async fn raise_alerts(state: &AppState, flag_new: bool) {
     for id in state.devices.alerts_owed(true) {
         let Some(_busy) = busy(&state.devices, &id) else {
             continue;
@@ -2363,8 +2345,9 @@ async fn raise_alerts(state: &AppState) {
             continue;
         };
         let now = now_unix();
-        let asked = followup.open(now);
-        outcome::flag(&mut followup, now, asked, false);
+        if flag_new {
+            outcome::flag(&mut followup, now, false);
+        }
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
             continue;
         };

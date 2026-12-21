@@ -771,23 +771,42 @@ async fn an_unconfirmed_hand_off_is_read_once_more_after_a_long_stop_before_its_
 }
 
 #[tokio::test]
-async fn an_unconfirmed_hand_off_whose_host_never_answers_alerts_after_a_day_of_last_tries() {
+async fn an_unconfirmed_hand_off_alerts_once_after_two_silent_days_and_is_still_read_after() {
     let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
     hub.host.lock().unwrap().fail_send = true;
     let state = hub.start().await;
     let (app, token) = pair(&state).await;
     let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
     let id = out["id"].as_str().unwrap().to_owned();
-    state.devices.age_followup(&id, 72 * 3600);
     hub.host.lock().unwrap().get_fails = true;
+    state.devices.age_followup(&id, 30 * 3600);
     state.devices.followups_due();
     super::followup::reconcile(&state).await;
     assert!(
         view(&state, &out["id"]).get("alert").is_none(),
-        "tried first"
+        "host silent, day two"
     );
-    state.devices.age_followup(&id, 24 * 3600 + 1);
+    state.devices.age_followup(&id, 19 * 3600);
     state.devices.followups_due();
     super::followup::reconcile(&state).await;
     assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
+
+    // The host comes back: it had landed and been delivered. Still found.
+    let request = format!("dispatch-{id}");
+    let mut late = super::followup_tests::mailbox_request_for(&request, "s1");
+    late.dispatch_id = Some(id.clone());
+    late.notified_at = Some(time::OffsetDateTime::now_utc());
+    {
+        let mut host = hub.host.lock().unwrap();
+        host.requests.insert(request, late);
+        host.get_fails = false;
+    }
+    drop((app, state));
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!(now["alert"]["cause"], "unconfirmed", "the one alert stands");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
 }
