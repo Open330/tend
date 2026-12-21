@@ -2215,6 +2215,7 @@ async fn follow(
         return match lookup(fleet, followup).await {
             Lookup::Found(request) if request.to.agent_session_id == followup.session_id => {
                 outcome::capture(followup, &request);
+                outcome::answered(followup, now_unix());
                 true
             }
             Lookup::Absent => {
@@ -2336,6 +2337,9 @@ async fn raise_alerts(state: &AppState) {
                 if let Some(recorded) = followup.outcome.alert.as_mut() {
                     recorded.item = Some(item.clone());
                 }
+                // Kept a full retention period from its alert, for the
+                // person to read it back.
+                followup.updated_at = now_unix();
                 state.devices.put_followup(&followup);
                 let mut entry = line(state, "device_followup_alerted", &followup);
                 entry["alert_cause"] = json!(alert.cause);

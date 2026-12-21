@@ -172,11 +172,7 @@ async fn a_reply_shows_links_and_evidence_but_never_paths_or_hidden_ids() {
     assert_eq!(reply["withheld_artifacts"], 3);
     assert_eq!(reply["evidence"]["artifacts"], 4);
     assert_eq!(reply["evidence"]["missing"], false);
-    let excerpt = reply["excerpt"].as_str().unwrap();
-    assert_eq!(
-        excerpt,
-        "Blocked on [path] by [request] [path] (see [path] [request] [path]"
-    );
+    assert!(reply.get("excerpt").is_none(), "never the reply's text");
     let all = now.to_string();
     assert!(
         !all.contains("/Users/june") && !all.contains("req_hidden_7"),
@@ -549,7 +545,6 @@ async fn a_failed_reply_without_a_report_is_the_agents_reply_claimed_or_not() {
         let now = view(&state, &out["id"]);
         assert_eq!(now["state"], "delivered", "{claimed}: {now}");
         assert_eq!(now["reply"]["reported_status"], "failed", "{now}");
-        assert_eq!(now["reply"]["excerpt"], "build broke");
         assert_eq!(now["alert"]["cause"], "not_completed");
     }
 }
@@ -616,4 +611,35 @@ async fn a_relay_without_non_acknowledging_reads_is_still_read_back() {
         "completed"
     );
     assert!(hub.host.lock().unwrap().acking_gets > 0);
+}
+
+#[tokio::test]
+async fn a_reply_after_the_alert_while_the_hub_was_stopped_is_still_read() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    let id = out["id"].as_str().unwrap();
+    state
+        .devices
+        .age_followup(id, super::followup_outcome::REPLY_WAIT + 1);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["cause"], "no_reply");
+    // Stopped for six more days; the agent replied meanwhile.
+    state.devices.age_followup(id, 6 * 24 * 3600);
+    drop((app, state));
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &["https://github.com/o/r/pull/1"],
+    );
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1, "still one alert");
 }

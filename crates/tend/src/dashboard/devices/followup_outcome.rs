@@ -23,9 +23,9 @@
 //! item. The alert is recorded in the follow-up's durable row before it is
 //! raised. Nothing is ever sent to the session again because of it.
 //!
-//! What a device reads is bounded: the reply's first line with paths and
-//! request ids masked, only `http(s)` artifact links (the rest counted), and
-//! evidence as counts by kind.
+//! What a device reads is bounded: never the reply's text (it may name
+//! paths and other agents' requests; the session shows it), only links to
+//! known code hosts (the rest counted), and evidence as counts by kind.
 use super::followup::{Followup, FollowupState, Reason};
 use crate::collaboration::{CollaborationRequest, RequestStatus};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,6 @@ const LATE_REPLY_KEPT: i64 = 6 * 24 * 3600;
 /// Read-backs of a delivered follow-up's reply: first wait, longest wait.
 pub(in crate::dashboard) const REPLY_CHECKS: (i64, i64) = (30, 15 * 60);
 const MAX_ARTIFACTS: usize = 10;
-const EXCERPT_CHARS: usize = 300;
 
 /// The outcome side of a follow-up, stored with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +56,11 @@ pub(in crate::dashboard) struct Outcome {
     /// operator retired it): its status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<RequestStatus>,
+    /// The host answered a read-back made after the read-back window
+    /// ended: the last one owed (a reply may have come while tendd was
+    /// stopped).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub final_read: bool,
     /// The host answered, after delivery, that it has no such request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_lost: bool,
@@ -85,9 +89,6 @@ pub(in crate::dashboard) struct ReplySummary {
     /// The reply's status as the agent reported it.
     pub status: RequestStatus,
     pub at: i64,
-    /// The reply's first line, bounded, paths and request ids masked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub excerpt: Option<String>,
     #[serde(default)]
     pub evidence: EvidenceCounts,
     /// `http(s)` artifact links, bounded.
@@ -183,10 +184,20 @@ fn overdue(followup: &Followup, now: i64) -> bool {
             .is_some_and(|at| now - at >= REPLY_WAIT)
 }
 
-/// Its reply is read back: while awaited, and once more before an overdue
-/// alert (after a long stop, past the read-back window).
+/// Its reply is read back: while awaited, and once more, answered, after
+/// the read-back window (after a long stop), alert or not.
 pub(in crate::dashboard) fn reading(followup: &Followup, now: i64) -> bool {
-    awaiting(followup, now) || (overdue(followup, now) && followup.outcome.alert.is_none())
+    awaiting(followup, now) || (unanswered(followup) && !followup.outcome.final_read)
+}
+
+/// The host answered a read-back of a delivered follow-up.
+pub(in crate::dashboard) fn answered(followup: &mut Followup, now: i64) {
+    if followup
+        .delivered_at
+        .is_some_and(|at| now - at >= LATE_REPLY_KEPT)
+    {
+        followup.outcome.final_read = true;
+    }
 }
 
 /// Record what the host's request says after delivery. Only a reply the
@@ -239,7 +250,6 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
     followup.outcome.reply = Some(ReplySummary {
         status: reply.status,
         at: reply.at.unix_timestamp(),
-        excerpt: excerpt(&reply.body),
         evidence,
         links,
         withheld,
@@ -300,30 +310,6 @@ pub(in crate::dashboard) fn lost(followup: &mut Followup) {
     if followup.outcome.tracked && followup.state == FollowupState::Delivered {
         followup.outcome.host_lost = true;
     }
-}
-
-/// The reply's first non-empty line, bounded. Any word with a slash or a
-/// backslash (a path, a link, `key=/path`) or that names a request is
-/// masked: a device sees what the agent said, not where things live.
-fn excerpt(body: &str) -> Option<String> {
-    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let masked: Vec<String> = line
-        .split_whitespace()
-        .map(|word| {
-            if word.contains(['/', '\\']) || word.starts_with('~') {
-                "[path]".to_owned()
-            } else if names_request(word) {
-                "[request]".to_owned()
-            } else {
-                word.chars().filter(|c| !c.is_control()).collect()
-            }
-        })
-        .collect();
-    let mut out: String = masked.join(" ").chars().take(EXCERPT_CHARS).collect();
-    if out.chars().count() == EXCERPT_CHARS {
-        out.push('…');
-    }
-    Some(out)
 }
 
 /// The alert a tracked follow-up calls for now, read from its state alone
@@ -519,9 +505,6 @@ fn reply_view(followup: &Followup, now: i64) -> Value {
         if missing {
             view["evidence"]["label"] =
                 json!("missing: the reply names no commit, test run, artifact or link");
-        }
-        if let Some(excerpt) = &reply.excerpt {
-            view["excerpt"] = json!(excerpt);
         }
         if !reply.links.is_empty() {
             view["links"] = json!(reply.links);
