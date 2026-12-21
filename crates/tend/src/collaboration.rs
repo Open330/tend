@@ -4027,9 +4027,6 @@ pub struct CollaborationStore {
     turn_continuation: std::sync::atomic::AtomicBool,
     /// `collaboration.hook_transport = "primary"` (see `turn_offer.rs`).
     hook_transport: std::sync::atomic::AtomicBool,
-    /// Per session: the newest quiet notice its last digest covered, and
-    /// when (`turn_offer::NOTICE_DIGEST_REPEAT`). In memory only.
-    notice_digests: std::sync::Mutex<HashMap<String, (OffsetDateTime, OffsetDateTime)>>,
     /// Pending-pane requests whose recipient the waker found ready on its
     /// last pass, by delivery's own predicate: request id to the ready row's
     /// (pane, socket, session). Only the undelivered-wake bound reads it.
@@ -4099,7 +4096,6 @@ impl CollaborationStore {
             read_validators: Mutex::new(read_validator::ReadValidators::default()),
             turn_continuation: std::sync::atomic::AtomicBool::new(true),
             hook_transport: std::sync::atomic::AtomicBool::new(false),
-            notice_digests: std::sync::Mutex::new(HashMap::new()),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::default(),
             external_events: std::sync::Mutex::new(HashMap::new()),
@@ -4244,7 +4240,6 @@ impl CollaborationStore {
             read_validators: Mutex::new(read_validator::ReadValidators::default()),
             turn_continuation: std::sync::atomic::AtomicBool::new(true),
             hook_transport: std::sync::atomic::AtomicBool::new(false),
-            notice_digests: std::sync::Mutex::new(HashMap::new()),
             ready_pending_recipients: std::sync::Mutex::new(HashMap::new()),
             subject: subject_check::SubjectRuntime::with_facts(subject_facts),
             external_events: std::sync::Mutex::new(HashMap::new()),

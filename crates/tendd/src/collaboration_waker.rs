@@ -1428,9 +1428,11 @@ async fn protected_review_ready(
 
 /// Type the one claim-by-id pointer into an idle human primary for a
 /// user-authorized request. Every check is repeated under the pane input
-/// guard, the reservation is taken atomically against the session's own hook
-/// offer, and only a definite pre-send refusal releases it: a delivery that
-/// may have typed anything counts as the one pointer, so it is never retyped.
+/// guard. The reservation, taken atomically against the session's own hook
+/// offer, durably records the one attempt before anything is typed; the
+/// screen is read once more right before typing. Only a definite pre-send
+/// refusal (or that last read) releases it: a delivery that may have typed
+/// anything counts as the one pointer, so it is never retyped.
 async fn send_idle_primary_pointer(
     collaboration: &Arc<CollaborationStore>,
     recipient: &tend::collaboration::Participant,
@@ -1444,6 +1446,8 @@ async fn send_idle_primary_pointer(
     if !sender_origin_vouched(request) {
         return false;
     }
+    let quiet = collaboration.quiet_notices_waiting(recipient).await;
+    let prompt = with_quiet_notices(prompt, quiet);
     let guard = tend::prompt_delivery::lock_pane(collaboration, &recipient.pane).await;
     let agents = store.by_pane(&recipient.pane).await;
     if !collaboration
@@ -1475,8 +1479,13 @@ async fn send_idle_primary_pointer(
     else {
         return false;
     };
-    let quiet = collaboration.quiet_notices_waiting(recipient).await;
-    let prompt = with_quiet_notices(prompt, quiet);
+    // The person may have started typing while the reservation committed.
+    if !Box::pin(idle_primary_prompt_empty(recipient, backends)).await {
+        let _ = collaboration
+            .release_idle_primary_pointer(&request.id, reserved_at)
+            .await;
+        return false;
+    }
     let delivered = tend::prompt_delivery::deliver_prompt_holding(
         guard,
         collaboration,
@@ -1494,16 +1503,14 @@ async fn send_idle_primary_pointer(
     .await;
     if matches!(
         delivered,
-        Err(tend::prompt_delivery::DeliveryRefused::NotSent)
+        Err(tend::prompt_delivery::DeliveryRefused::NotSent
+            | tend::prompt_delivery::DeliveryRefused::WorkerDraining)
     ) {
         // Definitely nothing typed: the hook may take it, or a later scan.
         let _ = collaboration
-            .release_typed_wake(&request.id, reserved_at)
+            .release_idle_primary_pointer(&request.id, reserved_at)
             .await;
         return false;
-    }
-    if let Err(error) = collaboration.mark_notified(&request.id).await {
-        tracing::warn!(request_id = request.id, %error, "failed to persist idle primary pointer");
     }
     tracing::debug!(
         request_id = request.id,
@@ -1514,14 +1521,15 @@ async fn send_idle_primary_pointer(
     true
 }
 
-/// A request whose recorded caller evidence does not match its sender is
-/// never typed into a human primary on the strength of its own
-/// `user_authorized` claim; the session's hook may still offer it.
+/// Typing into a human primary rests on the request's own caller evidence:
+/// recorded, matched, and observed on the very pane the request names as
+/// its sender (a caller cannot borrow another session's identity). Without
+/// it the session's hook may still offer the request.
 fn sender_origin_vouched(request: &CollaborationRequest) -> bool {
-    request
-        .provenance
-        .as_ref()
-        .is_none_or(|p| p.origin_match == CollaborationOriginMatch::Matched)
+    request.provenance.as_ref().is_some_and(|p| {
+        p.origin_match == CollaborationOriginMatch::Matched
+            && p.observed_pane.as_deref() == Some(request.from.pane.as_str())
+    })
 }
 
 /// How long a human primary must have sat idle before Tend types its one
@@ -1558,9 +1566,18 @@ async fn idle_primary_ready(
         return false;
     }
     let now = time::OffsetDateTime::now_utc();
+    // Only rows on the exact delivery endpoint: one pane id can exist on
+    // several servers.
     let live: Vec<_> = agents
         .iter()
-        .filter(|agent| agent.state != tend::AgentState::Stopped)
+        .filter(|agent| {
+            agent.state != tend::AgentState::Stopped
+                && recipient.socket.as_deref().is_none_or(|socket| {
+                    agent.tmux_socket.as_deref().is_some_and(|recorded| {
+                        tend::backend::pane_endpoints_match(Some(&recipient.pane), recorded, socket)
+                    })
+                })
+        })
         .collect();
     let awaiting_person = collaboration.sessions_awaiting_person().await;
     if live.is_empty()
@@ -1574,14 +1591,11 @@ async fn idle_primary_ready(
         return false;
     }
     let occupant = if tend::collaboration::is_pending_session(&recipient.agent_session_id) {
-        Box::pin(pending_occupant_current(
-            live.len(),
-            agents,
-            recipient,
-            request,
-            backends,
-        ))
-        .await
+        live.len() == 1
+            && Box::pin(pending_occupant_current(
+                live[0], recipient, request, backends,
+            ))
+            .await
     } else {
         live.iter().any(|agent| {
             agent.session_id == recipient.agent_session_id
@@ -1598,8 +1612,7 @@ async fn idle_primary_ready(
 /// one live row, of the addressed provider, on a Tend-launched agent pane
 /// still in the addressed room and endpoint.
 async fn pending_occupant_current(
-    live: usize,
-    agents: &[tend::state::Agent],
+    occupant: &tend::state::Agent,
     recipient: &tend::collaboration::Participant,
     request: &CollaborationRequest,
     backends: &[tend::SharedBackend],
@@ -1615,15 +1628,18 @@ async fn pending_occupant_current(
     else {
         return false;
     };
-    live == 1
-        && tend::collaboration::pending_recipient_ready(&request.to, agents, &[pane]).is_some_and(
-            |ready| {
-                ready.agent_kind == recipient.agent_kind
-                    && ready.pane == recipient.pane
-                    && ready.socket == recipient.socket
-                    && ready.room == recipient.room
-            },
+    occupant.kind == recipient.agent_kind
+        && tend::collaboration::pending_recipient_ready(
+            &request.to,
+            std::slice::from_ref(occupant),
+            &[pane],
         )
+        .is_some_and(|ready| {
+            ready.agent_kind == recipient.agent_kind
+                && ready.pane == recipient.pane
+                && ready.socket == recipient.socket
+                && ready.room == recipient.room
+        })
 }
 
 /// The pane's raw screen positively shows an empty, idle prompt.

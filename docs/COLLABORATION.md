@@ -264,12 +264,6 @@ evidence does not match its sender is never typed. The pointer is reserved
 against the hook offer and typed at most once; submitting it is also what lets
 a fresh Codex pane register.
 
-Quiet one-way notices otherwise ride only on a typed wake, so a session no wake
-reaches piled them up. A prompt the person submits now carries one bounded
-digest (the count and the newest five request ids) to hooks that support it,
-never a `Stop` continuation and never a prompt Tend typed. Nothing is consumed;
-the same backlog is summarized again only after a newer notice or 24 h.
-
 When a Claude Code or Codex session starts or resumes (and after Claude Code
 compacts its context), its `SessionStart` hook asks tendd what that session
 owes and awaits and hands the model a few lines: requests it claimed and still

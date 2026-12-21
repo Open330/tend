@@ -49,15 +49,6 @@ pub const PROGRESS_QUIET: time::Duration = time::Duration::minutes(30);
 /// Offer kind telling a sender its reply is ready. Older hooks render every
 /// unknown offer as work to claim, so it is sent only to hooks that list it.
 pub const REPLY_READY_OFFER: &str = "reply_ready";
-/// Offer kind summarizing one-way notices that piled up for a session no
-/// wake ever reaches (always busy, or a primary). Offered only to hooks that
-/// list it, and only with a prompt the user submitted, so it never continues
-/// a turn on its own.
-pub const NOTICE_DIGEST_OFFER: &str = "notice_digest";
-/// Most notice ids one digest names; the count covers the rest.
-pub const NOTICE_DIGEST_IDS: usize = 5;
-/// A session with no newer notice is told its backlog again after this.
-pub const NOTICE_DIGEST_REPEAT: time::Duration = time::Duration::hours(24);
 /// Stop continuations reminding a recipient to reply to one claimed request.
 pub const MAX_REPLY_REMINDERS: u32 = MAX_STOP_OFFERS;
 /// Server-side clamps on what one hook response may carry. The byte budget
@@ -321,12 +312,46 @@ impl CollaborationStore {
             row.turn_offer
                 .get_or_insert_with(TurnOffer::default)
                 .typed_wake_at = Some(now);
+            // The one attempt is durable before anything is typed: a restart
+            // mid-delivery must not type it again.
+            row.notified_at = Some(now);
             row
         };
         self.commit_request_rows(std::slice::from_ref(&row)).await?;
         Ok(TypedWake::Allowed {
             reserved_at: Some(now),
         })
+    }
+
+    /// Undo the idle-primary pointer reservation taken at `reserved_at`
+    /// when nothing was typed (a definite pre-send refusal, or the final
+    /// screen check failed), so a later scan or the hook may still carry it.
+    pub async fn release_idle_primary_pointer(
+        &self,
+        request_id: &str,
+        reserved_at: OffsetDateTime,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(request_id).filter(|request| {
+                request.notified_at == Some(reserved_at)
+                    && request
+                        .turn_offer
+                        .as_ref()
+                        .and_then(|offer| offer.typed_wake_at)
+                        == Some(reserved_at)
+            }) else {
+                return Ok(());
+            };
+            let mut row = request.clone();
+            row.notified_at = None;
+            if let Some(offer) = row.turn_offer.as_mut() {
+                offer.typed_wake_at = None;
+            }
+            row
+        };
+        self.commit_request_rows(std::slice::from_ref(&row)).await
     }
 
     /// Undo a typed-wake reservation whose attempt typed nothing, so a
@@ -497,12 +522,6 @@ impl CollaborationStore {
             self.offer_ready_replies(caller, event, now, budget, &mut offers, &mut rows)
                 .await;
         }
-        if event == TurnBoundaryEvent::PromptSubmit
-            && supports.iter().any(|kind| kind == NOTICE_DIGEST_OFFER)
-        {
-            self.offer_notice_digest(caller, now, (max_requests, max_bytes), &mut offers)
-                .await;
-        }
         if !rows.is_empty() {
             self.commit_request_rows(&rows).await?;
             self.publish_change();
@@ -554,66 +573,6 @@ impl CollaborationStore {
             })
             .cloned()
             .collect()
-    }
-
-    /// One bounded digest of the quiet one-way notices waiting for
-    /// `caller`: their count and the newest few ids, within what is left of
-    /// the offer budget. Nothing is consumed: the notices stay queued and
-    /// undelivered. A session is told again only when a newer notice arrived
-    /// or [`NOTICE_DIGEST_REPEAT`] passed (kept in memory: after a restart it
-    /// may be told once more).
-    async fn offer_notice_digest(
-        &self,
-        caller: &Participant,
-        now: OffsetDateTime,
-        (max_requests, max_bytes): (usize, usize),
-        offers: &mut Vec<Value>,
-    ) {
-        if offers.len() >= max_requests {
-            return;
-        }
-        let mut notices: Vec<_> = self
-            .requests
-            .read()
-            .await
-            .values()
-            .filter(|request| {
-                request.status == RequestStatus::Queued
-                    && request.is_undelivered_quiet_notice()
-                    && addresses(&request.to, caller)
-            })
-            .map(|request| (request.created_at, request.id.clone()))
-            .collect();
-        let Some(newest) = notices.iter().map(|(at, _)| *at).max() else {
-            return;
-        };
-        let session = caller.agent_session_id.clone();
-        let mut told = self
-            .notice_digests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if told
-            .get(&session)
-            .is_some_and(|(seen, at)| *seen >= newest && now - *at < NOTICE_DIGEST_REPEAT)
-        {
-            return;
-        }
-        notices.sort_by(|a, b| b.cmp(a));
-        let digest = json!({
-            "offer": NOTICE_DIGEST_OFFER,
-            "count": notices.len(),
-            "request_ids": notices
-                .iter()
-                .take(NOTICE_DIGEST_IDS)
-                .map(|(_, id)| id.as_str())
-                .collect::<Vec<_>>(),
-        });
-        let used: usize = offers.iter().map(|offer| offer.to_string().len()).sum();
-        if used + digest.to_string().len() > max_bytes {
-            return;
-        }
-        told.insert(session, (newest, now));
-        offers.push(digest);
     }
 
     /// Add `reply_ready` notices for `caller` within the remaining budget
@@ -1414,80 +1373,67 @@ mod tests {
             .is_some());
     }
 
-    async fn digest_at(store: &CollaborationStore, event: TurnBoundaryEvent) -> Vec<Value> {
-        store
-            .offer_turn_boundary_with(
-                &primary(),
-                event,
-                None,
-                None,
-                &[NOTICE_DIGEST_OFFER.to_string()],
-            )
-            .await
-            .unwrap()
-    }
-
-    /// The reported backlog: one-way notices to a session no wake reaches
-    /// piled up for weeks. A prompt the user submits now carries one bounded
-    /// digest of them; Stop never continues a turn for it, a hook that does
-    /// not list the kind gets nothing, nothing is consumed, and the same
-    /// backlog is not repeated until a newer notice arrives.
+    /// The idle-primary pointer is durably one attempt before anything is
+    /// typed; only its own reservation's release (nothing typed) reopens it,
+    /// and while reserved the hook offers nothing.
     #[tokio::test]
-    async fn quiet_notices_reach_a_busy_session_as_one_bounded_digest() {
+    async fn an_idle_primary_pointer_is_reserved_once_and_released_only_by_its_owner() {
         let store = store();
-        let notice = |n: usize| NewRequest {
-            kind: RequestKind::Notice,
-            expects_reply: false,
-            body: format!("fyi {n}"),
-            ..Default::default()
-        };
-        let mut sent = Vec::new();
-        for n in 0..12 {
-            sent.push(
-                store
-                    .create(sender(), primary(), notice(n))
-                    .await
-                    .unwrap()
-                    .id,
-            );
-        }
-        let loud = send(&store, "not a notice", false).await;
-        assert!(digest_at(&store, TurnBoundaryEvent::Stop).await.is_empty());
-        assert!(store
-            .offer_turn_boundary(&primary(), TurnBoundaryEvent::PromptSubmit, None, None)
+        let id = send(&store, "the user asked", true).await;
+        let unauthorized = send(&store, "agent work", false).await;
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&unauthorized, &primary())
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&id, &participant("other", "%3"))
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        let TypedWake::Allowed {
+            reserved_at: Some(at),
+        } = store
+            .reserve_idle_primary_pointer(&id, &primary())
             .await
             .unwrap()
-            .is_empty());
-
-        let offers = digest_at(&store, TurnBoundaryEvent::PromptSubmit).await;
-        assert_eq!(offers.len(), 1, "{offers:?}");
-        let digest = &offers[0];
-        assert_eq!(digest["offer"], NOTICE_DIGEST_OFFER);
-        assert_eq!(digest["count"], 12);
-        let listed: Vec<_> = digest["request_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| id.as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(listed.len(), NOTICE_DIGEST_IDS);
-        assert!(!listed.contains(&loud));
-        assert!(digest.to_string().len() < 1024, "bounded: {digest}");
-        for id in &sent {
-            let row = store.peek_for(&primary(), id).await.unwrap();
-            assert_eq!(row.status, RequestStatus::Queued);
-            assert!(row.notified_at.is_none(), "nothing consumed");
-        }
-        assert!(
-            digest_at(&store, TurnBoundaryEvent::PromptSubmit)
-                .await
-                .is_empty(),
-            "the same backlog is not repeated"
+        else {
+            panic!("an idle authorized request reserves");
+        };
+        assert_eq!(
+            store.peek_for(&primary(), &id).await.unwrap().notified_at,
+            Some(at)
         );
-        let newer = store.create(sender(), primary(), notice(99)).await.unwrap();
-        let again = digest_at(&store, TurnBoundaryEvent::PromptSubmit).await;
-        assert_eq!(again[0]["count"], 13);
-        assert_eq!(again[0]["request_ids"][0], newer.id.as_str());
+        assert!(matches!(
+            store
+                .reserve_idle_primary_pointer(&id, &primary())
+                .await
+                .unwrap(),
+            TypedWake::Refused
+        ));
+        assert!(ids(&store
+            .offer_turn_boundary(&primary(), TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap())
+        .is_empty());
+        store
+            .release_idle_primary_pointer(&id, at - time::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(store
+            .peek_for(&primary(), &id)
+            .await
+            .unwrap()
+            .notified_at
+            .is_some());
+        store.release_idle_primary_pointer(&id, at).await.unwrap();
+        let row = store.peek_for(&primary(), &id).await.unwrap();
+        assert!(row.notified_at.is_none());
+        assert!(row.idle_primary_pointer_due(OffsetDateTime::now_utc()));
     }
 
     async fn stop_supporting(store: &CollaborationStore, caller: &Participant) -> Vec<Value> {

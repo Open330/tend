@@ -665,13 +665,7 @@ async fn collaboration_turn_boundary_offer(
         // resolve only to a live binding; no pane fallback.
         match topology.resolve_origin(&origin) {
             Ok(current) => match collaboration
-                .offer_turn_boundary_with(
-                    &current,
-                    event,
-                    max_requests,
-                    max_bytes,
-                    &digest_only_for_a_person(store, &current, supports).await,
-                )
+                .offer_turn_boundary_with(&current, event, max_requests, max_bytes, &supports)
                 .await
             {
                 Ok(offers) => Response::with_turn_boundary_offers(offers),
@@ -681,37 +675,6 @@ async fn collaboration_turn_boundary_offer(
         }
     };
     Ok(Flow::Respond(response))
-}
-
-/// A notice digest rides only a prompt a person submitted: the hook ingests
-/// the prompt before asking, so the session's latest prompt, recorded just
-/// now and not stamped as one Tend typed for a peer, automation or itself,
-/// is that person's. Otherwise the kind is dropped from `supports`.
-async fn digest_only_for_a_person(
-    store: &crate::state::SharedStore,
-    current: &crate::collaboration::Participant,
-    mut supports: Vec<String>,
-) -> Vec<String> {
-    let digest = crate::collaboration::turn_offer::NOTICE_DIGEST_OFFER;
-    if !supports.iter().any(|kind| kind == digest) {
-        return supports;
-    }
-    let now = time::OffsetDateTime::now_utc();
-    let by_person = store
-        .by_session(&current.agent_session_id)
-        .await
-        .is_some_and(|agent| {
-            matches!(
-                agent.last_prompt_origin,
-                Some(crate::PromptOrigin::Unknown | crate::PromptOrigin::PersonViaTend)
-            ) && agent
-                .last_prompt_at
-                .is_some_and(|at| now - at < time::Duration::minutes(1))
-        });
-    if !by_person {
-        supports.retain(|kind| kind != digest);
-    }
-    supports
 }
 
 async fn collaboration_inbox(
@@ -2210,81 +2173,4 @@ async fn external_propose(
         &response,
     ));
     Ok(Flow::Respond(response))
-}
-
-#[cfg(test)]
-mod digest_gate_tests {
-    use super::digest_only_for_a_person;
-    use crate::collaboration::turn_offer::{NOTICE_DIGEST_OFFER, REPLY_READY_OFFER};
-    use crate::event::{AgentEvent, AgentId, AgentKind};
-    use time::OffsetDateTime;
-
-    fn id() -> AgentId {
-        AgentId {
-            kind: AgentKind::Codex,
-            session_id: "lead".into(),
-            surface: None,
-            pane: Some("%22".into()),
-            tmux_socket: Some("default".into()),
-            cwd: None,
-        }
-    }
-
-    fn supports() -> Vec<String> {
-        vec![REPLY_READY_OFFER.into(), NOTICE_DIGEST_OFFER.into()]
-    }
-
-    /// The digest rides only a prompt the person typed just now; a prompt
-    /// Tend typed for a peer (an idle pointer, a wake) never consumes it.
-    #[tokio::test]
-    async fn a_notice_digest_rides_only_a_persons_fresh_prompt() {
-        let store = crate::Store::shared();
-        let now = OffsetDateTime::now_utc();
-        store
-            .apply(&AgentEvent::Started { id: id(), at: now })
-            .await;
-        let current: crate::collaboration::Participant =
-            serde_json::from_value(serde_json::json!({
-                "agent_kind":"codex", "agent_session_id":"lead", "pane":"%22",
-                "socket":"default", "room":{"host":"tmux","socket":"default","window_id":"@1"},
-                "state":"idle"
-            }))
-            .unwrap();
-        // No prompt recorded yet.
-        assert_eq!(
-            digest_only_for_a_person(&store, &current, supports()).await,
-            vec![REPLY_READY_OFFER.to_string()]
-        );
-        store
-            .apply(&AgentEvent::PromptSubmitted {
-                id: id(),
-                prompt: "the person typed this".into(),
-                at: OffsetDateTime::now_utc(),
-            })
-            .await;
-        assert_eq!(
-            digest_only_for_a_person(&store, &current, supports()).await,
-            supports()
-        );
-        store
-            .expect_prompt(
-                "%22",
-                Some("default"),
-                "a peer wake",
-                crate::PromptOrigin::Peer,
-            )
-            .await
-            .expect("one tracked session on the pane");
-        store
-            .apply(&AgentEvent::PromptSubmitted {
-                id: id(),
-                prompt: "a peer wake".into(),
-                at: OffsetDateTime::now_utc(),
-            })
-            .await;
-        assert_eq!(
-            digest_only_for_a_person(&store, &current, supports()).await,
-            vec![REPLY_READY_OFFER.to_string()]
-        );
-    }
 }

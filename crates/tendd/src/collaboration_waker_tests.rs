@@ -3479,10 +3479,37 @@ async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
     }
 }
 
+/// Caller evidence as the daemon records it for an MCP send from `pane`.
+fn observed_from(pane: &str, origin_match: CollaborationOriginMatch) -> CollaborationProvenance {
+    CollaborationProvenance {
+        client_kind: CollaborationClientKind::Cli,
+        caller_pid: Some(4242),
+        caller_uid: Some(1000),
+        caller_gid: Some(1000),
+        executable: Some("tend".into()),
+        observed_pane: Some(pane.into()),
+        pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
+        origin_match,
+        owner: None,
+    }
+}
+
 impl IdlePrimary {
     async fn send(&self, user_authorized: bool) -> tend::collaboration::CollaborationRequest {
+        self.send_with(
+            user_authorized,
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
+        )
+        .await
+    }
+
+    async fn send_with(
+        &self,
+        user_authorized: bool,
+        provenance: Option<CollaborationProvenance>,
+    ) -> tend::collaboration::CollaborationRequest {
         self.mailbox
-            .create(
+            .create_with_provenance(
                 self.sender.clone(),
                 self.recipient.clone(),
                 NewRequest {
@@ -3491,6 +3518,7 @@ impl IdlePrimary {
                     user_authorized,
                     ..NewRequest::default()
                 },
+                provenance,
             )
             .await
             .unwrap()
@@ -3656,7 +3684,7 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     assert!(!pending.accepts_peer_work(), "launched as a primary");
     let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
     let request = mailbox
-        .create(
+        .create_with_provenance(
             sender,
             pending,
             NewRequest {
@@ -3664,6 +3692,7 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
                 user_authorized: true,
                 ..NewRequest::default()
             },
+            Some(observed_from("%1", CollaborationOriginMatch::Matched)),
         )
         .await
         .unwrap();
@@ -3725,34 +3754,18 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
 /// typed (again).
 #[tokio::test]
 async fn an_idle_primary_pointer_fails_closed() {
-    // Caller evidence did not match the claimed sender.
-    let spoofed = idle_primary(time::Duration::minutes(2)).await;
-    spoofed
-        .mailbox
-        .create_with_provenance(
-            spoofed.sender.clone(),
-            spoofed.recipient.clone(),
-            NewRequest {
-                body: "claims the user said so".into(),
-                user_authorized: true,
-                ..NewRequest::default()
-            },
-            Some(CollaborationProvenance {
-                client_kind: CollaborationClientKind::Cli,
-                caller_pid: Some(4242),
-                caller_uid: Some(1000),
-                caller_gid: Some(1000),
-                executable: Some("tend".into()),
-                observed_pane: Some("%9".into()),
-                pane_evidence: Some(CollaborationPaneEvidence::ProcessAncestry),
-                origin_match: CollaborationOriginMatch::Mismatched,
-                owner: None,
-            }),
-        )
-        .await
-        .unwrap();
-    spoofed.scan().await;
-    assert!(spoofed.typed().is_empty(), "origin mismatch");
+    // Caller evidence did not match the claimed sender, was observed on
+    // another pane than the one it names, or was not recorded at all.
+    for provenance in [
+        Some(observed_from("%1", CollaborationOriginMatch::Mismatched)),
+        Some(observed_from("%9", CollaborationOriginMatch::Matched)),
+        None,
+    ] {
+        let spoofed = idle_primary(time::Duration::minutes(2)).await;
+        spoofed.send_with(true, provenance.clone()).await;
+        spoofed.scan().await;
+        assert!(spoofed.typed().is_empty(), "{provenance:?}");
+    }
 
     // The session asked the person something and waits for the answer.
     let asking = idle_primary(time::Duration::minutes(2)).await;
