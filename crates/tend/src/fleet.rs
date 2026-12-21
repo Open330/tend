@@ -1107,6 +1107,11 @@ pub enum RelayFrame {
     Snapshot {
         request_id: String,
         snapshot: RemoteSnapshot,
+        /// The host's trusted Fleet hubs now ([`RelayHello::trusted_hubs`]),
+        /// so an enrolment or removal reaches a long-lived connection.
+        /// `None` from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_hubs: Option<Vec<NodeId>>,
     },
     Transition {
         revision: u64,

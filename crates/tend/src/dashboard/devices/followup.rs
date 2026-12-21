@@ -1481,7 +1481,15 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         gate.release.notified().await;
     }
     let hosts = fleet.store.snapshot_selected(None).await.hosts;
-    let operation = match route(state, &hosts, followup, &key, &text) {
+    let mut chosen = route(state, &hosts, followup, &key, &text);
+    if matches!(chosen, Route::Unverified("hub_not_trusted")) {
+        // The host's trust list may have changed since its last snapshot
+        // (an enrolment on a long-lived connection): look once more.
+        let _ = on_node(fleet, followup, FleetOperation::Refresh, READ_TIMEOUT).await;
+        let hosts = fleet.store.snapshot_selected(None).await.hosts;
+        chosen = route(state, &hosts, followup, &key, &text);
+    }
+    let operation = match chosen {
         Route::Attested(operation) => {
             followup.provenance = Some(Provenance::Pending);
             followup.provenance_reason = None;
@@ -1492,6 +1500,16 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             return;
         }
         Route::Unverified(why) => {
+            // Every route rechecks `operate` under the device lock, as the
+            // attested one does when it signs.
+            if state
+                .devices
+                .attest_operate(&followup.device, |_| Some(()))
+                .is_none()
+            {
+                followup.fail(Reason::Revoked, REVOKED);
+                return;
+            }
             followup.provenance = Some(Provenance::Unverified);
             followup.provenance_reason = Some(why.to_owned());
             let label = actor(state, &followup.device)["by"]
@@ -1710,25 +1728,28 @@ fn hub_node(state: &AppState) -> Option<crate::fleet::NodeId> {
 /// A pending attested follow-up is verified only when the host's request
 /// carries the stamp for this very attestation: its id, this hub, this
 /// device. A request without it (or with another) was not verified.
-fn confirm_provenance(
+pub(in crate::dashboard) fn confirm_provenance(
     followup: &mut Followup,
     request: &crate::collaboration::CollaborationRequest,
     hub: Option<&crate::fleet::NodeId>,
 ) {
-    if followup.provenance != Some(Provenance::Pending) {
-        return;
-    }
     let matches = request.verified_owner().is_some_and(|owner| {
         owner.attestation_id == followup.id
             && Some(&owner.hub_node) == hub
             && owner.device_id == followup.device
     });
-    if matches {
-        followup.provenance = Some(Provenance::Verified);
-        followup.provenance_reason = None;
-    } else {
-        followup.provenance = Some(Provenance::Unverified);
-        followup.provenance_reason = Some("host_did_not_record".into());
+    match followup.provenance {
+        // Pending, or not yet recorded (the dashboard stopped between the
+        // send and storing its outcome): the host's stamp decides.
+        Some(Provenance::Pending) | None if matches => {
+            followup.provenance = Some(Provenance::Verified);
+            followup.provenance_reason = None;
+        }
+        Some(Provenance::Pending) => {
+            followup.provenance = Some(Provenance::Unverified);
+            followup.provenance_reason = Some("host_did_not_record".into());
+        }
+        _ => {}
     }
 }
 

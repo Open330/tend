@@ -146,8 +146,9 @@ pub fn build(
                 let (before, original) = file_base(&actions, &path)?;
                 match direction {
                     Direction::Install => {
-                        let (after, outcome, token) = files::dashboard::upsert(&original)
-                            .context("writing dashboard token to config.toml")?;
+                        let (after, outcome, token, fresh) =
+                            files::dashboard::upsert_reporting(&original)
+                                .context("writing dashboard token to config.toml")?;
                         actions.push(Action::EditFile {
                             component: *c,
                             path,
@@ -155,7 +156,6 @@ pub fn build(
                             after,
                             outcome,
                         });
-                        let fresh = !original.contains(&token);
                         actions.push(Action::PrintDashboard {
                             token: fresh.then_some(token),
                             bind: "127.0.0.1:7878".into(),

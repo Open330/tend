@@ -58,6 +58,11 @@ pub(in crate::dashboard) struct FakeHost {
     /// The host stores an attested follow-up without its stamp (an older
     /// or misbehaving daemon).
     pub drop_stamp: bool,
+    /// A Fleet refresh finds that the host now trusts this hub (enrolled
+    /// while the connection was up).
+    pub trust_on_refresh: Option<crate::fleet::NodeId>,
+    /// Fleet refreshes asked of the host.
+    pub refreshes: usize,
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -161,9 +166,32 @@ pub(in crate::dashboard) async fn fleet(
         ..FakeHost::default()
     }));
     let seen = Arc::clone(&host);
+    let hosts = Arc::clone(&store);
     let waiting: Vec<crate::Agent> = serde_json::from_value(agents).unwrap_or_default();
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
+            if matches!(command.operation, FleetOperation::Refresh) {
+                let trust = {
+                    let mut host = seen.lock().unwrap();
+                    host.refreshes += 1;
+                    host.trust_on_refresh.take()
+                };
+                if let Some(hub) = trust {
+                    let mut mini = hosts
+                        .snapshot_selected(None)
+                        .await
+                        .hosts
+                        .into_iter()
+                        .find(|host| host.alias == "mini")
+                        .unwrap();
+                    mini.trusted_hubs.push(hub);
+                    hosts.upsert_host(mini).await;
+                }
+                let _ = command
+                    .reply
+                    .send(Ok(FleetCommandResult::accepted("refreshed")));
+                continue;
+            }
             // Asked only of a host given `fleet_decision_queue_v1`
             // ([`with_decision_queue`]): its waiting agents.
             if let FleetOperation::DecisionQueue { limit, .. } = command.operation {
@@ -1280,4 +1308,53 @@ async fn a_device_limited_after_authorization_sends_no_attested_followup() {
     let now = stored(&rig, &out["id"]);
     assert_eq!(now["state"], "failed", "{now}");
     assert_eq!(now["reason"], "revoked");
+}
+
+#[tokio::test]
+async fn a_hub_enrolled_while_connected_is_seen_before_the_send() {
+    let (rig, hub) = hub_rig(json!([agent("s1", "%3", "idle")]), true, false).await;
+    rig.host.lock().unwrap().trust_on_refresh = Some(hub);
+    let (status, out) = rig.send(&key(), "s1", "after enrolment").await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["provenance"], "verified", "{out}");
+    assert_eq!(rig.sends(), 0);
+    assert_eq!(rig.host.lock().unwrap().refreshes, 1);
+}
+
+#[tokio::test]
+async fn a_device_limited_after_authorization_sends_no_unverified_followup() {
+    let (rig, hub) = hub_rig(json!([agent("s1", "%3", "working")]), false, false).await;
+    let (_, out) = rig.send(&key(), "s1", "authorized, then limited").await;
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    hub_host(&rig.store, &hub, false, false).await;
+    let gate = rig.state.devices.hold_followup_attestations();
+    let state = rig.state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&state).await });
+    gate.reached.notified().await;
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    gate.release.notify_one();
+    task.await.unwrap();
+    assert_eq!(rig.sends(), 0, "never sent");
+    assert_eq!(stored(&rig, &out["id"])["reason"], "revoked");
+}
+
+#[tokio::test]
+async fn a_recovered_followup_is_verified_by_the_hosts_stamp() {
+    let (rig, hub) = hub_rig(json!([agent("s1", "%3", "idle")]), true, true).await;
+    let (_, out) = rig.send(&key(), "s1", "committed before a restart").await;
+    let id = out["id"].as_str().unwrap();
+    // As stored before the send's outcome: no provenance recorded yet.
+    let mut recovered = rig.state.devices.followup(id).unwrap();
+    recovered.provenance = None;
+    let request = rig.host.lock().unwrap().requests[&format!("dispatch-{id}")].clone();
+    super::followup::confirm_provenance(&mut recovered, &request, Some(&hub));
+    assert_eq!(
+        recovered.provenance,
+        Some(super::followup::Provenance::Verified)
+    );
+    // Another hub's stamp proves nothing.
+    recovered.provenance = None;
+    let other = crate::fleet::NodeId::generate();
+    super::followup::confirm_provenance(&mut recovered, &request, Some(&other));
+    assert_eq!(recovered.provenance, None);
 }

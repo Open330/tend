@@ -407,6 +407,7 @@ async fn answer_request(
             Ok(RelayFrame::Snapshot {
                 request_id,
                 snapshot,
+                trusted_hubs: Some(trusted_hubs()),
             })
         }
         RelayRequest::Ping { request_id } => Ok(RelayFrame::Result {
@@ -2155,9 +2156,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let RelayFrame::Snapshot { snapshot, .. } = frame else {
+        let RelayFrame::Snapshot {
+            snapshot,
+            trusted_hubs,
+            ..
+        } = frame
+        else {
             panic!("{frame:?}");
         };
+        // Every snapshot carries the trust list, so an enrolment reaches a
+        // connection opened before it.
+        assert!(trusted_hubs.is_some());
         let listed = |session: &str| {
             snapshot
                 .agents

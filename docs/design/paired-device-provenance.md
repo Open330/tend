@@ -216,7 +216,13 @@ is the follow-up id, its hub is this dashboard's node, its device is the
 sending device. A receipt without that stamp makes it `unverified`
 (`host_did_not_record`). A device that loses `operate` between authorization
 and signing gets nothing signed and nothing sent: the follow-up fails
-`revoked`. An attested send that errors (including a refused attestation:
+`revoked`. Each relay snapshot frame also carries the trust list (`None` from an older
+relay), so an enrolment or removal reaches a long-lived connection; a hub
+that would send unverified only because its cached list lacks it asks the
+host for a fresh snapshot once before choosing. Every route, attested or
+not, rechecks `operate` under the device lock just before sending. A
+follow-up recovered after a dashboard restart with no recorded provenance
+becomes `verified` when its read-back carries the matching stamp. An attested send that errors (including a refused attestation:
 trust removed since the hello, clock) stays `unknown`, as any unconfirmed
 hand-off does, and is never resent unverified; no new persisted failure
 reason is added, so an older dashboard still reads the store. Every send

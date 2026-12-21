@@ -2978,6 +2978,7 @@ impl HostTask {
             RelayFrame::Snapshot {
                 request_id,
                 snapshot,
+                trusted_hubs,
             } => {
                 let observed = snapshot.observed_at;
                 let revision = snapshot.revision;
@@ -2996,6 +2997,9 @@ impl HostTask {
                     host.last_seen_at = Some(observed);
                     host.received_at = Some(OffsetDateTime::now_utc());
                     host.error = None;
+                    if let Some(hubs) = trusted_hubs {
+                        host.trusted_hubs = hubs;
+                    }
                 };
                 if changed {
                     connected.decision_reuse.invalidate();

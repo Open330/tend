@@ -22,9 +22,17 @@ pub fn default_path() -> Option<PathBuf> {
 /// Ensure `[dashboard]` is present with `enabled = true` and a token.
 /// Returns the new file text + the token we ended up with (so the
 /// orchestrator can print the URL at the end of the run).
+#[cfg(test)]
 pub fn upsert(original: &str) -> Result<(String, Outcome, String)> {
+    let (text, outcome, token, _) = upsert_reporting(original)?;
+    Ok((text, outcome, token))
+}
+
+/// [`upsert`], plus whether this call generated the token (rather than
+/// keeping one already in the file).
+pub fn upsert_reporting(original: &str) -> Result<(String, Outcome, String, bool)> {
     let mut doc = parse_or_empty(original)?;
-    let (changed, token) = upsert_dashboard(&mut doc);
+    let (changed, token, generated) = upsert_dashboard(&mut doc);
     let new_text = doc.to_string();
     let outcome = if original.is_empty() {
         Outcome::Inserted
@@ -33,7 +41,7 @@ pub fn upsert(original: &str) -> Result<(String, Outcome, String)> {
     } else {
         Outcome::Unchanged
     };
-    Ok((new_text, outcome, token))
+    Ok((new_text, outcome, token, generated))
 }
 
 /// Remove the `[dashboard]` table entirely. We also drop a
@@ -64,7 +72,7 @@ fn parse_or_empty(text: &str) -> Result<DocumentMut> {
 }
 
 /// Returns `(changed, token)`. If a token already exists we reuse it.
-fn upsert_dashboard(doc: &mut DocumentMut) -> (bool, String) {
+fn upsert_dashboard(doc: &mut DocumentMut) -> (bool, String, bool) {
     let mut changed = false;
 
     if !doc.contains_table("dashboard") {
@@ -84,16 +92,16 @@ fn upsert_dashboard(doc: &mut DocumentMut) -> (bool, String) {
         changed = true;
     }
 
-    let token = match tbl.get("token").and_then(Item::as_str) {
-        Some(t) if !t.trim().is_empty() => t.to_string(),
+    let (token, generated) = match tbl.get("token").and_then(Item::as_str) {
+        Some(t) if !t.trim().is_empty() => (t.to_string(), false),
         _ => {
             let t = generate_token();
             tbl["token"] = value(t.clone());
             changed = true;
-            t
+            (t, true)
         }
     };
-    (changed, token)
+    (changed, token, generated)
 }
 
 fn generate_token() -> String {
