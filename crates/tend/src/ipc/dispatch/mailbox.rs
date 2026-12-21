@@ -416,7 +416,7 @@ async fn collaboration_send(
                     .await
                 {
                     Ok(request) => Response::with_collaboration_request(request),
-                    Err(error) => Response::err(overlap_refusal(collaboration, store, error).await),
+                    Err(error) => overlap_refusal(collaboration, store, error).await,
                 }
             }
             Err(error) => Response::err(error.to_string()),
@@ -439,17 +439,14 @@ async fn overlap_refusal(
     collaboration: &collaboration::CollaborationStore,
     store: &crate::state::Store,
     error: collaboration::CollaborationError,
-) -> String {
-    let text = error.to_string();
-    match &error {
-        collaboration::CollaborationError::PathOverlap { request_id, .. } => {
-            match collaboration.hold_summary(request_id, store).await {
-                Some(summary) => format!("{text}; {summary}"),
-                None => text,
-            }
+) -> Response {
+    let mut response = Response::collaboration_err(&error);
+    if let collaboration::CollaborationError::PathOverlap { request_id, .. } = &error {
+        if let Some(summary) = collaboration.hold_summary(request_id, store).await {
+            response.error = Some(format!("{error}; {summary}"));
         }
-        _ => text,
     }
+    response
 }
 
 async fn collaboration_turn_boundary_offer(

@@ -47,6 +47,25 @@ pub(in crate::dashboard) struct FakeHost {
     pub local: bool,
     /// The send's answer carries another follow-up's request.
     pub ack_other: bool,
+    /// The host's mailbox refuses each send before storing it, as this
+    /// error (another agent's hold, or no reservation at all).
+    pub refuse: Option<String>,
+    /// Reads of a request (`CollaborationGet`) that reached the host.
+    pub gets: usize,
+}
+
+/// How a current host's overlap refusal reaches the dashboard: the typed
+/// code first, then the host's words (with the holder's id and path, which
+/// a device must never see).
+pub(in crate::dashboard) fn overlap_refusal() -> String {
+    crate::collaboration::refusal::SendRefusal::PathOverlap.fleet_error(
+        "sending collaboration request: execute paths overlap open execute request req_hidden_7 held by another agent at /w/api; narrow paths, wait for it, use a separate worktree, or set allow_path_overlap",
+    )
+}
+
+/// The same refusal from a relay that predates the typed code.
+fn legacy_overlap_refusal() -> String {
+    "remote request_failed: sending collaboration request: execute paths overlap open execute request req_hidden_7 held by another agent at /w/api; narrow paths, wait for it, use a separate worktree, or set allow_path_overlap".into()
 }
 
 pub(in crate::dashboard) type Host = Arc<Mutex<FakeHost>>;
@@ -173,6 +192,9 @@ pub(in crate::dashboard) async fn fleet(
             if matches!(command.operation, FleetOperation::CollaborationSend { .. }) {
                 host.attempts += 1;
             }
+            if matches!(command.operation, FleetOperation::CollaborationGet { .. }) {
+                host.gets += 1;
+            }
             let pinned = command
                 .expected_node
                 .as_ref()
@@ -197,6 +219,9 @@ pub(in crate::dashboard) async fn fleet(
                 } if host.fail_send => {
                     let _ = (pane, request, session);
                     Err("connection reset before the host answered".to_owned())
+                }
+                FleetOperation::CollaborationSend { .. } if host.refuse.is_some() => {
+                    Err(host.refuse.clone().unwrap())
                 }
                 FleetOperation::CollaborationSend {
                     pane,
@@ -837,6 +862,7 @@ async fn an_unconfirmed_send_is_never_sent_again_and_a_late_commit_still_counts(
     late.dispatch_id = out["id"].as_str().map(str::to_owned);
     late.notified_at = Some(time::OffsetDateTime::now_utc());
     rig.host.lock().unwrap().requests.insert(request, late);
+    rig.state.devices.followups_due();
     super::followup::reconcile(&rig.state).await;
     let now = stored(&rig, &out["id"]);
     assert_eq!(now["state"], "delivered", "{now}");
@@ -937,6 +963,8 @@ async fn a_host_that_cannot_confirm_leaves_it_unknown_not_failed() {
 
     // Handed off, the host stops answering and the session ends: unknown,
     // until the host says it was never read.
+    // (Long enough after the unconfirmed one that it no longer goes first.)
+    rig.state.devices.age_followups(11 * 60);
     let (_, quiet) = rig.send(&key(), "s1", "host goes quiet").await;
     assert_eq!(quiet["phase"], "handed_off");
     rig.host.lock().unwrap().get_fails = true;
@@ -944,6 +972,8 @@ async fn a_host_that_cannot_confirm_leaves_it_unknown_not_failed() {
     super::followup::reconcile(&rig.state).await;
     assert_eq!(rig.get(&quiet["id"]).await["state"], "unknown");
     rig.host.lock().unwrap().get_fails = false;
+    // The next read-back waits its turn; here it is due.
+    rig.state.devices.followups_due();
     super::followup::reconcile(&rig.state).await;
     let now = rig.get(&quiet["id"]).await;
     assert_eq!(now["state"], "failed", "{now}");
@@ -1074,4 +1104,450 @@ async fn a_send_answered_with_another_request_is_unknown() {
     let (_, out) = rig.send(&key(), "s1", "same session, other dispatch").await;
     assert_eq!(out["state"], "unknown", "{out}");
     assert_eq!(rig.host.lock().unwrap().attempts, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Waiting on another agent's hold (a definite path-overlap refusal).
+
+impl Rig {
+    fn attempts(&self) -> usize {
+        self.host.lock().unwrap().attempts
+    }
+
+    fn refuse(&self, error: Option<String>) {
+        self.host.lock().unwrap().refuse = error;
+    }
+
+    /// Advance every open follow-up once, after any wait is over.
+    async fn reconcile_due(&self) {
+        self.state.devices.followups_due();
+        super::followup::reconcile(&self.state).await;
+    }
+
+    /// A follow-up the host refused once for another agent's hold.
+    async fn waiting(&self, key: &str, text: &str) -> Value {
+        self.refuse(Some(overlap_refusal()));
+        let (status, out) = self.send(key, "s1", text).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+        assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+        out
+    }
+}
+
+#[tokio::test]
+async fn an_overlap_refusal_waits_and_is_delivered_exactly_once_after_the_hold_ends() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let same = key();
+    let out = rig.waiting(&same, "commit and open a PR").await;
+    assert_eq!(out["state"], "accepted");
+    assert_eq!(out["conflict"]["attempts"], 1);
+    assert!(out["conflict"]["next_retry_at"].is_string(), "{out}");
+    assert!(out["conflict"]["waiting_since"].is_string(), "{out}");
+    assert!(out["expires_at"].is_string(), "{out}");
+    assert!(out.get("reason").is_none());
+    assert!(out["detail"]
+        .as_str()
+        .unwrap()
+        .contains("same idempotency_key"));
+    // The device never sees the other agent's request or its paths.
+    let shown = out.to_string();
+    assert!(
+        !shown.contains("req_hidden_7") && !shown.contains("/w/api"),
+        "{shown}"
+    );
+    assert!(!rig
+        .audit()
+        .iter()
+        .any(|line| line.to_string().contains("req_hidden_7")));
+
+    // Before its wait is over nothing is offered, whatever the device asks.
+    for _ in 0..5 {
+        super::followup::reconcile(&rig.state).await;
+    }
+    assert_eq!(rig.get(&out["id"]).await["phase"], "waiting_on_conflict");
+    let (_, again) = rig.send(&same, "s1", "commit and open a PR").await;
+    assert_eq!(again["id"], out["id"], "the same key is the same follow-up");
+    assert_eq!(rig.attempts(), 1);
+
+    // Still held when its wait is over: refused again, waits longer.
+    rig.reconcile_due().await;
+    assert_eq!(rig.attempts(), 2);
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["phase"], "waiting_on_conflict", "{now}");
+    assert_eq!(now["conflict"]["attempts"], 2);
+    assert_eq!(
+        now["conflict"]["waiting_since"],
+        out["conflict"]["waiting_since"]
+    );
+
+    // The hold ends: delivered once, under its first id and text, to s1.
+    rig.refuse(None);
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "delivered", "{now}");
+    for _ in 0..3 {
+        rig.reconcile_due().await;
+    }
+    assert_eq!(rig.attempts(), 3);
+    assert_eq!(rig.sends(), 1, "exactly one delivery");
+    let host = rig.host.lock().unwrap();
+    let (_, request, session) = &host.sends[0];
+    assert_eq!(request.dispatch_id.as_deref(), out["id"].as_str());
+    assert!(request.body.contains("commit and open a PR"));
+    assert!(!request.allow_path_overlap, "never overrides the hold");
+    assert_eq!(session.as_deref(), Some("s1"));
+    drop(host);
+    let actions = rig.actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| *a == "device_followup_waiting_on_conflict")
+            .count(),
+        2,
+        "{actions:?}"
+    );
+    assert_eq!(actions.last().unwrap(), "device_followup_delivered");
+}
+
+#[tokio::test]
+async fn refusals_are_read_by_their_type_and_old_hosts_are_understood() {
+    let rig = rig(json!([
+        agent("s1", "%3", "idle"),
+        agent("s2", "%4", "idle")
+    ]))
+    .await;
+    // A relay that predates the typed code: the same definite refusal.
+    rig.refuse(Some(legacy_overlap_refusal()));
+    let (_, legacy) = rig.send(&key(), "s1", "from an old host").await;
+    assert_eq!(legacy["phase"], "waiting_on_conflict", "{legacy}");
+    assert!(!legacy.to_string().contains("req_hidden_7"));
+    rig.refuse(None);
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &legacy["id"])["state"], "delivered");
+    assert_eq!(rig.attempts(), 2);
+
+    // No reservation at all is definite too, and not worth waiting on.
+    rig.refuse(Some(
+        crate::collaboration::refusal::SendRefusal::ExecuteUnreserved
+            .fleet_error("sending collaboration request: execute request refused: no folder"),
+    ));
+    let (status, unreserved) = rig.send(&key(), "s2", "unreserved").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{unreserved}");
+    assert_eq!(unreserved["reason"], "host_refused");
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &unreserved["id"])["state"], "failed");
+    assert_eq!(rig.attempts(), 3);
+
+    // The words of a refusal anywhere but at the start prove nothing: the
+    // send may have landed, so it is unknown and never sent again.
+    rig.refuse(Some(format!(
+        "fleet command timed out after 20s; {}",
+        legacy_overlap_refusal()
+    )));
+    let (_, timed_out) = rig.send(&key(), "s2", "maybe landed").await;
+    assert_eq!(timed_out["state"], "unknown", "{timed_out}");
+    assert!(
+        !timed_out.to_string().contains("req_hidden_7")
+            && !timed_out.to_string().contains("/w/api"),
+        "the host's words never reach the device: {timed_out}"
+    );
+    rig.refuse(None);
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &timed_out["id"])["state"], "unknown");
+    assert_eq!(rig.attempts(), 4);
+}
+
+#[tokio::test]
+async fn a_conflict_wait_ends_on_revocation() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "revoked while waiting").await;
+    assert!(rig.state.devices.limit(&device_id(&rig)).unwrap());
+    rig.refuse(None);
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "failed", "{now}");
+    assert_eq!(now["reason"], "revoked");
+    assert_eq!(
+        rig.attempts(),
+        1,
+        "authorization is rechecked before a retry"
+    );
+    let row = rig
+        .state
+        .devices
+        .followup(out["id"].as_str().unwrap())
+        .unwrap();
+    assert!(row.text.is_none(), "the text is dropped once it fails");
+}
+
+#[tokio::test]
+async fn a_conflict_wait_ends_when_the_session_is_replaced() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "replaced while waiting").await;
+    rig.refuse(None);
+    set_host(&rig.store, "online", json!([agent("s9", "%3", "idle")])).await;
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["reason"], "session_replaced", "{now}");
+    assert_eq!(now["handoff"]["replacement_session_id"], "s9");
+    assert_eq!(rig.attempts(), 1, "never sent to the new session");
+}
+
+#[tokio::test]
+async fn a_conflict_wait_expires_at_the_original_deadline() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "held too long").await;
+    rig.state.devices.age_followups(TTL + 1);
+    super::followup::reconcile(&rig.state).await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["reason"], "expired", "{now}");
+    assert!(now["detail"].as_str().unwrap().contains("held the files"));
+    assert!(!now.to_string().contains("/w/api"));
+    assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_conflict_wait_is_offered_again_only_to_the_same_machine() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "only to node-mini").await;
+    rig.refuse(None);
+    // The alias now leads to another machine, which would take it.
+    set_host_node(&rig.store, "node-other", json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().node = Some("node-other".into());
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["reason"], "host_refused", "{now}");
+    assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn follow_ups_to_one_session_keep_their_order_through_a_conflict() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let first = rig.waiting(&key(), "first").await;
+    // The hold ends, but the first one's wait is not over: the second, to
+    // the same session, does not overtake it.
+    rig.refuse(None);
+    let (_, second) = rig.send(&key(), "s1", "second").await;
+    assert_eq!(second["phase"], "queued_until_idle", "{second}");
+    assert!(second["detail"]
+        .as_str()
+        .unwrap()
+        .contains("earlier follow-up"));
+    super::followup::reconcile(&rig.state).await;
+    assert_eq!(rig.attempts(), 1);
+
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &first["id"])["state"], "delivered");
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &second["id"])["state"], "delivered");
+    let host = rig.host.lock().unwrap();
+    let bodies: Vec<_> = host.sends.iter().map(|(_, r, _)| r.body.clone()).collect();
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[0].ends_with("first") && bodies[1].ends_with("second"),
+        "{bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_conflict_wait_survives_a_restart_and_is_delivered_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _store, host) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    host.lock().unwrap().refuse = Some(overlap_refusal());
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime.clone(), None, Some(devices));
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (_, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(body(&key(), "s1", "across a restart")),
+    )
+    .await;
+    assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+    drop(app);
+    drop(state);
+
+    host.lock().unwrap().refuse = None;
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    let id = out["id"].as_str().unwrap();
+    let kept = super::followup::view(&state.devices.followup(id).unwrap());
+    assert_eq!(kept["phase"], "waiting_on_conflict", "{kept}");
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = super::followup::view(&state.devices.followup(id).unwrap());
+    assert_eq!(now["state"], "delivered", "{now}");
+    let host = host.lock().unwrap();
+    assert_eq!(host.attempts, 2);
+    assert_eq!(host.sends.len(), 1);
+    assert!(host.sends[0].1.body.ends_with("across a restart"));
+}
+
+/// tendd stops after a retry was stored as dispatching and before the
+/// host's answer was recorded. Whether the host refused or took it, it is
+/// never sent again, only read back.
+async fn cut_off_mid_retry(host_takes_it: bool) -> (Value, usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.sqlite3");
+    let (runtime, _store, host) = fleet(json!([agent("s1", "%3", "idle")])).await;
+    host.lock().unwrap().refuse = Some(overlap_refusal());
+    let devices = Devices::open(Some(path.clone())).await.unwrap();
+    let state = app_state(config(true), runtime.clone(), None, Some(devices));
+    let app = router(state.clone());
+    let (token, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    let (_, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(body(&key(), "s1", "cut off")),
+    )
+    .await;
+    assert_eq!(out["phase"], "waiting_on_conflict", "{out}");
+    let id = out["id"].as_str().unwrap().to_owned();
+
+    let gate = Arc::new(HandoffGate::default());
+    host.lock().unwrap().send_gate = Some(Arc::clone(&gate));
+    state.devices.followups_due();
+    let running = state.clone();
+    let task = tokio::spawn(async move { super::followup::reconcile(&running).await });
+    gate.reached.notified().await;
+    assert_eq!(
+        super::followup::view(&state.devices.followup(&id).unwrap())["phase"],
+        "dispatching"
+    );
+    // tendd stops here; the host then answers a send nobody hears.
+    task.abort();
+    let _ = task.await;
+    drop(app);
+    drop(state);
+    {
+        let mut host = host.lock().unwrap();
+        host.send_gate = None;
+        if host_takes_it {
+            host.refuse = None;
+        }
+    }
+    gate.release.notify_one();
+
+    let devices = Devices::open(Some(path)).await.unwrap();
+    let state = app_state(config(true), runtime, None, Some(devices));
+    host.lock().unwrap().refuse = None;
+    for _ in 0..3 {
+        state.devices.followups_due();
+        super::followup::reconcile(&state).await;
+    }
+    let now = super::followup::view(&state.devices.followup(&id).unwrap());
+    let host = host.lock().unwrap();
+    (now, host.attempts, host.sends.len())
+}
+
+#[tokio::test]
+async fn a_retry_cut_off_mid_send_is_never_sent_again() {
+    // The host refused it: unknown (the host has no record), not resent.
+    let (now, attempts, sends) = cut_off_mid_retry(false).await;
+    assert_eq!(now["state"], "unknown", "{now}");
+    assert_eq!((attempts, sends), (2, 0), "never sent a third time");
+    // The host took it: read back as delivered, once.
+    let (now, attempts, sends) = cut_off_mid_retry(true).await;
+    assert_eq!(now["state"], "delivered", "{now}");
+    assert_eq!((attempts, sends), (2, 1));
+}
+
+#[tokio::test]
+async fn an_unknown_follow_up_is_not_asked_about_every_tick() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, out) = rig.send(&key(), "s1", "never reached the host").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    rig.host.lock().unwrap().fail_send = false;
+    let before = stored(&rig, &out["id"]);
+    for _ in 0..20 {
+        super::followup::reconcile(&rig.state).await;
+        let _ = rig.get(&out["id"]).await;
+    }
+    assert_eq!(
+        rig.host.lock().unwrap().gets,
+        1,
+        "read back once, then after a growing wait"
+    );
+    let row = rig
+        .state
+        .devices
+        .followup(out["id"].as_str().unwrap())
+        .unwrap();
+    assert!(row.next_check_at.is_some_and(|at| at > row.updated_at));
+    // Rescheduling is not news: how long it is still asked about holds.
+    assert_eq!(stored(&rig, &out["id"])["updated_at"], before["updated_at"]);
+    assert_eq!(rig.attempts(), 1);
+}
+
+#[tokio::test]
+async fn a_later_follow_up_waits_a_while_behind_an_unconfirmed_one() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    rig.host.lock().unwrap().fail_send = true;
+    let (_, first) = rig.send(&key(), "s1", "first, unconfirmed").await;
+    assert_eq!(first["state"], "unknown", "{first}");
+    rig.host.lock().unwrap().fail_send = false;
+    // It may still commit late: the next one does not overtake it yet.
+    let (_, second) = rig.send(&key(), "s1", "second").await;
+    assert_eq!(second["phase"], "queued_until_idle", "{second}");
+    assert_eq!(rig.attempts(), 1);
+    // Not for good: after a while the queue moves on.
+    rig.state.devices.age_followups(11 * 60);
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &second["id"])["state"], "delivered");
+    assert_eq!(rig.attempts(), 2);
+}
+
+/// A conflict wait is stored so that a tendd that predates it fails it at
+/// start (`reserving`: never sent) rather than sending it as an ordinary
+/// queued follow-up to whatever machine the host name reaches then; this
+/// tendd reads it back as waiting.
+#[tokio::test]
+async fn a_stored_conflict_wait_is_never_sent_by_an_older_tendd() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "stored safely").await;
+    let row = rig
+        .state
+        .devices
+        .followup(out["id"].as_str().unwrap())
+        .unwrap();
+    let stored: Value = serde_json::to_value(row.stored().as_ref()).unwrap();
+    assert_eq!(stored["phase"], "reserving", "{stored}");
+    let back: super::followup::Followup = serde_json::from_value(stored).unwrap();
+    assert_eq!(back.loaded(), row);
+}
+
+/// A relay that just reconnected holds an empty placeholder until its first
+/// snapshot: a waiting follow-up does not take that as its session ending.
+#[tokio::test]
+async fn a_reconnecting_host_does_not_end_a_conflict_wait() {
+    let rig = rig(json!([agent("s1", "%3", "idle")])).await;
+    let out = rig.waiting(&key(), "across a reconnect").await;
+    let mut host = rig
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    let remote = host.remote.as_mut().unwrap();
+    remote.revision = 0;
+    remote.agents.clear();
+    remote.panes.clear();
+    rig.store.upsert_host(host).await;
+    rig.reconcile_due().await;
+    let now = stored(&rig, &out["id"]);
+    assert_eq!(now["state"], "accepted", "{now}");
+    assert_eq!(rig.attempts(), 1);
+    rig.refuse(None);
+    set_host(&rig.store, "online", json!([agent("s1", "%3", "idle")])).await;
+    rig.reconcile_due().await;
+    assert_eq!(stored(&rig, &out["id"])["state"], "delivered");
 }

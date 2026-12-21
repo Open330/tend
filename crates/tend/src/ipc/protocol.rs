@@ -1677,6 +1677,10 @@ pub struct Response {
     pub protocol: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Beside `error`: a send's definite refusal, typed, so a relay or the
+    /// Fleet manager can pass it on without reading the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<Agent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1998,6 +2002,7 @@ impl Response {
             ok: true,
             protocol: PROTOCOL_VERSION,
             error: None,
+            error_code: None,
             agents: None,
             launch_identities: None,
             agent_locations: None,
@@ -2118,6 +2123,13 @@ impl Response {
         let mut r = Self::ok();
         r.ok = false;
         r.error = Some(msg.into());
+        r
+    }
+    /// A collaboration error, with its typed refusal when it is one.
+    pub(super) fn collaboration_err(error: &collaboration::CollaborationError) -> Self {
+        let mut r = Self::err(error.to_string());
+        r.error_code = collaboration::refusal::SendRefusal::of(error)
+            .map(collaboration::refusal::SendRefusal::code);
         r
     }
     pub(super) fn with_agents(agents: Vec<Agent>) -> Self {

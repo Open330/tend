@@ -950,10 +950,26 @@ async fn answer_request(
                 Some(session) => format!("session:{session}"),
                 None => format!("pane:{}", pane.pane_id),
             };
-            let request = client
-                .collaboration_send(&origin, &target, &request)
+            let request = match client
+                .collaboration_send_or_refusal(&origin, &target, &request)
                 .await
-                .context("sending collaboration request")?;
+                .context("sending collaboration request")?
+            {
+                Ok(request) => request,
+                // The mailbox refused it before storing anything: say which
+                // refusal in the frame's code, with the same message as
+                // before for a controller that predates the code.
+                Err((refusal, message)) => {
+                    return Ok(RelayFrame::Error {
+                        request_id,
+                        code: refusal.relay_code().into(),
+                        message: format!(
+                            "sending collaboration request: {}",
+                            refusal.fleet_message(&message)
+                        ),
+                    })
+                }
+            };
             Ok(RelayFrame::Result {
                 request_id,
                 result: Box::new(FleetCommandResult::collaboration_request(request)),

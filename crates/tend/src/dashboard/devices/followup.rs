@@ -18,7 +18,14 @@
 //!   and being handed to the host, once; the answer is not in yet), or
 //!   `handed_off` (it is in the session's mailbox on its host, which
 //!   delivers it at the next idle turn). Tend hands it off only once it
-//!   sees the session idle.
+//!   sees the session idle. A follow-up the host refused because another
+//!   agent's open execute request holds the same files (a definite refusal:
+//!   nothing was stored there) waits on the conflict: it stays accepted
+//!   (`waiting_on_conflict` to a device) with its text, key, dispatch id,
+//!   session, machine and expiry, and is offered again after a growing,
+//!   jittered wait, rechecked like any hand-off. It never overrides the
+//!   other agent's hold, and follow-ups to one session go in the order they
+//!   were accepted.
 //! - `delivered`: the host delivered it to that session (`delivered_at`).
 //! - `unknown`: it was handed to the host once and the host did not
 //!   confirm it (a lost or failed answer), or later lost track of it. It
@@ -28,7 +35,8 @@
 //!   a new key if the person still wants it.
 //! - `failed`, with `reason`: `session_ended`, `session_replaced` (the pane
 //!   now runs another session, named in `handoff`), `expired` (not handed
-//!   off within [`TTL`]), `host_unsupported`, `host_refused`, `revoked` (the
+//!   off within [`TTL`], also while it waited on a conflict),
+//!   `host_unsupported`, `host_refused`, `revoked` (the
 //!   device lost `operate`, or follow-ups were turned off, before hand-off),
 //!   `undeliverable` (the host's mailbox closed it unread) or
 //!   `audit_unavailable`. A failed follow-up was delivered to nobody else;
@@ -37,6 +45,7 @@
 //! The text is kept (in the owner-only device store) only until it is
 //! handed off; the audit names its size, never the text.
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
+use crate::collaboration::refusal::SendRefusal;
 use crate::collaboration::{NewRequest, RequestKind, RequestStatus, WorkMode};
 use crate::dashboard::server::AppState;
 use crate::fleet::{FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode};
@@ -68,6 +77,17 @@ const DELIVERY_WAIT: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(3);
 /// How long an `unknown` follow-up is still asked about.
 const UNKNOWN_KEPT_ASKING: i64 = 24 * 3600;
+/// How long an earlier follow-up that turned `unknown` still keeps later
+/// ones to its session waiting (its send may commit late).
+const UNKNOWN_HOLDS_ORDER: i64 = 10 * 60;
+/// The wait after the first path-overlap refusal, in seconds; it doubles
+/// with each refusal up to [`CONFLICT_MOST`].
+const CONFLICT_FIRST: i64 = 30;
+const CONFLICT_MOST: i64 = 10 * 60;
+/// Read-backs of a follow-up on its host: the first one at once, then
+/// waits doubling from the first value to the second, in seconds.
+const HANDED_OFF_CHECKS: (i64, i64) = (3, 60);
+const UNKNOWN_CHECKS: (i64, i64) = (15, 30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +170,33 @@ pub(in crate::dashboard) struct Followup {
     #[serde(default)]
     pub delivered_at: Option<i64>,
     pub expires_at: i64,
+    /// The host refused it for another agent's hold on the same files:
+    /// it waits, with its text, to be offered again. Stored with phase
+    /// `reserving` ([`Followup::stored`]), which a tendd that predates it
+    /// fails at start without sending it.
+    #[serde(default)]
+    pub conflict: Option<ConflictWait>,
+    /// When a follow-up on its host is next read back (none: at once).
+    #[serde(default)]
+    pub next_check_at: Option<i64>,
+    /// Read-backs since its state last changed, for their growing wait.
+    #[serde(default)]
+    pub checks: u32,
+    /// When it was accepted, in nanoseconds, to keep follow-ups to one
+    /// session in order (0 in a row stored before it existed).
+    #[serde(default)]
+    pub accepted_ns: u64,
+}
+
+/// A follow-up waiting on another agent's hold on the same files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::dashboard) struct ConflictWait {
+    /// When the host first refused it.
+    pub since: i64,
+    /// How many times the host refused it.
+    pub attempts: u32,
+    /// Not offered again before this.
+    pub retry_at: i64,
 }
 
 impl std::fmt::Debug for Followup {
@@ -162,6 +209,7 @@ impl std::fmt::Debug for Followup {
             .field("state", &self.state)
             .field("phase", &self.phase)
             .field("reason", &self.reason)
+            .field("conflict", &self.conflict)
             .field("text_bytes", &self.text_bytes)
             .finish_non_exhaustive()
     }
@@ -207,6 +255,58 @@ impl Followup {
 
     fn handed_off(&self) -> bool {
         self.phase == Some(Phase::HandedOff)
+    }
+
+    /// Whether it goes before `later` to the same session: stored earlier
+    /// (its order is taken under the lock that stores it) and not yet in
+    /// that session's mailbox. One that turned `unknown` (its send may
+    /// still commit) counts for its first ten minutes, so it does not hold
+    /// the session's queue for good.
+    fn goes_before(&self, later: &Followup, now: i64) -> bool {
+        let waiting = match (self.state, self.phase) {
+            (FollowupState::Accepted, Some(Phase::HandedOff)) => false,
+            (FollowupState::Accepted, _) => true,
+            (FollowupState::Unknown, _) => now - self.updated_at < UNKNOWN_HOLDS_ORDER,
+            _ => false,
+        };
+        waiting
+            && self.id != later.id
+            && self.host == later.host
+            && self.session_id == later.session_id
+            && if self.accepted_ns != 0 && later.accepted_ns != 0 {
+                (self.accepted_ns, &self.id) < (later.accepted_ns, &later.id)
+            } else {
+                // A row stored before the order existed.
+                (self.created_at, self.accepted_ns, &self.id)
+                    < (later.created_at, later.accepted_ns, &later.id)
+            }
+    }
+
+    /// As it is stored. A conflict wait is written with phase `reserving`:
+    /// a tendd that predates conflict waits fails such a row at start
+    /// (never sent) instead of sending it as an ordinary queued follow-up
+    /// to whatever machine the host name reaches then. [`Self::loaded`]
+    /// reads it back.
+    pub(super) fn stored(&self) -> std::borrow::Cow<'_, Followup> {
+        if self.state == FollowupState::Accepted && self.conflict.is_some() && self.before_handoff()
+        {
+            let mut stored = self.clone();
+            stored.phase = Some(Phase::Reserving);
+            std::borrow::Cow::Owned(stored)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
+    /// A stored row as it is in memory (see [`Self::stored`]).
+    pub(super) fn loaded(mut self) -> Followup {
+        if self.state == FollowupState::Accepted
+            && self.conflict.is_some()
+            && self.phase == Some(Phase::Reserving)
+        {
+            self.phase = Some(Phase::QueuedUntilIdle);
+        }
+        self
     }
 
     fn fail(&mut self, reason: Reason, detail: impl Into<String>) {
@@ -297,6 +397,11 @@ impl Devices {
             }
             old.into_iter().map(|f| f.id).collect()
         };
+        // Its place in its session's order is taken here, under the lock
+        // every reservation takes, so it matches the order they were stored.
+        let mut followup = followup;
+        followup.accepted_ns =
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(0);
         if let Some(storage) = self.storage()? {
             if !pruned.is_empty() {
                 let _ = storage.remove_followups(&pruned);
@@ -359,6 +464,28 @@ impl Devices {
         Ok(true)
     }
 
+    /// An earlier follow-up to the same session not yet in its mailbox:
+    /// it goes first (follow-ups to one session keep their order).
+    fn earlier_followup_waiting(&self, followup: &Followup) -> bool {
+        let now = now_unix();
+        self.followup_list()
+            .iter()
+            .any(|f| f.goes_before(followup, now))
+    }
+
+    /// A `reserving` follow-up whose promotion could not be stored, as it
+    /// is now (failed) in memory only: its stored row fails at next start.
+    fn fail_reserving_in_memory(&self, failed: &Followup) {
+        let _transition = self.transition();
+        if let Some(slot) = self
+            .followup_list()
+            .iter_mut()
+            .find(|f| f.id == failed.id && f.phase == Some(Phase::Reserving))
+        {
+            *slot = failed.clone();
+        }
+    }
+
     /// Follow-ups the reconciler still moves.
     fn open_followups(&self) -> Vec<Followup> {
         let now = now_unix();
@@ -395,9 +522,14 @@ impl Devices {
         if !allowed {
             next.fail(Reason::Revoked, REVOKED);
         } else if now_unix() >= next.expires_at {
-            next.fail(Reason::Expired, EXPIRED);
+            next.fail(Reason::Expired, expired(&next));
         } else if !target.local && target.node.is_none() {
             next.fail(Reason::HostUnsupported, NO_NODE);
+        } else if next.conflict.is_some()
+            && (next.local != target.local || (!target.local && next.node != target.node))
+        {
+            // Offered again only to the machine it was first sent to.
+            next.fail(Reason::HostRefused, MOVED);
         } else {
             next.phase = Some(Phase::Dispatching);
             next.pane_key = Some(target.key.clone());
@@ -456,6 +588,25 @@ impl Devices {
             followup.created_at -= seconds;
             followup.expires_at -= seconds;
             followup.updated_at -= seconds;
+            if let Some(conflict) = &mut followup.conflict {
+                conflict.since -= seconds;
+                conflict.retry_at -= seconds;
+            }
+            if let Some(at) = &mut followup.next_check_at {
+                *at -= seconds;
+            }
+        }
+    }
+
+    /// Test-only: every wait (a conflict's retry, a read-back) is over now.
+    #[cfg(test)]
+    pub(in crate::dashboard) fn followups_due(&self) {
+        let now = now_unix();
+        for followup in self.followup_list().iter_mut() {
+            if let Some(conflict) = &mut followup.conflict {
+                conflict.retry_at = conflict.retry_at.min(now);
+            }
+            followup.next_check_at = None;
         }
     }
 }
@@ -472,6 +623,36 @@ pub(in crate::dashboard) struct HandoffGate {
 const NO_NODE: &str = "that host reports no Fleet node identity, so a follow-up cannot be bound to that machine; upgrade it. Nothing was sent";
 
 const EXPIRED: &str = "the session did not become idle within 6 hours; nothing was sent";
+
+const CONFLICT_EXPIRED: &str = "another agent's open work on that host held the files this session would change for 6 hours; nothing was sent";
+
+/// A follow-up waiting on a conflict, for the device: no paths and no other
+/// request's id (the device may not see them).
+const CONFLICT_WAIT: &str = "another agent's open work on that host holds files this session would change; nothing was delivered yet. Tend offers it again by itself (conflict.next_retry_at) until expires_at: do not send it again. Read it with get_followup, or repeat the send with the same idempotency_key.";
+
+/// Waiting for an earlier follow-up to the same session to go first.
+const BEHIND: &str = "an earlier follow-up to this session goes first";
+
+const MOVED: &str = "that host name now reaches another machine; nothing more was sent";
+
+fn expired(followup: &Followup) -> &'static str {
+    if followup.conflict.is_some() {
+        CONFLICT_EXPIRED
+    } else {
+        EXPIRED
+    }
+}
+
+/// `first · 2^(n-1)`, at most `most`, of which the second half is random
+/// (equal jitter), so waits that began together do not end together.
+fn backoff(n: u32, (first, most): (i64, i64)) -> i64 {
+    let full = first
+        .saturating_mul(1_i64 << n.saturating_sub(1).min(20))
+        .min(most);
+    let half = full / 2;
+    let random = uuid::Uuid::new_v4().as_u128() % (u128::try_from(half).unwrap_or(0) + 1);
+    full - half + i64::try_from(random).unwrap_or(0)
+}
 
 const REVOKED: &str =
     "the device lost operate access or follow-ups were turned off before it was sent";
@@ -639,6 +820,11 @@ fn locate(
             Located::Unknown
         };
     };
+    // A relay that just reconnected holds an empty placeholder until its
+    // first snapshot: that says nothing about which sessions are there.
+    if !host.local && remote.revision == 0 && remote.agents.is_empty() && remote.panes.is_empty() {
+        return Located::Unknown;
+    }
     let live =
         |agent: &&crate::Agent| agent.state != crate::AgentState::Stopped && agent.pane.is_some();
     if let Some(agent) = remote
@@ -808,6 +994,19 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
     }
     if followup.before_handoff() {
         out["expires_at"] = json!(rfc3339(followup.expires_at));
+        if let Some(conflict) = followup.conflict {
+            if followup.phase == Some(Phase::QueuedUntilIdle) {
+                out["phase"] = json!("waiting_on_conflict");
+            }
+            // Past its wait it goes when the session is next idle.
+            let now = now_unix();
+            out["conflict"] = json!({
+                "waiting_since": rfc3339(conflict.since),
+                "attempts": conflict.attempts,
+                "next_retry_at": rfc3339(conflict.retry_at.max(now)),
+                "waits_for_idle": now >= conflict.retry_at,
+            });
+        }
     }
     if followup.maybe_on_host() || followup.state == FollowupState::Delivered {
         out["request_id"] = json!(followup.request_id());
@@ -819,9 +1018,9 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
         out["reason"] = json!(reason);
     }
     if let Some(detail) = &followup.detail {
-        // A failure stored before devices got a generic conflict still
-        // names the holder: redact it on the way out too.
-        out["detail"] = json!(redact_overlap(detail));
+        // An older tendd stored the host's whole overlap message.
+        out["detail"] =
+            json!(crate::collaboration::refusal::redact_overlap_detail(detail).unwrap_or(detail));
     }
     if let Some(handoff) = handoff(followup) {
         out["handoff"] = handoff;
@@ -871,6 +1070,9 @@ fn line(state: &AppState, action: &str, followup: &Followup) -> Value {
     entry["phase"] = json!(followup.phase);
     entry["reason"] = json!(followup.reason);
     entry["text_bytes"] = json!(followup.text_bytes);
+    if let Some(conflict) = followup.conflict {
+        entry["conflict_attempts"] = json!(conflict.attempts);
+    }
     if followup.maybe_on_host() || followup.state == FollowupState::Delivered {
         entry["request_id"] = json!(followup.request_id());
     }
@@ -883,6 +1085,11 @@ fn line(state: &AppState, action: &str, followup: &Followup) -> Value {
 async fn record(state: &AppState, followup: &Followup) {
     let action = match followup.state {
         FollowupState::Accepted if followup.handed_off() => "device_followup_handed_off",
+        FollowupState::Accepted
+            if followup.conflict.is_some() && followup.phase == Some(Phase::QueuedUntilIdle) =>
+        {
+            "device_followup_waiting_on_conflict"
+        }
         FollowupState::Accepted => "device_followup_accepted",
         FollowupState::Delivered => "device_followup_delivered",
         FollowupState::Failed => "device_followup_failed",
@@ -896,7 +1103,16 @@ async fn settle(state: &AppState, before: &Followup, mut after: Followup) -> Fol
     if &after == before {
         return after;
     }
-    after.updated_at = now_unix();
+    // A read-back that only moved its own schedule changed nothing a
+    // device sees, nor how long an `unknown` one is still asked about.
+    let rescheduled = Followup {
+        next_check_at: before.next_check_at,
+        checks: before.checks,
+        ..after.clone()
+    };
+    if &rescheduled != before {
+        after.updated_at = now_unix();
+    }
     state.devices.put_followup(&after);
     if (after.state, after.phase, after.reason) != (before.state, before.phase, before.reason) {
         record(state, &after).await;
@@ -1020,7 +1236,19 @@ async fn accept(
             ));
         }
     };
-    Ok(admit(state, followup, queued).await)
+    // Admitted in its own task: a caller that goes away mid-audit does not
+    // leave it `reserving` (which would hold its session's order).
+    let admitting = tokio::spawn({
+        let state = state.clone();
+        async move { admit(&state, followup, queued).await }
+    });
+    admitting.await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the follow-up could not be admitted; read it back with the same idempotency_key"
+                .into(),
+        )
+    })
 }
 
 /// Write the accepted line, then let the follow-up move: until then it is
@@ -1063,11 +1291,14 @@ async fn admit(state: &AppState, followup: Followup, queued: Option<Phase>) -> F
             return next;
         }
         Err(()) => {
-            // Still `reserving`, so never sent; it fails at the next start.
+            // Still `reserving` in the store, so never sent; it fails at
+            // the next start. Failed here now too, so it does not hold
+            // its session's order until then.
             next.fail(
                 Reason::AuditUnavailable,
                 "the device store could not be written; nothing was sent",
             );
+            state.devices.fail_reserving_in_memory(&next);
             return next;
         }
     }
@@ -1111,6 +1342,11 @@ fn new_followup(
         updated_at: at,
         delivered_at: None,
         expires_at: at + TTL,
+        conflict: None,
+        next_check_at: None,
+        checks: 0,
+        accepted_ns: u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+            .unwrap_or(0),
     };
     match located {
         Located::NoHost => return Err((StatusCode::NOT_FOUND, "no such host".into())),
@@ -1172,7 +1408,11 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
     if after.maybe_on_host() {
+        if before.next_check_at.is_some_and(|at| now_unix() < at) {
+            return Some(before);
+        }
         follow(fleet, &mut after).await;
+        schedule_check(&before, &mut after);
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
         let located = locate(
@@ -1226,7 +1466,7 @@ fn ready(state: &AppState, followup: &mut Followup, located: Located) -> Option<
         return None;
     }
     if now_unix() >= followup.expires_at {
-        followup.fail(Reason::Expired, EXPIRED);
+        followup.fail(Reason::Expired, expired(followup));
         return None;
     }
     match located {
@@ -1247,6 +1487,21 @@ fn ready(state: &AppState, followup: &mut Followup, located: Located) -> Option<
         }
         Located::Live(live) => {
             followup.phase = Some(Phase::QueuedUntilIdle);
+            if followup
+                .conflict
+                .is_some_and(|conflict| now_unix() < conflict.retry_at)
+            {
+                return None;
+            }
+            if state.devices.earlier_followup_waiting(followup) {
+                if followup.conflict.is_none() {
+                    followup.detail = Some(BEHIND.into());
+                }
+                return None;
+            }
+            if followup.detail.as_deref() == Some(BEHIND) {
+                followup.detail = None;
+            }
             let (node, local) = (live.node, live.local);
             live.idle
                 .then_some(live.key)
@@ -1358,66 +1613,69 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
             Reason::HostRefused,
             format!(
                 "the host refused it ({}); nothing was delivered",
-                device_refusal(result.message.as_deref().unwrap_or("no reason given"))
+                line_of(result.message.as_deref().unwrap_or("no reason given"))
             ),
         ),
-        // The host's own reservation refusal: definite, nothing was created.
-        Err(error) if is_overlap_refusal(&error) => followup.fail(
-            Reason::HostRefused,
-            format!(
-                "the host refused it ({}); nothing was delivered",
-                device_refusal(&error)
+        // The host's mailbox refused it before storing anything: definite.
+        // Another agent's hold may end, so it waits; never past it.
+        Err(error) => match SendRefusal::from_fleet_error(&error) {
+            Some(SendRefusal::PathOverlap) => wait_on_conflict(followup, text),
+            Some(SendRefusal::ExecuteUnreserved) => followup.fail(
+                Reason::HostRefused,
+                "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",
             ),
-        ),
-        Err(error) => unknown(
-            followup,
-            &format!(
-                "the host did not confirm the hand-off ({}); it may still arrive, and is not sent again",
-                line_of(&error)
-            ),
-        ),
+            None => {
+                // The host's words stay out of what a device reads: they
+                // may name another agent's request or paths.
+                tracing::info!(followup = %followup.id, error = %line_of(&error), "a follow-up hand-off was not confirmed");
+                unknown(
+                    followup,
+                    "the host did not confirm the hand-off; it may still arrive, and is not sent again",
+                );
+            }
+        },
     }
 }
 
-/// The store's execute-reservation refusals as they reach the dashboard
-/// through Fleet (`CollaborationError::PathOverlap` and
-/// `ExecuteUnreserved` messages). The store refuses before it creates the
-/// request, so these outcomes are definite.
-const RESERVATION_REFUSALS: [&str; 2] = [
-    "execute paths overlap open execute request ",
-    "execute request refused: ",
-];
+/// The host refused the hand-off for another agent's hold on the same
+/// files: back to waiting before hand-off, with the text it was sent with,
+/// to be offered again after a growing, jittered wait (never past its
+/// expiry). Its id, key, session and machine stay as they were.
+fn wait_on_conflict(followup: &mut Followup, text: String) {
+    let now = now_unix();
+    let attempts = followup.conflict.map_or(0, |c| c.attempts) + 1;
+    let since = followup.conflict.map_or(now, |c| c.since);
+    let retry_at =
+        (now + backoff(attempts, (CONFLICT_FIRST, CONFLICT_MOST))).min(followup.expires_at);
+    followup.conflict = Some(ConflictWait {
+        since,
+        attempts,
+        retry_at,
+    });
+    followup.text = Some(text);
+    followup.phase = Some(Phase::QueuedUntilIdle);
+    followup.detail = Some(CONFLICT_WAIT.into());
+}
 
-/// What a paired device reads of a host's refusal. An overlap refusal
-/// names another agent's request, its recipient and the host's paths, none
-/// of which the device may see: it gets a generic conflict, and the host's
-/// operator reviews the holder there (`tend msg hold`).
-fn device_refusal(error: &str) -> String {
-    if error.contains(RESERVATION_REFUSALS[0]) {
-        OVERLAP_CONFLICT.to_owned()
+/// When a follow-up on its host is read back next: at once after its state
+/// changed, then after a growing wait (longer for `unknown`), so one the
+/// host cannot place is not asked about every tick for a day.
+fn schedule_check(before: &Followup, after: &mut Followup) {
+    if !after.open(now_unix()) || !after.maybe_on_host() {
+        after.next_check_at = None;
+        after.checks = 0;
+        return;
+    }
+    if (after.state, after.phase) != (before.state, before.phase) {
+        after.checks = 0;
+    }
+    after.checks = after.checks.saturating_add(1);
+    let waits = if after.state == FollowupState::Unknown {
+        UNKNOWN_CHECKS
     } else {
-        line_of(error)
-    }
-}
-
-const OVERLAP_CONFLICT: &str =
-    "another agent's open work on that host holds files in this session's folder; \
-     the host's operator can review it there";
-
-/// A stored detail as a device reads it: one written before devices got a
-/// generic conflict loses the holder's id, recipient and paths.
-fn redact_overlap(detail: &str) -> String {
-    if detail.contains(RESERVATION_REFUSALS[0]) {
-        format!("the host refused it ({OVERLAP_CONFLICT}); nothing was delivered")
-    } else {
-        detail.to_owned()
-    }
-}
-
-fn is_overlap_refusal(error: &str) -> bool {
-    RESERVATION_REFUSALS
-        .iter()
-        .any(|refusal| error.contains(refusal))
+        HANDED_OFF_CHECKS
+    };
+    after.next_check_at = Some(now_unix() + backoff(after.checks, waits));
 }
 
 /// A Fleet command for this follow-up's host, on the machine it was
@@ -1666,61 +1924,46 @@ mod request_contract {
         assert_eq!(created.dispatch_id.as_deref(), Some(ID));
     }
 
-    /// The store's overlap refusal, as Fleet relays its message, is read
-    /// as a definite refusal; other errors stay ambiguous.
-    #[test]
-    fn the_store_overlap_refusal_is_recognized() {
-        let refusal = crate::collaboration::CollaborationError::PathOverlap {
-            request_id: "req_1".into(),
-            path: "/repo".into(),
-        };
-        assert!(super::is_overlap_refusal(&format!(
-            "collaboration request failed: {refusal}"
-        )));
-        let unreserved = crate::collaboration::CollaborationError::ExecuteUnreserved(
-            "the recipient has no known working directory".into(),
-        );
-        assert!(super::is_overlap_refusal(&format!(
-            "sending collaboration request: {unreserved}"
-        )));
-        assert!(!super::is_overlap_refusal("timed out waiting for the host"));
-    }
-
-    /// A device never reads the holder's id, recipient or the host's paths
-    /// from an overlap refusal; other refusals keep their words.
-    #[test]
-    fn a_device_gets_a_generic_overlap_conflict() {
-        let refusal = crate::collaboration::CollaborationError::PathOverlap {
-            request_id: "req_18ea8a69b2ba54d8_18".into(),
-            path: "/Users/someone".into(),
-        };
-        let relayed = format!(
-            "collaboration request failed: {refusal}; held by codex dispatch-5cbb9b4a (claimed, open 3d, recipient gone (pane gone)); review it with `tend msg hold req_18ea8a69b2ba54d8_18`"
-        );
-        let shown = super::device_refusal(&relayed);
-        for hidden in [
-            "req_18ea",
-            "/Users/someone",
-            "dispatch-5cbb9b4a",
-            "pane gone",
-        ] {
-            assert!(!shown.contains(hidden), "{shown}");
-        }
-        assert!(shown.contains("another agent's open work"));
-        assert_eq!(
-            super::device_refusal("the session is not paired"),
-            "the session is not paired"
-        );
-        // A failure stored by an older build is redacted when read back.
-        let stored = format!(
-            "the host refused it (collaboration request failed: {refusal}); nothing was delivered"
-        );
-        let read = super::redact_overlap(&stored);
-        assert!(
-            !read.contains("req_18ea") && !read.contains("/Users/someone"),
-            "{read}"
-        );
-        assert_eq!(super::redact_overlap("expired"), "expired");
+    /// The host's real mailbox refuses a follow-up that overlaps another
+    /// agent's open execute request before storing it, and the refusal is
+    /// the typed `PathOverlap` the dashboard waits on (not a message).
+    #[tokio::test]
+    async fn an_overlapping_follow_up_is_a_typed_refusal_and_nothing_is_stored() {
+        use crate::collaboration::refusal::SendRefusal;
+        use crate::collaboration::test_support::participant;
+        const ID: &str = "0b7c2a51-2f0e-4c49-9a0e-5f3c1d2e4b6a";
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = participant("%1", "lead");
+        store
+            .create(
+                lead.clone(),
+                participant("%3", "holder"),
+                crate::collaboration::NewRequest {
+                    kind: crate::collaboration::RequestKind::Task,
+                    work_mode: crate::collaboration::WorkMode::Execute,
+                    body: "edit".into(),
+                    expects_reply: true,
+                    ..crate::collaboration::NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut console = participant("%9", "operator");
+        console.console = true;
+        let refused = store
+            .create(
+                console,
+                participant("%2", "target"),
+                super::followup_request(ID, "phone", "commit it"),
+            )
+            .await
+            .expect_err("another agent holds the checkout");
+        assert_eq!(SendRefusal::of(&refused), Some(SendRefusal::PathOverlap));
+        assert!(store
+            .undelivered_requests()
+            .await
+            .iter()
+            .all(|row| row.dispatch_id.as_deref() != Some(ID)));
     }
 
     /// The body is the same as before reply-expecting follow-ups, so a

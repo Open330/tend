@@ -3,7 +3,8 @@
     live-bench-report.py <out dir>
 
 `log` (the server): `<ms> req <method> <path>` and `<ms> answer <n>`.
-`shown` (the app): `<ms> shown <n>`; newer apps add `<ms> start`, `loaded`,
+`shown` (the app): `<ms> shown <key>`; newer apps add `<ms> dup <key>`
+(a line shown twice), and `<ms> start`, `loaded`,
 `link = ...`, `problem = ...` and a last `<ms> stop <why>` (LiveBench.swift).
 
 The app runs TAIL_MS past the measured window (live-bench.zsh), so an answer
@@ -17,7 +18,17 @@ every shown answer is timed, and one not shown is missing when it came more
 than TAIL_MS before the last fleet fetch. The last fetch is not taken for
 when the app stopped: later answers are only listed.
 
-Exit status: 1 when an answer in the window never showed, the app stopped
+Keys are the answer numbers, or with BENCH_MIX `q<n>` (questions),
+`b<n>` (the answer that covered n) and `s<ms>` (the same words, keyed by
+the turn's response time). The log's `<ms> cover <n> b<n>` names a cover:
+it is only a test of the journal when no fleet fetch came between the two
+answers. The app's `<ms> order <key> ...` lists the keys in chat order.
+
+Exit status: 1 when an answer in the window never showed, showed twice,
+showed before it was sent, stands in the chat out of the order it was
+sent, a cover had a fetch between its answers, or (new format) a line
+showed that the server never sent;
+the app stopped
 on its own terms (`stop signal`, `stop not-loaded`) or left no stop line
 in the new format (killed or crashed), or there is no valid sample (fewer
 than two fleet fetches, no time between them, no answer timed); else 0.
@@ -33,14 +44,16 @@ TAIL_MS = 5000
 
 
 def parse_log(lines):
-    requests, answers = [], {}
+    requests, answers, covers = [], {}, []
     for line in lines:
         parts = line.split()
         if len(parts) >= 4 and parts[1] == "req":
             requests.append((int(parts[0]), parts[3]))
         elif len(parts) == 3 and parts[1] == "answer":
             answers[parts[2]] = int(parts[0])
-    return requests, answers
+        elif len(parts) == 4 and parts[1] == "cover":
+            covers.append((parts[2], parts[3]))
+    return requests, answers, covers
 
 
 def parse_shown(lines):
@@ -53,6 +66,8 @@ def parse_shown(lines):
         ms, kind = int(parts[0]), parts[1]
         if kind == "shown" and len(parts) == 3:
             shown.setdefault(parts[2], ms)
+        elif kind == "dup" and len(parts) == 3:
+            events.append((ms, kind, parts[2]))
         elif kind != "shown":
             rest = " ".join(parts[2:])
             events.append((ms, kind, rest[2:] if rest.startswith("= ") else rest))
@@ -69,7 +84,7 @@ def by_number(keys):
 
 def report(name, log_lines, shown_lines):
     """Returns (printed lines, failures)."""
-    requests, answers = parse_log(log_lines)
+    requests, answers, covers = parse_log(log_lines)
     shown, events = parse_shown(shown_lines)
     out, failures = [], []
     stop = next(((ms, rest) for ms, kind, rest in reversed(events) if kind == "stop"), None)
@@ -126,6 +141,10 @@ def report(name, log_lines, shown_lines):
         failures.append("no answer to time")
     if missing:
         failures.append(f"answers never shown: {missing}")
+    dups = by_number({rest for _, kind, rest in events if kind == "dup"})
+    if dups:
+        out.append(f"  shown twice: {dups}")
+        failures.append(f"answers shown twice: {dups}")
     notes = []
     if early:
         notes.append(f"{len(early)} before the first fetch {early}")
@@ -146,6 +165,35 @@ def report(name, log_lines, shown_lines):
     unknown = by_number(k for k in shown if k not in answers)
     if unknown:
         out.append(f"  shown but not in the server log: {unknown}")
+        if new:
+            failures.append(f"shown but never sent: {unknown}")
+    early_shown = by_number(k for k, t in answers.items() if k in shown and shown[k] < t)
+    if early_shown:
+        failures.append(f"shown before it was sent: {early_shown}")
+    order = next((rest.split() for _, kind, rest in reversed(events) if kind == "order"), None)
+    if order is not None:
+        # The final chat holds every sent line it showed exactly once.
+        listed = [k for k in order if k in answers]
+        counts = {k: listed.count(k) for k in set(listed)}
+        twice = by_number(k for k, n in counts.items() if n > 1)
+        gone = by_number(k for k in shown if k in answers and k not in counts)
+        if twice:
+            failures.append(f"in the final chat more than once: {twice}")
+        if gone:
+            failures.append(f"shown but not in the final chat: {gone}")
+        firsts = list(dict.fromkeys(listed))
+        expected = sorted(firsts, key=lambda k: answers[k])
+        if firsts != expected:
+            out.append(f"  chat order {firsts} != sent order {expected}")
+            failures.append("out of order in the chat")
+    for covered, cover in covers:
+        if covered not in answers or cover not in answers:
+            continue
+        between = [t for t in fleet if answers[covered] - 200 <= t <= answers[cover]]
+        if between:
+            failures.append(f"cover {covered}/{cover} not a journal test: a fetch came between")
+    if covers:
+        out.append(f"  covers: {len(covers)} ({', '.join(c for c, _ in covers)} covered)")
     problems = [rest for _, kind, rest in events if kind == "problem" and rest != "none"]
     if problems:
         out.append(f"  problems shown: {len(problems)} ({problems[-1]})")
