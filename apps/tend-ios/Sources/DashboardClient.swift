@@ -444,11 +444,25 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
     /// on this host: a count only. tendd never sends a device those cards,
     /// so they are decided on the web or Mac. 0 from an older tendd.
     var externalWaiting = 0
+    /// This host takes an explicit approval from a paired device with
+    /// operate access as the owner's own verified decision
+    /// (`owner_approvals`; docs/design/paired-device-provenance.md).
+    var ownerApprovals = false
+    /// The dashboard signs this device's approvals for its Fleet hosts
+    /// (`GET /api/decisions`' top-level `remote_approvals`), copied onto
+    /// each section.
+    var remoteApprovals = false
 
     var id: String { alias }
 
+    /// Whether an approval card here is approved or declined from this
+    /// device: its own host's, or another host that takes the owner's
+    /// verified decision while this dashboard signs it.
+    var approvesHere: Bool { local || (control && ownerApprovals && remoteApprovals) }
+
     enum CodingKeys: String, CodingKey {
         case alias, local, control, covers, unavailable, queue
+        case ownerApprovals = "owner_approvals"
         case nodeID = "node_id"
         case decidesReviews = "decides_reviews"
         case recoversStarts = "recovers_starts"
@@ -473,6 +487,7 @@ struct HostQueue: Decodable, Hashable, Sendable, Identifiable {
         subjectCheck = (try? values.decodeIfPresent(Bool.self, forKey: .subjectCheck)) ?? nil ?? false
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
         externalWaiting = max(0, (try? values.decodeIfPresent(Int.self, forKey: .externalWaiting)) ?? nil ?? 0)
+        ownerApprovals = (try? values.decodeIfPresent(Bool.self, forKey: .ownerApprovals)) ?? nil ?? false
         let raw = (try? values.decodeIfPresent(AttentionList.self, forKey: .queue)) ?? nil
         fyiRequests = Set(raw?.items.compactMap { $0.value?.fyiRequest } ?? [])
     }
@@ -653,7 +668,19 @@ struct DashboardClient: Sendable {
     func queue(limit: Int = 100) async throws -> [HostQueue] {
         let (status, data) = try await send("GET", "/api/decisions?limit=\(limit)", authorized: true)
         try check(status, data)
-        return try decode(Hosts<HostQueue>.self, data).hosts
+        let hosts = try decode(Hosts<HostQueue>.self, data).hosts
+        let remote = (try? JSONDecoder().decode(RemoteApprovals.self, from: data))?.remoteApprovals ?? false
+        return hosts.map { section in
+            var section = section
+            section.remoteApprovals = remote
+            return section
+        }
+    }
+
+    /// `GET /api/decisions`' `remote_approvals`: absent (an older tend) is no.
+    private struct RemoteApprovals: Decodable {
+        let remoteApprovals: Bool?
+        enum CodingKeys: String, CodingKey { case remoteApprovals = "remote_approvals" }
     }
 
     func history(limit: Int = 100) async throws -> [HostHistory] {
@@ -672,9 +699,13 @@ struct DashboardClient: Sendable {
     /// Answer (or decline) a question addressed to the person. With a
     /// `submission` key (`decision_submission_v1`) the host answers for that
     /// key on every retry, and refuses an answer to an older `generation`.
+    /// An approval card takes `approval` (`approved` or `declined`): on
+    /// another host only that explicit decision is recorded, as the owner's
+    /// verified one.
     @discardableResult
-    func answer(requestID: String, answer: String, declined: Bool, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
+    func answer(requestID: String, answer: String, declined: Bool, approval: String? = nil, host: String?, via: String? = nil, submission: String? = nil, generation: UInt64? = nil) async throws -> DecisionReceipt? {
         var body: [String: Any] = ["answer": answer, "declined": declined]
+        if let approval { body["approval"] = approval }
         if let host { body["host"] = host }
         if let submission { body["submission"] = submission }
         if let generation { body["generation"] = generation }

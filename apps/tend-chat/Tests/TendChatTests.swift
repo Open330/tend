@@ -1397,3 +1397,73 @@ private final class Marker {}
 private extension Array {
     func repeated(_ times: Int) -> [Element] { Array((0..<times).map { _ in self }.joined()) }
 }
+
+@Suite struct FollowupProvenanceTests {
+    private func state(_ json: String) throws -> ChatClient.FollowupState {
+        try JSONDecoder().decode(ChatClient.FollowupState.self, from: Data(json.utf8))
+    }
+
+    @Test func readsProvenanceFromTheFollowupView() throws {
+        let verified = try state(#"{"id":"f1","state":"delivered","provenance":"verified"}"#)
+        #expect(verified.provenance == "verified" && verified.provenanceReason == nil)
+        let refused = try state(#"{"id":"f2","state":"delivered","provenance":"unverified","provenance_reason":"hub_not_trusted"}"#)
+        #expect(refused.provenance == "unverified" && refused.provenanceReason == "hub_not_trusted")
+        // An older dashboard says nothing about it.
+        let old = try state(#"{"id":"f3","state":"accepted","phase":"queued_until_idle"}"#)
+        #expect(old.provenance == nil && Provenance(status: old.provenance, reason: old.provenanceReason, host: "mini") == nil)
+        #expect(Provenance(status: "someday", reason: nil, host: "mini") == nil, "an unknown status shows nothing")
+    }
+
+    /// The label in whatever language the test host runs in.
+    private func shown(_ key: String, _ args: CVarArg...) -> String {
+        String(format: Bundle.main.localizedString(forKey: key, value: nil, table: nil), arguments: args)
+    }
+
+    @Test func labelsSayWhoItCameFrom() {
+        let verified = Provenance(status: .verified, host: "jiun-mini")
+        #expect(verified.label(hub: "tend.example.dev") == shown("Verified: you, via this device (hub %@)", "tend.example.dev"))
+        #expect(verified.label(hub: nil) == shown("Verified as you on %@", "jiun-mini"))
+        #expect(verified.hint == nil)
+        #expect(Provenance(status: .pending, host: "jiun-mini").label(hub: "h") == shown("Verifying…"))
+        let untrusted = Provenance(status: .unverified, reason: "hub_not_trusted", host: "jiun-mini")
+        #expect(untrusted.label(hub: "h") == shown("Unverified: %@ doesn't trust this hub yet", "jiun-mini"))
+        #expect(untrusted.hint?.contains("tend fleet trust-hub add") == true)
+        #expect(Provenance(status: .unverified, reason: "host_unsupported", host: "rtzr").label(hub: "h") == shown("Unverified: %@ needs a newer tend", "rtzr"))
+        let generic = shown("Unverified: %@ did not confirm it came from you", "rtzr")
+        #expect(Provenance(status: .unverified, reason: "host_did_not_record", host: "rtzr").label(hub: "h") == generic)
+        #expect(Provenance(status: .unverified, reason: "something_new", host: "rtzr").label(hub: "h") == generic)
+    }
+
+    @Test func labelsHaveKorean() throws {
+        let ko = try #require(Bundle.main.path(forResource: "ko", ofType: "lproj").flatMap(Bundle.init(path:)))
+        for key in ["Verifying…", "Verified: you, via this device (hub %@)", "Verified as you on %@", "Unverified: %@ doesn't trust this hub yet",
+                    "Unverified: %@ needs a newer tend", "Unverified: %@ did not confirm it came from you",
+                    "Run `tend fleet trust-hub add` on %@ to trust this hub.", "Update tend on %@."] {
+            let value = ko.localizedString(forKey: key, value: "\u{0}missing", table: nil)
+            #expect(value != "\u{0}missing" && value != key, "\(key) has Korean")
+        }
+        #expect(ko.localizedString(forKey: "Unverified: %@ needs a newer tend", value: nil, table: nil).hasPrefix("확인 안 됨"))
+    }
+
+    @Test func severalHelpersShowTheOneToLookAt() {
+        let ok = Provenance(status: .verified, host: "a")
+        let waiting = Provenance(status: .pending, host: "b")
+        let not = Provenance(status: .unverified, reason: "host_unsupported", host: "c")
+        #expect(Provenance.summary([ok, waiting, not]) == not)
+        #expect(Provenance.summary([ok, waiting]) == waiting)
+        #expect(Provenance.summary([ok]) == ok)
+        #expect(Provenance.summary([]) == nil)
+    }
+
+    @Test func archivesWithoutProvenanceStillLoad() throws {
+        var message = ChatMessage(id: "me-1", author: .me, text: "hi", at: Date(timeIntervalSince1970: 0), recipients: ["h1"])
+        message.delivery["h1"] = .delivered
+        var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any])
+        object.removeValue(forKey: "provenance")
+        let old = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(old.provenance == nil && old.delivery["h1"] == .delivered)
+        message.provenance = ["h1": Provenance(status: .unverified, reason: "hub_not_trusted", host: "mini")]
+        let back = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(message))
+        #expect(back.provenance == message.provenance)
+    }
+}

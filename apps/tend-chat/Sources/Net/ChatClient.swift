@@ -196,6 +196,16 @@ struct ChatClient: Sendable {
         let state: String
         let phase: String?
         let reason: String?
+        /// `pending`, `verified` or `unverified`: whether the computer took
+        /// it as the person's own command. Absent from an older dashboard.
+        let provenance: String?
+        /// Why it is unverified (`hub_not_trusted`, `host_unsupported`, …).
+        let provenanceReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, state, phase, reason, provenance
+            case provenanceReason = "provenance_reason"
+        }
     }
 
     /// A reply to one helper. Queued by the dashboard until it is idle.

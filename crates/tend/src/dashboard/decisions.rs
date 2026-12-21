@@ -414,6 +414,7 @@ pub(super) async fn queue_handler(
         "person_targeting": person.is_some(),
         "hosts": hosts,
         "can_allow_provider_permissions": can_allow_permission(device.as_deref()),
+        "remote_approvals": remote_approvals(&state, device.as_deref()),
     });
     if device.is_some() {
         // Every host's page combined (each bounded on its own): projected
@@ -422,6 +423,19 @@ pub(super) async fn queue_handler(
         return super::server::projected_json(answer);
     }
     Json(answer).into_response()
+}
+
+/// Whether this caller's explicit approval of a card on another host goes
+/// there as the owner's verified decision, where the host's section says
+/// `owner_approvals` (`decision_attested.rs`): a paired device with operate
+/// access, on a dashboard with a Fleet hub key. An operator session or
+/// token decides on the host's own dashboard.
+pub(in crate::dashboard) fn remote_approvals(
+    state: &AppState,
+    device: Option<&super::devices::DeviceAuth>,
+) -> bool {
+    device.is_some_and(|device| device.scope == super::devices::Scope::Operate)
+        && state.owner_trust.is_some()
 }
 
 /// The decision queue, one section per host, as `GET /api/decisions`
@@ -1325,7 +1339,18 @@ async fn remote_queue_section(
         .annotations
         .get("tend.dashboard_url")
         .and_then(|value| approval_dashboard_url(value));
+    // Takes an explicit approval from a paired device with operate access,
+    // as the owner's own verified decision (`remote_approvals`).
+    let owner_approvals = host.mode == crate::fleet::HostAccessMode::Control
+        && host.node_id.is_some()
+        && host
+            .capabilities
+            .iter()
+            .any(|capability| capability == crate::owner_attestation::FLEET_APPROVAL_CAPABILITY);
     let mut section = remote_section(state, fleet, host, limit, external).await;
+    if owner_approvals {
+        section["owner_approvals"] = json!(true);
+    }
     if let Some(dashboard) = dashboard {
         section["approval_dashboard"] = json!(dashboard.as_str());
     }

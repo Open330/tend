@@ -23864,6 +23864,16 @@
         }
       }
     },
+    "Verified: owner via %@ (hub %@)" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "확인됨: %@(으)로 보낸 소유자 (허브 %@)"
+          }
+        }
+      }
+    },
     "version unknown" : {
       "localizations" : {
         "ko" : {

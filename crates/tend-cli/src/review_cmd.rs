@@ -2202,6 +2202,7 @@ mod tests {
                     answer: "merge it".into(),
                     answered_at: datetime!(2026-11-12 11:30 UTC),
                     closure: None,
+                    verified_by: None,
                 },
             ))],
             ..DecisionHistory::default()

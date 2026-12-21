@@ -138,6 +138,27 @@ test("the reader loads the last week, lists messages and opens one with its upda
   view.destroy();
 });
 
+test("the owner's verified follow-up names its device and hub; a relayed console message without it says unverified", async () => {
+  const console = { ...agent("console", null), console: true };
+  const verified = { device: "app:Muse#1a2b3c4d", hub: "jiun-mini", hub_node_id: "node-1" };
+  answer = () => payload([
+    request("req_v", { from: console, verified_owner: verified, source_node_id: "node-1" }),
+    request("req_u", { from: console, source_node_id: "node-1", created_at: "2026-11-01T01:00:00Z" }),
+    request("req_p", { created_at: "2026-11-01T02:00:00Z" }),
+  ], false);
+  const { root, view } = mount("/explore/messages#open=req_v");
+  view.update(fleet);
+  await settle();
+  const said = S.verifiedOwner("app:Muse#1a2b3c4d", "jiun-mini");
+  assert.ok(find(root, hasClass("mx-detail")).text.includes(said), "detail, redacted view included");
+  assert.ok(find(root, (n) => n.dataset?.id === "req_v").text.includes(said), "list row");
+  findAll(root, hasClass("mx-row")).find((r) => r.dataset.id === "req_u").click();
+  assert.ok(find(root, hasClass("mx-detail")).text.includes(S.unverifiedSender));
+  findAll(root, hasClass("mx-row")).find((r) => r.dataset.id === "req_p").click();
+  assert.ok(!find(root, hasClass("mx-detail")).text.includes(S.unverifiedSender), "an agent's own message says nothing");
+  view.destroy();
+});
+
 test("without operator credentials no body is shown, only the sign-in", async () => {
   answer = () => payload([{ ...request("req_1"), body: undefined, reply: { at: "2026-11-01T00:00:30Z", status: "completed" }, updates: [] }], false);
   const { root, view } = mount("/explore/messages#open=req_1");

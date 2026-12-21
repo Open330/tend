@@ -158,6 +158,14 @@ struct DecidedCard: View {
             .font(TendType.meta)
             .foregroundStyle(TendSurface.metaText)
             .accessibilityElement(children: .combine)
+            if let verified = past.verifiedBy {
+                Label(verified.text, systemImage: "checkmark.seal")
+                    .font(TendType.meta)
+                    .foregroundStyle(TendSurface.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .accessibilityIdentifier("pastVerified")
+            }
             // Back to Create PR and Clean up, whenever and wherever the
             // task's result was accepted.
             if let task = past.finishedTask {

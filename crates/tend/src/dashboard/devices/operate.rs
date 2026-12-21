@@ -1550,7 +1550,12 @@ pub(super) async fn home(
     );
     // Every host's cards and history combined: projected here, never read
     // back by the redactor (whose read-back limit would refuse a large one).
-    crate::dashboard::server::projected_json(device_board(&board, Some(&history)))
+    let mut projected = device_board(&board, Some(&history));
+    projected["remote_approvals"] = json!(crate::dashboard::decisions::remote_approvals(
+        &state,
+        Some(&device)
+    ));
+    crate::dashboard::server::projected_json(projected)
 }
 
 #[cfg(test)]

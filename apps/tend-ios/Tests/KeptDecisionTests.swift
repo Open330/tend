@@ -322,6 +322,40 @@ final class KeptDecisionTests: XCTestCase {
         XCTAssertTrue(KeptDecisionStore.load(scope: storedScope).isEmpty)
     }
 
+    func testAKeptApprovalIsSentAgainAsTheSameApproval() async throws {
+        let queue = Self.queue.replacingOccurrences(of: #""kind":"human_request","#, with: #""kind":"human_request","action":"approval","#)
+        pair(queue: queue)
+        let first = await launch()
+        let card = try XCTUnwrap(first.pending.first)
+        StubProtocol.on(Self.path, Self.drop, Self.drop, Self.drop)
+        let ok = await first.answer(card, text: "", approved: true)
+        XCTAssertFalse(ok)
+        let kept = try XCTUnwrap(KeptDecisionStore.load(scope: storedScope).first)
+        XCTAssertEqual(kept.approval, "approved")
+        XCTAssertEqual(kept.declined, false)
+        StubProtocol.reset()
+
+        pair(queue: queue)
+        StubProtocol.on(Self.check, .init(status: 200, body: #"{"receipt":{"state":"pending","generation":3}}"#))
+        let model = await launch()
+        let notice = try XCTUnwrap(model.keptNotices.first)
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded))
+        await model.sendKept(notice)
+        let body = try XCTUnwrap(bodies(Self.path).first)
+        XCTAssertEqual(body["approval"] as? String, "approved", "Send again sends the same approval")
+        XCTAssertEqual(body["submission"] as? String, kept.submission)
+    }
+
+    func testARecordKeptByAnOlderAppStillReads() throws {
+        let entry = KeptDecision(card: "c", kind: .request, item: "r1", host: nil, submission: "k", generation: 1, sent: "s", title: "t", answer: "", declined: true, approval: "declined", at: Date())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(entry)) as? [String: Any])
+        XCTAssertEqual(try JSONDecoder().decode(KeptDecision.self, from: JSONEncoder().encode(entry)).approval, "declined")
+        object["approval"] = nil
+        let older = try JSONDecoder().decode(KeptDecision.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(older.approval)
+        XCTAssertEqual(older.declined, true)
+    }
+
     func testAKeptRecordUnderAnotherScopeOrTooOldIsDropped() {
         let entry = KeptDecision(card: "c", kind: .review, item: "rv1", host: nil, submission: "k", generation: 1, sent: "s", title: "t", disposition: "accepted", at: Date(timeIntervalSinceNow: -KeptDecisionStore.maxAge - 1))
         XCTAssertTrue(KeptDecisionStore.save(scope: "a", entries: [entry]))

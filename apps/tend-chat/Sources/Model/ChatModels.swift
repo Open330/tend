@@ -184,6 +184,67 @@ enum Delivery: Hashable, Sendable, Codable {
     }
 }
 
+/// Whether the computer took a reply as the person's own command, signed
+/// by the dashboard for this paired device
+/// (docs/design/paired-device-provenance.md).
+struct Provenance: Hashable, Sendable, Codable {
+    enum Status: String, Hashable, Sendable, Codable {
+        case pending, verified, unverified
+    }
+
+    var status: Status
+    /// Why it went unverified: `hub_not_trusted`, `host_unsupported`,
+    /// `host_did_not_record` or a newer one.
+    var reason: String?
+    /// The computer the helper runs on.
+    var host: String
+
+    init(status: Status, reason: String? = nil, host: String) {
+        self.status = status
+        self.reason = reason
+        self.host = host
+    }
+
+    /// From the dashboard's follow-up view; nil when it says nothing (an
+    /// older dashboard) or a status this app does not know.
+    init?(status: String?, reason: String?, host: String) {
+        guard let status, let known = Status(rawValue: status) else { return nil }
+        self.init(status: known, reason: reason, host: host)
+    }
+
+    /// One quiet line under the message. `hub`: the paired dashboard's name.
+    func label(hub: String?) -> String {
+        switch status {
+        case .pending:
+            return String(localized: "Verifying…")
+        case .verified:
+            if let hub, !hub.isEmpty { return String(localized: "Verified: you, via this device (hub \(hub))") }
+            return String(localized: "Verified as you on \(host)")
+        case .unverified:
+            switch reason {
+            case "hub_not_trusted": return String(localized: "Unverified: \(host) doesn't trust this hub yet")
+            case "host_unsupported": return String(localized: "Unverified: \(host) needs a newer tend")
+            default: return String(localized: "Unverified: \(host) did not confirm it came from you")
+            }
+        }
+    }
+
+    /// What the person can do about it, if anything.
+    var hint: String? {
+        guard status == .unverified else { return nil }
+        switch reason {
+        case "hub_not_trusted": return String(localized: "Run `tend fleet trust-hub add` on \(host) to trust this hub.")
+        case "host_unsupported": return String(localized: "Update tend on \(host).")
+        default: return nil
+        }
+    }
+
+    /// Several helpers: one line for all, the one that needs a look first.
+    static func summary(_ all: [Provenance]) -> Provenance? {
+        all.first { $0.status == .unverified } ?? all.first { $0.status == .pending } ?? all.first
+    }
+}
+
 struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     enum Kind: Hashable, Sendable, Codable {
         case text
@@ -232,6 +293,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
     /// follow-up (one still waiting on the dashboard) instead of sending
     /// it twice.
     var followupKeys: [String: String]?
+    /// Per recipient: whether its computer took it as the person's own
+    /// command (nil from an older dashboard or archive).
+    var provenance: [String: Provenance]?
     /// The room it was said in, fixed when it arrived: it stays there if
     /// the helper later moves to another session or leaves.
     var room: String?

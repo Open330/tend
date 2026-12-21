@@ -799,7 +799,7 @@ function composer(unit) {
   area.dataset.key = key;
   area.dataset.surface = state.composer.surface || "board";
   area.maxLength = unit.decision === "question" ? 16384 : 1024;
-  const sharedApproval = unit.action === "approval" && !unit.remote;
+  const sharedApproval = unit.action === "approval" && (!unit.remote || approvesHere(unit));
   area.placeholder = mode === "decline" ? S.reasonOptional : mode === "approve" ? S.noteOptional : unit.decision === "question" ? S.yourAnswer : S.noteOptional;
   const drafted = draftKey(key, mode, option);
   area.value = state.drafts.get(drafted) || "";
@@ -955,8 +955,12 @@ function answering(unit, surface = "board") {
   const key = cardKey(unit);
   const open = (...args) => openComposer(...args, surface);
   const nodes = [];
-  if (unit.remote && unit.action === "approval") {
+  if (unit.remote && unit.action === "approval" && !approvesHere(unit)) {
     const dashboard = unit.approvalDashboard;
+    // Why not here: only a paired device with operate access approves on
+    // another host (signed by this dashboard as its Fleet hub, verified
+    // there); an operator session decides on the host's own dashboard.
+    const why = el("div", "sub", S.approvalElsewhere(unit.host));
     if (dashboard && canDecide()) {
       try {
         const url = new URL(dashboard);
@@ -966,13 +970,13 @@ function answering(unit, surface = "board") {
           link.href = url.href;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
-          return [link];
+          return [link, why];
         }
       } catch {
         // An unusable dashboard link falls back to the exact request ID.
       }
     }
-    return [el("div", "flag", S.approvalOn(unit.host, unit.id))];
+    return [el("div", "flag", S.approvalOn(unit.host, unit.id)), why];
   }
   if (unit.actionable === false) {
     nodes.push(el("div", "flag", S.decideOn(unit.host)));
@@ -1000,7 +1004,7 @@ function answering(unit, surface = "board") {
     );
     return [row];
   }
-  const sharedApproval = unit.action === "approval" && !unit.remote;
+  const sharedApproval = unit.action === "approval" && (!unit.remote || approvesHere(unit));
   if (unit.options.length) {
     const list = el("div", "options");
     unit.options.forEach((option, index) => {
@@ -1037,6 +1041,22 @@ function answering(unit, surface = "board") {
     nodes.push(row);
   }
   return nodes;
+}
+
+/// Whether this reader approves `unit`, an approval card on another host,
+/// right here: a paired device with operate access (`remote_approvals`)
+/// on a host that takes the owner's verified decision (`owner_approvals`).
+function approvesHere(unit) {
+  return unit.remote && unit.ownerApprovals === true && state.data.decisions?.remote_approvals === true && canDecide();
+}
+
+/// "Verified: owner via <device> (hub <node>)" for a decision or request the
+/// owner's paired device made, as its host verified it.
+function verifiedChip(verified) {
+  if (!verified) return null;
+  const chip = el("span", "who verified", S.verifiedOwner(verified.device, verified.hub));
+  chip.title = verified.hubNode ? S.verifiedOwnerHelp(verified.hubNode) : "";
+  return chip;
 }
 
 function decisionMenu(unit) {
@@ -1207,6 +1227,7 @@ function decidedCard(unit) {
   card.append(metaLine("finished", [
     icon(unit.decision === "question" ? "question" : "checklist"),
     unit.by ? el("span", "who", S.by(unit.by)) : null,
+    verifiedChip(unit.verified),
     hostBadge(unit.host, !unit.remote),
     el("span", "when", when(unit.since)),
   ]));
@@ -3230,6 +3251,7 @@ function renderDecidedDetail(box, unit) {
   const now = el("section", "nowbox finished");
   now.append(el("div", "label", S.lastResult), el("div", "text", outcomeText(unit)));
   if (unit.by) now.append(el("div", "sub", S.by(unit.by)));
+  if (unit.verified) now.append(el("div", "sub verified", S.verifiedOwner(unit.verified.device, unit.verified.hub)));
   body.append(now);
   box.replaceChildren(head, body);
 }

@@ -27,6 +27,7 @@ import {
   roomLabel,
   sequenceLayout,
 } from "./collaboration-model.mjs";
+import { verifiedSender } from "./home-board.mjs";
 import { collaborationSummary, formatDuration, graphFitScale, participantLocation, responseLatency } from "./collaboration-view.mjs";
 import {
   KINDS,
@@ -624,6 +625,8 @@ export function mountMessages(deps) {
         context.append(el("span", null, `${S.kindLabels[request.kind] || request.kind || ""} · ${roomLabel(request)}`), el("time", null, time(request.created_at)));
         const panes = el("div", "mx-row-context");
         panes.append(el("span", null, `${endpoint(request.from)} → ${endpoint(request.to)}`));
+        const verified = verifiedSender(request.verified_owner);
+        if (verified) panes.append(el("span", "mx-verified", S.verifiedOwner(verified.device, verified.hub)));
         const artifacts = (request.artifacts?.length || 0) + (request.reply?.artifacts?.length || 0);
         if (details && artifacts) panes.append(el("span", null, S.artifactsCount({ n: artifacts })));
         const duration = responseLatency(request);
@@ -853,6 +856,12 @@ export function mountMessages(deps) {
       definition(rows, S.fieldId, request.id);
       definition(rows, S.fieldRoom, roomLabel(request));
       definition(rows, S.fieldFrom, participantCell(request.from));
+      // The owner's own command from a paired device, verified by this
+      // request's host; a console message handed over from another Fleet
+      // host without it is unverified (the agent is told so too).
+      const verified = verifiedSender(request.verified_owner);
+      if (verified) definition(rows, S.fieldSender, S.verifiedOwner(verified.device, verified.hub));
+      else if (request.from?.console && request.source_node_id) definition(rows, S.fieldSender, S.unverifiedSender);
       definition(rows, S.fieldTo, participantCell(request.to));
       const workId = requestWorkId(request);
       if (workId) definition(rows, S.workFilter, workId);

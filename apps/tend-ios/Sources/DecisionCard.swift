@@ -65,6 +65,8 @@ struct DecisionCard: View {
         case answer
         /// A question declined: the reason is optional.
         case decline
+        /// An approval card approved: the note is optional.
+        case approve
         /// A result returned: the note is optional.
         case returnNote
         /// A result accepted with the option picked.
@@ -155,7 +157,9 @@ struct DecisionCard: View {
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
                         .accessibilityIdentifier("askOperator")
-                } else if !decision.decidable {
+                } else if !decision.decidable || (decision.isApproval && !model.approves(decision)) {
+                    // An approval card on a host that does not take this
+                    // device's approval is decided there.
                     Label(String(localized: "Decide this on \(decision.host)."), systemImage: "desktopcomputer")
                         .font(TendType.meta)
                         .foregroundStyle(TendInk.secondary)
@@ -199,7 +203,7 @@ struct DecisionCard: View {
             text = kept.draft ?? ""
             chosenOption = kept.option
             composer = switch kept.kind {
-            case .request: kept.declined == true ? .decline : .answer
+            case .request: kept.declined == true ? .decline : (kept.approval == "approved" || decision.isApproval) ? .approve : .answer
             case .review: kept.option != nil ? .accept : .returnNote
             }
         }
@@ -315,27 +319,40 @@ struct DecisionCard: View {
     private var actions: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
-                Button {
-                    if decision.isQuestion {
-                        open(.answer, text: option)
-                    } else {
-                        open(.accept, option: option)
-                    }
-                } label: {
+                if decision.isApproval {
+                    // Shown, not picked: an approval is approved or declined.
                     OptionRow(number: index + 1, text: option)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("option")
+                } else {
+                    Button {
+                        if decision.isQuestion {
+                            open(.answer, text: option)
+                        } else {
+                            open(.accept, option: option)
+                        }
+                    } label: {
+                        OptionRow(number: index + 1, text: option)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: option))
+                    .accessibilityIdentifier("option")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(verbatim: option))
-                .accessibilityIdentifier("option")
             }
             FlowLayout(spacing: 8) {
                 switch decision.kind {
                 case .question:
-                    Button(decision.options.isEmpty ? String(localized: "Answer…") : String(localized: "Other…")) {
-                        open(.answer)
+                    if decision.isApproval {
+                        Button(String(localized: "Approve…")) { open(.approve) }
+                            .buttonStyle(.card)
+                            .accessibilityIdentifier("approveButton")
+                    } else {
+                        Button(decision.options.isEmpty ? String(localized: "Answer…") : String(localized: "Other…")) {
+                            open(.answer)
+                        }
+                        .buttonStyle(.card)
+                        .accessibilityIdentifier("answerButton")
                     }
-                    .buttonStyle(.card)
-                    .accessibilityIdentifier("answerButton")
                     Button(String(localized: "Decline…")) { open(.decline) }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("declineButton")
@@ -362,7 +379,7 @@ struct DecisionCard: View {
         let placeholder = switch kind {
         case .answer: String(localized: "Your answer")
         case .decline: String(localized: "Reason (optional)")
-        case .returnNote, .accept: String(localized: "Note for the asker (optional)")
+        case .returnNote, .accept, .approve: String(localized: "Note for the asker (optional)")
         }
         return VStack(alignment: .leading, spacing: 8) {
             if kind == .accept, let issue = decision.patchIncomplete {
@@ -401,6 +418,11 @@ struct DecisionCard: View {
                     Button("Decline") { submit { await model.answer(decision, text: empty ? "" : text, declined: true) } }
                         .buttonStyle(.cardPrimary)
                         .accessibilityIdentifier("confirmDecline")
+                case .approve:
+                    // An empty note is sent empty: tendd records "Approved.".
+                    Button(String(localized: "Approve")) { submit { await model.answer(decision, text: empty ? "" : text, approved: true) } }
+                        .buttonStyle(.cardPrimary)
+                        .accessibilityIdentifier("confirmApprove")
                 case .returnNote:
                     Button("Return for changes") { submit { await model.review(decision, .returned, note: empty ? nil : text) } }
                         .buttonStyle(.cardPrimary)

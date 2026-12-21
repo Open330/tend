@@ -424,10 +424,14 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
     /// How many external participants' items wait on this host: a count
     /// only (tendd never sends a device those cards). 0 from an older tendd.
     var externalWaiting = 0
+    /// Takes an explicit approval from a paired device with operate access
+    /// as the owner's verified decision (`owner_approvals`).
+    var ownerApprovals = false
 
     enum CodingKeys: String, CodingKey {
         case alias, local, control, truncated, unavailable
         case nodeID = "node_id"
+        case ownerApprovals = "owner_approvals"
         case subjectCheck = "subject_check"
         case closeUnanswerable = "close_unanswerable"
         case unanswerableCount = "unanswerable_count"
@@ -446,6 +450,7 @@ struct BoardDecisionHost: Decodable, Hashable, Sendable {
         closeUnanswerable = (try? values.decodeIfPresent(Bool.self, forKey: .closeUnanswerable)) ?? nil ?? false
         unanswerableCount = (try? values.decodeIfPresent(Int.self, forKey: .unanswerableCount)) ?? nil ?? 0
         externalWaiting = max(0, (try? values.decodeIfPresent(Int.self, forKey: .externalWaiting)) ?? nil ?? 0)
+        ownerApprovals = (try? values.decodeIfPresent(Bool.self, forKey: .ownerApprovals)) ?? nil ?? false
     }
 }
 
@@ -625,6 +630,9 @@ struct DeviceHome: Decodable, Hashable, Sendable {
     let turnTargeting: Bool
     let bulkOlder: Bool
     let olderSuggestions: Bool
+    /// The dashboard signs this device's approvals for its Fleet hosts
+    /// (`remote_approvals`); absent (an older tend) is no.
+    let remoteApprovals: Bool
     let waitingOnYou: [BoardItem]
     let older: [BoardItem]
     let deferred: [BoardItem]
@@ -637,6 +645,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         case turnTargeting = "person_targeting"
         case bulkOlder = "bulk_older"
         case olderSuggestions = "older_suggestions"
+        case remoteApprovals = "remote_approvals"
     }
 
     private struct RawLane: Decodable { let groups: [RawGroup]? }
@@ -667,10 +676,11 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         let overdue: Bool
         let mine: Bool
 
-        func decision(local: [String: Bool], nodes: [String: String], fyi: Bool? = nil) -> PendingDecision? {
+        func decision(local: [String: Bool], nodes: [String: String], approvers: Set<String>, fyi: Bool? = nil) -> PendingDecision? {
             guard case .decision(let entry, let host, let actionable, let tells) = item else { return nil }
             var decision = PendingDecision(entry, host: host, hostIsLocal: local[host] ?? false, decidable: actionable, fyi: fyi ?? tells)
             decision.hostNode = nodes[host]
+            decision.approvesHere = decision.hostIsLocal || approvers.contains(host)
             decision.later = later
             decision.older = older
             decision.mine = mine
@@ -748,11 +758,15 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         olderSuggestions = (try? values.decode(Bool.self, forKey: .olderSuggestions)) ?? false
         bulkOlder = (try? values.decode(Bool.self, forKey: .bulkOlder)) ?? false
         reviewedMarks = (try? values.decodeIfPresent(Bool.self, forKey: .reviewedMarks)) ?? nil ?? false
+        let remoteApprovals = (try? values.decodeIfPresent(Bool.self, forKey: .remoteApprovals)) ?? nil ?? false
+        self.remoteApprovals = remoteApprovals
         // The lanes are the board: without them this is not a board.
         let raw = try values.decode(RawLanes.self, forKey: .lanes)
         let local = Dictionary(decisionHosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
             .merging(hosts.map { ($0.alias, $0.local) }, uniquingKeysWith: { first, _ in first })
         let nodes = Dictionary(decisionHosts.compactMap { host in host.nodeID.map { (host.alias, $0) } }, uniquingKeysWith: { first, _ in first })
+        // Where an approval card is approved or declined from here.
+        let approvers = Set(decisionHosts.filter { $0.local || ($0.control && $0.ownerApprovals && remoteApprovals) }.map(\.alias))
         var lanes: [Lane: [BoardGroup]] = [:]
         var undecoded: [Lane: Int] = [:]
         var cantAnswer: [PendingDecision] = []
@@ -763,7 +777,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
             (lane?.groups ?? []).flatMap { group in
                 (group.items ?? []).compactMap { entry in
                     if case .unit(let unit) = entry.item { return .unit(unit) }
-                    return entry.decision(local: local, nodes: nodes).map(BoardItem.decision)
+                    return entry.decision(local: local, nodes: nodes, approvers: approvers).map(BoardItem.decision)
                 }
             }
         }
@@ -774,7 +788,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
         // in-between tendd) joins these, after them.
         for group in raw.fyi?.groups ?? [] {
             for entry in group.items ?? [] {
-                guard let decision = entry.decision(local: local, nodes: nodes, fyi: true) else {
+                guard let decision = entry.decision(local: local, nodes: nodes, approvers: approvers, fyi: true) else {
                     fyiUndecoded += 1
                     continue
                 }
@@ -791,7 +805,7 @@ struct DeviceHome: Decodable, Hashable, Sendable {
                     case .unit(let unit):
                         items.append(.unit(unit))
                     case .decision:
-                        guard let decision = entry.decision(local: local, nodes: nodes, fyi: lane == .yourTurn ? nil : false) else { continue }
+                        guard let decision = entry.decision(local: local, nodes: nodes, approvers: approvers, fyi: lane == .yourTurn ? nil : false) else { continue }
                         // Questions nobody can answer leave Your turn for
                         // their own group; so does what only tells.
                         if lane == .yourTurn, decision.unanswerable != nil {

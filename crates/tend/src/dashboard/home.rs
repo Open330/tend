@@ -591,6 +591,10 @@ pub(super) async fn turn_handler(
             .remove(key);
     }
     if device.is_some() {
+        response["remote_approvals"] = json!(super::decisions::remote_approvals(
+            &state,
+            device.as_deref()
+        ));
         // Every host's cards combined: projected here, never read back by
         // the redactor (whose read-back limit would refuse a large one).
         return super::server::projected_json(response);

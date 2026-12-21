@@ -26,6 +26,9 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
     /// Who asked, or what it was about.
     let context: String?
     let at: Date?
+    /// The owner's paired device made this decision, as its host verified
+    /// (`verified_by`).
+    var verifiedBy: TendVerifiedSender?
 
     init(_ item: TendDecidedItem) {
         switch item {
@@ -64,6 +67,7 @@ struct FleetDecidedRow: Identifiable, Hashable, Sendable {
             self.verdict = verdict
             context = answer.request.fromAlias.map { "@\($0)" } ?? answer.request.fromPane
             at = TendUsageTimestamp.parse(answer.answeredAt)
+            verifiedBy = answer.verifiedBy
         case .closedByTend(let closed):
             id = "closed:\(closed.request.requestID)"
             verdict = .closedByTend
@@ -318,6 +322,13 @@ struct FleetDecidedRowView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
                         .textSelection(.enabled)
+                }
+                if let verified = row.verifiedBy {
+                    Label(verified.text, systemImage: "checkmark.seal")
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
         }
