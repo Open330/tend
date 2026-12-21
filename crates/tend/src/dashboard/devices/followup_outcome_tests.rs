@@ -367,9 +367,16 @@ async fn an_alert_the_mailbox_refuses_waits_and_is_raised_once_it_takes_it() {
     assert_eq!(waiting["alert"]["cause"], "expired", "{waiting}");
     assert_eq!(waiting["alert"]["raised"], false);
     let stored = down.devices.followup(id).unwrap();
-    let alert = stored.outcome.alert.unwrap();
-    assert_eq!(alert.tries, 1);
-    assert!(alert.retry_at > alert.at, "not tried again every tick");
+    // The device is told where its alert stands.
+    assert_eq!(
+        super::followup::shown(&down, &stored)["owner_alerts"],
+        "off"
+    );
+    assert_eq!(
+        stored.outcome.alert.unwrap().tries,
+        0,
+        "not tried while off"
+    );
     drop(down);
 
     // Back: raised once.
@@ -379,6 +386,11 @@ async fn an_alert_the_mailbox_refuses_waits_and_is_raised_once_it_takes_it() {
     super::followup::reconcile(&state).await;
     assert_eq!(view(&state, &out["id"])["alert"]["raised"], true);
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    let back = state.devices.followup(id).unwrap();
+    assert_eq!(
+        super::followup::shown(&state, &back)["owner_alerts"],
+        "your_turn"
+    );
 }
 
 #[tokio::test]
@@ -871,4 +883,46 @@ async fn an_unconfirmed_alert_waits_for_a_lookup_not_just_its_age() {
     super::followup::reconcile(&state).await;
     assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn after_a_month_stopped_the_reply_is_still_read_once() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    assert_eq!(out["state"], "delivered", "{out}");
+    state
+        .devices
+        .age_followup(out["id"].as_str().unwrap(), 31 * 24 * 3600);
+    drop((app, state));
+    reply(&hub.host, &out["id"], RequestStatus::Failed, "Broke.", &[]);
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["reported_status"], "failed", "{now}");
+    assert_eq!(now["alert"]["cause"], "not_completed", "{now}");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
+}
+
+#[tokio::test]
+async fn a_host_silent_at_the_last_read_back_gets_one_alert_and_is_not_asked_again() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "x").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, 31 * 24 * 3600);
+    drop((app, state));
+    hub.host.lock().unwrap().get_fails = true;
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["alert"]["cause"], "no_reply", "{now}");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    let stored = state.devices.followup(&id).unwrap();
+    assert!(!stored.open(super::followup::now_unix()), "not asked again");
 }

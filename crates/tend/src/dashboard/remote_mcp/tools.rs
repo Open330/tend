@@ -770,7 +770,7 @@ const TOOLS: &[Tool] = &[
         name: "get_followup",
         scope: Scope::Operate,
         title: "Get a follow-up",
-        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase; waiting_on_conflict retries by itself until expires_at), delivered (with delivered_at), failed (with reason and, for an ended or replaced session, handoff guidance) or unknown (it may have reached the host, which cannot confirm). Delivered is not done: reply shows the session's answer apart from delivery (reported_status is the agent's own word; evidence.missing when it names none), next says who acts and check_at, repeats tells a same-key retry from the same text under a new key, and alert is the one Your turn item raised if it expired, failed, was not completed or got no reply in a day.",
+        description: "A follow-up's state now, by the id send_followup returned: accepted (with phase; waiting_on_conflict retries by itself until expires_at), delivered (with delivered_at), failed (with reason and, for an ended or replaced session, handoff guidance) or unknown (it may have reached the host, which cannot confirm). Delivered is not done: reply shows the session's answer apart from delivery (reported_status is the agent's own word; evidence.missing when it names none), next says who acts and check_at, repeats tells a same-key retry from the same text under a new key, and alert is the one Your turn item raised if it expired, failed, was not completed or got no reply in a day (owner_alerts off: the dashboard mailbox is off and it waits unraised).",
         read_only: true,
         followup: true,
         schema: || json!({

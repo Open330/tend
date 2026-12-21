@@ -36,7 +36,8 @@ use serde_json::{json, Value};
 pub(in crate::dashboard) const REPLY_WAIT: i64 = 24 * 3600;
 /// How long after delivery a late reply is still read back.
 pub(in crate::dashboard) const LATE_REPLY_KEPT: i64 = 6 * 24 * 3600;
-/// The longest a follow-up whose host never answers is read back.
+/// After this long a follow-up's next read-back is its last, answered or
+/// not (a host gone for good stops being asked; its alert says so).
 pub(in crate::dashboard) const MAX_TRACKED: i64 = 30 * 24 * 3600;
 /// Read-backs of a delivered follow-up's reply: first wait, longest wait.
 pub(in crate::dashboard) const REPLY_CHECKS: (i64, i64) = (30, 15 * 60);
@@ -191,14 +192,30 @@ fn overdue(followup: &Followup, now: i64) -> bool {
 }
 
 /// Its reply is read back: while awaited, and once more, answered, after
-/// the read-back window (after a long stop), alert or not.
+/// the read-back window (after a long stop), alert or not; past
+/// [`MAX_TRACKED`] once more, answered or not.
 pub(in crate::dashboard) fn reading(followup: &Followup, now: i64) -> bool {
-    awaiting(followup, now)
-        || (unanswered(followup)
-            && !followup.outcome.final_read
-            && followup
-                .delivered_at
-                .is_some_and(|at| now - at < MAX_TRACKED))
+    awaiting(followup, now) || (unanswered(followup) && !followup.outcome.final_read)
+}
+
+/// How long a tracked follow-up still read back has waited: since its
+/// delivery, or since it became unknown.
+fn tracked_age(followup: &Followup, now: i64) -> Option<i64> {
+    if !followup.outcome.tracked {
+        return None;
+    }
+    match followup.state {
+        FollowupState::Delivered => followup.delivered_at.map(|at| now - at),
+        FollowupState::Unknown => Some(now - followup.updated_at),
+        _ => None,
+    }
+}
+
+/// A read-back was tried: past [`MAX_TRACKED`] it was the last one.
+pub(in crate::dashboard) fn looked(followup: &mut Followup, now: i64) {
+    if tracked_age(followup, now).is_some_and(|age| age >= MAX_TRACKED) {
+        followup.outcome.final_read = true;
+    }
 }
 
 /// The host answered a read-back of a delivered follow-up.
@@ -363,7 +380,15 @@ fn cause(
             if let Some(status) = outcome.closed {
                 return Some((AlertCause::Closed, Some(status_word(status))));
             }
-            (read == Some(true) && overdue(followup, now)).then_some((AlertCause::NoReply, None))
+            // Past the last read-back, a host that did not answer gets it
+            // too: it is not asked again.
+            let judged = match read {
+                Some(answered) => {
+                    answered || tracked_age(followup, now).is_some_and(|age| age >= MAX_TRACKED)
+                }
+                None => false,
+            };
+            (judged && overdue(followup, now)).then_some((AlertCause::NoReply, None))
         }
         FollowupState::Unknown => {
             use super::followup::UNKNOWN_KEPT_ASKING as DAY;

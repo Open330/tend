@@ -271,10 +271,8 @@ impl Followup {
             // Read back for a day; a tracked one, alert or not, until its
             // host answers a read made after six days (so a hand-off that
             // landed while tendd was stopped is still found), at most
-            // [`outcome::MAX_TRACKED`].
-            FollowupState::Unknown if self.outcome.tracked => {
-                !self.outcome.final_read && now - self.updated_at < outcome::MAX_TRACKED
-            }
+            // [`outcome::MAX_TRACKED`] (then once more, answered or not).
+            FollowupState::Unknown if self.outcome.tracked => !self.outcome.final_read,
             FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
             // Delivered, and its reply is still read back.
             FollowupState::Delivered => outcome::reading(self, now),
@@ -373,7 +371,7 @@ pub(in crate::dashboard) enum Reserved {
     Conflict,
 }
 
-fn now_unix() -> i64 {
+pub(super) fn now_unix() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
@@ -1222,13 +1220,28 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
     out
 }
 
-fn answer(followup: &Followup) -> Response {
+fn answer(state: &AppState, followup: &Followup) -> Response {
     let status = match followup.state {
         FollowupState::Delivered => StatusCode::OK,
         FollowupState::Accepted | FollowupState::Unknown => StatusCode::ACCEPTED,
         FollowupState::Failed => StatusCode::CONFLICT,
     };
-    (status, Json(view(followup))).into_response()
+    (status, Json(shown(state, followup))).into_response()
+}
+
+/// The view, plus where its owner alert would go: `your_turn`, or `off`
+/// while this dashboard's mailbox is off (the alert then stays recorded
+/// here, unraised, until it is on).
+pub(in crate::dashboard) fn shown(state: &AppState, followup: &Followup) -> Value {
+    let mut out = view(followup);
+    if followup.outcome.tracked {
+        out["owner_alerts"] = json!(if state.collaboration.enabled() {
+            "your_turn"
+        } else {
+            "off"
+        });
+    }
+    out
 }
 
 fn refuse(status: StatusCode, message: &str) -> Response {
@@ -1369,7 +1382,7 @@ pub(super) async fn send(
         }
     };
     match accept(&state, &device, &body).await {
-        Ok(followup) => answer(&followup),
+        Ok(followup) => answer(&state, &followup),
         Err((status, message)) => {
             super::routes::audit_entry(&state, refused(status, &message, Some(&body.host))).await;
             refuse(status, &message)
@@ -2245,6 +2258,16 @@ async fn follow(
     followup: &mut Followup,
     hub: Option<&crate::fleet::NodeId>,
 ) -> bool {
+    let said = look(fleet, followup, hub).await;
+    outcome::looked(followup, now_unix());
+    said
+}
+
+async fn look(
+    fleet: &crate::fleet::FleetRuntime,
+    followup: &mut Followup,
+    hub: Option<&crate::fleet::NodeId>,
+) -> bool {
     if followup.state == FollowupState::Delivered {
         // Delivered: only its reply is read back. A request that names
         // another session concludes nothing.
@@ -2380,6 +2403,11 @@ async fn raise_alerts(state: &AppState, flag_new: bool) {
             continue;
         };
         let mut followup = followup;
+        // Mailbox off: kept recorded and shown (owner_alerts: off), raised
+        // once it is on.
+        if !state.collaboration.enabled() {
+            continue;
+        }
         match raise(state, &followup, &alert).await {
             Ok(item) => {
                 if let Some(recorded) = followup.outcome.alert.as_mut() {
@@ -2467,7 +2495,7 @@ pub(super) async fn get(
         return refuse(StatusCode::NOT_FOUND, "no follow-up with that id");
     };
     let now = advance(&state, &found.id, None).await.unwrap_or(found);
-    Json(view(&now)).into_response()
+    Json(shown(&state, &now)).into_response()
 }
 
 #[cfg(test)]
