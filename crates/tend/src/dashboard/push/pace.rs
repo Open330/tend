@@ -3,7 +3,10 @@
 //! The sender is the dashboard's one unattended queue reader: every read
 //! asks every host for its queue twice (the alert read at [`QUEUE_LIMIT`]
 //! and the badge's board read at Home's limit), so at a fixed [`TICK`] a
-//! quiet day is 5,760 reads of each page per host whatever happens.
+//! quiet day is 5,760 reads of each page per host whatever happens. (A
+//! Fleet host's limit-100 device read is answered from the limit-500 one by
+//! the manager's reuse only when that page holds the whole queue; snoozes
+//! are evaluated once per operator, not once per device scope.)
 //!
 //! - **Base.** A read is taken [`TICK`] after the last one began, as before.
 //! - **Idle back-off.** A read that saw exactly what the last one saw, with
