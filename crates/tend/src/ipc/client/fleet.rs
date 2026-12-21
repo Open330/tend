@@ -130,3 +130,52 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 }
+
+impl Client {
+    /// `trusted_hubs_local_v1`: `{hubs, code_path}`.
+    pub async fn trusted_hubs_list(&self) -> Result<serde_json::Value, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "trusted_hubs_list",
+        });
+        let response = self.call_checked(&req).await?;
+        Ok(response["trusted_hubs"].clone())
+    }
+
+    /// `trusted_hubs_local_v1`: trust a Fleet hub, authorized by the
+    /// enrolment code the person typed.
+    pub async fn trusted_hub_add(
+        &self,
+        hub: &crate::owner_attestation::TrustedHubRequest,
+        code: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "trusted_hub_add",
+            "node_id": hub.node_id,
+            "public_key": hub.public_key,
+            "fingerprint": hub.fingerprint,
+            "label": hub.label,
+            "replace": hub.replace,
+            "code": code,
+        });
+        let response = self.call_checked(&req).await?;
+        Ok(response["trusted_hubs"].clone())
+    }
+
+    /// `trusted_hubs_local_v1`: stop trusting a hub.
+    pub async fn trusted_hub_remove(
+        &self,
+        node_id: &str,
+        code: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "trusted_hub_remove",
+            "node_id": node_id,
+            "code": code,
+        });
+        let response = self.call_checked(&req).await?;
+        Ok(response["trusted_hubs"].clone())
+    }
+}

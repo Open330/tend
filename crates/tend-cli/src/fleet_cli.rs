@@ -417,7 +417,7 @@ pub(crate) async fn run_fleet(
         FleetCommand::SyncReceive => crate::fleet_sync::receive(client).await,
         FleetCommand::Host(host) => Box::pin(run_host(host, client, cfg, config_path)).await,
         FleetCommand::HubKey => crate::trust_hub_cmd::hub_key(),
-        FleetCommand::TrustHub(args) => crate::trust_hub_cmd::run(args, cfg).await,
+        FleetCommand::TrustHub(args) => crate::trust_hub_cmd::run(args, client, cfg).await,
         FleetCommand::Status {
             table,
             why,

@@ -730,6 +730,14 @@ async fn run() -> Result<()> {
     mux_snapshots.set_restore_jobs(cfg.snapshot.restore_jobs);
     let mux_snapshot_handle =
         spawn_mux_snapshot_task(&cfg.snapshot, Arc::clone(&mux_snapshots), &shutdown_tx);
+    let owner_trust = tend::owner_attestation::TrustPaths::default_paths();
+    // The one-time code `tend fleet trust-hub` asks for, so the person can
+    // read it before the first enrolment.
+    if let Some(paths) = &owner_trust {
+        if let Err(error) = tend::trust_enrolment::ensure_code(paths) {
+            tracing::warn!(%error, "could not write the Fleet hub enrolment code");
+        }
+    }
     let server = Server::new(socket.clone(), store)
         .with_home_state(local_home)
         .with_backend(ipc_backend)
@@ -753,7 +761,7 @@ async fn run() -> Result<()> {
         .with_work_queue(work_queue, cfg.work_queue.max_busy_agents)
         .with_mux_snapshots(mux_snapshots) // WS-F: snapshot
         .with_swap(Some(swap_jobs))
-        .with_owner_trust(tend::owner_attestation::TrustPaths::default_paths())
+        .with_owner_trust(owner_trust)
         .with_restart_controller(Arc::clone(&restart));
     let handle = tokio::spawn(server.run(shutdown_tx.subscribe()));
 
