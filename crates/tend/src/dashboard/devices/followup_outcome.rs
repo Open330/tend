@@ -437,7 +437,11 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
 /// the person can do. Built only from what does not change once alerted.
 pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) -> String {
     let what = alert.what.as_deref().unwrap_or("");
+    // Refused for scope: the device that sent it may no longer read it
+    // back, so the words say why instead of pointing at get_followup.
+    let refused = alert.cause == AlertCause::Failed && what == "revoked";
     let happened = match alert.cause {
+        _ if refused => "was refused: follow-ups off or device not operate".to_owned(),
         AlertCause::Expired => "expired unsent".to_owned(),
         AlertCause::Failed => format!("failed ({what})"),
         AlertCause::NotCompleted => format!("was answered {what}"),
@@ -446,11 +450,21 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
         AlertCause::Unconfirmed => "was never confirmed".into(),
         AlertCause::Closed => format!("closed unanswered ({what})"),
     };
-    // Kept to about 200 bytes: it has to fit a mailbox's message limit
+    let sent = time::OffsetDateTime::from_unix_timestamp(followup.created_at)
+        .ok()
+        .and_then(|at| {
+            at.format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]Z"
+            ))
+            .ok()
+        })
+        .unwrap_or_default();
+    let details = if refused { "" } else { "See get_followup; " };
+    // Kept under 256 bytes: it has to fit a mailbox's message limit
     // (16 KiB by default; one below 256 bytes is not supported, and the
     // alert then stays recorded on the follow-up, unraised).
     format!(
-        "Follow-up {id} on {host} {happened}; not resent. See get_followup; \
+        "Follow-up {id} on {host} (sent {sent}) {happened}; not resent. {details}\
          to redo it, resend with a new key. Answer to close.",
         id = followup.id,
         host = followup.host,
@@ -712,6 +726,7 @@ mod body {
             (super::AlertCause::Unconfirmed, None),
             (super::AlertCause::Failed, Some("audit_unavailable")),
             (super::AlertCause::Failed, Some("session_replaced")),
+            (super::AlertCause::Failed, Some("revoked")),
             (super::AlertCause::NotCompleted, Some("declined")),
             (super::AlertCause::Closed, Some("cancelled")),
         ] {
@@ -726,7 +741,13 @@ mod body {
             };
             let body = super::alert_body(&followup, &alert);
             assert!(body.len() <= 256, "{} bytes: {body}", body.len());
-            assert!(body.contains(&followup.id) && body.contains("get_followup"));
+            assert!(body.contains(&followup.id) && body.contains("(sent 1970-01-01 00:00Z)"));
+            // A refused one cannot be read back by its device: no pointer.
+            assert_eq!(
+                body.contains("get_followup"),
+                what != Some("revoked"),
+                "{body}"
+            );
         }
     }
 }

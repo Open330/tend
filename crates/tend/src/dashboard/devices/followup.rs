@@ -1622,15 +1622,20 @@ fn new_followup(
 async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<Followup> {
     let _busy = busy(&state.devices, id)?;
     let mut before = state.devices.followup(id)?;
-    if !before.open(now_unix()) {
+    let now = now_unix();
+    if !before.open(now) {
         return Some(before);
     }
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
     // The host answered about its request this pass.
     let mut read = None;
-    if after.maybe_on_host() || outcome::reading(&after, now_unix()) {
-        if before.next_check_at.is_some_and(|at| now_unix() < at) {
+    // A delivered one is only ever read back, never handed off again.
+    if after.maybe_on_host()
+        || after.state == FollowupState::Delivered
+        || outcome::reading(&after, now)
+    {
+        if before.next_check_at.is_some_and(|at| now < at) {
             return Some(before);
         }
         read = Some(follow(fleet, &mut after, hub_node(state).as_ref()).await);
