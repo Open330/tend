@@ -174,7 +174,22 @@ fn normalize(code: &str) -> Vec<u8> {
 fn write_code(path: &Path) -> std::io::Result<()> {
     let mut text = generate();
     text.push('\n');
-    oa::write_private(path, text.as_bytes())
+    match oa::write_private(path, text.as_bytes()) {
+        Ok(()) => Ok(()),
+        // The directory may refuse a new file while the code file itself
+        // can still be rewritten: replacing it in place is what matters (a
+        // torn write leaves no valid code, which refuses).
+        Err(error) => {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|_| error)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        }
+    }
 }
 
 /// Make sure an enrolment code exists (tendd calls this at start).
@@ -265,8 +280,18 @@ fn check_code(paths: &TrustPaths, given: &str, gate: &mut Gate) -> Result<(), Tr
         }
     };
     let expected = normalize(&stored);
+    if expected.is_empty() {
+        write_code(&path).map_err(|e| unavailable_code(&path, &e))?;
+        return Err(error(
+            TrustErrorKind::Unauthorized,
+            format!(
+                "the enrolment code was empty; a new one was written to {}",
+                path.display()
+            ),
+        ));
+    }
     let typed = normalize(given);
-    if !expected.is_empty() && bool::from(expected.ct_eq(&typed)) {
+    if bool::from(expected.ct_eq(&typed)) {
         return Ok(());
     }
     let wrong = gate.wrong(&path);
@@ -629,10 +654,13 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            let file = code_path(&paths);
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
             let (_, body) = hub(7, false);
             let refused = add(&paths, body, Authority::Code(&first)).await;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             let refused = refused.unwrap_err();
             assert_eq!(refused.kind, TrustErrorKind::Unavailable, "{refused}");
             assert!(
@@ -679,19 +707,48 @@ mod tests {
         assert_eq!(load(&paths).unwrap().hubs.len(), 1);
     }
 
-    #[tokio::test]
+    /// Another process (python's `flock`, the same lock std takes) holds
+    /// the lock: a change waits for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_process_holding_the_lock_is_waited_for() {
+        use std::io::BufRead as _;
         let (_dir, paths) = paths();
-        let held = file_lock(&paths).unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(held);
-        });
-        let started = std::time::Instant::now();
-        let (_, body) = hub(40, false);
-        add(&paths, body, Authority::Operator).await.unwrap();
-        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
-        release.join().unwrap();
+        drop(file_lock(&paths).unwrap());
+        let lock = paths.trusted_hubs.with_file_name(LOCK_FILENAME);
+        let Ok(mut holder) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import fcntl,sys\nf=open(sys.argv[1],'a')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\nsys.stdin.read()")
+            .arg(&lock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("skipped: no python3 to hold the lock");
+            return;
+        };
+        let mut line = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "locked");
+        let waiting = {
+            let paths = paths.clone();
+            tokio::spawn(async move {
+                let (_, body) = hub(40, false);
+                add(&paths, body, Authority::Operator).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the change did not wait for the lock"
+        );
+        assert!(load(&paths).unwrap().hubs.is_empty());
+        drop(holder.stdin.take());
+        holder.wait().unwrap();
+        waiting.await.unwrap().unwrap();
+        assert_eq!(load(&paths).unwrap().hubs.len(), 1);
     }
 
     #[tokio::test]
@@ -715,31 +772,65 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_code_that_cannot_be_replaced_after_wrong_codes_blocks_every_code() {
+    async fn wrong_codes_replace_the_code_in_place_when_the_directory_is_read_only() {
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, paths) = paths();
         ensure_code(&paths).unwrap();
-        // Take the lock file first, so only the code's replacement fails.
         drop(file_lock(&paths).unwrap());
         let first = code(&paths);
-        for _ in 1..MAX_WRONG {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        for _ in 0..MAX_WRONG {
             let (_, body) = hub(42, false);
             assert!(add(&paths, body, Authority::Code("0000-0000"))
                 .await
                 .is_err());
         }
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let (_, body) = hub(42, false);
-        let third = add(&paths, body.clone(), Authority::Code("0000-0000")).await;
-        // The right (old) code is refused while no new one can be written.
-        let right = add(&paths, body.clone(), Authority::Code(&first)).await;
+        let replaced = code(&paths);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(third.unwrap_err().kind, TrustErrorKind::Unavailable);
+        // The file is the record every daemon reads: the old code is dead
+        // everywhere, not only in this process.
+        assert_ne!(replaced, first);
+        assert_eq!(replaced.len(), 9);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_code_file_that_cannot_be_rewritten_accepts_no_code() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, paths) = paths();
+        ensure_code(&paths).unwrap();
+        drop(file_lock(&paths).unwrap());
+        let first = code(&paths);
+        let file = code_path(&paths);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut kinds = Vec::new();
+        for _ in 0..MAX_WRONG {
+            let (_, body) = hub(43, false);
+            kinds.push(
+                add(&paths, body, Authority::Code("0000-0000"))
+                    .await
+                    .unwrap_err()
+                    .kind,
+            );
+        }
+        // Even the right code: a code that cannot be used up is never used.
+        let (_, body) = hub(43, false);
+        let right = add(&paths, body, Authority::Code(&first)).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(kinds.last(), Some(&TrustErrorKind::Unavailable));
         assert_eq!(right.unwrap_err().kind, TrustErrorKind::Unavailable);
-        // Writable again: the next attempt writes a new code and is refused.
-        let after = add(&paths, body.clone(), Authority::Code(&first)).await;
-        assert_eq!(after.unwrap_err().kind, TrustErrorKind::Unauthorized);
-        assert_ne!(code(&paths), first);
         assert!(load(&paths).unwrap().hubs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_code_file_accepts_nothing_and_gets_a_new_code() {
+        let (_dir, paths) = paths();
+        std::fs::write(code_path(&paths), "\n").unwrap();
+        let (_, body) = hub(44, false);
+        let refused = add(&paths, body, Authority::Code("")).await.unwrap_err();
+        assert_eq!(refused.kind, TrustErrorKind::Unauthorized);
+        assert_eq!(code(&paths).len(), 9);
     }
 }

@@ -73,8 +73,12 @@ ids. Unverified paths keep today's evidence labels unchanged.
     itself. Under the lock, tendd validates the request, then checks the
     code, then **replaces the code before writing the trust file** (a failed
     replacement refuses and changes nothing), so a code once shown is dead
-    once used; three wrong codes also replace it, and while a replacement
-    cannot be written no code is accepted. The lock is a process lock plus
+    once used; three wrong codes also replace it. A replacement is written
+    through a new file and a rename, or in place when the directory refuses a
+    new file, so the code file (which every daemon reads) records it; a code
+    file that cannot be rewritten at all accepts no code, since none could be
+    used up. The wrong-code count itself is per daemon (40 bits make the
+    extra guesses another daemon or a restart allows irrelevant). The lock is a process lock plus
     an `flock` on `trust-hub.lock`, so two daemons on one data directory
     cannot spend one code twice. Input errors and conflicts
     are answered before the code is looked at, so they do not use it up.
