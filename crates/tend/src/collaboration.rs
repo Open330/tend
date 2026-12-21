@@ -6174,6 +6174,9 @@ impl CollaborationStore {
             .filter(|r| {
                 r.status == RequestStatus::Queued
                     && !r.needs_human_response()
+                    // An open execute reservation is released only by the
+                    // reviewed `tend msg release-hold`, never by age.
+                    && !hold_review::needs_reviewed_release(r)
                     && r.created_at < cutoff
                     && (!quiet_only || r.is_undelivered_quiet_notice())
                     && request_id.is_none_or(|id| r.id == id)

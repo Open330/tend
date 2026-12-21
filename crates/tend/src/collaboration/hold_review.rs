@@ -97,8 +97,9 @@ pub struct HoldReview {
     pub interruption: Option<String>,
     pub wake_in_flight: bool,
     pub liveness: HolderLiveness,
-    /// Open follow-on requests to agents (children of this one) whose
-    /// recipient is not established gone: work that may still be writing.
+    /// Open follow-on requests to agents (anywhere below this one) whose
+    /// recipient is not established gone or that have a wake in flight:
+    /// work that may still be writing.
     pub open_follow_on: Vec<String>,
     /// How it would be released, when it can be.
     pub release: Option<HoldRelease>,
@@ -154,6 +155,22 @@ fn is_hold(request: &CollaborationRequest) -> bool {
         && !request.to.is_external()
 }
 
+/// Whether the unguarded operator retirement or a legacy expiry would end
+/// `request`'s execute reservation without the reviewed release. The one
+/// exception is the recovery tend itself raised for a row still addressed
+/// to a closed worker launch (`worker_launch_closed`), retired with `tend
+/// msg retire` after the person inspected the launch.
+pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
+    is_hold(request)
+        && !(request
+            .to
+            .agent_session_id
+            .starts_with(super::PENDING_LAUNCH_PREFIX)
+            && request.interruption.as_ref().is_some_and(|i| {
+                i.active && i.reason == super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE
+            }))
+}
+
 fn judge_holder(
     request: &CollaborationRequest,
     inputs: &SubjectInputs<'_>,
@@ -195,6 +212,30 @@ fn linked_recovery<'a>(
     .then_some(action)
 }
 
+/// Every request below `request` by `parent_request_id`, through terminal
+/// ones too, except tend's own recovery items, sorted by id.
+fn descendants<'a>(
+    request: &CollaborationRequest,
+    requests: &'a HashMap<String, CollaborationRequest>,
+) -> Vec<&'a CollaborationRequest> {
+    let mut found: Vec<&CollaborationRequest> = Vec::new();
+    let mut seen = std::collections::HashSet::from([request.id.as_str()]);
+    let mut frontier = vec![request.id.as_str()];
+    while let Some(parent) = frontier.pop() {
+        for child in requests.values().filter(|child| {
+            child.parent_request_id.as_deref() == Some(parent)
+                && child.from.agent_session_id != "tend:peer-recovery"
+        }) {
+            if seen.insert(child.id.as_str()) {
+                found.push(child);
+                frontier.push(child.id.as_str());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+}
+
 fn review(
     request: &CollaborationRequest,
     requests: &HashMap<String, CollaborationRequest>,
@@ -203,23 +244,17 @@ fn review(
     now: OffsetDateTime,
 ) -> HoldReview {
     let liveness = judge_holder(request, inputs, facts, now);
-    let mut children: Vec<&CollaborationRequest> = requests
-        .values()
-        .filter(|child| {
-            !child.status.is_terminal()
-                && child.parent_request_id.as_deref() == Some(request.id.as_str())
-                && child.from.agent_session_id != "tend:peer-recovery"
-        })
-        .collect();
-    children.sort_by(|a, b| a.id.cmp(&b.id));
+    let children = descendants(request, requests);
     let open_follow_on: Vec<String> = children
         .iter()
         .filter(|child| {
-            !child.to.console
-                && !matches!(
-                    judge_holder(child, inputs, facts, now),
-                    HolderLiveness::Gone { .. }
-                )
+            !child.status.is_terminal()
+                && !child.to.console
+                && (child.wake_delivery.is_some()
+                    || !matches!(
+                        judge_holder(child, inputs, facts, now),
+                        HolderLiveness::Gone { .. }
+                    ))
         })
         .map(|child| child.id.clone())
         .collect();
@@ -286,7 +321,7 @@ fn blocked_reason(
         ))
     } else if !open_follow_on.is_empty() {
         Some(format!(
-            "follow-on work may still be running: {}",
+            "follow-on work may still be running or being woken: {}",
             open_follow_on.join(", ")
         ))
     } else {
@@ -485,21 +520,6 @@ impl CollaborationStore {
             );
         }
         Ok((released, current))
-    }
-
-    /// Whether `request_id` holds an execute reservation for a session: the
-    /// operator releases it with [`Self::release_hold`], not the unguarded
-    /// retirement. A row still addressed to a closed launch keeps its own
-    /// recovery path (`worker_launch_closed`, retired with `tend msg
-    /// retire`), where no session was ever bound to write.
-    pub async fn is_execute_hold(&self, request_id: &str) -> bool {
-        self.requests
-            .read()
-            .await
-            .get(request_id)
-            .is_some_and(|request| {
-                is_hold(request) && !super::is_pending_session(&request.to.agent_session_id)
-            })
     }
 
     /// The holder of an overlap refusal, for this host's operator.
@@ -809,11 +829,17 @@ mod tests {
         // After a restart: released, and exactly one competing writer gets in.
         let store = load(&fx.db).await;
         assert_eq!(get(&store, &held.id).await, released);
-        let admitted = store
-            .create(lead.clone(), writer.clone(), task())
-            .await
-            .unwrap();
-        let refused = store.create(lead.clone(), second, task()).await;
+        // Two writers race for the released files: exactly one gets them.
+        let (a, b) = tokio::join!(
+            store.create(lead.clone(), writer.clone(), task()),
+            store.create(lead.clone(), second.clone(), task()),
+        );
+        let (admitted, refused) = match (a, b) {
+            (Ok(admitted), refused @ Err(_)) | (refused @ Err(_), Ok(admitted)) => {
+                (admitted, refused)
+            }
+            other => panic!("exactly one writer: {other:?}"),
+        };
         assert!(
             matches!(&refused, Err(CollaborationError::PathOverlap { request_id, .. }) if *request_id == admitted.id),
             "{refused:?}"
@@ -896,6 +922,22 @@ mod tests {
         resume(&registry, "child").await;
         let review = store.review_hold(&held.id, &registry).await.unwrap();
         assert_eq!(review.open_follow_on, [child.id.clone()]);
+        blocked(&review, "follow-on");
+        // Below a finished child, a grandchild still being woken in a gone
+        // pane holds it too.
+        child.status = RequestStatus::Completed;
+        let mut grandchild = child.clone();
+        grandchild.id = format!("grandchild-{}", held.id);
+        grandchild.parent_request_id = Some(child.id.clone());
+        grandchild.to = agent("%42", "holder", &fx.home);
+        grandchild.status = RequestStatus::Queued;
+        grandchild.wake_delivery = Some(WakeDeliveryState::Prepared);
+        store
+            .commit_request_rows(&[child.clone(), grandchild.clone()])
+            .await
+            .unwrap();
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        assert_eq!(review.open_follow_on, [grandchild.id.clone()]);
         blocked(&review, "follow-on");
         // A launch still pending.
         let mut pending = get(&store, &held.id).await;
@@ -1032,6 +1074,177 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r.id != held.id));
+    }
+
+    async fn assert_stale(
+        store: &CollaborationStore,
+        id: &str,
+        revision: &str,
+        registry: &crate::state::Store,
+        case: &str,
+    ) {
+        let before = get(store, id).await;
+        let refused = store
+            .release_hold(id, "r", "e", Some(revision), registry, false)
+            .await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("changed since the preview")),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(get(store, id).await, before, "{case}");
+    }
+
+    /// The mailbox's own operations, and a resume seen by the same
+    /// registry, between preview and commit.
+    #[tokio::test]
+    async fn real_changes_between_preview_and_commit_invalidate_it() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let registry = gone();
+        let fresh = || async {
+            let held = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            let review = store.review_hold(&held.id, &registry).await.unwrap();
+            assert_eq!(review.release, Some(HoldRelease::Expire));
+            (held.id, review.revision)
+        };
+        let (id, revision) = fresh().await;
+        assert!(store
+            .prepare_direct_wake(&holder, &id)
+            .await
+            .unwrap()
+            .is_some());
+        assert_stale(&store, &id, &revision, &registry, "wake").await;
+        if store.cancel_for(&lead, &id).await.is_err() {
+            store
+                .reply(
+                    &holder,
+                    &id,
+                    RequestStatus::Completed,
+                    "done".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let (id, revision) = fresh().await;
+        store
+            .mark_wake_notified(&id, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert_stale(&store, &id, &revision, &registry, "notified").await;
+        if store.cancel_for(&lead, &id).await.is_err() {
+            store
+                .reply(
+                    &holder,
+                    &id,
+                    RequestStatus::Completed,
+                    "done".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let (id, revision) = fresh().await;
+        assert!(store
+            .rebind_recipient(&id, &holder, agent("%45", "holder-2", &fx.home))
+            .await
+            .unwrap()
+            .is_some());
+        assert_stale(&store, &id, &revision, &registry, "rebind").await;
+        store.cancel_for(&lead, &id).await.unwrap();
+        let (id, revision) = fresh().await;
+        store.claim_by_id(&holder, &id).await.unwrap();
+        assert_stale(&store, &id, &revision, &registry, "claim").await;
+        let revision = store.review_hold(&id, &registry).await.unwrap().revision;
+        store
+            .update_request(&holder, &id, "still at it".into())
+            .await
+            .unwrap();
+        assert_stale(&store, &id, &revision, &registry, "update").await;
+        store
+            .reply(
+                &holder,
+                &id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let (id, revision) = fresh().await;
+        store
+            .reply(
+                &holder,
+                &id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .release_hold(&id, "r", "e", Some(&revision), &registry, false)
+                .await,
+            Err(CollaborationError::AlreadyTerminal(_))
+        ));
+        assert_eq!(get(&store, &id).await.status, RequestStatus::Completed);
+        // The gone session resumes in the same registry after the preview.
+        let (id, revision) = fresh().await;
+        resume(&registry, "holder").await;
+        assert_stale(&store, &id, &revision, &registry, "resume").await;
+    }
+
+    /// The older cleanup paths never end a session's execute reservation:
+    /// legacy expiry skips it, and the operator's retirement refuses it,
+    /// except a row still addressed to a closed worker launch.
+    #[tokio::test]
+    async fn legacy_cleanup_leaves_execute_holds_to_the_reviewed_release() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let queued = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        assert!(store
+            .expire_queued_filtered(future, false, false, Some(&queued.id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .expire_queued_filtered(future, false, false, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(get(&store, &queued.id).await.status, RequestStatus::Queued);
+        let claimed = store.create(lead, holder.clone(), task()).await;
+        // Same recipient: queued in turn, not an overlap.
+        let claimed = claimed.unwrap();
+        store.claim_by_id(&holder, &claimed.id).await.unwrap();
+        interrupt(&store, &claimed, "binding_unavailable").await;
+        let refused = store
+            .retire_request_by_operator(&claimed.id, "r", "e", false)
+            .await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("release-hold")),
+            "{refused:?}"
+        );
+        let mut launch = get(&store, &claimed.id).await;
+        assert!(needs_reviewed_release(&launch));
+        launch.to.agent_session_id = format!("{}l1", super::super::PENDING_LAUNCH_PREFIX);
+        launch.interruption.as_mut().unwrap().reason =
+            super::super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE.into();
+        assert!(!needs_reviewed_release(&launch));
+        launch.to.agent_session_id = "pending-pane:%42".into();
+        assert!(needs_reviewed_release(&launch));
     }
 
     #[tokio::test]

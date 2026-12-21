@@ -819,7 +819,9 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
         out["reason"] = json!(reason);
     }
     if let Some(detail) = &followup.detail {
-        out["detail"] = json!(detail);
+        // A failure stored before devices got a generic conflict still
+        // names the holder: redact it on the way out too.
+        out["detail"] = json!(redact_overlap(detail));
     }
     if let Some(handoff) = handoff(followup) {
         out["handoff"] = handoff;
@@ -1392,11 +1394,23 @@ const RESERVATION_REFUSALS: [&str; 2] = [
 /// operator reviews the holder there (`tend msg hold`).
 fn device_refusal(error: &str) -> String {
     if error.contains(RESERVATION_REFUSALS[0]) {
-        "another agent's open work on that host holds files in this session's folder; \
-         the host's operator can review it there"
-            .to_owned()
+        OVERLAP_CONFLICT.to_owned()
     } else {
         line_of(error)
+    }
+}
+
+const OVERLAP_CONFLICT: &str =
+    "another agent's open work on that host holds files in this session's folder; \
+     the host's operator can review it there";
+
+/// A stored detail as a device reads it: one written before devices got a
+/// generic conflict loses the holder's id, recipient and paths.
+fn redact_overlap(detail: &str) -> String {
+    if detail.contains(RESERVATION_REFUSALS[0]) {
+        format!("the host refused it ({OVERLAP_CONFLICT}); nothing was delivered")
+    } else {
+        detail.to_owned()
     }
 }
 
@@ -1697,6 +1711,16 @@ mod request_contract {
             super::device_refusal("the session is not paired"),
             "the session is not paired"
         );
+        // A failure stored by an older build is redacted when read back.
+        let stored = format!(
+            "the host refused it (collaboration request failed: {refusal}); nothing was delivered"
+        );
+        let read = super::redact_overlap(&stored);
+        assert!(
+            !read.contains("req_18ea") && !read.contains("/Users/someone"),
+            "{read}"
+        );
+        assert_eq!(super::redact_overlap("expired"), "expired");
     }
 
     /// The body is the same as before reply-expecting follow-ups, so a
