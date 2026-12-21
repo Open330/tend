@@ -232,6 +232,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_SEEN_CAPABILITY,
     FLEET_DECISION_OLDER_CAPABILITY,
     crate::collaboration::outside::CAPABILITY,
+    crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -702,6 +703,9 @@ pub struct FleetHostSnapshot {
     pub protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// [`RelayHello::trusted_hubs`] from the host's last hello.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hubs: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,6 +794,11 @@ pub struct RelayHello {
     pub backends: Vec<FleetBackendInfo>,
     #[serde(with = "time::serde::rfc3339")]
     pub server_time: OffsetDateTime,
+    /// The Fleet hubs this host accepts owner attestations from
+    /// (`trusted-hubs.json`), so a hub sends an attested follow-up only
+    /// where it would be verified. Public: node ids, no keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_hubs: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -949,6 +958,15 @@ pub enum RelayRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
     },
+    /// [`crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY`]: a paired
+    /// device's follow-up as its hub signed it; the host's daemon verifies
+    /// it and builds the request.
+    CollaborationFollowupAttested {
+        request_id: String,
+        pane: PaneKey,
+        input: crate::owner_attestation::FollowupInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         request_id: String,
         pane: PaneKey,
@@ -1072,6 +1090,7 @@ impl RelayRequest {
             | Self::CollaborationClaim { request_id, .. }
             | Self::CollaborationReply { request_id, .. }
             | Self::CollaborationSendContract { request_id, .. }
+            | Self::CollaborationFollowupAttested { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
             | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
@@ -1088,6 +1107,11 @@ pub enum RelayFrame {
     Snapshot {
         request_id: String,
         snapshot: RemoteSnapshot,
+        /// The host's trusted Fleet hubs now ([`RelayHello::trusted_hubs`]),
+        /// so an enrolment or removal reaches a long-lived connection.
+        /// `None` from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_hubs: Option<Vec<NodeId>>,
     },
     Transition {
         revision: u64,
@@ -1298,6 +1322,15 @@ pub enum FleetOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
     },
+    /// [`crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY`]: a paired
+    /// device's follow-up, signed by this dashboard
+    /// ([`crate::owner_attestation`]). Sent only to a host that lists the
+    /// capability; the host's daemon verifies it.
+    CollaborationFollowupAttested {
+        pane: PaneKey,
+        input: crate::owner_attestation::FollowupInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         pane: PaneKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1497,6 +1530,7 @@ impl FleetOperation {
                 | Self::DecisionCloseUnanswerable { .. }
                 | Self::DecisionSeen { .. }
                 | Self::CollaborationSend { .. }
+                | Self::CollaborationFollowupAttested { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
@@ -2945,6 +2979,7 @@ mod tests {
             received_at: None,
             error: None,
             remote: None,
+            trusted_hubs: Vec::new(),
         }
     }
 

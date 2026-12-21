@@ -240,6 +240,19 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
+    let token = token(cfg)?;
+    call_with(cfg, &token, method, path, body).await
+}
+
+/// [`call`] with a token the caller has (`tend fleet trust-hub` asks the
+/// person for it rather than reading the configured one).
+pub(crate) async fn call_with(
+    cfg: &Config,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
     let (host, port) = host_port(cfg);
     // The dashboard bearer token travels in plaintext `http`. Refuse to send
     // it anywhere but loopback, so the owner credential never leaves this
@@ -250,7 +263,6 @@ async fn call(
          the admin API is loopback-only"
     );
     let origin = format!("http://{host}:{port}");
-    let token = token(cfg)?;
     // Never route the admin API through an HTTP(S) proxy: a configured proxy
     // without a loopback exemption would otherwise receive the owner token,
     // even for a 127.0.0.1 target. `no_proxy()` drops all proxy settings,

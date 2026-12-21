@@ -170,6 +170,7 @@ impl CollaborationConnectionActor {
             observed_pane: self.observed_pane.clone(),
             pane_evidence: self.pane_evidence,
             origin_match,
+            owner: None,
         }
     }
 }

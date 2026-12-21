@@ -156,6 +156,7 @@ pub(crate) async fn run(client: Client) -> Result<()> {
                 boot_id: boot_id(),
                 backends: backend_info,
                 server_time: OffsetDateTime::now_utc(),
+                trusted_hubs: trusted_hubs(),
             },
         })
         .await
@@ -365,6 +366,9 @@ fn required_capabilities(request: &RelayRequest) -> Vec<&'static str> {
     if device_write(request) {
         required.push(tend::decision_queue::DEVICE_DECISIONS_CAPABILITY);
     }
+    if matches!(request, RelayRequest::CollaborationFollowupAttested { .. }) {
+        required.push(tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
+    }
     required
 }
 
@@ -403,6 +407,7 @@ async fn answer_request(
             Ok(RelayFrame::Snapshot {
                 request_id,
                 snapshot,
+                trusted_hubs: Some(trusted_hubs()),
             })
         }
         RelayRequest::Ping { request_id } => Ok(RelayFrame::Result {
@@ -975,6 +980,39 @@ async fn answer_request(
                 result: Box::new(FleetCommandResult::collaboration_request(request)),
             })
         }
+        RelayRequest::CollaborationFollowupAttested {
+            request_id,
+            pane,
+            input,
+            attestation,
+        } => {
+            exact_backend(&backends, &pane).await?;
+            // As the console, as any follow-up; the daemon verifies the
+            // hub's attestation and builds the request itself.
+            let origin = collaboration_origin(&pane, true);
+            let request = match client
+                .collaboration_followup_attested_or_refusal(&origin, &input, &attestation)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+            {
+                Ok(request) => request,
+                // A definite mailbox refusal keeps its type, as for a send.
+                Err((refusal, message)) => {
+                    return Ok(RelayFrame::Error {
+                        request_id,
+                        code: refusal.relay_code().into(),
+                        message: format!(
+                            "sending collaboration request: {}",
+                            refusal.fleet_message(&message)
+                        ),
+                    })
+                }
+            };
+            Ok(RelayFrame::Result {
+                request_id,
+                result: Box::new(FleetCommandResult::collaboration_request(request)),
+            })
+        }
         RelayRequest::CollaborationMailbox {
             request_id,
             pane,
@@ -1268,6 +1306,15 @@ fn backend_info(backends: &[SharedBackend]) -> Vec<FleetBackendInfo> {
         .collect()
 }
 
+/// The hubs this host's daemon accepts owner attestations from, for the
+/// hello: node ids only. Unreadable or absent reads as none.
+fn trusted_hubs() -> Vec<tend::fleet::NodeId> {
+    tend::owner_attestation::TrustPaths::default_paths()
+        .and_then(|paths| tend::owner_attestation::TrustedHubs::load(&paths.trusted_hubs).ok())
+        .map(|trusted| trusted.hubs.into_iter().map(|hub| hub.node_id).collect())
+        .unwrap_or_default()
+}
+
 fn hostname() -> String {
     tend::fleet::local_hostname().unwrap_or_else(|| "unknown".into())
 }
@@ -1527,6 +1574,11 @@ fn relays_over_daemon(capability: &str, daemon: &[String]) -> bool {
     };
     // A keyed decision is checked by the daemon's store: an older daemon
     // takes the same requests and ignores the key and generation.
+    if capability == tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY {
+        return daemon
+            .iter()
+            .any(|d| d == tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY);
+    }
     if capability == tend::fleet::FLEET_DECISION_SUBMISSION_CAPABILITY {
         return daemon
             .iter()
@@ -1927,6 +1979,27 @@ mod tests {
     }
 
     #[test]
+    fn attested_followups_are_relayed_only_over_a_daemon_that_verifies_them() {
+        let capability = tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY;
+        assert!(!super::relays_over_daemon(capability, &[]));
+        assert!(super::relays_over_daemon(
+            capability,
+            &[tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY.into()]
+        ));
+        let request: RelayRequest = serde_json::from_value(serde_json::json!({
+            "kind": "collaboration_followup_attested", "request_id": "r",
+            "pane": serde_json::to_value(queue_console_pane()).unwrap(),
+            "input": {"session": "s", "dispatch_id": "d", "text": "t"},
+            "attestation": {"v": 1, "payload": "p", "sig": "s"}
+        }))
+        .unwrap();
+        assert_eq!(
+            super::required_capabilities(&request),
+            [tend::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY]
+        );
+    }
+
+    #[test]
     fn bulk_older_requires_a_daemon_that_checks_the_fleet_node() {
         let capability = tend::fleet::FLEET_DECISION_OLDER_CAPABILITY;
         assert!(!super::relays_over_daemon(
@@ -2113,9 +2186,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let RelayFrame::Snapshot { snapshot, .. } = frame else {
+        let RelayFrame::Snapshot {
+            snapshot,
+            trusted_hubs,
+            ..
+        } = frame
+        else {
             panic!("{frame:?}");
         };
+        // Every snapshot carries the trust list, so an enrolment reaches a
+        // connection opened before it.
+        assert!(trusted_hubs.is_some());
         let listed = |session: &str| {
             snapshot
                 .agents

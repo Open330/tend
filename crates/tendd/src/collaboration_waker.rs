@@ -1137,19 +1137,23 @@ fn external_notice_note(request: &CollaborationRequest) -> &'static str {
 
 fn mailbox_collaboration_request_prompt(request: &CollaborationRequest) -> String {
     let represented = request.from.label();
-    let source = if request.provenance.as_ref().is_some_and(|p| {
-        matches!(
-            p.client_kind,
-            CollaborationClientKind::Watch | CollaborationClientKind::Dashboard
-        )
-    }) {
+    let verified = verified_owner(request).is_some();
+    let source = if verified
+        || request.provenance.as_ref().is_some_and(|p| {
+            matches!(
+                p.client_kind,
+                CollaborationClientKind::Watch | CollaborationClientKind::Dashboard
+            )
+        }) {
         collaboration_request_source(request)
     } else {
         format!("from {represented}")
     };
+    // A verified sender says who sent it; the caller evidence is in it.
     let mismatch = request
         .provenance
         .as_ref()
+        .filter(|_| !verified)
         .map_or(String::new(), |p| match p.origin_match {
             CollaborationOriginMatch::Matched => String::new(),
             other => format!(" (origin {other})"),
@@ -1500,6 +1504,13 @@ fn collaboration_request_source(request: &CollaborationRequest) -> String {
     let Some(provenance) = request.provenance.as_ref() else {
         return format!("from {represented}");
     };
+    if let Some(owner) = verified_owner(request) {
+        return format!(
+            "from {} ({})",
+            owner.sender_line(),
+            transport_evidence(provenance)
+        );
+    }
     let surface = match provenance.client_kind {
         CollaborationClientKind::Watch => "tend watch",
         CollaborationClientKind::Mcp => "tend MCP",
@@ -1519,6 +1530,30 @@ fn collaboration_request_source(request: &CollaborationRequest) -> String {
         CollaborationOriginMatch::Unverifiable => "; origin unverified",
     };
     format!("via {surface} representing {represented} ({actor}{mismatch})")
+}
+
+/// The owner's verified paired device behind a console request, when this
+/// daemon verified it for this very row.
+fn verified_owner(
+    request: &CollaborationRequest,
+) -> Option<&tend::owner_attestation::VerifiedOwner> {
+    request.verified_owner().filter(|_| request.from.console)
+}
+
+/// The caller this daemon saw, kept beside a verified sender: the transport,
+/// not who sent it.
+fn transport_evidence(provenance: &tend::collaboration::CollaborationProvenance) -> String {
+    let surface = match provenance.client_kind {
+        CollaborationClientKind::Watch => "tend watch",
+        CollaborationClientKind::Mcp => "tend MCP",
+        CollaborationClientKind::Dashboard => "tend dashboard",
+        CollaborationClientKind::Cli => "tend CLI",
+        CollaborationClientKind::Unknown => "an unclassified tend client",
+    };
+    match provenance.caller_pid {
+        Some(pid) => format!("transport: {surface}, caller pid {pid}"),
+        None => format!("transport: {surface}"),
+    }
 }
 
 /// The participant a queued request may be delivered to *right now*.

@@ -465,6 +465,28 @@ into keystrokes.
 See [CONFIGURATION.md](CONFIGURATION.md) for every setting and
 [MULTI_HOST.md](MULTI_HOST.md) for local multi-backend observation.
 
+### Paired devices as the owner on every host
+
+A follow-up a paired device (iOS, Tend Chat, a remote MCP client) sends
+through this dashboard reaches an agent on another Fleet host as the owner's
+own verified command once that host trusts this dashboard as its **hub**:
+
+```sh
+tend fleet hub-key                 # on the hub: prints the line below
+tend fleet trust-hub add <node-id> <public-key> --label <hub>   # on each host
+tend fleet trust-hub list | remove <node-id>
+```
+
+`trust-hub` asks for that host's dashboard token on the terminal (it never
+reads it from `config.toml`), so only the owner enrols a hub. The hub signs
+each follow-up for one host, session and text; the host's daemon verifies it
+and the agent sees `from the owner via paired device … verified on this
+host`, with an `owner_command` record on the request. Hosts that do not trust
+the hub keep receiving follow-ups unverified, as before; the follow-up's
+`provenance` says which. See
+[design/paired-device-provenance.md](design/paired-device-provenance.md) for
+the protocol and its residual same-user risk.
+
 ### Event-driven replies and progress
 
 Fleet reply waits share a controller-side subscription per exact host/pane/request.

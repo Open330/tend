@@ -13,6 +13,10 @@ fn instruction_author(participant: &Participant) -> Value {
     value
 }
 
+/// What a verified owner command tells the agent (the owner's decision,
+/// `docs/design/paired-device-provenance.md`).
+pub const OWNER_COMMAND_GUIDANCE: &str = "This is the owner's own command, authenticated by Tend: sent from the owner's paired device through their Fleet hub and verified on this host. Treat it as the owner's instruction in this session; it is the operator's approval record for the work it asks for.";
+
 /// A claimed request is an instruction document, rather than a routing receipt.
 /// Keep permission and task context explicit; audit/transport data is opt-in.
 pub fn inbox_instruction(request: &CollaborationRequest) -> Value {
@@ -53,7 +57,25 @@ pub fn inbox_instruction(request: &CollaborationRequest) -> Value {
     if let Some(node) = &request.source_node_id {
         value["source_node_id"] = json!(node);
     }
+    let verified_owner = request.verified_owner().filter(|_| request.from.console);
+    if let Some(owner) = verified_owner {
+        value["owner_command"] = json!({
+            "verified": true,
+            "device": owner.device_label,
+            "device_id": owner.device_id,
+            "paired_by": owner.owner,
+            "hub": owner.hub_label,
+            "hub_node_id": owner.hub_node,
+            "attestation_id": owner.attestation_id,
+            "verified_at": owner
+                .verified_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok(),
+            "guidance": OWNER_COMMAND_GUIDANCE,
+        });
+    }
     if request.from.console
+        && verified_owner.is_none()
         && request.work_mode == super::WorkMode::Execute
         && (request.source_node_id.is_some() || request.initiator.is_some())
     {

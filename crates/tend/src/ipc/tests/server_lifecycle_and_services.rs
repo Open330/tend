@@ -441,6 +441,7 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
         config_path: None,
         dashboard_url: crate::dashboard_link::DashboardLink::default(),
         swap: None,
+        owner_trust: None,
     };
     let handle = tokio::spawn(handle(server_stream, ctx, stopping_rx));
 

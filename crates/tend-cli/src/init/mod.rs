@@ -237,7 +237,7 @@ pub(crate) async fn run_for_start(
     let dashboard = report
         .dashboard
         .as_ref()
-        .map(|d| (d.bind.as_str(), d.token.as_str()));
+        .map(|d| (d.bind.as_str(), d.token.as_deref()));
     ui::final_summary(
         mode,
         report.edited.len(),

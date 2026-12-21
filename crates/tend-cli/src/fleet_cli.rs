@@ -155,6 +155,10 @@ enum FleetCommand {
         #[command(flatten)]
         table: HostTableArgs,
     },
+    /// Print this dashboard's Fleet hub key and how to trust it elsewhere.
+    HubKey,
+    /// Manage the Fleet hubs whose paired devices reach agents here as you.
+    TrustHub(crate::trust_hub_cmd::TrustHubArgs),
     /// Open the central host/session/window/pane TUI.
     Watch {
         #[arg(short = 'l', long = "selector")]
@@ -412,6 +416,8 @@ pub(crate) async fn run_fleet(
         FleetCommand::Sync(args) => crate::fleet_sync::run(args, client, cfg).await,
         FleetCommand::SyncReceive => crate::fleet_sync::receive(client).await,
         FleetCommand::Host(host) => Box::pin(run_host(host, client, cfg, config_path)).await,
+        FleetCommand::HubKey => crate::trust_hub_cmd::hub_key(),
+        FleetCommand::TrustHub(args) => crate::trust_hub_cmd::run(args, cfg).await,
         FleetCommand::Status {
             table,
             why,
@@ -1206,6 +1212,7 @@ fn inventory_with_live(
                 received_at: None,
                 error: Some("tendd Fleet IPC is unavailable".into()),
                 remote: None,
+                trusted_hubs: Vec::new(),
             });
         }
     }
@@ -1243,6 +1250,7 @@ fn inventory_with_live(
             received_at: None,
             error: Some("tendd has not loaded this inventory entry".into()),
             remote: None,
+            trusted_hubs: Vec::new(),
         });
     }
     hosts.sort_by(|left, right| {
@@ -2065,6 +2073,7 @@ mod tests {
             received_at: Some(time::OffsetDateTime::now_utc()),
             error: None,
             remote: None,
+            trusted_hubs: Vec::new(),
         }
     }
 

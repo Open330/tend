@@ -45,6 +45,9 @@ pub(super) struct ServerCtx {
     pub(super) config_path: Option<PathBuf>,
     pub(super) dashboard_url: crate::dashboard_link::DashboardLink,
     pub(super) swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
+    /// Where this daemon reads its node id and the Fleet hubs it trusts for
+    /// owner attestations; `None` refuses every attested request.
+    pub(super) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
 }
 
 /// Per-connection state that outlives one request.
@@ -450,6 +453,7 @@ fn route<'a>(
         | RequestBody::CollaborationIssueHandle { .. }
         | RequestBody::CollaborationSetIdentity { .. }
         | RequestBody::CollaborationSend { .. }
+        | RequestBody::CollaborationFollowupAttested { .. }
         | RequestBody::CollaborationTurnBoundaryOffer { .. }
         | RequestBody::CollaborationInbox { .. }
         | RequestBody::CollaborationPurpose { .. }

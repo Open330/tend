@@ -79,6 +79,7 @@ pub mod launch_identity;
 pub mod metrics;
 pub mod notify;
 pub mod orchestration;
+pub mod owner_attestation;
 #[doc(hidden)]
 pub mod pane_process;
 pub mod paths;

@@ -4850,6 +4850,7 @@ mod tests {
                 owned_tasks: Vec::new(),
                 projects: tend::home_board::ProjectObservation::default(),
             }),
+            trusted_hubs: Vec::new(),
         }
     }
 

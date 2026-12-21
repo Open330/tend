@@ -1403,6 +1403,7 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
             received_at: Some(OffsetDateTime::now_utc()),
             error: None,
             remote: None,
+            trusted_hubs: Vec::new(),
         })
         .await;
     let mut production = fleet_store.snapshot().await.hosts[0].clone();

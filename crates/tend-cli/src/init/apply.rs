@@ -45,7 +45,7 @@ pub struct ApplyReport {
 
 #[derive(Debug, Clone)]
 pub struct DashboardInfo {
-    pub token: String,
+    pub token: Option<String>,
     pub bind: String,
 }
 
@@ -683,8 +683,9 @@ pub fn render_dry_run(plan: &Plan) -> String {
             Action::SourceTmuxConf { path } => {
                 let _ = writeln!(s, "  ⟳ tmux source-file {}", path.display());
             }
-            Action::PrintDashboard { bind, .. } => {
-                let _ = writeln!(s, "  ✓ dashboard token generated; URL: http://{bind}/");
+            Action::PrintDashboard { bind, token } => {
+                let what = if token.is_some() { "generated" } else { "kept" };
+                let _ = writeln!(s, "  ✓ dashboard token {what}; URL: http://{bind}/");
             }
         }
     }

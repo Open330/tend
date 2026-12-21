@@ -620,6 +620,12 @@ pub struct CollaborationProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_evidence: Option<CollaborationPaneEvidence>,
     pub origin_match: CollaborationOriginMatch,
+    /// The owner's paired device, verified by this daemon from a Fleet hub's
+    /// signed attestation (`docs/design/paired-device-provenance.md`). Set
+    /// only by the attested follow-up request; honoured only on the row it
+    /// was committed on ([`CollaborationRequest::verified_owner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Box<crate::owner_attestation::VerifiedOwner>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1785,6 +1791,17 @@ pub struct CollaborationRequest {
 }
 
 impl CollaborationRequest {
+    /// The owner's verified paired device that sent this request, when this
+    /// daemon verified it for this very row. A row copied from it under
+    /// another id carries none.
+    #[must_use]
+    pub fn verified_owner(&self) -> Option<&crate::owner_attestation::VerifiedOwner> {
+        self.provenance
+            .as_ref()
+            .and_then(|provenance| provenance.owner.as_deref())
+            .filter(|owner| owner.stamps(&self.id))
+    }
+
     fn expire_worker_delivery(&mut self, reason: &str) {
         self.status = RequestStatus::Expired;
         self.append_update(
@@ -4630,7 +4647,16 @@ impl CollaborationStore {
                 .get(&id)
                 .or_else(|| other_shape.as_ref().and_then(|other| requests.get(other)))
             {
-                let same = dispatch_matches(existing, &from, &to, &input, &body);
+                // An attested follow-up is the same request only as the row
+                // committed under that same attestation.
+                let attested = provenance.as_ref().and_then(|p| p.owner.as_ref());
+                let same = dispatch_matches(existing, &from, &to, &input, &body)
+                    && attested.is_none_or(|owner| {
+                        existing.verified_owner().is_some_and(|stamped| {
+                            stamped.attestation_id == owner.attestation_id
+                                && stamped.hub_node == owner.hub_node
+                        })
+                    });
                 return if same {
                     Ok(existing.clone())
                 } else {
@@ -4743,6 +4769,13 @@ impl CollaborationStore {
                 slot: Some(slot),
                 ..Default::default()
             }
+        });
+        // A verified owner stamp names the row it is committed on.
+        let provenance = provenance.map(|mut provenance| {
+            if let Some(owner) = provenance.owner.as_mut() {
+                owner.request_id.clone_from(&id);
+            }
+            provenance
         });
         let mut request = CollaborationRequest {
             sender_follow,

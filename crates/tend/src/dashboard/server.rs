@@ -196,6 +196,10 @@ pub struct AppState {
     /// Push notifications to paired iOS devices (`[dashboard.push]`); off
     /// unless configured.
     pub(in crate::dashboard) push: Arc<super::push::Push>,
+    /// This dashboard's Fleet hub key and node id, for owner attestations
+    /// on paired devices' follow-ups (`owner_attestation`). `None`: devices'
+    /// follow-ups go unverified. tendd sets the user's data directory.
+    pub(in crate::dashboard) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
     /// The redaction middleware's read and write slots
     /// ([`REDACTION_SLOTS`], [`WRITE_SLOTS`]); a test swaps in its own.
     pub(super) redaction_slots: (
@@ -229,6 +233,9 @@ pub struct DashboardRuntimeConfig {
     /// Pipeline runs, automation rules, swap health and the backlog for
     /// Home's board (`GET /api/home`); absent ones leave their part empty.
     pub home: Option<crate::home_board::HomeSources>,
+    /// Where the Fleet hub key and node id live, for owner attestations
+    /// (`owner_attestation`); `None` sends devices' follow-ups unverified.
+    pub owner_trust: Option<crate::owner_attestation::TrustPaths>,
     /// Set to this dashboard's address once it is listening, and cleared
     /// when it stops: the address tendd names on `hello` when nothing more
     /// specific is configured.
@@ -273,6 +280,7 @@ impl AppState {
             task_finish: None,
             tend_socket: None,
             push: super::push::Push::off(None),
+            owner_trust: None,
             reviews: crate::review::ReviewStore::unavailable("review items are served by tendd"),
             work_store: Arc::new(tokio::sync::Mutex::new(WorkStore::memory())),
             agents_by_state_cache: Arc::new(tokio::sync::Mutex::new(AgentsByStateCache::default())),
@@ -482,6 +490,7 @@ pub fn router(state: AppState) -> Router {
         .merge(super::devices::admin_routes())
         .merge(super::external::external_admin_routes())
         .merge(super::external_work::routes::admin_routes())
+        .merge(super::trusted_hubs::admin_routes())
         .route("/api/panes/{pane}/prompt", post(pane_prompt_handler))
         .route("/api/fleet/{host}/command", post(fleet_command_handler))
         .route("/api/panes/{pane}/abort", post(pane_abort_handler))
@@ -721,6 +730,14 @@ pub async fn serve(
         .with_stats_config(runtime.stats_config)
         .with_message_skills(runtime.message_skills)
         .with_fleet(runtime.fleet);
+    // The Fleet hub key exists from the start, so `tend fleet hub-key` can
+    // print it before the first follow-up is signed.
+    if let Some(paths) = &runtime.owner_trust {
+        if let Err(error) = crate::owner_attestation::HubKey::load_or_create(paths) {
+            tracing::warn!(%error, "no Fleet hub key; paired devices' follow-ups go unverified");
+        }
+    }
+    state.owner_trust = runtime.owner_trust.map(Arc::new);
     state.task_launcher = runtime.task_launcher;
     state.home_sources = runtime.home.unwrap_or_default();
     state.tend_socket = runtime.socket_path;
@@ -4670,6 +4687,7 @@ mod tests {
             received_at: None,
             error: None,
             remote: None,
+            trusted_hubs: Vec::new(),
         }
     }
 

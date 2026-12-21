@@ -40,6 +40,8 @@ pub struct Server {
     /// Daemon-owned swap jobs; `None` when the daemon could not take its
     /// job store, in which case every swap request is refused.
     pub(super) swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
+    /// Owner attestations ([`Self::with_owner_trust`]); `None` refuses them.
+    pub(super) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
     pub(super) handler_limit: usize,
     pub(super) endpoint_check: Duration,
 }
@@ -74,6 +76,7 @@ impl Server {
             config_path: self.config_path.clone(),
             dashboard_url: self.dashboard_url.clone(),
             swap: self.swap.clone(),
+            owner_trust: self.owner_trust.clone(),
         }
     }
 
@@ -115,6 +118,7 @@ impl Server {
             config_path: None,
             dashboard_url: crate::dashboard_link::DashboardLink::default(),
             swap: None,
+            owner_trust: None,
             handler_limit: MAX_INFLIGHT_HANDLERS,
             endpoint_check: ENDPOINT_CHECK_INTERVAL,
         }
@@ -162,6 +166,15 @@ impl Server {
 
     /// Where a person opens this host's dashboard, told to clients on
     /// `hello`.
+    /// Verify owner attestations from Fleet hubs against these files
+    /// (`owner_followup_attested_v1`). tendd passes the user's data
+    /// directory; tests pass their own.
+    #[must_use]
+    pub fn with_owner_trust(mut self, paths: Option<crate::owner_attestation::TrustPaths>) -> Self {
+        self.owner_trust = paths.map(Arc::new);
+        self
+    }
+
     #[must_use]
     pub fn with_dashboard_url(mut self, url: crate::dashboard_link::DashboardLink) -> Self {
         self.dashboard_url = url;

@@ -381,6 +381,9 @@ pub(in crate::dashboard) struct Devices {
     /// Test-only: holds hand-offs between their audit and authorization.
     #[cfg(test)]
     followup_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
+    /// Test-only: holds authorized hand-offs before they are signed.
+    #[cfg(test)]
+    attest_gate: Mutex<Option<Arc<followup::HandoffGate>>>,
 }
 
 fn sha256(value: &str) -> [u8; 32] {
@@ -475,6 +478,8 @@ impl Devices {
             streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
+            #[cfg(test)]
+            attest_gate: Mutex::default(),
         })
     }
 
@@ -496,6 +501,8 @@ impl Devices {
             streams: events::Slots::default(),
             #[cfg(test)]
             followup_gate: Mutex::default(),
+            #[cfg(test)]
+            attest_gate: Mutex::default(),
         });
         if let Some(path) = path.filter(|path| path.exists()) {
             let (storage, stored) =
@@ -512,6 +519,23 @@ impl Devices {
             *devices.followup_list() = followups;
         }
         Ok(devices)
+    }
+
+    /// Sign for a device that holds `operate` now, under the lock that
+    /// removes or limits devices: a device removed or limited before this
+    /// returns gets nothing signed. `sign` sees the device as it is.
+    pub(in crate::dashboard) fn attest_operate<T>(
+        &self,
+        device_id: &str,
+        sign: impl FnOnce(&Device) -> Option<T>,
+    ) -> Option<T> {
+        let _transition = self.transition();
+        let registry = self.registry();
+        let device = registry
+            .devices
+            .iter()
+            .find(|device| device.id == device_id && device.scope == Scope::Operate)?;
+        sign(device)
     }
 
     fn transition(&self) -> std::sync::MutexGuard<'_, ()> {

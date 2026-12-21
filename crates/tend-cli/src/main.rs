@@ -58,6 +58,7 @@ mod task_start;
 mod theme;
 mod time_range;
 mod timeline;
+mod trust_hub_cmd;
 mod upgrade;
 mod watch;
 mod work_backlog;

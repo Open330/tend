@@ -117,6 +117,7 @@ fn base_host(alias: &str, cfg: &FleetHostConfig, fleet_enabled: bool) -> FleetHo
         received_at: None,
         error: None,
         remote: None,
+        trusted_hubs: Vec::new(),
     }
 }
 
@@ -295,6 +296,7 @@ fn local_host(
         received_at: Some(now),
         error: identity_error,
         remote: Some(remote),
+        trusted_hubs: Vec::new(),
     }
 }
 
@@ -724,6 +726,30 @@ impl LocalTask {
                 match self
                     .client
                     .collaboration_send_or_refusal(&origin, &target, &request)
+                    .await
+                {
+                    Ok(Ok(request)) => Ok(FleetCommandResult::collaboration_request(request)),
+                    Ok(Err((refusal, message))) => {
+                        Err(refusal.fleet_error(&refusal.fleet_message(&message)))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            FleetOperation::CollaborationFollowupAttested {
+                pane,
+                input,
+                attestation,
+            } => {
+                exact_local_backend(&self.backends, &pane).await?;
+                audit_operation(
+                    LOCAL_HOST_ALIAS,
+                    "collaboration_followup_attested",
+                    input.text.len(),
+                );
+                let origin = fleet_collaboration_origin(&pane, true);
+                match self
+                    .client
+                    .collaboration_followup_attested_or_refusal(&origin, &input, &attestation)
                     .await
                 {
                     Ok(Ok(request)) => Ok(FleetCommandResult::collaboration_request(request)),
@@ -2293,6 +2319,7 @@ impl HostTask {
                 host.tend_version = Some(hello.tend_version.clone());
                 host.protocol = Some(hello.fleet_protocol);
                 host.capabilities.clone_from(&hello.capabilities);
+                host.trusted_hubs.clone_from(&hello.trusted_hubs);
                 host.daemon_generation = hello.daemon_generation;
                 host.boot_id = Some(hello.boot_id.clone());
                 host.latency_ms = Some(latency_ms);
@@ -2427,6 +2454,21 @@ impl HostTask {
                             "host '{}' cannot address one agent session (no {}); upgrade tend on that host; nothing was sent",
                             self.alias,
                             tend::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY,
+                        )));
+                        continue;
+                    }
+                    // An attested follow-up goes only to a relay that hands
+                    // it to a daemon that verifies it.
+                    if matches!(
+                        command.operation,
+                        FleetOperation::CollaborationFollowupAttested { .. }
+                    ) && !connected.hello.capabilities.iter().any(|capability| {
+                        capability == tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY
+                    }) {
+                        let _ = command.reply.send(Err(format!(
+                            "host '{}' cannot verify an owner attestation (no {}); nothing was sent",
+                            self.alias,
+                            tend::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
                         )));
                         continue;
                     }
@@ -2772,6 +2814,14 @@ impl HostTask {
                             );
                             if request.task_contract.is_some() || request.supersedes_request_id.is_some() { RelayRequest::CollaborationSendContract {request_id:id,pane,request,session} } else { RelayRequest::CollaborationSend { request_id: id, pane, request, session } }
                         }
+                        FleetOperation::CollaborationFollowupAttested { pane, input, attestation } => {
+                            audit_operation(&self.alias, "collaboration_followup_attested", input.text.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::CollaborationFollowupAttested { request_id: id, pane, input, attestation }
+                        }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);
                             pending.insert(
@@ -2940,6 +2990,7 @@ impl HostTask {
             RelayFrame::Snapshot {
                 request_id,
                 snapshot,
+                trusted_hubs,
             } => {
                 let observed = snapshot.observed_at;
                 let revision = snapshot.revision;
@@ -2958,6 +3009,9 @@ impl HostTask {
                     host.last_seen_at = Some(observed);
                     host.received_at = Some(OffsetDateTime::now_utc());
                     host.error = None;
+                    if let Some(hubs) = trusted_hubs {
+                        host.trusted_hubs = hubs;
+                    }
                 };
                 if changed {
                     connected.decision_reuse.invalidate();
@@ -4026,6 +4080,7 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
+            trusted_hubs: Vec::new(),
         };
         let claim = FleetOperation::CollaborationClaim { pane: pane.clone() };
         let list = FleetOperation::CollaborationMailbox {
@@ -4060,6 +4115,7 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
+            trusted_hubs: Vec::new(),
         }
     }
 
@@ -4158,6 +4214,7 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
+            trusted_hubs: Vec::new(),
         };
         let older = hello(&[FLEET_DECISION_QUEUE_CAPABILITY]);
         let current = hello(FLEET_CAPABILITIES);
@@ -4443,6 +4500,7 @@ mod tests {
             boot_id: "boot".into(),
             backends: Vec::new(),
             server_time: OffsetDateTime::now_utc(),
+            trusted_hubs: Vec::new(),
         };
         let keys = FleetOperation::SendKeys {
             pane: pane.clone(),

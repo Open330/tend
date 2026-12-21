@@ -337,7 +337,19 @@ impl Client {
             "target": target,
             "request": request,
         });
-        let resp = self.call(&req).await?;
+        self.send_or_refusal(&req).await
+    }
+
+    /// A send-shaped call whose definite mailbox refusal is typed
+    /// ([`Self::collaboration_send_or_refusal`]).
+    async fn send_or_refusal(
+        &self,
+        req: &serde_json::Value,
+    ) -> Result<
+        Result<CollaborationRequest, (collaboration::refusal::SendRefusal, String)>,
+        RuntimeError,
+    > {
+        let resp = self.call(req).await?;
         if !resp["ok"].as_bool().unwrap_or(false) {
             // A daemon that predates `error_code` is read by the exact start
             // of its own message.
@@ -374,6 +386,47 @@ impl Client {
         });
         let resp = self.call_checked(&req).await?;
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
+    }
+
+    /// `owner_followup_attested_v1`: hand a hub-signed follow-up to this
+    /// daemon, which verifies it and builds the request itself.
+    pub async fn collaboration_followup_attested(
+        &self,
+        origin: &CollaborationOrigin,
+        input: &crate::owner_attestation::FollowupInput,
+        attestation: &crate::owner_attestation::Attestation,
+    ) -> Result<CollaborationRequest, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_followup_attested",
+            "origin": origin,
+            "input": input,
+            "attestation": attestation,
+        });
+        let resp = self.call_checked(&req).await?;
+        serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
+    }
+
+    /// [`Self::collaboration_followup_attested`], with the mailbox's
+    /// definite refusal typed as for an ordinary send
+    /// ([`Self::collaboration_send_or_refusal`]).
+    pub async fn collaboration_followup_attested_or_refusal(
+        &self,
+        origin: &CollaborationOrigin,
+        input: &crate::owner_attestation::FollowupInput,
+        attestation: &crate::owner_attestation::Attestation,
+    ) -> Result<
+        Result<CollaborationRequest, (collaboration::refusal::SendRefusal, String)>,
+        RuntimeError,
+    > {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "collaboration_followup_attested",
+            "origin": origin,
+            "input": input,
+            "attestation": attestation,
+        });
+        self.send_or_refusal(&req).await
     }
 
     /// Ask for turn-boundary offers of user-authorized work for `origin`.

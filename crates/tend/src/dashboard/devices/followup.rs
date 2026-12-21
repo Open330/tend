@@ -46,7 +46,7 @@
 //! handed off; the audit names its size, never the text.
 use super::{storage::Storage, Device, DeviceAuth, Devices, Scope};
 use crate::collaboration::refusal::SendRefusal;
-use crate::collaboration::{NewRequest, RequestKind, RequestStatus, WorkMode};
+use crate::collaboration::{NewRequest, RequestStatus};
 use crate::dashboard::server::AppState;
 use crate::fleet::{FleetHostSnapshot, FleetHostState, FleetOperation, HostAccessMode};
 use crate::topology::PaneKey;
@@ -121,6 +121,23 @@ pub(in crate::dashboard) enum Reason {
     AuditUnavailable,
 }
 
+/// Whether the host's daemon verified who sent a follow-up
+/// (`docs/design/paired-device-provenance.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::dashboard) enum Provenance {
+    /// Sent with this dashboard's owner attestation; not yet confirmed by
+    /// a request the host stamped as verified for this follow-up.
+    Pending,
+    /// Handed off as the owner's command from this device, verified by the
+    /// host against this dashboard's Fleet hub key.
+    Verified,
+    /// Handed off as today's console message: the host does not verify an
+    /// attestation (`host_unsupported`) or does not trust this hub
+    /// (`hub_not_trusted`), or this dashboard has no hub key.
+    Unverified,
+}
+
 /// One follow-up. `Debug` leaves the text out.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(in crate::dashboard) struct Followup {
@@ -170,6 +187,12 @@ pub(in crate::dashboard) struct Followup {
     #[serde(default)]
     pub delivered_at: Option<i64>,
     pub expires_at: i64,
+    /// How it was handed off ([`Provenance`]); `None` before hand-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// Why it went unverified, for the person to act on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_reason: Option<String>,
     /// The host refused it for another agent's hold on the same files:
     /// it waits, with its text, to be offered again. Stored with phase
     /// `reserving` ([`Followup::stored`]), which a tendd that predates it
@@ -561,6 +584,24 @@ impl Devices {
     #[cfg(test)]
     fn handoff_gate(&self) -> Option<Arc<HandoffGate>> {
         self.followup_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::dashboard) fn hold_followup_attestations(&self) -> Arc<HandoffGate> {
+        let gate = Arc::new(HandoffGate::default());
+        *self
+            .attest_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    #[cfg(test)]
+    fn attest_gate(&self) -> Option<Arc<HandoffGate>> {
+        self.attest_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1017,6 +1058,12 @@ pub(in crate::dashboard) fn view(followup: &Followup) -> Value {
     if let Some(reason) = followup.reason {
         out["reason"] = json!(reason);
     }
+    if let Some(provenance) = followup.provenance {
+        out["provenance"] = json!(provenance);
+    }
+    if let Some(why) = &followup.provenance_reason {
+        out["provenance_reason"] = json!(why);
+    }
     if let Some(detail) = &followup.detail {
         // An older tendd stored the host's whole overlap message.
         out["detail"] =
@@ -1342,6 +1389,8 @@ fn new_followup(
         updated_at: at,
         delivered_at: None,
         expires_at: at + TTL,
+        provenance: None,
+        provenance_reason: None,
         conflict: None,
         next_check_at: None,
         checks: 0,
@@ -1411,7 +1460,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         if before.next_check_at.is_some_and(|at| now_unix() < at) {
             return Some(before);
         }
-        follow(fleet, &mut after).await;
+        follow(fleet, &mut after, hub_node(state).as_ref()).await;
         schedule_check(&before, &mut after);
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
@@ -1445,7 +1494,7 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
         while after.handed_off() && tokio::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if let Lookup::Found(request) = lookup(fleet, &after).await {
-                read_back(&mut after, &request);
+                read_back(&mut after, &request, hub_node(state).as_ref());
             }
         }
     }
@@ -1556,27 +1605,119 @@ async fn hand_off(state: &AppState, after: &mut Followup, target: &Target) -> Op
     Some(authorized)
 }
 
-/// The mailbox request a follow-up becomes: the person's instruction to the
-/// session that already owns its folder. It is an ordinary execute request
-/// that expects a reply, so it takes the normal reservation path — checked
-/// against other agents' open execute reservations when it is accepted,
-/// rebound or adopted, and holding a reservation until the session replies.
-/// Approval to send a follow-up to one session therefore never overrides
-/// another agent's hold on the same files. The follow-up succeeds once it is
-/// delivered (claimed or woken); the dashboard does not wait for the reply,
-/// which is only there so the reservation lasts while the session works.
-/// The body is unchanged from before, so it fits the same message limit.
+/// The mailbox request an unverified follow-up becomes
+/// ([`crate::owner_attestation::followup_request`]): the person's
+/// instruction to the session that already owns its folder, an ordinary
+/// execute request that expects a reply, so it takes the normal reservation
+/// path and never overrides another agent's hold. The follow-up succeeds
+/// once it is delivered (claimed or woken); the dashboard does not wait for
+/// the reply. A verified one is built by the host's daemon from the same
+/// function, with its verified sender in the body.
 fn followup_request(dispatch_id: &str, label: &str, text: &str) -> NewRequest {
-    NewRequest {
-        dispatch_id: Some(dispatch_id.to_owned()),
-        kind: RequestKind::Task,
-        body: format!("Follow-up from the person, sent through {label}:\n\n{text}"),
-        expects_reply: true,
-        notify: Some(true),
-        work_mode: WorkMode::Execute,
-        allow_path_overlap: false,
-        ..NewRequest::default()
-    }
+    crate::owner_attestation::followup_request(
+        dispatch_id,
+        format!("Follow-up from the person, sent through {label}:\n\n{text}"),
+    )
+}
+
+/// How a follow-up is handed off: attested, or as today's console message
+/// and why. Chosen before anything is sent; a refused attestation is never
+/// resent unverified.
+enum Route {
+    Attested(Box<FleetOperation>),
+    Unverified(&'static str),
+    /// The device lost `operate` after the hand-off was authorized.
+    Revoked,
+}
+
+/// The attested route, when this dashboard has a hub key and the host is
+/// this machine, or a host whose relay verifies attestations and trusts
+/// this hub. The attestation is signed while the device still holds
+/// `operate`, under the device lock.
+fn route(
+    state: &AppState,
+    hosts: &[FleetHostSnapshot],
+    followup: &Followup,
+    key: &PaneKey,
+    text: &str,
+) -> Route {
+    use crate::owner_attestation as oa;
+    let Some(paths) = state.owner_trust.as_deref() else {
+        return Route::Unverified("hub_key_unavailable");
+    };
+    let Ok(hub_node) = crate::fleet::load_or_create_node_id(&paths.node_id) else {
+        return Route::Unverified("hub_key_unavailable");
+    };
+    let audience = if followup.local {
+        hub_node.clone()
+    } else {
+        let Some(node) = followup.node.clone() else {
+            return Route::Unverified("host_unsupported");
+        };
+        let Some(host) = hosts.iter().find(|host| {
+            !host.local && host.alias == followup.host && host.node_id.as_ref() == Some(&node)
+        }) else {
+            return Route::Unverified("host_unsupported");
+        };
+        if !host
+            .capabilities
+            .iter()
+            .any(|capability| capability == oa::FLEET_FOLLOWUP_CAPABILITY)
+        {
+            return Route::Unverified("host_unsupported");
+        }
+        if !host.trusted_hubs.contains(&hub_node) {
+            return Route::Unverified("hub_not_trusted");
+        }
+        node
+    };
+    let Ok(hub) = oa::HubKey::load_or_create(paths) else {
+        return Route::Unverified("hub_key_unavailable");
+    };
+    let issuer_label = crate::fleet::local_hostname().unwrap_or_else(|| "this dashboard".into());
+    let input = oa::FollowupInput {
+        session: followup.session_id.clone(),
+        dispatch_id: followup.id.clone(),
+        text: text.to_owned(),
+    };
+    let signed = state.devices.attest_operate(&followup.device, |device| {
+        let now = now_unix();
+        let owner = device
+            .approved_by
+            .email
+            .clone()
+            .or_else(|| device.approved_by.subject.clone())
+            .unwrap_or_else(|| format!("the dashboard {} holder", device.approved_by.credential));
+        Some(hub.sign(&oa::Claims {
+            v: oa::VERSION,
+            op: oa::AttestedOp::Followup,
+            jti: input.dispatch_id.clone(),
+            issuer_node: hub_node.clone(),
+            issuer_label: issuer_label.clone(),
+            audience_node: audience.clone(),
+            device_id: device.id.clone(),
+            device_label: Device::label(&device.name, &device.id),
+            owner,
+            scope: device.scope.as_str().to_owned(),
+            iat: now,
+            exp: now + oa::LIFETIME_SECS,
+            request_id: input.dispatch_id.clone(),
+            session: Some(input.session.clone()),
+            content_sha256: oa::content_digest(&input.text),
+            scope_sha256: None,
+            decision: None,
+            generation: None,
+        }))
+    });
+    // The device lost `operate` since it was authorized: nothing is sent.
+    let Some(attestation) = signed else {
+        return Route::Revoked;
+    };
+    Route::Attested(Box::new(FleetOperation::CollaborationFollowupAttested {
+        pane: key.clone(),
+        input,
+        attestation,
+    }))
 }
 
 /// Send an authorized follow-up into its session's mailbox on its host,
@@ -1590,19 +1731,60 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         unknown(followup, "the hand-off lost its text or pane; not sent");
         return;
     };
-    let label = actor(state, &followup.device)["by"]
-        .as_str()
-        .unwrap_or("a paired device")
-        .to_owned();
-    let request = followup_request(&followup.id, &label, &text);
-    let operation = FleetOperation::CollaborationSend {
-        pane: key,
-        request: Box::new(request),
-        session: Some(followup.session_id.clone()),
+    #[cfg(test)]
+    if let Some(gate) = state.devices.attest_gate() {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+    let hosts = fleet.store.snapshot_selected(None).await.hosts;
+    let mut chosen = route(state, &hosts, followup, &key, &text);
+    if matches!(chosen, Route::Unverified("hub_not_trusted")) {
+        // The host's trust list may have changed since its last snapshot
+        // (an enrolment on a long-lived connection): look once more.
+        let _ = on_node(fleet, followup, FleetOperation::Refresh, READ_TIMEOUT).await;
+        let hosts = fleet.store.snapshot_selected(None).await.hosts;
+        chosen = route(state, &hosts, followup, &key, &text);
+    }
+    let operation = match chosen {
+        Route::Attested(operation) => {
+            followup.provenance = Some(Provenance::Pending);
+            followup.provenance_reason = None;
+            *operation
+        }
+        Route::Revoked => {
+            followup.fail(Reason::Revoked, REVOKED);
+            return;
+        }
+        Route::Unverified(why) => {
+            // Every route rechecks `operate` under the device lock, as the
+            // attested one does when it signs.
+            if state
+                .devices
+                .attest_operate(&followup.device, |_| Some(()))
+                .is_none()
+            {
+                followup.fail(Reason::Revoked, REVOKED);
+                return;
+            }
+            followup.provenance = Some(Provenance::Unverified);
+            followup.provenance_reason = Some(why.to_owned());
+            let label = actor(state, &followup.device)["by"]
+                .as_str()
+                .unwrap_or("a paired device")
+                .to_owned();
+            FleetOperation::CollaborationSend {
+                pane: key,
+                request: Box::new(followup_request(&followup.id, &label, &text)),
+                session: Some(followup.session_id.clone()),
+            }
+        }
     };
+    let hub = hub_node(state);
     match on_node(fleet, followup, operation, SEND_TIMEOUT).await {
         Ok(result) if result.accepted => match result.collaboration_request {
-            Some(request) if is_ours(followup, &request) => read_back(followup, &request),
+            Some(request) if is_ours(followup, &request) => {
+                read_back(followup, &request, hub.as_ref());
+            }
             Some(_) => unknown(
                 followup,
                 "the host answered with another request; not sent again",
@@ -1619,7 +1801,12 @@ async fn dispatch(state: &AppState, fleet: &crate::fleet::FleetRuntime, followup
         // The host's mailbox refused it before storing anything: definite.
         // Another agent's hold may end, so it waits; never past it.
         Err(error) => match SendRefusal::from_fleet_error(&error) {
-            Some(SendRefusal::PathOverlap) => wait_on_conflict(followup, text),
+            Some(SendRefusal::PathOverlap) => {
+                // Routed (and signed, if attested) afresh when offered again.
+                followup.provenance = None;
+                followup.provenance_reason = None;
+                wait_on_conflict(followup, text);
+            }
             Some(SendRefusal::ExecuteUnreserved) => followup.fail(
                 Reason::HostRefused,
                 "the host could not reserve the files this session would change (it may not know the session's folder yet); nothing was delivered",
@@ -1803,8 +1990,13 @@ fn is_ours(followup: &Followup, request: &crate::collaboration::CollaborationReq
 /// The host's request for this follow-up (see [`is_ours`]), checked before
 /// it counts: it must name this follow-up's session, or nothing is
 /// concluded from it.
-fn read_back(followup: &mut Followup, request: &crate::collaboration::CollaborationRequest) {
+fn read_back(
+    followup: &mut Followup,
+    request: &crate::collaboration::CollaborationRequest,
+    hub: Option<&crate::fleet::NodeId>,
+) {
     if request.to.agent_session_id == followup.session_id {
+        confirm_provenance(followup, request, hub);
         observe(followup, request);
     } else {
         unknown(
@@ -1817,16 +2009,54 @@ fn read_back(followup: &mut Followup, request: &crate::collaboration::Collaborat
     }
 }
 
+/// This dashboard's Fleet node: the hub a verified follow-up must name.
+fn hub_node(state: &AppState) -> Option<crate::fleet::NodeId> {
+    let paths = state.owner_trust.as_deref()?;
+    crate::fleet::load_or_create_node_id(&paths.node_id).ok()
+}
+
+/// A pending attested follow-up is verified only when the host's request
+/// carries the stamp for this very attestation: its id, this hub, this
+/// device. A request without it (or with another) was not verified.
+pub(in crate::dashboard) fn confirm_provenance(
+    followup: &mut Followup,
+    request: &crate::collaboration::CollaborationRequest,
+    hub: Option<&crate::fleet::NodeId>,
+) {
+    let matches = request.verified_owner().is_some_and(|owner| {
+        owner.attestation_id == followup.id
+            && Some(&owner.hub_node) == hub
+            && owner.device_id == followup.device
+    });
+    match followup.provenance {
+        // Pending, or not yet recorded (the dashboard stopped between the
+        // send and storing its outcome): the host's stamp decides.
+        Some(Provenance::Pending) | None if matches => {
+            followup.provenance = Some(Provenance::Verified);
+            followup.provenance_reason = None;
+        }
+        Some(Provenance::Pending) => {
+            followup.provenance = Some(Provenance::Unverified);
+            followup.provenance_reason = Some("host_did_not_record".into());
+        }
+        _ => {}
+    }
+}
+
 /// A follow-up that may be on its host: settle it by what the host says
 /// about its request; it is never sent again from here. The session is
 /// looked at first, so a request still unread after the session was seen
 /// gone was never read.
-async fn follow(fleet: &crate::fleet::FleetRuntime, followup: &mut Followup) {
+async fn follow(
+    fleet: &crate::fleet::FleetRuntime,
+    followup: &mut Followup,
+    hub: Option<&crate::fleet::NodeId>,
+) {
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;
     match lookup(fleet, followup).await {
         Lookup::Found(request) => {
-            read_back(followup, &request);
+            read_back(followup, &request, hub);
             if followup.state == FollowupState::Accepted {
                 if let Some((reason, replacement)) = gone {
                     followup.fail(

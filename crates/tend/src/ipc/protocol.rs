@@ -874,6 +874,16 @@ pub(super) enum RequestBody {
         #[serde(default)]
         view: collaboration::CollaborationReadView,
     },
+    /// `owner_followup_attested_v1`: a paired device's follow-up, signed by
+    /// the Fleet hub that authenticated the device. Carries only what the
+    /// hub signed; the daemon verifies it against a hub this host trusts and
+    /// builds the request itself (`owner_attestation`). Its own kind, so an
+    /// older daemon refuses it rather than sending it unverified.
+    CollaborationFollowupAttested {
+        origin: CollaborationOrigin,
+        input: crate::owner_attestation::FollowupInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
     /// Queue a headless question. Returns the pending entry immediately;
     /// the answer lands in the store when the agent exits.
     AskSend {
