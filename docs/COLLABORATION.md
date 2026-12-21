@@ -113,6 +113,14 @@ the mailbox wake with the exact provider session. Inline delivery may reserve
 a claim before the provider receives the prompt. Missing timestamps mean
 evidence was unavailable.
 
+An interrupted request also carries `recovery.state` (`unlinked`,
+`unverified`, `open`, `answered` or `closed`) and `recovery.kind`. Only `open`
+means the linked item can be answered. Agent outputs never read the person's
+item, so they show at most `unverified`, or `answered` when a decision was
+recorded. Neither state approves other work. See
+[the recovery lifecycle design](design/recovery-lifecycle.md) for the
+invariants, transitions and manual choices.
+
 The launch UUID is persisted before creation, stamped on the new pane, and reused
 for the process-fenced worker grant. A renewable lease covers startup. Expiry
 after creation has been authorized is uncertain, not permission to spawn again.
@@ -546,9 +554,15 @@ considering a handoff. The check leaves the request open.
 `tend msg expire` never expires a request with an active interruption, even
 by `--request-id`: its recovery item decides the outcome. The operator hands
 these off. `tend review backlog --critical` lists the held P0 recoveries
-(`worker_launch_closed`, `binding_unavailable`) at any age. It is read-only and
-offers no retire or resend for them. Answer the linked item in
-`tend review queue --filter questions --limit 500`.
+(`worker_launch_closed`, `binding_unavailable`) at any age. It is read-only,
+never resends, and steps each row by its recovery state: only an `open` item
+is offered to answer (in `tend review queue --filter questions --limit 500`),
+and a retire preview appears only once a decision is recorded or the item
+closed, never for an execute request (`tend msg hold`). An older daemon sends
+no states, so linked rows read `unverified` and nothing is offered. The
+daemon's collaboration health separately counts active interruptions by state
+(`recovery_actions`). An older daemon omits that field, which means unknown,
+not zero. See [recovery lifecycle](design/recovery-lifecycle.md).
 
 ## Quiet progress and actionable notifications
 

@@ -303,9 +303,21 @@ alias는 live peer 사이에서 room-local unique이며 32자 이하 slug입니�
 중단이 진행 중인 요청은 `tend msg expire`로 만료되지 않습니다. `--request-id`로
 지정해도 마찬가지이며 결과는 복구 항목에서 정합니다. 인계는 운영자가 맡습니다.
 `tend review backlog --critical`은 보류된 P0 복구(`worker_launch_closed`,
-`binding_unavailable`)를 기간과 상관없이 보여 줍니다. 읽기 전용이며 정리나 재전송은
-제안하지 않습니다. 연결된 항목은 `tend review queue --filter questions --limit 500`에서
-답하세요.
+`binding_unavailable`)를 기간과 상관없이 보여 줍니다. 읽기 전용이고 재전송하지
+않으며, 줄마다 recovery 상태에 따라 단계를 정합니다. 답하라고 제시하는 것은 `open`
+항목뿐이고(`tend review queue --filter questions --limit 500`), retire 미리보기는
+결정이 기록되거나 항목이 닫힌 뒤에만, execute 요청이 아닐 때만 붙습니다(execute는
+`tend msg hold`). 이전 daemon은 상태를 보내지 않으므로 연결된 줄은 `unverified`로
+읽히고 아무것도 제시하지 않습니다.
+
+중단된 요청의 출력에는 `recovery.state`(`unlinked`, `unverified`, `open`, `answered`,
+`closed`)와 `recovery.kind`가 붙습니다. 답할 수 있는 상태는 `open`뿐입니다. 에이전트용
+출력은 사람에게 간 복구 항목을 읽지 않으므로 많아야 `unverified`까지만 보여 주고,
+결정이 기록된 경우에만 `answered`를 보여 줍니다. 어느 쪽도 다른 작업을 승인하지
+않습니다. daemon의 협업 health는 진행 중인 중단을 이 상태별로 나눠 셉니다
+(`recovery_actions`). 이전 daemon은 이 필드를 주지 않으며, 이는 0이 아니라 알 수 없음을
+뜻합니다. 불변 조건, 전이, 수동 선택은
+[recovery lifecycle 설계](design/recovery-lifecycle.md)를 보세요.
 
 에이전트가 아직 세션을 등록하지 않은 pane으로 보낸 요청이 5분 넘게 대기하면
 `tend doctor`가 24시간 적체와 별도로 일찍 경고합니다. 오래된 요청은 24시간 적체에도
