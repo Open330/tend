@@ -278,12 +278,37 @@ async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_i
 
     // A tendd that stopped after raising and before recording it raises
     // again at its next start: the same item, not a second one.
+    // The person answered the item meanwhile.
     state.devices.forget_alert_item(id);
+    let console = crate::collaboration::Participant::console(crate::collaboration::RoomId {
+        host: crate::collaboration::CONSOLE_PANE.into(),
+        socket: None,
+        window_id: crate::collaboration::CONSOLE_PANE.into(),
+    });
+    state
+        .collaboration
+        .reply(
+            &console,
+            item.as_str().unwrap(),
+            RequestStatus::Completed,
+            "looked at it".into(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     drop((app, state));
     let state = hub.start().await;
+    assert_eq!(
+        view(&state, &out["id"])["alert"]["raised"],
+        false,
+        "cut off"
+    );
     super::followup::reconcile(&state).await;
     assert_eq!(view(&state, &out["id"])["alert"]["item_id"], item);
-    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert!(
+        alerts(&state, &out["id"]).await.is_empty(),
+        "answered, not raised again"
+    );
 
     // A late reply still shows; no second alert.
     reply(
@@ -298,7 +323,7 @@ async fn no_reply_in_a_day_raises_one_alert_and_a_raise_cut_off_finds_the_same_i
     let late = view(&state, &out["id"]);
     assert_eq!(late["reply"]["reported_status"], "blocked", "{late}");
     assert_eq!(late["alert"]["cause"], "no_reply", "the one alert stands");
-    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+    assert!(alerts(&state, &out["id"]).await.is_empty());
     assert_eq!(hub.host.lock().unwrap().attempts, 1, "never sent again");
 }
 
@@ -492,4 +517,39 @@ async fn an_owed_alert_keeps_its_worker_with_follow_ups_off() {
     assert!(super::followup::spawn(off.clone()).is_some());
     super::followup::reconcile(&off).await;
     assert_eq!(alerts(&off, &out["id"]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_reply_without_a_report_is_the_agents_reply_claimed_or_not() {
+    for claimed in [true, false] {
+        let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+        hub.host.lock().unwrap().deliver = claimed;
+        let state = hub.start().await;
+        let (app, token) = pair(&state).await;
+        let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "build").await;
+        reply(
+            &hub.host,
+            &out["id"],
+            RequestStatus::Failed,
+            "build broke",
+            &[],
+        );
+        if !claimed {
+            let request_id = format!("dispatch-{}", out["id"].as_str().unwrap());
+            hub.host
+                .lock()
+                .unwrap()
+                .requests
+                .get_mut(&request_id)
+                .unwrap()
+                .claimed_at = None;
+        }
+        state.devices.followups_due();
+        super::followup::reconcile(&state).await;
+        let now = view(&state, &out["id"]);
+        assert_eq!(now["state"], "delivered", "{claimed}: {now}");
+        assert_eq!(now["reply"]["reported_status"], "failed", "{now}");
+        assert_eq!(now["reply"]["excerpt"], "build broke");
+        assert_eq!(now["alert"]["cause"], "not_completed");
+    }
 }

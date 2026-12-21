@@ -247,52 +247,46 @@ pub(in crate::dashboard) fn capture(followup: &mut Followup, request: &Collabora
 }
 
 /// Whether a terminal reply is the agent's own: not an operator
-/// retirement, and a status only the agent gives (a mailbox closing it
-/// unread says cancelled or expired, or failed with no report).
+/// retirement, and a status only the recipient's reply gives (the mailbox
+/// itself closes a request cancelled or expired).
 pub(in crate::dashboard) fn from_agent(
     request: &CollaborationRequest,
     reply: &crate::collaboration::CollaborationReply,
 ) -> bool {
     request.retirement.is_none()
-        && match reply.status {
-            RequestStatus::Completed | RequestStatus::Blocked | RequestStatus::Declined => true,
-            RequestStatus::Failed => reply.report.is_some(),
-            _ => false,
-        }
+        && matches!(
+            reply.status,
+            RequestStatus::Completed
+                | RequestStatus::Blocked
+                | RequestStatus::Declined
+                | RequestStatus::Failed
+        )
 }
 
-/// An artifact a device may follow: an `https` link to a public host name,
-/// without its query or fragment, whose path names no request and no home
-/// or temporary folder. Anything else is counted, not shown.
+/// Code hosts whose links a device is shown; any other locator is counted,
+/// not shown.
+const LINK_HOSTS: [&str; 5] = [
+    "github.com",
+    "gist.github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+];
+
+/// An artifact a device may follow: an `https` link to a known code host,
+/// without its query or fragment, that names no request.
 fn web_link(artifact: &str) -> Option<String> {
     let rest = artifact.trim().strip_prefix("https://")?;
     let cut = rest.find(['?', '#']).unwrap_or(rest.len());
     let rest = &rest[..cut];
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let host = host.to_ascii_lowercase();
-    let public = host.contains('.')
-        && !host.contains(['@', ':', '[', ']'])
-        && !matches!(host.rsplit('.').next(), Some("local" | "localhost"))
-        && !host.chars().all(|c| c.is_ascii_digit() || c == '.');
-    let lower = path.to_ascii_lowercase();
-    let private_path = [
-        "/users/",
-        "/home/",
-        "/private/",
-        "/tmp/",
-        "/var/",
-        "/volumes/",
-        "/root/",
-    ]
-    .iter()
-    .any(|folder| lower.contains(folder));
     let link = format!("https://{host}{path}");
-    let clean = public
-        && !private_path
+    let clean = LINK_HOSTS.contains(&host.as_str())
         && link.len() <= 500
         && !link
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '%' | '\\' | '~'))
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '%' | '\\' | '~' | '@'))
         && !names_request(&link);
     clean.then_some(link)
 }
@@ -645,6 +639,9 @@ mod unit {
         );
         for hidden in [
             "http://github.com/o/r",
+            "https://localhost.localdomain/reports/result",
+            "https://build.corp.internal/logs/result",
+            "https://files.example.org/mnt/private-project/results.log",
             "https://localhost:8000/r.html",
             "https://127.0.0.1/r",
             "https://mac.local/r",

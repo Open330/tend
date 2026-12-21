@@ -501,6 +501,20 @@ impl Devices {
         *slot = followup;
     }
 
+    /// [`Self::put_followup`], and whether it is durably stored (true with
+    /// no store at all).
+    fn record_followup(&self, followup: &Followup) -> bool {
+        self.put_followup(followup);
+        let Some(now) = self.followup(&followup.id) else {
+            return false;
+        };
+        match self.storage() {
+            Ok(Some(storage)) => storage.put_followup(&now).is_ok(),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Count a send repeated with a follow-up's own key, durably.
     fn note_resend(&self, id: &str) {
         let _transition = self.transition();
@@ -562,7 +576,9 @@ impl Devices {
             .iter_mut()
             .find(|f| f.id == failed.id && f.phase == Some(Phase::Reserving))
         {
+            let resends = slot.outcome.resends;
             *slot = failed.clone();
+            slot.outcome.resends = slot.outcome.resends.max(resends);
         }
     }
 
@@ -711,7 +727,7 @@ impl Devices {
     }
 
     /// Test-only: as if tendd stopped after raising the alert and before
-    /// recording that it did.
+    /// recording that it did: the stored row has no item.
     #[cfg(test)]
     pub(in crate::dashboard) fn forget_alert_item(&self, id: &str) {
         let Some(mut followup) = self.followup(id) else {
@@ -720,7 +736,9 @@ impl Devices {
         if let Some(alert) = followup.outcome.alert.as_mut() {
             alert.item = None;
         }
-        self.put_followup(&followup);
+        if let Ok(Some(storage)) = self.storage() {
+            storage.put_followup(&followup).unwrap();
+        }
     }
 
     /// Test-only: as if tendd stopped after storing a follow-up expired and
@@ -2041,7 +2059,9 @@ async fn lookup(fleet: &crate::fleet::FleetRuntime, followup: &Followup) -> Look
         FleetOperation::CollaborationGet {
             pane,
             request_id: request_id.clone(),
-            peek: false,
+            // A delivered one's reply is the person's to read: never mark it
+            // read from here.
+            peek: followup.state == FollowupState::Delivered,
             device: false,
         },
         READ_TIMEOUT,
@@ -2288,12 +2308,20 @@ async fn raise_alerts(state: &AppState) {
         };
         let now = now_unix();
         let asked = followup.open(now);
-        if outcome::flag(&mut followup, now, asked, false) {
-            state.devices.put_followup(&followup);
-        }
+        outcome::flag(&mut followup, now, asked, false);
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
             continue;
         };
+        // Its cause is on disk before the item exists, so a raise after a
+        // restart sends the same words under the same dispatch id.
+        if !state.devices.record_followup(&followup) {
+            tracing::warn!(followup = %id, "could not record a follow-up alert; not raised yet");
+            continue;
+        }
+        let Some(followup) = state.devices.followup(&id) else {
+            continue;
+        };
+        let mut followup = followup;
         match raise(state, &followup, &alert).await {
             Ok(item) => {
                 if let Some(recorded) = followup.outcome.alert.as_mut() {
