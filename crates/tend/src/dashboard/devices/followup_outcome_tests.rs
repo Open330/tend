@@ -965,3 +965,45 @@ async fn a_brief_outage_after_a_month_still_finds_the_reply() {
     assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
     assert!(now.get("alert").is_none(), "{now}");
 }
+
+#[tokio::test]
+async fn a_month_old_unconfirmed_hand_off_stops_after_a_silent_day_and_holds_nothing() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, 31 * 24 * 3600);
+    let updated = state.devices.followup(&id).unwrap().updated_at;
+    drop((app, state));
+    hub.host.lock().unwrap().get_fails = true;
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let stored = state.devices.followup(&id).unwrap();
+    assert_eq!(stored.updated_at, updated, "a silent read keeps its age");
+    assert!(stored.outcome.silent_since.is_some());
+
+    // A newer command to the same session is not held behind it.
+    {
+        let mut host = hub.host.lock().unwrap();
+        host.fail_send = false;
+        host.get_fails = false;
+    }
+    let (app, token) = pair(&state).await;
+    let (_, next) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "b").await;
+    assert_eq!(next["state"], "delivered", "{next}");
+
+    // Silent for a day: asked no more.
+    hub.host.lock().unwrap().get_fails = true;
+    state.devices.age_followup(&id, 25 * 3600);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = super::followup::now_unix();
+    let last = state.devices.followup(&id).unwrap();
+    assert!(!last.open(now), "{last:?}");
+    assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}

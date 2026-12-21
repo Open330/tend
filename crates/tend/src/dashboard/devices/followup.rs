@@ -1324,8 +1324,8 @@ async fn settle(
     }
     // A read-back that only moved its own schedule changed nothing a
     // device sees, nor how long an `unknown` one is still asked about.
-    // Nor did recording its alert (which must not reopen an `unknown`
-    // one's read-backs or order hold).
+    // Nor did recording its alert or its host's silence (which must not
+    // reopen an `unknown` one's read-backs or order hold).
     let mut rescheduled = Followup {
         next_check_at: before.next_check_at,
         checks: before.checks,
@@ -1333,6 +1333,7 @@ async fn settle(
     };
     rescheduled.outcome.alert.clone_from(&before.outcome.alert);
     rescheduled.outcome.final_read = before.outcome.final_read;
+    rescheduled.outcome.silent_since = before.outcome.silent_since;
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
