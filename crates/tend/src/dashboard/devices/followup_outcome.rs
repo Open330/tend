@@ -62,6 +62,10 @@ pub(in crate::dashboard) struct Outcome {
     /// for what came while tendd was stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub final_read: bool,
+    /// When an `unknown` one's first read-back past its day was tried: its
+    /// last read is tried for a day from then, however long tendd was down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_since: Option<i64>,
     /// The host answered, after delivery, that it has no such request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_lost: bool,

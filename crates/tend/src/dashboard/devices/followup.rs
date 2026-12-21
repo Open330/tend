@@ -269,13 +269,16 @@ impl Followup {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
             // Read back for a day; a tracked one once more after (answered,
-            // or for at most a second day) before its alert.
+            // or tried for a day from its first try) before its alert.
             FollowupState::Unknown => {
                 now - self.updated_at < UNKNOWN_KEPT_ASKING
                     || (self.outcome.tracked
                         && self.outcome.alert.is_none()
                         && !self.outcome.final_read
-                        && now - self.updated_at < 2 * UNKNOWN_KEPT_ASKING)
+                        && self
+                            .outcome
+                            .final_since
+                            .is_none_or(|since| now - since < UNKNOWN_KEPT_ASKING))
             }
             // Delivered, and its reply is still read back.
             FollowupState::Delivered => outcome::reading(self, now),
@@ -742,6 +745,7 @@ impl Devices {
             alert.at -= by;
             alert.retry_at -= by;
         }
+        followup.outcome.final_since = followup.outcome.final_since.map(|at| at - by);
         if let Ok(Some(storage)) = self.storage() {
             storage.put_followup(followup).unwrap();
         }
@@ -1314,6 +1318,7 @@ async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: 
     };
     rescheduled.outcome.alert.clone_from(&before.outcome.alert);
     rescheduled.outcome.final_read = before.outcome.final_read;
+    rescheduled.outcome.final_since = before.outcome.final_since;
     if &rescheduled != before {
         after.updated_at = now_unix();
     }
@@ -2250,6 +2255,12 @@ async fn follow(
             }
             Lookup::Found(_) | Lookup::Unreachable => false,
         };
+    }
+    if followup.state == FollowupState::Unknown
+        && now_unix() - followup.updated_at >= UNKNOWN_KEPT_ASKING
+        && followup.outcome.final_since.is_none()
+    {
+        followup.outcome.final_since = Some(now_unix());
     }
     let gone = gone_now(fleet, followup).await;
     let accepted = followup.state == FollowupState::Accepted;

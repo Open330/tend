@@ -734,9 +734,9 @@ async fn an_unconfirmed_hand_off_is_read_once_more_after_a_long_stop_before_its_
     assert_eq!(out["state"], "unknown", "{out}");
     state
         .devices
-        .age_followup(out["id"].as_str().unwrap(), 30 * 3600);
+        .age_followup(out["id"].as_str().unwrap(), 49 * 3600);
     drop((app, state));
-    // It did land, and was delivered, while the hub was stopped.
+    // It did land, and was delivered, while the hub was stopped (two days).
     let request = format!("dispatch-{}", out["id"].as_str().unwrap());
     let mut late = super::followup_tests::mailbox_request_for(&request, "s1");
     late.dispatch_id = out["id"].as_str().map(str::to_owned);
@@ -768,4 +768,26 @@ async fn an_unconfirmed_hand_off_is_read_once_more_after_a_long_stop_before_its_
     super::followup::reconcile(&state).await;
     let later = view(&state, &out["id"]);
     assert_eq!(later["reply"]["reported_status"], "completed", "{later}");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_hand_off_whose_host_never_answers_alerts_after_a_day_of_last_tries() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, 72 * 3600);
+    hub.host.lock().unwrap().get_fails = true;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert!(
+        view(&state, &out["id"]).get("alert").is_none(),
+        "tried first"
+    );
+    state.devices.age_followup(&id, 24 * 3600 + 1);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
 }
