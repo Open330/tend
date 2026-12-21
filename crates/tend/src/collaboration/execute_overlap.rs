@@ -318,7 +318,10 @@ fn literal_prefix(path: &str) -> &str {
 /// Windows, whose default volumes ignore case, components compare without
 /// case: the part of a claim that does not exist yet keeps the spelling it
 /// was given, and `../wt-api` and `../wt-API` name one future directory
-/// there. Folding can only find more overlaps, never fewer.
+/// there. Folding can only find more overlaps, never fewer. It is plain
+/// lowercasing, not the volume's own folding or Unicode normalization:
+/// names that alias only through those (`ſ` for `s`, a decomposed accent)
+/// are not caught, so one worktree must be spelled one way.
 fn within(inner: &str, outer: &str) -> bool {
     #[cfg(any(target_os = "macos", windows))]
     {

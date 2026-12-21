@@ -928,7 +928,9 @@ repository (`.claude/worktrees/x`) counts as part of the checkout until its
 recipient's working directory and is resolved again if the request moves to
 another session or is adopted by one in a different directory, so an absolute
 path keeps the same reservation. On macOS and Windows the part of a path that
-does not exist yet compares without case, as those volumes do by default.
+does not exist yet compares without case, as those volumes do by default;
+that is plain lowercasing, not the volume's Unicode folding or normalization,
+so spell one worktree's name the same way in every request.
 `allow_path_overlap` is for files that really are shared, not for separate
 worktrees.
 

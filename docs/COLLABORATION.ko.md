@@ -569,7 +569,9 @@ worktree(`.claude/worktrees/x`)는 `.git` 파일이 생기기 전까지 그 chec
 일부로 봅니다. 상대 경로(`../tend-wt-api`)는 받는 agent의 작업 디렉터리 기준으로
 풀리고, 요청이 다른 session으로 옮겨 가거나 다른 디렉터리의 session이 넘겨받으면
 다시 풀리므로 절대 경로를 쓰면 reservation이 바뀌지 않습니다. macOS와
-Windows에서는 아직 없는 경로 부분을 대소문자 구분 없이 비교합니다.
+Windows에서는 아직 없는 경로 부분을 대소문자 구분 없이 비교합니다. 단순 소문자
+변환일 뿐 볼륨의 Unicode folding·정규화는 아니므로, 한 worktree 이름은 모든 요청에서
+같은 철자로 적으세요.
 `allow_path_overlap`은 정말 파일을 공유할 때만 쓰고, 별도
 worktree 때문에 켜지 마세요.
 
