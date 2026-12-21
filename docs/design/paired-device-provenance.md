@@ -233,7 +233,8 @@ and read-back is pinned to the node id, as today.
 A device with `operate` scope answering a card on a control host whose
 relay lists `fleet_owner_approval_v1` gets one attested path, only for an
 **explicit decision**: `approval: approved|declined` (the existing field the
-web, iOS and remote MCP clients send), or `declined: true`, which is an
+web dashboard and remote MCP clients send), or `declined: true` (which the
+iOS app sends), an
 explicit decline. A plain answer to an approval card is never turned into
 an approval; it keeps a clear refusal ("approve or decline this approval").
 `generation` and `submission` are required on this path.
@@ -293,10 +294,15 @@ instruction name the verified device and hub. The follow-up view (device
 API) carries `provenance` and `provenance_reason`. No client renders them
 yet: the web dashboard, macOS app, iOS app and Tend Chat show the request's
 `from` label and not the verified sender, and the web dashboard has no
-trusted-hubs control. For C2, the clients already send `approval`,
-`generation` and `submission` for an approval card, so a remote approval
-works from them without change; the success body adds `verified: true`,
-and the recorded `operator_approval.attested` is not yet rendered. These are follow-up gaps to file, not part of C1.
+trusted-hubs control. For C2, the remote MCP `answer_decision` tool
+sends `approval`, `generation` and `submission`, so a remote MCP client
+(Muse) approves on any host without change. The iOS app answers an
+approval card as a plain answer or `declined: true`: its declines work
+remotely, its approvals need the app to send `approval: approved` (a
+follow-up). The web dashboard links a remote approval card to that host's
+dashboard and is used with an operator session, not a paired device, so it
+does not take this path. The success body adds `verified: true`; the
+recorded `operator_approval.attested` is not yet rendered by any client. These are follow-up gaps to file, not part of C1.
 
 ### Tests
 

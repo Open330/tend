@@ -2565,7 +2565,7 @@ async fn answer_decide(
                 answer.generation,
                 mine,
                 can_operate_start(device.as_ref()),
-                device.is_some(),
+                device.as_ref(),
             )
             .await
         }
@@ -2815,9 +2815,10 @@ async fn answer_remote(
     generation: Option<u64>,
     mine: Option<&Submission>,
     can_operate: bool,
-    device: bool,
+    auth: Option<&super::devices::DeviceAuth>,
 ) -> (StatusCode, serde_json::Value) {
     use crate::fleet::{FleetOperation, HostAccessMode};
+    let device = auth.is_some();
     let Some(fleet) = &state.fleet else {
         return failure(StatusCode::NOT_FOUND, "Fleet is not enabled here");
     };
@@ -2888,6 +2889,22 @@ async fn answer_remote(
         );
     }
     if stored.human_action == Some(crate::collaboration::HumanAction::Approval) {
+        // `declined: true` is an explicit decline: a paired device's goes
+        // the attested way, as `approval: declined` does.
+        if let (Some(auth), crate::collaboration::RequestStatus::Declined) = (auth, status) {
+            return Box::pin(attested::approve_remote(
+                state,
+                hosts,
+                alias,
+                id,
+                crate::collaboration::ApprovalDecision::Declined,
+                body,
+                generation,
+                mine,
+                Some(auth),
+            ))
+            .await;
+        }
         return failure(
             StatusCode::CONFLICT,
             attested::plain_answer_hint(host, id, device && can_operate),

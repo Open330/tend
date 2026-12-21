@@ -376,3 +376,68 @@ async fn an_answer_at_the_host_first_wins() {
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
     assert_eq!(rig.reply().await.unwrap().body, "Approved at the desk.");
 }
+
+#[tokio::test]
+async fn declined_true_on_an_approval_card_is_an_attested_decline() {
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
+    let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
+    let generation = rig.generation().await;
+    let (status, out) = rig
+        .answer(
+            &token,
+            json!({"answer": "Wait for the freeze to end.", "host": "mini", "declined": true,
+                "submission": key(), "generation": generation}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let reply = rig.reply().await.unwrap();
+    assert_eq!(reply.status, RequestStatus::Declined);
+    let approval = reply.operator_approval.unwrap();
+    assert_eq!(approval.decision, ApprovalDecision::Declined);
+    assert!(approval.attested.is_some());
+}
+
+#[tokio::test]
+async fn a_racing_local_answer_and_device_decision_have_exactly_one_winner() {
+    for _ in 0..8 {
+        let rig = approval_rig(true, true, HostAccessMode::Control).await;
+        let (token, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
+        let generation = rig.generation().await;
+        let (remote, card) = (Arc::clone(&rig.remote), rig.card.clone());
+        let local = tokio::spawn(async move {
+            remote
+                .reply_as_operator(
+                    &Participant::operator_console(),
+                    &card,
+                    RequestStatus::Completed,
+                    "Approved at the desk.".into(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .is_ok()
+        });
+        let (status, out) = rig
+            .answer(
+                &token,
+                json!({"answer": "", "host": "mini", "approval": "declined",
+                    "submission": key(), "generation": generation}),
+            )
+            .await;
+        let local_won = local.await.unwrap();
+        let device_won = status == StatusCode::OK;
+        assert!(
+            local_won ^ device_won,
+            "exactly one: local {local_won}, device {status} {out}"
+        );
+        let reply = rig.reply().await.unwrap();
+        if device_won {
+            assert_eq!(reply.status, RequestStatus::Declined);
+            assert!(reply.operator_approval.unwrap().attested.is_some());
+        } else {
+            assert_eq!(reply.body, "Approved at the desk.");
+            assert_eq!(status, StatusCode::CONFLICT, "{out}");
+        }
+    }
+}
