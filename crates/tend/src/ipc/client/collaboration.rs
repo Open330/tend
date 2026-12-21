@@ -1219,6 +1219,59 @@ impl Client {
             .map_err(RuntimeError::Json)
     }
 
+    async fn require_hold_review(&self) -> Result<(), RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if hello
+            .capabilities
+            .iter()
+            .any(|c| c == collaboration::hold_review::HOLD_REVIEW_CAPABILITY)
+        {
+            Ok(())
+        } else {
+            Err(RuntimeError::Daemon(
+                "daemon lacks collaboration_hold_review_v1; upgrade and restart tendd to review holds"
+                    .into(),
+            ))
+        }
+    }
+
+    /// `tend msg hold`: one open execute reservation, as this host's
+    /// operator sees it.
+    pub async fn collaboration_hold_review(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+    ) -> Result<collaboration::hold_review::HoldReview, RuntimeError> {
+        self.require_hold_review().await?;
+        let response = self
+            .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_hold_review","origin":origin,"request_id":request_id}))
+            .await?;
+        serde_json::from_value(response["collaboration_hold"].clone()).map_err(RuntimeError::Json)
+    }
+
+    /// `tend msg release-hold`: preview, or commit with the preview's
+    /// revision.
+    pub async fn collaboration_hold_release(
+        &self,
+        origin: &CollaborationOrigin,
+        request_id: &str,
+        reason: &str,
+        evidence: &str,
+        revision: Option<&str>,
+        dry_run: bool,
+    ) -> Result<(CollaborationRequest, collaboration::hold_review::HoldReview), RuntimeError> {
+        self.require_hold_review().await?;
+        let response = self
+            .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_hold_release","origin":origin,"request_id":request_id,"reason":reason,"evidence":evidence,"revision":revision,"dry_run":dry_run}))
+            .await?;
+        Ok((
+            serde_json::from_value(response["collaboration_request"].clone())
+                .map_err(RuntimeError::Json)?,
+            serde_json::from_value(response["collaboration_hold"].clone())
+                .map_err(RuntimeError::Json)?,
+        ))
+    }
+
     /// Filtered expiry without sending request bodies over IPC.
     pub async fn collaboration_expire_summary(
         &self,

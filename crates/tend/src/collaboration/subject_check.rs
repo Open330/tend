@@ -327,7 +327,7 @@ impl SubjectRuntime {
         }
     }
 
-    fn facts(&self) -> Vec<SubjectFact> {
+    pub(super) fn facts(&self) -> Vec<SubjectFact> {
         self.facts.lock().map(|f| f.clone()).unwrap_or_default()
     }
 
@@ -531,7 +531,7 @@ fn recognized(kind: AgentKind) -> bool {
 }
 
 /// One subject's verdict this pass.
-fn judge(
+pub(super) fn judge(
     subject: &Participant,
     stored: &BTreeMap<String, SubjectBinding>,
     inputs: &SubjectInputs<'_>,

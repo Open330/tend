@@ -1321,6 +1321,23 @@ pub(super) enum RequestBody {
         evidence: String,
         dry_run: bool,
     },
+    /// Review one open execute reservation (`tend msg hold`): its holder,
+    /// age, evidence and revision. Operator console origin only.
+    CollaborationHoldReview {
+        origin: CollaborationOrigin,
+        request_id: String,
+    },
+    /// Preview or commit the release of one reviewed execute reservation
+    /// (`tend msg release-hold`); a commit needs the preview's revision.
+    CollaborationHoldRelease {
+        origin: CollaborationOrigin,
+        request_id: String,
+        reason: String,
+        evidence: String,
+        #[serde(default)]
+        revision: Option<String>,
+        dry_run: bool,
+    },
     /// Legacy operator expiry. Human decisions are protected on this server.
     CollaborationExpire {
         older_than_secs: u64,
@@ -1509,6 +1526,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     collaboration::EXPIRE_SUMMARY_CAPABILITY,
     QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
+    collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_peek",
@@ -1786,6 +1804,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_expire_summary: Option<collaboration::ExpireSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub collaboration_hold: Option<collaboration::hold_review::HoldReview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_plan: Option<collaboration::WorkerDrainPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_acquire: Option<collaboration::WorkerDrainAcquire>,
@@ -2030,6 +2050,7 @@ impl Response {
             collaboration_overview: None,
             collaboration_health: None,
             collaboration_expire_summary: None,
+            collaboration_hold: None,
             worker_drain_plan: None,
             worker_drain_acquire: None,
             worker_drain_token: None,

@@ -58,6 +58,9 @@ pub enum CollaborationAuditOperation {
     Wait,
     Cancel,
     Retire,
+    /// `collaboration_hold_release`: an operator released one reviewed
+    /// execute reservation (or previewed it).
+    ReleaseHold,
     PromotePurpose,
     WorkerSpawnRelease,
     WorkerDrainPlan,

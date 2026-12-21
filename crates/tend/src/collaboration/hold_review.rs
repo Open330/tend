@@ -1,0 +1,1476 @@
+//! An open execute reservation an operator can inspect and, with evidence,
+//! release.
+//!
+//! [`super::execute_overlap`] refuses a new execute request whose files
+//! overlap another agent's open one, and it stays deterministic: neither age
+//! nor a lost binding lets a request through. What this adds is for the
+//! person who owns the host:
+//!
+//! - [`CollaborationStore::review_hold`] names the holder: its recipient,
+//!   status, age, reserved paths and whether the recipient is alive, judged
+//!   by the subject check's evidence model ([`super::subject_check`]: a live
+//!   session anywhere on this host is alive; an incomplete or stale scan is
+//!   unknown; only an end hook, a replacement, a gone pane or an exited agent
+//!   is gone). It also returns a revision bound to the row (session, launch,
+//!   status, interruption episode, wake and activity), its linked recovery
+//!   item, open follow-on work and that verdict.
+//! - [`CollaborationStore::release_hold`] previews or commits one exact
+//!   release under the mailbox transaction lock, with the registry held
+//!   still, only when the revision still matches. It retires an interrupted
+//!   original (`Cancelled`, as `tend msg retire` does) or expires a queued
+//!   request nobody claimed (`Expired`). Only a recipient established gone,
+//!   with no open follow-on work that is not, and no wake in flight, can be
+//!   released; claimed work that is not interrupted is never released here.
+//!   Nothing is stopped: a late report is kept on the row without reopening
+//!   it.
+use super::{
+    subject_check::{self, GoneCause, Purpose, SubjectInputs, Verdict},
+    CollaborationError, CollaborationRequest, CollaborationStore, RequestKind, RequestRetirement,
+    RequestStatus, WorkMode,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use time::OffsetDateTime;
+
+/// `hello` capability: `collaboration_hold_review` and
+/// `collaboration_hold_release` are served.
+pub const HOLD_REVIEW_CAPABILITY: &str = "collaboration_hold_review_v1";
+
+/// Whether the holder's recipient is still there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HolderLiveness {
+    /// A live session row, or a process resumed on the session.
+    Alive,
+    /// Established gone by recorded evidence.
+    Gone { causes: Vec<GoneCause> },
+    /// Not established either way: a pending launch, no complete fresh
+    /// scan, a binding tendd cannot tie to the pane, or another host.
+    Unknown,
+}
+
+impl HolderLiveness {
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Alive => "alive".into(),
+            Self::Gone { causes } => format!(
+                "gone ({})",
+                causes
+                    .iter()
+                    .map(|cause| cause.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::Unknown => "unknown (not established alive or gone)".into(),
+        }
+    }
+}
+
+/// How a hold would be released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldRelease {
+    /// An interrupted original, closed `Cancelled` with the retirement.
+    Retire,
+    /// A queued request nobody claimed, closed `Expired`.
+    Expire,
+}
+
+/// One open execute reservation, as its host's operator sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldReview {
+    pub request_id: String,
+    pub status: RequestStatus,
+    /// The recipient holding the files, as the mailbox labels it.
+    pub recipient: String,
+    pub recipient_session: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub age_secs: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_activity_at: OffsetDateTime,
+    /// The absolute paths it holds now, as the overlap check reads them.
+    pub scope: Vec<String>,
+    /// The active interruption's reason, if any.
+    pub interruption: Option<String>,
+    pub wake_in_flight: bool,
+    pub liveness: HolderLiveness,
+    /// Open follow-on requests to agents anywhere below this one: work that
+    /// may still be writing (or resume) under this reservation. Each must
+    /// end first.
+    pub open_follow_on: Vec<String>,
+    /// How it would be released, when it can be.
+    pub release: Option<HoldRelease>,
+    /// Why it cannot be released now.
+    pub blocked: Option<String>,
+    /// Pass this back to release it; any change to the evidence above
+    /// changes it.
+    pub revision: String,
+}
+
+impl HoldReview {
+    /// One line for an overlap refusal shown on this host.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "held by {} ({}, open {}, recipient {}); review it with `tend msg hold {}`",
+            self.recipient,
+            status_word(self.status),
+            age_words(self.age_secs),
+            self.liveness.describe(),
+            self.request_id
+        )
+    }
+}
+
+fn status_word(status: RequestStatus) -> &'static str {
+    match status {
+        RequestStatus::Queued => "queued",
+        RequestStatus::Claimed => "claimed",
+        RequestStatus::Completed => "completed",
+        RequestStatus::Blocked => "blocked",
+        RequestStatus::Declined => "declined",
+        RequestStatus::Failed => "failed",
+        RequestStatus::Expired => "expired",
+        RequestStatus::Cancelled => "cancelled",
+    }
+}
+
+fn age_words(secs: i64) -> String {
+    match secs {
+        s if s < 120 => format!("{s}s"),
+        s if s < 2 * 3600 => format!("{}m", s / 60),
+        s if s < 2 * 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// An open execute request that holds files now, exactly as the overlap
+/// check reads it (a pathless request in or above home holds nothing).
+fn is_hold(request: &CollaborationRequest) -> bool {
+    request.work_mode == WorkMode::Execute
+        && !request.status.is_terminal()
+        && !request.allow_path_overlap
+        && !request.to.console
+        && !request.to.is_external()
+        && !super::execute_overlap::held(request).is_empty()
+}
+
+/// Whether the unguarded operator retirement would end `request`'s execute
+/// reservation without the reviewed release. The one exception is the
+/// recovery tend itself raised for a row still addressed to a closed worker
+/// launch (`worker_launch_closed`), retired with `tend msg retire` after the
+/// person inspected the launch. Legacy expiry has no exception: it skips
+/// every execute reservation ([`is_hold`]).
+pub(super) fn needs_reviewed_release(request: &CollaborationRequest) -> bool {
+    is_hold(request)
+        && !(request
+            .to
+            .agent_session_id
+            .starts_with(super::PENDING_LAUNCH_PREFIX)
+            && request.interruption.as_ref().is_some_and(|i| {
+                i.active && i.reason == super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE
+            }))
+}
+
+/// Whether legacy age-based expiry must leave `request` alone.
+pub(super) fn is_execute_hold(request: &CollaborationRequest) -> bool {
+    is_hold(request)
+}
+
+fn judge_holder(
+    request: &CollaborationRequest,
+    inputs: &SubjectInputs<'_>,
+    facts: &[crate::subject_evidence::SubjectFact],
+    now: OffsetDateTime,
+) -> HolderLiveness {
+    match subject_check::judge(
+        &request.to,
+        &request.subject_bindings,
+        inputs,
+        facts,
+        now,
+        Purpose::Close,
+    ) {
+        Verdict::Alive => HolderLiveness::Alive,
+        Verdict::Gone { causes, .. } => HolderLiveness::Gone { causes },
+        Verdict::Unknown => HolderLiveness::Unknown,
+    }
+}
+
+/// The recovery item `original`'s interruption points at, as stored: it may
+/// be shared with other interrupted requests to the same recipient.
+fn recovery_item<'a>(
+    original: &CollaborationRequest,
+    requests: &'a HashMap<String, CollaborationRequest>,
+) -> Option<&'a CollaborationRequest> {
+    original
+        .interruption
+        .as_ref()
+        .and_then(|i| i.action_request_id.as_ref())
+        .and_then(|id| requests.get(id))
+}
+
+/// Other open requests whose interruption shares `original`'s recovery
+/// item, sorted.
+fn sharing_recovery(
+    original: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+) -> Vec<String> {
+    let Some(action) = recovery_item(original, requests) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = requests
+        .values()
+        .filter(|other| {
+            other.id != original.id
+                && !other.status.is_terminal()
+                // An original pointing at the item, not the item's own copy
+                // of the episode (as `system_asks` counts them).
+                && other.interruption.as_ref().is_some_and(|i| {
+                    i.active
+                        && i.request_id == other.id
+                        && i.action_request_id.as_deref() == Some(action.id.as_str())
+                })
+        })
+        .map(|other| other.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The recovery item the interrupted original points at, when it is still
+/// the open choice tend asked and no other open original points at it: a
+/// shared item stays for the others (tend's own sweep refreshes what it
+/// covers), and the last of them closes it.
+fn linked_recovery<'a>(
+    original: &CollaborationRequest,
+    requests: &'a HashMap<String, CollaborationRequest>,
+) -> Option<&'a CollaborationRequest> {
+    let action = recovery_item(original, requests)?;
+    (action.from.agent_session_id == "tend:peer-recovery"
+        && action.to.console
+        && action.kind == RequestKind::Question
+        && action.human_action == Some(super::HumanAction::Choice)
+        && action.reply.is_none()
+        && !action.status.is_terminal()
+        && sharing_recovery(original, requests).is_empty())
+    .then_some(action)
+}
+
+/// Every request below `request` by `parent_request_id`, through terminal
+/// ones too, except tend's own recovery items, sorted by id.
+fn descendants<'a>(
+    request: &CollaborationRequest,
+    requests: &'a HashMap<String, CollaborationRequest>,
+) -> Vec<&'a CollaborationRequest> {
+    let mut found: Vec<&CollaborationRequest> = Vec::new();
+    let mut seen = std::collections::HashSet::from([request.id.as_str()]);
+    let mut frontier = vec![request.id.as_str()];
+    while let Some(parent) = frontier.pop() {
+        for child in requests.values().filter(|child| {
+            child.parent_request_id.as_deref() == Some(parent)
+                && child.from.agent_session_id != "tend:peer-recovery"
+        }) {
+            if seen.insert(child.id.as_str()) {
+                found.push(child);
+                frontier.push(child.id.as_str());
+            }
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+}
+
+fn review(
+    request: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+    inputs: &SubjectInputs<'_>,
+    facts: &[crate::subject_evidence::SubjectFact],
+    now: OffsetDateTime,
+) -> HoldReview {
+    let liveness = judge_holder(request, inputs, facts, now);
+    let children = descendants(request, requests);
+    let open_follow_on: Vec<String> = children
+        .iter()
+        .filter(|child| !child.status.is_terminal() && !child.to.console)
+        .map(|child| child.id.clone())
+        .collect();
+    let interruption = request
+        .interruption
+        .as_ref()
+        .filter(|_| request.peer_interrupted())
+        .map(|i| i.reason.clone());
+    let release = if request.status == RequestStatus::Queued && request.claimed_at.is_none() {
+        Some(HoldRelease::Expire)
+    } else if request.peer_interrupted() {
+        Some(HoldRelease::Retire)
+    } else {
+        None
+    };
+    let blocked = blocked_reason(request, release, &liveness, &open_follow_on);
+    // What it holds now, which for a row stored without a scope depends on
+    // the filesystem: part of the revision, so a broader hold than the one
+    // reviewed is never released.
+    let scope = super::execute_overlap::held(request);
+    let revision = revision(request, requests, &children, &liveness, &scope, inputs);
+    HoldReview {
+        request_id: request.id.clone(),
+        status: request.status,
+        recipient: request.to.label().chars().take(96).collect(),
+        recipient_session: request.to.agent_session_id.clone(),
+        created_at: request.created_at,
+        age_secs: (now - request.created_at).whole_seconds().max(0),
+        last_activity_at: super::request_latest_activity(request),
+        scope,
+        interruption,
+        wake_in_flight: request.wake_delivery.is_some(),
+        liveness,
+        open_follow_on,
+        release: release.filter(|_| blocked.is_none()),
+        blocked,
+        revision,
+    }
+}
+
+/// Why `request` cannot be released now, if it cannot.
+fn blocked_reason(
+    request: &CollaborationRequest,
+    release: Option<HoldRelease>,
+    liveness: &HolderLiveness,
+    open_follow_on: &[String],
+) -> Option<String> {
+    if !is_hold(request) {
+        Some("it is not an open execute reservation".to_owned())
+    } else if request.human_action.is_some() || request.kind == RequestKind::Notice {
+        Some("human decisions and notices are not released here".to_owned())
+    } else if request.from.agent_session_id == "tend:peer-recovery" || !request.expects_reply {
+        Some("only an original request that expects a reply is released here".to_owned())
+    } else if release.is_none() {
+        Some(
+            "claimed work is released only once tend has marked it interrupted; ask its recipient to reply or cancel it"
+                .to_owned(),
+        )
+    } else if request.wake_delivery.is_some() {
+        Some("a wake is being delivered to its recipient".to_owned())
+    } else if !matches!(liveness, HolderLiveness::Gone { .. }) {
+        Some(format!(
+            "its recipient is {}; only a recipient established gone can be released",
+            liveness.describe()
+        ))
+    } else if !open_follow_on.is_empty() {
+        Some(format!(
+            "follow-on work is still open: {}",
+            open_follow_on.join(", ")
+        ))
+    } else {
+        None
+    }
+}
+
+/// A digest of everything a release decision reads: the row itself
+/// (session, launch, status, interruption episode, wake, activity), its
+/// recovery item, its open follow-on rows, the verdict and the recipient's
+/// registry rows.
+fn revision(
+    request: &CollaborationRequest,
+    requests: &HashMap<String, CollaborationRequest>,
+    children: &[&CollaborationRequest],
+    liveness: &HolderLiveness,
+    scope: &[String],
+    inputs: &SubjectInputs<'_>,
+) -> String {
+    use std::fmt::Write as _;
+    let agents = inputs
+        .agents
+        .iter()
+        .filter(|agent| agent.session_id == request.to.agent_session_id)
+        .map(|agent| {
+            (
+                agent.state,
+                agent.pane.clone(),
+                agent.tmux_socket.clone(),
+                agent.last_activity_at,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut hash = Sha256::new();
+    for part in [
+        serde_json::to_vec(request).unwrap_or_default(),
+        serde_json::to_vec(&recovery_item(request, requests)).unwrap_or_default(),
+        serde_json::to_vec(&sharing_recovery(request, requests)).unwrap_or_default(),
+        serde_json::to_vec(children).unwrap_or_default(),
+        serde_json::to_vec(liveness).unwrap_or_default(),
+        serde_json::to_vec(scope).unwrap_or_default(),
+        format!("{agents:?}").into_bytes(),
+    ] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(&part);
+    }
+    hash.finalize()[..12]
+        .iter()
+        .fold(String::from("hold_"), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+impl CollaborationStore {
+    /// `request` reviewed against the registry held still.
+    fn review_held(
+        &self,
+        request: &CollaborationRequest,
+        requests: &HashMap<String, CollaborationRequest>,
+        hold: &crate::state::RegistryHold<'_>,
+        now: OffsetDateTime,
+    ) -> HoldReview {
+        let agents = hold.agents();
+        let observations = hold.observations();
+        let scan = observations.scan();
+        let bindings = observations.bindings();
+        let mut facts = self.subject.facts();
+        facts.extend(observations.peek_facts());
+        let inputs = SubjectInputs {
+            agents: &agents,
+            scan: scan.as_deref(),
+            bindings: &bindings,
+        };
+        review(request, requests, &inputs, &facts, now)
+    }
+
+    /// Review one open execute reservation (read-only).
+    pub async fn review_hold(
+        &self,
+        request_id: &str,
+        registry: &crate::state::Store,
+    ) -> Result<HoldReview, CollaborationError> {
+        self.ensure_enabled()?;
+        let _transaction = self.transaction_lock.lock().await;
+        let requests = self.requests.read().await;
+        let request = requests
+            .get(request_id)
+            .ok_or_else(|| CollaborationError::NotFound(request_id.into()))?;
+        let hold = registry.hold().await;
+        Ok(self.review_held(request, &requests, &hold, OffsetDateTime::now_utc()))
+    }
+
+    /// Release one reviewed execute reservation: preview with `dry_run`, or
+    /// commit when `revision` is the one the preview returned and the
+    /// evidence still allows it. Reason and evidence are the operator's and
+    /// are kept on the row. The same reason and evidence again after the
+    /// commit returns the released row unchanged.
+    pub async fn release_hold(
+        &self,
+        request_id: &str,
+        reason: &str,
+        evidence: &str,
+        revision: Option<&str>,
+        registry: &crate::state::Store,
+        dry_run: bool,
+    ) -> Result<(CollaborationRequest, HoldReview), CollaborationError> {
+        self.ensure_enabled()?;
+        if reason.trim().is_empty()
+            || evidence.trim().is_empty()
+            || reason.len() > 1024
+            || evidence.len() > 4096
+        {
+            return Err(CollaborationError::InvalidRetirement(
+                "nonempty reason (max 1024 bytes) and evidence (max 4096 bytes) are required"
+                    .into(),
+            ));
+        }
+        let _transaction = self.transaction_lock.lock().await;
+        let requests = self.requests.read().await;
+        let original = requests
+            .get(request_id)
+            .ok_or_else(|| CollaborationError::NotFound(request_id.into()))?;
+        // Lock order as in Close all: the mailbox's, then the registry's,
+        // held still through the commit so a resume or a hook lands before
+        // this evaluation or after the commit.
+        let hold = registry.hold().await;
+        let now = OffsetDateTime::now_utc();
+        let current = self.review_held(original, &requests, &hold, now);
+        if original.status.is_terminal() {
+            if original
+                .retirement
+                .as_ref()
+                .is_some_and(|r| r.reason == reason && r.evidence == evidence)
+            {
+                return Ok((original.clone(), current));
+            }
+            return Err(CollaborationError::AlreadyTerminal(request_id.into()));
+        }
+        if !dry_run {
+            match revision {
+                None => {
+                    return Err(CollaborationError::InvalidRetirement(
+                        "preview the hold first and pass the revision it returned".into(),
+                    ))
+                }
+                Some(expected) if expected != current.revision => {
+                    return Err(CollaborationError::InvalidRetirement(format!(
+                        "the hold changed since the preview (now {}{}); review it again",
+                        current.revision,
+                        current
+                            .blocked
+                            .as_deref()
+                            .map(|why| format!(", {why}"))
+                            .unwrap_or_default()
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        let (Some(release), None) = (current.release, current.blocked.as_deref()) else {
+            return Err(CollaborationError::InvalidRetirement(format!(
+                "request {request_id} cannot be released: {}",
+                current.blocked.as_deref().unwrap_or("no release applies")
+            )));
+        };
+        let mut released = original.clone();
+        released.status = match release {
+            HoldRelease::Retire => RequestStatus::Cancelled,
+            HoldRelease::Expire => RequestStatus::Expired,
+        };
+        released.retirement = Some(RequestRetirement {
+            reason: reason.into(),
+            evidence: evidence.into(),
+            at: now,
+        });
+        if let Some(info) = &mut released.interruption {
+            info.active = false;
+        }
+        let mut changed = vec![released.clone()];
+        if let Some(action) = linked_recovery(original, &requests) {
+            let mut closed = action.clone();
+            closed.status = RequestStatus::Cancelled;
+            if let Some(info) = &mut closed.interruption {
+                info.active = false;
+            }
+            changed.push(closed);
+        }
+        drop(requests);
+        if !dry_run {
+            self.commit_request_rows(&changed).await?;
+            drop(hold);
+            self.publish_change();
+            tracing::info!(
+                request_id,
+                release = ?release,
+                reason,
+                "an operator released an execute reservation"
+            );
+        }
+        Ok((released, current))
+    }
+
+    /// The holder of an overlap refusal, for this host's operator.
+    pub async fn hold_summary(
+        &self,
+        request_id: &str,
+        registry: &crate::state::Store,
+    ) -> Option<String> {
+        self.review_hold(request_id, registry)
+            .await
+            .ok()
+            .map(|review| review.summary())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::HostKind;
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationUpdate, HumanAction, NewRequest, Participant,
+        PeerInterruption, WakeDeliveryState,
+    };
+    use crate::event::{AgentEvent, AgentId};
+    use crate::subject_evidence::{
+        HostScan, PaneScan, ServerAnswer, ServerIncarnation, SubjectBinding,
+    };
+    use crate::AgentKind;
+
+    type Change = (&'static str, fn(&mut CollaborationRequest));
+
+    const A: ServerIncarnation = ServerIncarnation {
+        pid: 100,
+        start_time: 1_000,
+    };
+    const B: ServerIncarnation = ServerIncarnation {
+        pid: 200,
+        start_time: 2_000,
+    };
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        db: std::path::PathBuf,
+        home: String,
+        repo: String,
+    }
+
+    /// A shared directory outside any checkout with a working folder inside
+    /// it (named `home`, but not this host's home unless a test says so):
+    /// an agent working there with no paths reserves the whole tree.
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("workspace/ix")).unwrap();
+        Fixture {
+            db: root.join("requests.sqlite3"),
+            home: home.to_string_lossy().into_owned(),
+            repo: home.join("workspace/ix").to_string_lossy().into_owned(),
+            _dir: dir,
+        }
+    }
+
+    fn agent(pane: &str, session: &str, cwd: &str) -> Participant {
+        serde_json::from_value(serde_json::json!({
+            "launch_purpose": "worker", "agent_kind": "codex", "agent_session_id": session,
+            "pane": pane, "socket": "default", "cwd": cwd,
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap()
+    }
+
+    fn task() -> NewRequest {
+        NewRequest {
+            kind: RequestKind::Task,
+            work_mode: WorkMode::Execute,
+            expects_reply: true,
+            body: "edit".into(),
+            ..NewRequest::default()
+        }
+    }
+
+    async fn load(path: &std::path::Path) -> std::sync::Arc<CollaborationStore> {
+        CollaborationStore::load(CollaborationOptions {
+            path: Some(path.to_path_buf()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A registry whose fresh, complete scan of `default` answers on
+    /// `incarnation` with `panes`, where `holder` was bound to `%42` on A.
+    fn registry(incarnation: ServerIncarnation, panes: &[&str]) -> crate::state::Store {
+        let registry = crate::state::Store::default();
+        let observations = registry.subject_observations();
+        observations.stamp_bindings(
+            vec![(
+                "holder".into(),
+                SubjectBinding {
+                    pane: "%42".into(),
+                    endpoint: "default".into(),
+                    incarnation: Some(A),
+                },
+            )],
+            &std::collections::HashSet::new(),
+        );
+        observations.set_scan(PaneScan {
+            at: OffsetDateTime::now_utc(),
+            processes_read: false,
+            outside: Vec::new(),
+            outside_resumed: Vec::new(),
+            hosts: vec![HostScan {
+                kind: HostKind::Tmux,
+                complete: true,
+                servers: vec![ServerAnswer {
+                    endpoint: "default".into(),
+                    running: true,
+                    incarnation: Some(incarnation),
+                }],
+                panes: panes
+                    .iter()
+                    .map(|pane| crate::subject_evidence::ScannedPane {
+                        pane_id: (*pane).into(),
+                        endpoint: Some("default".into()),
+                        foreground: "codex".into(),
+                        agent_process: None,
+                        resumed: Vec::new(),
+                        unnamed: Vec::new(),
+                    })
+                    .collect(),
+            }],
+        });
+        registry
+    }
+
+    /// The holder's pane is absent from a complete scan of the server it
+    /// was bound on.
+    fn gone() -> crate::state::Store {
+        registry(A, &[])
+    }
+
+    async fn resume(registry: &crate::state::Store, session: &str) {
+        registry
+            .apply(&AgentEvent::Started {
+                id: AgentId {
+                    kind: AgentKind::Codex,
+                    session_id: session.into(),
+                    surface: None,
+                    pane: Some("%42".into()),
+                    tmux_socket: Some("default".into()),
+                    cwd: None,
+                },
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+    }
+
+    async fn get(store: &CollaborationStore, id: &str) -> CollaborationRequest {
+        store.requests.read().await[id].clone()
+    }
+
+    /// `holder` claimed the work and tend marked it interrupted, with its
+    /// recovery choice open for the person.
+    async fn interrupt(store: &CollaborationStore, held: &CollaborationRequest, reason: &str) {
+        let mut parent = get(store, &held.id).await;
+        parent.interruption = Some(PeerInterruption {
+            request_id: parent.id.clone(),
+            reason: reason.into(),
+            active: true,
+            observed_at: parent.created_at,
+            reset_at: None,
+            action_request_id: Some(format!("action-{}", parent.id)),
+            decision: None,
+            healthy_since: None,
+            reason_since: None,
+        });
+        let mut action = parent.clone();
+        action.id = format!("action-{}", parent.id);
+        action.parent_request_id = Some(parent.id.clone());
+        action.from.agent_session_id = "tend:peer-recovery".into();
+        action.to = Participant::console(parent.from.room.clone());
+        action.kind = RequestKind::Question;
+        action.human_action = Some(HumanAction::Choice);
+        action.work_mode = WorkMode::ReadOnly;
+        action.status = RequestStatus::Queued;
+        // As production stores it, the item keeps a copy of the episode.
+        store.commit_request_rows(&[parent, action]).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one hold from refusal through restart
+    async fn a_gone_home_holder_is_released_once_durably_and_admits_one_writer() {
+        let fx = fixture();
+        let store = load(&fx.db).await;
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let second = agent("%44", "second", &fx.repo);
+        let held = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        assert_eq!(held.execute_scope.as_deref(), Some(&[fx.home.clone()][..]));
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        interrupt(&store, &held, "binding_unavailable").await;
+        // An unrelated person's decision, which nothing here touches.
+        let question = store
+            .create(
+                lead.clone(),
+                Participant::console(lead.room.clone()),
+                NewRequest {
+                    kind: RequestKind::Question,
+                    human_action: Some(HumanAction::Choice),
+                    expects_reply: true,
+                    body: "ship?".into(),
+                    ..NewRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The owner's follow-up to a session in the checkout is refused:
+        // `$HOME` holds it.
+        let refused = store.create(lead.clone(), writer.clone(), task()).await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::PathOverlap { request_id, .. }) if *request_id == held.id),
+            "{refused:?}"
+        );
+        let registry = gone();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(review.status, RequestStatus::Claimed);
+        assert_eq!(review.recipient_session, "holder");
+        assert_eq!(review.scope, std::slice::from_ref(&fx.home));
+        assert_eq!(
+            review.liveness,
+            HolderLiveness::Gone {
+                causes: vec![GoneCause::PaneGone]
+            }
+        );
+        assert_eq!(review.release, Some(HoldRelease::Retire), "{review:?}");
+        let summary = store.hold_summary(&held.id, &registry).await.unwrap();
+        assert!(summary.contains("claimed") && summary.contains("gone (pane gone)"));
+        // A preview changes nothing.
+        let before = store.requests.read().await.clone();
+        let changes = store.subscribe();
+        let (preview, previewed) = store
+            .release_hold(
+                &held.id,
+                "holder exited",
+                "pane %42 gone",
+                None,
+                &registry,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.status, RequestStatus::Cancelled);
+        assert_eq!(previewed.revision, review.revision);
+        assert_eq!(*store.requests.read().await, before);
+        assert!(!changes.has_changed().unwrap());
+        // A commit needs the preview's revision.
+        for revision in [None, Some("hold_000000000000000000000000")] {
+            assert!(store
+                .release_hold(
+                    &held.id,
+                    "holder exited",
+                    "pane %42 gone",
+                    revision,
+                    &registry,
+                    false
+                )
+                .await
+                .is_err());
+        }
+        assert_eq!(*store.requests.read().await, before);
+        let (released, _) = store
+            .release_hold(
+                &held.id,
+                "holder exited",
+                "pane %42 gone",
+                Some(&review.revision),
+                &registry,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(released.status, RequestStatus::Cancelled);
+        assert!(released.reply.is_none());
+        assert!(!released.peer_interrupted());
+        let action = get(&store, &format!("action-{}", held.id)).await;
+        assert_eq!(action.status, RequestStatus::Cancelled);
+        assert_eq!(get(&store, &question.id).await, question);
+        // Idempotent: the same release again returns the released row.
+        let (again, _) = store
+            .release_hold(
+                &held.id,
+                "holder exited",
+                "pane %42 gone",
+                Some(&review.revision),
+                &registry,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, released);
+        drop(store);
+        // After a restart: released, and exactly one competing writer gets in.
+        let store = load(&fx.db).await;
+        assert_eq!(get(&store, &held.id).await, released);
+        // Two writers race for the released files: exactly one gets them.
+        let (a, b) = tokio::join!(
+            store.create(lead.clone(), writer.clone(), task()),
+            store.create(lead.clone(), second.clone(), task()),
+        );
+        let (admitted, refused) = match (a, b) {
+            (Ok(admitted), refused @ Err(_)) | (refused @ Err(_), Ok(admitted)) => {
+                (admitted, refused)
+            }
+            other => panic!("exactly one writer: {other:?}"),
+        };
+        assert!(
+            matches!(&refused, Err(CollaborationError::PathOverlap { request_id, .. }) if *request_id == admitted.id),
+            "{refused:?}"
+        );
+        // The old session cannot take it again; its late report is kept
+        // without reopening it.
+        assert!(store.claim_by_id(&holder, &held.id).await.is_err());
+        let late = store
+            .reply(
+                &holder,
+                &held.id,
+                RequestStatus::Completed,
+                "late".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(late.status, RequestStatus::Cancelled);
+        assert_eq!(late.late_replies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_unknown_and_unfinished_holders_stay_held() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let writer = agent("%43", "writer", &fx.repo);
+        let held = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        let blocked = |review: &HoldReview, why: &str| {
+            assert!(review.release.is_none(), "{review:?}");
+            assert!(
+                review.blocked.as_deref().is_some_and(|b| b.contains(why)),
+                "{review:?}"
+            );
+        };
+        // Claimed, not interrupted: operator-reviewed elsewhere, never here.
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        blocked(&review, "claimed work");
+        // A provider pause on a live session.
+        interrupt(&store, &held, "rate_limited").await;
+        let live = gone();
+        resume(&live, "holder").await;
+        let review = store.review_hold(&held.id, &live).await.unwrap();
+        assert_eq!(review.liveness, HolderLiveness::Alive);
+        blocked(&review, "alive");
+        // No scan, or a server restarted since the binding with the pane id
+        // reused: not established gone.
+        for registry in [crate::state::Store::default(), registry(B, &["%42"])] {
+            let review = store.review_hold(&held.id, &registry).await.unwrap();
+            assert_eq!(review.liveness, HolderLiveness::Unknown);
+            blocked(&review, "unknown");
+            assert!(store
+                .release_hold(&held.id, "r", "e", Some(&review.revision), &registry, false)
+                .await
+                .is_err());
+        }
+        // A wake on its way.
+        let mut row = get(&store, &held.id).await;
+        row.wake_delivery = Some(WakeDeliveryState::Prepared);
+        store.commit_request_rows(&[row.clone()]).await.unwrap();
+        blocked(&store.review_hold(&held.id, &gone()).await.unwrap(), "wake");
+        row.wake_delivery = None;
+        store.commit_request_rows(&[row.clone()]).await.unwrap();
+        // Follow-on work handed to a live agent.
+        let mut child = row.clone();
+        child.id = format!("child-{}", held.id);
+        child.from = holder.clone();
+        child.to = agent("%50", "child", &fx.home);
+        child.parent_request_id = Some(held.id.clone());
+        child.allow_path_overlap = true;
+        child.status = RequestStatus::Queued;
+        child.interruption = None;
+        store.commit_request_rows(&[child.clone()]).await.unwrap();
+        let registry = gone();
+        resume(&registry, "child").await;
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(review.open_follow_on, [child.id.clone()]);
+        blocked(&review, "follow-on");
+        // Its recipient gone does not end it: an open child (here with no
+        // reservation of its own) still blocks.
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        assert_eq!(review.open_follow_on, [child.id.clone()]);
+        blocked(&review, "follow-on");
+        // Below a finished child, a grandchild still being woken in a gone
+        // pane holds it too.
+        child.status = RequestStatus::Completed;
+        let mut grandchild = child.clone();
+        grandchild.id = format!("grandchild-{}", held.id);
+        grandchild.parent_request_id = Some(child.id.clone());
+        grandchild.to = agent("%42", "holder", &fx.home);
+        grandchild.status = RequestStatus::Queued;
+        grandchild.wake_delivery = Some(WakeDeliveryState::Prepared);
+        store
+            .commit_request_rows(&[child.clone(), grandchild.clone()])
+            .await
+            .unwrap();
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        assert_eq!(review.open_follow_on, [grandchild.id.clone()]);
+        blocked(&review, "follow-on");
+        // A launch still pending.
+        let mut pending = get(&store, &held.id).await;
+        pending.to.agent_session_id = "pending-launch:l1".into();
+        store.commit_request_rows(&[pending]).await.unwrap();
+        let review = store.review_hold(&held.id, &gone()).await.unwrap();
+        assert_eq!(review.liveness, HolderLiveness::Unknown);
+        // Through all of it the overlap check never relaxed.
+        assert!(matches!(
+            store.create(lead, writer, task()).await,
+            Err(CollaborationError::PathOverlap { .. })
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // each change between preview and commit
+    async fn a_stale_preview_is_refused_and_a_queued_hold_expires_exactly() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let registry = gone();
+        let changes: [Change; 5] = [
+            ("wake", |row| {
+                row.wake_delivery = Some(WakeDeliveryState::Prepared);
+            }),
+            ("notified", |row| {
+                row.notified_at = Some(OffsetDateTime::now_utc());
+            }),
+            ("rebind", |row| {
+                row.to.agent_session_id = "holder-2".into();
+            }),
+            ("update", |row| {
+                row.updates.push(CollaborationUpdate {
+                    sequence: 1,
+                    author: row.to.clone(),
+                    body: "still at it".into(),
+                    at: OffsetDateTime::now_utc(),
+                    key: None,
+                    question: false,
+                    answers: None,
+                });
+            }),
+            ("interrupt", |row| {
+                row.interruption = Some(PeerInterruption {
+                    request_id: row.id.clone(),
+                    reason: "binding_unavailable".into(),
+                    active: true,
+                    observed_at: row.created_at,
+                    reset_at: None,
+                    action_request_id: None,
+                    decision: None,
+                    healthy_since: None,
+                    reason_since: None,
+                });
+            }),
+        ];
+        for (name, change) in changes {
+            let held = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            let review = store.review_hold(&held.id, &registry).await.unwrap();
+            assert_eq!(
+                review.release,
+                Some(HoldRelease::Expire),
+                "{name}: {review:?}"
+            );
+            let mut row = get(&store, &held.id).await;
+            change(&mut row);
+            store.commit_request_rows(&[row]).await.unwrap();
+            let refused = store
+                .release_hold(&held.id, "r", "e", Some(&review.revision), &registry, false)
+                .await;
+            assert!(
+                matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("changed since the preview")),
+                "{name}: {refused:?}"
+            );
+            // Cleared for the next case.
+            store
+                .commit_request_rows(&[CollaborationRequest {
+                    status: RequestStatus::Cancelled,
+                    ..get(&store, &held.id).await
+                }])
+                .await
+                .unwrap();
+        }
+        // A claim, and a resume of the gone session, between preview and
+        // commit.
+        let held = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        let resumed = gone();
+        resume(&resumed, "holder").await;
+        assert!(store
+            .release_hold(&held.id, "r", "e", Some(&review.revision), &resumed, false)
+            .await
+            .is_err());
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        assert!(store
+            .release_hold(&held.id, "r", "e", Some(&review.revision), &registry, false)
+            .await
+            .is_err());
+        assert_eq!(get(&store, &held.id).await.status, RequestStatus::Claimed);
+        // A queued hold whose wake reached the gone session expires exactly,
+        // and its old session cannot claim it.
+        let held = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        let mut row = get(&store, &held.id).await;
+        row.notified_at = Some(OffsetDateTime::now_utc());
+        store.commit_request_rows(&[row]).await.unwrap();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        let (expired, _) = store
+            .release_hold(
+                &held.id,
+                "never ran",
+                "pane gone",
+                Some(&review.revision),
+                &registry,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status, RequestStatus::Expired);
+        assert!(expired.retirement.is_some());
+        assert!(store.claim_by_id(&holder, &held.id).await.is_err());
+        assert!(store
+            .claim_for(&holder)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.id != held.id));
+    }
+
+    async fn assert_stale(
+        store: &CollaborationStore,
+        id: &str,
+        revision: &str,
+        registry: &crate::state::Store,
+        case: &str,
+    ) {
+        let before = get(store, id).await;
+        let refused = store
+            .release_hold(id, "r", "e", Some(revision), registry, false)
+            .await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("changed since the preview")),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(get(store, id).await, before, "{case}");
+    }
+
+    /// The mailbox's own operations, and a resume seen by the same
+    /// registry, between preview and commit.
+    #[tokio::test]
+    async fn real_changes_between_preview_and_commit_invalidate_it() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let registry = gone();
+        let fresh = || async {
+            let held = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            let review = store.review_hold(&held.id, &registry).await.unwrap();
+            assert_eq!(review.release, Some(HoldRelease::Expire));
+            (held.id, review.revision)
+        };
+        let (id, revision) = fresh().await;
+        assert!(store
+            .prepare_direct_wake(&holder, &id)
+            .await
+            .unwrap()
+            .is_some());
+        assert_stale(&store, &id, &revision, &registry, "wake").await;
+        if store.cancel_for(&lead, &id).await.is_err() {
+            store
+                .reply(
+                    &holder,
+                    &id,
+                    RequestStatus::Completed,
+                    "done".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let (id, revision) = fresh().await;
+        store
+            .mark_wake_notified(&id, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert_stale(&store, &id, &revision, &registry, "notified").await;
+        if store.cancel_for(&lead, &id).await.is_err() {
+            store
+                .reply(
+                    &holder,
+                    &id,
+                    RequestStatus::Completed,
+                    "done".into(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let (id, revision) = fresh().await;
+        assert!(store
+            .rebind_recipient(&id, &holder, agent("%45", "holder-2", &fx.home))
+            .await
+            .unwrap()
+            .is_some());
+        assert_stale(&store, &id, &revision, &registry, "rebind").await;
+        store.cancel_for(&lead, &id).await.unwrap();
+        let (id, revision) = fresh().await;
+        store.claim_by_id(&holder, &id).await.unwrap();
+        assert_stale(&store, &id, &revision, &registry, "claim").await;
+        let revision = store.review_hold(&id, &registry).await.unwrap().revision;
+        store
+            .update_request(&holder, &id, "still at it".into())
+            .await
+            .unwrap();
+        assert_stale(&store, &id, &revision, &registry, "update").await;
+        store
+            .reply(
+                &holder,
+                &id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let (id, revision) = fresh().await;
+        store
+            .reply(
+                &holder,
+                &id,
+                RequestStatus::Completed,
+                "done".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .release_hold(&id, "r", "e", Some(&revision), &registry, false)
+                .await,
+            Err(CollaborationError::AlreadyTerminal(_))
+        ));
+        assert_eq!(get(&store, &id).await.status, RequestStatus::Completed);
+        // The gone session resumes in the same registry after the preview.
+        let (id, revision) = fresh().await;
+        resume(&registry, "holder").await;
+        assert_stale(&store, &id, &revision, &registry, "resume").await;
+    }
+
+    /// The older cleanup paths never end a session's execute reservation:
+    /// legacy expiry skips it, and the operator's retirement refuses it,
+    /// except a row still addressed to a closed worker launch.
+    #[tokio::test]
+    async fn legacy_cleanup_leaves_execute_holds_to_the_reviewed_release() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let queued = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        assert!(store
+            .expire_queued_filtered(future, false, false, Some(&queued.id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .expire_queued_filtered(future, false, false, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(get(&store, &queued.id).await.status, RequestStatus::Queued);
+        let claimed = store.create(lead, holder.clone(), task()).await;
+        // Same recipient: queued in turn, not an overlap.
+        let claimed = claimed.unwrap();
+        store.claim_by_id(&holder, &claimed.id).await.unwrap();
+        interrupt(&store, &claimed, "binding_unavailable").await;
+        let refused = store
+            .retire_request_by_operator(&claimed.id, "r", "e", false)
+            .await;
+        assert!(
+            matches!(&refused, Err(CollaborationError::InvalidRetirement(m)) if m.contains("release-hold")),
+            "{refused:?}"
+        );
+        let mut launch = get(&store, &claimed.id).await;
+        assert!(needs_reviewed_release(&launch));
+        launch.to.agent_session_id = format!("{}l1", super::super::PENDING_LAUNCH_PREFIX);
+        launch.interruption.as_mut().unwrap().reason =
+            super::super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE.into();
+        assert!(!needs_reviewed_release(&launch));
+        launch.to.agent_session_id = "pending-pane:%42".into();
+        assert!(needs_reviewed_release(&launch));
+        // Legacy expiry, exact or by age, leaves even a closed launch's row
+        // whose delivery began (notified, or a wake in flight) alone.
+        for wake in [false, true] {
+            let mut row = launch.clone();
+            row.id = format!("launch-{wake}");
+            row.to.agent_session_id = format!("{}l{wake}", super::super::PENDING_LAUNCH_PREFIX);
+            row.status = RequestStatus::Queued;
+            row.claimed_at = None;
+            row.interruption.as_mut().unwrap().action_request_id = None;
+            if wake {
+                row.wake_delivery = Some(WakeDeliveryState::Prepared);
+            } else {
+                row.notified_at = Some(OffsetDateTime::now_utc());
+            }
+            store.commit_request_rows(&[row.clone()]).await.unwrap();
+            for exact in [Some(row.id.as_str()), None] {
+                assert!(store
+                    .expire_queued_filtered(future, false, false, exact)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(get(&store, &row.id).await.status, RequestStatus::Queued);
+        }
+    }
+
+    /// One recovery item can cover several interrupted requests to the same
+    /// recipient: releasing one keeps the item for the others.
+    #[tokio::test]
+    async fn a_shared_recovery_item_survives_releasing_one_of_its_requests() {
+        for first_released_first in [true, false] {
+            let fx = fixture();
+            let store = CollaborationStore::in_memory(CollaborationOptions::default());
+            let lead = agent("%1", "lead", &fx.repo);
+            let holder = agent("%42", "holder", &fx.home);
+            let first = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            let second = store
+                .create(lead.clone(), holder.clone(), task())
+                .await
+                .unwrap();
+            store.claim_by_id(&holder, &first.id).await.unwrap();
+            store.claim_by_id(&holder, &second.id).await.unwrap();
+            interrupt(&store, &first, "binding_unavailable").await;
+            let action = format!("action-{}", first.id);
+            let mut covered = get(&store, &second.id).await;
+            let mut info = get(&store, &first.id).await.interruption.unwrap();
+            info.request_id = covered.id.clone();
+            covered.interruption = Some(info);
+            store.commit_request_rows(&[covered]).await.unwrap();
+            let registry = gone();
+            let order = if first_released_first {
+                [&first.id, &second.id]
+            } else {
+                [&second.id, &first.id]
+            };
+            for (n, id) in order.into_iter().enumerate() {
+                let review = store.review_hold(id, &registry).await.unwrap();
+                assert_eq!(review.release, Some(HoldRelease::Retire), "{review:?}");
+                store
+                    .release_hold(
+                        id,
+                        "holder exited",
+                        "pane gone",
+                        Some(&review.revision),
+                        &registry,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                // Open while another request still needs the person's
+                // choice; closed with the last of them.
+                assert_eq!(
+                    get(&store, &action).await.status.is_terminal(),
+                    n == 1,
+                    "order {first_released_first}, step {n}"
+                );
+            }
+        }
+    }
+
+    /// A pathless request in or above home holds nothing (stored before
+    /// that rule or after): it is not a hold, so the older cleanup paths
+    /// handle it as before and it never blocks a writer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pathless_home_request_is_not_a_hold() {
+        let fx = fixture();
+        let _home = super::super::execute_overlap::set_test_home(fx.home.clone().into());
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let fresh = store
+            .create(lead.clone(), holder.clone(), task())
+            .await
+            .unwrap();
+        assert_eq!(fresh.execute_scope.as_deref(), Some(&[][..]));
+        // As an older build stored it: the whole home.
+        let mut legacy = fresh.clone();
+        legacy.id = "legacy-home".into();
+        legacy.execute_scope = Some(vec![fx.home.clone()]);
+        store.commit_request_rows(&[legacy.clone()]).await.unwrap();
+        for id in [&fresh.id, &legacy.id] {
+            let row = get(&store, id).await;
+            assert!(!is_hold(&row), "{id}");
+            assert!(!needs_reviewed_release(&row), "{id}");
+            let review = store.review_hold(id, &gone()).await.unwrap();
+            assert!(review.scope.is_empty());
+            assert!(review
+                .blocked
+                .is_some_and(|b| b.contains("not an open execute reservation")));
+        }
+        store
+            .create(lead.clone(), agent("%43", "writer", &fx.repo), task())
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let expired = store
+            .expire_queued_filtered(future, false, false, Some(&legacy.id))
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
+    }
+
+    /// A row stored without a scope holds what the filesystem makes of its
+    /// directory now: a checkout appearing above it between preview and
+    /// commit widens the hold, and the old revision is refused.
+    #[tokio::test]
+    async fn a_hold_widened_by_the_filesystem_needs_a_new_preview() {
+        let fx = fixture();
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.repo);
+        let held = store.create(lead, holder, task()).await.unwrap();
+        let mut legacy = get(&store, &held.id).await;
+        legacy.execute_scope = None;
+        store.commit_request_rows(&[legacy]).await.unwrap();
+        let registry = gone();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(review.scope, std::slice::from_ref(&fx.repo));
+        let workspace = std::path::Path::new(&fx.repo).parent().unwrap();
+        std::fs::create_dir_all(workspace.join(".git")).unwrap();
+        let widened = store.review_hold(&held.id, &registry).await.unwrap();
+        assert_eq!(widened.scope, [workspace.to_string_lossy().into_owned()]);
+        assert_stale(&store, &held.id, &review.revision, &registry, "widened").await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_releases_nothing() {
+        let fx = fixture();
+        let store = load(&fx.db).await;
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let held = store.create(lead, holder.clone(), task()).await.unwrap();
+        store.claim_by_id(&holder, &held.id).await.unwrap();
+        interrupt(&store, &held, "binding_unavailable").await;
+        let registry = gone();
+        let review = store.review_hold(&held.id, &registry).await.unwrap();
+        let before = store.requests.read().await.clone();
+        let changes = store.subscribe();
+        let db = rusqlite::Connection::open(&fx.db).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_release BEFORE INSERT ON collaboration_requests WHEN NEW.id LIKE 'action-%' BEGIN SELECT RAISE(ABORT,'injected failure after parent write'); END;").unwrap();
+        assert!(store
+            .release_hold(&held.id, "r", "e", Some(&review.revision), &registry, false)
+            .await
+            .is_err());
+        assert_eq!(*store.requests.read().await, before);
+        assert!(!changes.has_changed().unwrap());
+        let durable: String = db
+            .query_row(
+                "SELECT status FROM collaboration_requests WHERE id=?",
+                [&held.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(durable, "claimed");
+    }
+}
