@@ -953,6 +953,83 @@ pub(super) fn skipped_ids(
     )
 }
 
+/// The read-only preview argv for one recipient's quiet-notice cleanup. Never
+/// executed here; printed for automation. Deliberately has no `--yes` form:
+/// a confirmed run re-samples, so it may expire ids this preview never showed.
+pub(super) fn recipient_preview_argv(older_than: &str, recipient: &str) -> Vec<String> {
+    [
+        "tend",
+        "msg",
+        "expire",
+        "--older-than",
+        older_than,
+        "--quiet-only",
+        "--recipient",
+        recipient,
+    ]
+    .map(String::from)
+    .into()
+}
+
+/// Printed beside every generated recipient selection: automation gets only
+/// the read-only preview, never a destructive command.
+pub(super) const RECIPIENT_RESAMPLE_WARNING: &str =
+    "only the read-only preview is generated; adding --yes by hand re-samples and may also \
+     expire notices for this recipient that are not in request_ids (ones that aged in since \
+     this preview)";
+
+fn command_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|w| crate::worker_cmd::shell_word(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Additive, read-only view of one recipient group: its exact sampled ids and
+/// the scoped preview command. No destructive argv is generated: a `--yes`
+/// run re-samples, so it could expire ids beyond `request_ids` (notices from
+/// the same recipient that aged in since this preview). `resample_warning`
+/// says so for anyone adding `--yes` by hand.
+pub(super) fn recipient_group_selection(
+    group: &RecipientGroup,
+    older_than: &str,
+) -> serde_json::Value {
+    let preview = recipient_preview_argv(older_than, &group.recipient);
+    serde_json::json!({
+        "recipient": group.recipient,
+        "label": group.label,
+        "eligible": group.request_ids.len(),
+        "request_ids": group.request_ids,
+        "preview_argv": preview,
+        "preview_command": command_line(&preview),
+        "resample_warning": RECIPIENT_RESAMPLE_WARNING,
+    })
+}
+
+/// The additive `selection` object for `--by-recipient --json`. `eligible` is
+/// what the bounded sample holds; `deferred` is the stale quiet notices the
+/// sample left out (a later run sees them); `exact` is true only when the
+/// sample covers every stale quiet notice.
+pub(super) fn recipient_listing_selection(
+    summary: &tend::collaboration::ExpireSummary,
+    groups: &[RecipientGroup],
+    older_than: &str,
+) -> serde_json::Value {
+    let sampled = summary.requests.len();
+    serde_json::json!({
+        "dry_run": true,
+        "older_than": older_than,
+        "exact": !summary.truncated,
+        "recipients": groups.len(),
+        "eligible": sampled,
+        "deferred": summary.total.saturating_sub(sampled),
+        "groups": groups
+            .iter()
+            .map(|group| recipient_group_selection(group, older_than))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// `msg expire --quiet-only --by-recipient`: list every recipient group in the
 /// sampled stale quiet notices, without expiring anything.
 fn print_recipient_groups(
@@ -967,6 +1044,7 @@ fn print_recipient_groups(
             "sampled": summary.requests.len(),
             "truncated": summary.truncated,
             "groups": groups,
+            "selection": recipient_listing_selection(summary, groups, older_than),
         });
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
@@ -992,6 +1070,20 @@ fn print_recipient_groups(
     }
     println!("preview one: tend msg expire --older-than {older_than} --quiet-only --recipient KEY");
     Ok(())
+}
+
+/// Why a selected recipient had nothing to expire. A truncated sample cannot
+/// tell "none left" from "not sampled this time", so it says which.
+pub(super) fn missing_recipient_message(older_than: &str, key: &str, truncated: bool) -> String {
+    if truncated {
+        format!(
+            "recipient {key} is not in this bounded sample of stale quiet notices older than \
+             {older_than}; it may still have some. Expire other groups first, then list again \
+             with --by-recipient"
+        )
+    } else {
+        format!("no stale quiet notices older than {older_than} for recipient {key}")
+    }
 }
 
 /// `msg expire --quiet-only --by-recipient | --recipient KEY [--yes]`.
@@ -1022,7 +1114,11 @@ pub(super) async fn cmd_msg_expire_by_recipient(
         return print_recipient_groups(&summary, &groups, older_than, json);
     };
     let Some(group) = groups.iter().find(|group| group.recipient == key) else {
-        anyhow::bail!("no stale quiet notices older than {older_than} for recipient {key}");
+        anyhow::bail!(missing_recipient_message(
+            older_than,
+            key,
+            summary.truncated
+        ));
     };
     if !yes || dry_run {
         if json {
@@ -1030,6 +1126,7 @@ pub(super) async fn cmd_msg_expire_by_recipient(
                 "dry_run": true,
                 "truncated": summary.truncated,
                 "group": group,
+                "selection": recipient_group_selection(group, older_than),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
@@ -1660,7 +1757,10 @@ pub(super) fn print_collaboration_messages(
 
 #[cfg(test)]
 mod expire_by_recipient_tests {
-    use super::{group_samples_by_recipient, skipped_ids};
+    use super::{
+        group_samples_by_recipient, missing_recipient_message, recipient_group_selection,
+        recipient_listing_selection, skipped_ids,
+    };
     use crate::{Args, Cmd, MsgCmd};
     use clap::Parser;
     use tend::collaboration::{ExpireSample, ExpireSummary, RequestKind};
@@ -1720,6 +1820,114 @@ mod expire_by_recipient_tests {
             ..result
         };
         assert_eq!(skipped_ids(&selected, &truncated), None);
+    }
+
+    #[test]
+    fn listing_selection_counts_sampled_and_deferred_and_scopes_each_command() {
+        let rows = vec![
+            sample("r1", "rmux:%7", Some("rcpt-a")),
+            sample("r2", "rmux:%8", Some("rcpt-b")),
+            sample("r3", "rmux:%7", Some("rcpt-a")),
+        ];
+        let groups = group_samples_by_recipient(&rows).unwrap();
+        let summary = ExpireSummary {
+            total: 10,
+            requests: rows,
+            truncated: true,
+        };
+        let value = recipient_listing_selection(&summary, &groups, "24h");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["exact"], false, "a truncated sample is not exact");
+        assert_eq!(value["eligible"], 3);
+        assert_eq!(value["deferred"], 7);
+        assert_eq!(value["recipients"], 2);
+        let first = &value["groups"][0];
+        assert_eq!(first["recipient"], "rcpt-a");
+        assert_eq!(first["eligible"], 2);
+        assert_eq!(first["request_ids"], serde_json::json!(["r1", "r3"]));
+        assert_eq!(
+            first["preview_command"],
+            "tend msg expire --older-than 24h --quiet-only --recipient rcpt-a"
+        );
+        assert!(first["resample_warning"]
+            .as_str()
+            .unwrap()
+            .contains("re-samples"));
+
+        // No destructive command is generated for any group: a `--yes` run
+        // re-samples and could reach ids beyond the previewed request_ids.
+        for group in value["groups"].as_array().unwrap() {
+            let object = group.as_object().unwrap();
+            assert!(!object.contains_key("expire_argv"));
+            assert!(!object.contains_key("expire_command"));
+            let rendered = serde_json::to_string(group).unwrap();
+            assert!(!rendered.contains("\"--yes\""), "{rendered}");
+            assert!(!group["preview_command"].as_str().unwrap().contains("--yes"));
+        }
+
+        // The preview argv parses back into a single-recipient, quiet-only,
+        // unconfirmed run.
+        let argv: Vec<String> = serde_json::from_value(first["preview_argv"].clone()).unwrap();
+        let Some(Cmd::Msg {
+            action:
+                MsgCmd::Expire {
+                    recipient,
+                    yes,
+                    quiet_only,
+                    by_recipient,
+                    request_id,
+                    dry_run,
+                    ..
+                },
+        }) = Args::try_parse_from(&argv).unwrap().cmd
+        else {
+            panic!("expected msg expire from {argv:?}");
+        };
+        assert_eq!(recipient.as_deref(), Some("rcpt-a"));
+        assert!(quiet_only && !by_recipient && request_id.is_none() && !dry_run);
+        assert!(!yes, "the generated argv never confirms");
+
+        // A complete sample is exact with nothing deferred.
+        let complete = ExpireSummary {
+            total: 3,
+            truncated: false,
+            ..summary
+        };
+        let value = recipient_listing_selection(&complete, &groups, "24h");
+        assert_eq!(value["exact"], true);
+        assert_eq!(value["deferred"], 0);
+        let empty = ExpireSummary {
+            total: 0,
+            requests: vec![],
+            truncated: false,
+        };
+        let value = recipient_listing_selection(&empty, &[], "24h");
+        assert_eq!(value["groups"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn printed_recipient_commands_quote_odd_words() {
+        let group = super::RecipientGroup {
+            recipient: "rcpt-$(id)".into(),
+            label: "%1".into(),
+            request_ids: vec!["r".into()],
+        };
+        let value = recipient_group_selection(&group, "1h");
+        assert_eq!(value["preview_argv"][7], "rcpt-$(id)", "argv is raw");
+        assert!(value["preview_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--recipient 'rcpt-$(id)'"));
+        assert!(value.get("expire_argv").is_none());
+        assert!(value.get("expire_command").is_none());
+    }
+
+    #[test]
+    fn a_recipient_missing_from_a_truncated_sample_is_not_called_empty() {
+        let exact = missing_recipient_message("24h", "rcpt-x", false);
+        assert!(exact.starts_with("no stale quiet notices"), "{exact}");
+        let partial = missing_recipient_message("24h", "rcpt-x", true);
+        assert!(partial.contains("bounded sample") && partial.contains("may still"));
     }
 
     #[test]

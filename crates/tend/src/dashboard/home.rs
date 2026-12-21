@@ -465,8 +465,15 @@ async fn owner_board_for_device(state: &AppState, limit: usize) -> Value {
 /// Older; Later resolves on the board without marks). The
 /// device's page, cut and baseline never decide a wake. This is one
 /// operator board per call, of that page size, unless the operator's own
-/// read built one within the reuse window ([`owner_board_for_device`]).
+/// read built one within the reuse window ([`owner_board_for_device`]), or
+/// none when the actor has no mark an evaluation reads (no waiting snooze,
+/// no Later or Dismiss seen card mark): that evaluation would write nothing,
+/// so the Fleet reads for it are skipped. A mark saved after this check was
+/// set on a board read now, as if evaluated just before it.
 pub(in crate::dashboard) async fn evaluate_snoozes(state: &AppState, limit: usize, actor: &str) {
+    if !state.home_sources.snoozes_need_evaluation(actor).await {
+        return;
+    }
     let owner = owner_board_for_device(state, limit).await;
     let _ = state
         .home_sources

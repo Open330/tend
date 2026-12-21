@@ -285,7 +285,12 @@ least one reminder, the recipient is still Idle five minutes after its latest
 recorded `Stop`, the request is marked `peer_interrupted` with reason `reply_overdue` and goes
 through the ordinary interruption path below: the sender's wait returns it
 first, and the linked human recovery item follows after the two-minute grace.
-Working again or a reply clears it. Providers without a `Stop` hook are never
+Working again or a reply clears it. A claimant that keeps stalling between
+bursts of work gets each episode recorded, but not a new item every time: after
+an item, the next `reply_overdue` item for the same request waits 1 h, then
+2 h, 4 h and at most 8 h as the chain grows. A stall still overdue when the
+wait ends is raised again, and 24 h without an item starts a new chain at 1 h.
+Other reasons never wait. Providers without a `Stop` hook are never
 reminded and so never marked overdue. The flag asserts the
 user's instruction to deliver that request; it grants no execute authority.
 Fleet sends refuse the flag until relay and destination negotiate it. The protection exists to stop
@@ -529,6 +534,13 @@ than 24 hours after a claim. It includes tasks sent by the operator, excludes
 human decisions and reports active interruptions separately. Inspect a sample
 with `tend msg list --request-id REQUEST --full` and check existing work before
 considering a handoff. The check leaves the request open.
+
+`tend msg expire` never expires a request with an active interruption, even
+by `--request-id`: its recovery item decides the outcome. The operator hands
+these off. `tend review backlog --critical` lists the held P0 recoveries
+(`worker_launch_closed`, `binding_unavailable`) at any age. It is read-only and
+offers no retire or resend for them. Answer the linked item in
+`tend review queue --filter questions --limit 500`.
 
 ## Quiet progress and actionable notifications
 
@@ -1089,6 +1101,31 @@ Use `wait=false` while useful local work remains. A one-way handoff uses
 `notify=true` for an actionable blocker, decision, conflict, or resource handoff.
 Amend an existing open request with `tend_update_request` rather than opening a
 new task; updates are quiet and retain the original authority and paths.
+
+Stale quiet notices nobody picked up are never expired automatically. Group
+them by exact recipient, preview one group, then expire it:
+
+```sh
+tend msg expire --older-than 24h --quiet-only --by-recipient [--json]
+tend msg expire --older-than 24h --quiet-only --recipient rcpt-KEY
+tend msg expire --older-than 24h --quiet-only --recipient rcpt-KEY --yes
+```
+
+Groups come from one bounded daemon sample (at most 100). With `--json` the
+listing adds a read-only `selection`: `exact` is false when the sample was cut,
+`deferred` counts notices it left for a later run, and each group carries its
+`request_ids` and a `preview_argv`. No `--yes` command is generated. A `--yes`
+run takes a fresh sample, so it can also expire notices for that recipient that
+aged in after the preview; `resample_warning` says so. tendd rechecks every id
+in one transaction and reports the rest as `skipped`.
+
+`tend workers prune --json` without `--execute` keeps the daemon's plan and
+adds a `selection`: `session_ids` in retirement order (longest idle first),
+`deferred_session_ids` left by `--limit`, and `execute_argv`, which repeats the
+same policy fenced to exactly those `--session-id`s. tendd re-plans and
+rechecks each one, a missing ID stops the whole run, and nothing else is
+touched. `execute_argv` is `null` when nothing is eligible or an ID cannot be
+replayed safely.
 
 Opt in with `[collaboration] wake_payload = "adaptive"`. Operator messages keep
 the existing direct delivery. Agent-originated read-only questions, reviews and
