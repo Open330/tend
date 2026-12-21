@@ -2109,6 +2109,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn queue_and_history_render_one_line_per_item() {
         let now = datetime!(2026-11-12 12:00 UTC);
         let entry = HumanRequestEntry {
