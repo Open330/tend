@@ -1729,6 +1729,12 @@ fn mask_emails(value: &mut serde_json::Value) {
     mask_known_and_free(value, &known);
 }
 
+/// A field that holds one address: `email`, or an email-shaped `subject`
+/// (a provider without an email claim may use the address as subject).
+fn holds_address(key: &str, text: &str) -> bool {
+    key.eq_ignore_ascii_case("email") || (key.eq_ignore_ascii_case("subject") && text.contains('@'))
+}
+
 fn collect_email_fields(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::Array(items) => {
@@ -1739,7 +1745,7 @@ fn collect_email_fields(value: &serde_json::Value, out: &mut Vec<String>) {
         serde_json::Value::Object(map) => {
             for (key, field) in map {
                 match field {
-                    serde_json::Value::String(text) if key.eq_ignore_ascii_case("email") => {
+                    serde_json::Value::String(text) if holds_address(key, text) => {
                         out.push(text.clone());
                     }
                     _ => collect_email_fields(field, out),
@@ -1773,7 +1779,7 @@ fn mask_known_and_free(value: &mut serde_json::Value, known: &[String]) {
         serde_json::Value::Object(map) => {
             for (key, field) in map.iter_mut() {
                 match field {
-                    serde_json::Value::String(text) if key.eq_ignore_ascii_case("email") => {
+                    serde_json::Value::String(text) if holds_address(key, text) => {
                         *text = mask_whole_email(text);
                     }
                     _ => mask_known_and_free(field, known),
@@ -4026,6 +4032,22 @@ mod mask_email_tests {
         let mut odd = serde_json::json!({"email": "\"weird local\"@host"});
         mask_emails(&mut odd);
         assert_eq!(odd["email"], "\"***@host");
+        // No email claim: the provider's subject is the address.
+        for subject in ["alice@localhost", "\"alice smith\"@example.com"] {
+            let mut entry = serde_json::json!({
+                "operator": format!("web:{subject}"),
+                "account": {"issuer": "https://id.example", "subject": subject, "email": null},
+            });
+            mask_emails(&mut entry);
+            assert_eq!(
+                entry["account"]["subject"],
+                super::mask_whole_email(subject)
+            );
+            assert!(!entry.to_string().contains("lice"), "{subject}: {entry}");
+        }
+        let mut opaque = serde_json::json!({"account": {"subject": "1234567890"}});
+        mask_emails(&mut opaque);
+        assert_eq!(opaque["account"]["subject"], "1234567890");
         // The provider-permission audit carries only the label (`by`).
         for email in ["alice@localhost", "\"alice smith\"@example.com"] {
             let mut entry = serde_json::json!({

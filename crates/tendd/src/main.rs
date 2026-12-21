@@ -1361,10 +1361,8 @@ async fn sweep_storage(
         .await
     {
         Ok(expired) if !expired.is_empty() => {
-            let owed = expired.iter().filter(|r| r.reply.is_some()).count();
             tracing::info!(
                 expired = expired.len(),
-                senders_told = owed,
                 "expired requests queued past expire_queued_after"
             );
         }
