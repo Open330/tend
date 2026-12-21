@@ -810,3 +810,65 @@ async fn an_unconfirmed_hand_off_alerts_once_after_two_silent_days_and_is_still_
     assert_eq!(now["alert"]["cause"], "unconfirmed", "the one alert stands");
     assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
 }
+
+#[tokio::test]
+async fn an_unconfirmed_hand_off_is_read_after_a_stop_past_six_days() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    assert_eq!(out["state"], "unknown", "{out}");
+    let id = out["id"].as_str().unwrap().to_owned();
+    state.devices.age_followup(&id, 7 * 24 * 3600);
+    drop((app, state));
+    // It landed, and the agent finished it, while the hub was stopped.
+    let request = format!("dispatch-{id}");
+    let mut late = super::followup_tests::mailbox_request_for(&request, "s1");
+    late.dispatch_id = Some(id.clone());
+    late.notified_at = Some(time::OffsetDateTime::now_utc());
+    hub.host.lock().unwrap().requests.insert(request, late);
+    reply(
+        &hub.host,
+        &out["id"],
+        RequestStatus::Completed,
+        "Done.",
+        &[],
+    );
+    let state = hub.start().await;
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    let now = view(&state, &out["id"]);
+    assert_eq!(now["reply"]["reported_status"], "completed", "{now}");
+    assert!(now.get("alert").is_none(), "no unconfirmed alert: {now}");
+    assert!(alerts(&state, &out["id"]).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_alert_waits_for_a_lookup_not_just_its_age() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    hub.host.lock().unwrap().fail_send = true;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let (_, out) = send(&app, &token, &uuid::Uuid::new_v4().to_string(), "a").await;
+    let id = out["id"].as_str().unwrap().to_owned();
+    hub.host.lock().unwrap().get_fails = true;
+    state.devices.age_followup(&id, 30 * 3600);
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    // Past two days, but its next read-back is not due yet: no judgement.
+    state.devices.age_followup(&id, 19 * 3600);
+    drop((app, state));
+    let state = hub.start().await;
+    super::followup::reconcile(&state).await;
+    assert!(
+        view(&state, &out["id"]).get("alert").is_none(),
+        "no alert without a lookup"
+    );
+    assert!(alerts(&state, &out["id"]).await.is_empty());
+    // Once it is read back (and the host is still silent), one alert.
+    state.devices.followups_due();
+    super::followup::reconcile(&state).await;
+    assert_eq!(view(&state, &out["id"])["alert"]["cause"], "unconfirmed");
+    assert_eq!(alerts(&state, &out["id"]).await.len(), 1);
+}

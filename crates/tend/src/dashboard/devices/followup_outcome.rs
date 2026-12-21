@@ -36,6 +36,8 @@ use serde_json::{json, Value};
 pub(in crate::dashboard) const REPLY_WAIT: i64 = 24 * 3600;
 /// How long after delivery a late reply is still read back.
 pub(in crate::dashboard) const LATE_REPLY_KEPT: i64 = 6 * 24 * 3600;
+/// The longest a follow-up whose host never answers is read back.
+pub(in crate::dashboard) const MAX_TRACKED: i64 = 30 * 24 * 3600;
 /// Read-backs of a delivered follow-up's reply: first wait, longest wait.
 pub(in crate::dashboard) const REPLY_CHECKS: (i64, i64) = (30, 15 * 60);
 const MAX_ARTIFACTS: usize = 10;
@@ -57,9 +59,9 @@ pub(in crate::dashboard) struct Outcome {
     /// operator retired it): its status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<RequestStatus>,
-    /// The host answered a delivered one's read-back made after its
-    /// read-back window ended: the last one owed, for a reply that came
-    /// while tendd was stopped.
+    /// The host answered a read-back made after the read-back window
+    /// (a delivered one's reply window, or six days for an `unknown` one):
+    /// the last one owed, for what came while tendd was stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub final_read: bool,
     /// The host answered, after delivery, that it has no such request.
@@ -191,7 +193,12 @@ fn overdue(followup: &Followup, now: i64) -> bool {
 /// Its reply is read back: while awaited, and once more, answered, after
 /// the read-back window (after a long stop), alert or not.
 pub(in crate::dashboard) fn reading(followup: &Followup, now: i64) -> bool {
-    awaiting(followup, now) || (unanswered(followup) && !followup.outcome.final_read)
+    awaiting(followup, now)
+        || (unanswered(followup)
+            && !followup.outcome.final_read
+            && followup
+                .delivered_at
+                .is_some_and(|at| now - at < MAX_TRACKED))
 }
 
 /// The host answered a read-back of a delivered follow-up.
@@ -323,10 +330,15 @@ pub(in crate::dashboard) fn lost(followup: &mut Followup) {
 
 /// The alert a tracked follow-up calls for now, read from its state alone
 /// (so a row whose change was stored before its alert, by a tendd that then
-/// stopped, still gets it). `read`: its host just answered about it, which
-/// a no-reply alert needs first, and an unconfirmed one too unless a second
-/// day has passed (a host that never answers still gets it then).
-fn cause(followup: &Followup, now: i64, read: bool) -> Option<(AlertCause, Option<String>)> {
+/// stopped, still gets it). `read`: this pass just looked it up on its host
+/// (`Some`) and whether the host answered. A no-reply alert needs an
+/// answer; an unconfirmed one a lookup, answered or (after a second day)
+/// not, so a restart always looks before it judges.
+fn cause(
+    followup: &Followup,
+    now: i64,
+    read: Option<bool>,
+) -> Option<(AlertCause, Option<String>)> {
     if !followup.outcome.tracked || followup.outcome.alert.is_some() {
         return None;
     }
@@ -351,12 +363,16 @@ fn cause(followup: &Followup, now: i64, read: bool) -> Option<(AlertCause, Optio
             if let Some(status) = outcome.closed {
                 return Some((AlertCause::Closed, Some(status_word(status))));
             }
-            (read && overdue(followup, now)).then_some((AlertCause::NoReply, None))
+            (read == Some(true) && overdue(followup, now)).then_some((AlertCause::NoReply, None))
         }
         FollowupState::Unknown => {
             use super::followup::UNKNOWN_KEPT_ASKING as DAY;
             let age = now - followup.updated_at;
-            (age >= DAY && (read || age >= 2 * DAY)).then_some((AlertCause::Unconfirmed, None))
+            let judged = match read {
+                Some(answered) => age >= DAY && (answered || age >= 2 * DAY),
+                None => false,
+            };
+            judged.then_some((AlertCause::Unconfirmed, None))
         }
         FollowupState::Accepted => None,
     }
@@ -364,7 +380,7 @@ fn cause(followup: &Followup, now: i64, read: bool) -> Option<(AlertCause, Optio
 
 /// Record the alert a follow-up calls for (at most one, ever). `true` when
 /// it recorded one.
-pub(in crate::dashboard) fn flag(followup: &mut Followup, now: i64, read: bool) -> bool {
+pub(in crate::dashboard) fn flag(followup: &mut Followup, now: i64, read: Option<bool>) -> bool {
     let Some((cause, what)) = cause(followup, now, read) else {
         return false;
     };
@@ -401,7 +417,7 @@ pub(in crate::dashboard) fn keep_alert(stored: &Outcome, incoming: &mut Outcome)
 pub(in crate::dashboard) fn owes_alert(followup: &Followup, now: i64) -> bool {
     match &followup.outcome.alert {
         Some(alert) => alert.item.is_none(),
-        None => cause(followup, now, false).is_some(),
+        None => cause(followup, now, None).is_some(),
     }
 }
 

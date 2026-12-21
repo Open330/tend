@@ -268,17 +268,14 @@ impl Followup {
     pub(super) fn open(&self, now: i64) -> bool {
         match self.state {
             FollowupState::Accepted => self.phase != Some(Phase::Reserving),
-            // Read back for a day; a tracked one for as long as a delivered
-            // one's reply is, alert or not, so a hand-off that landed while
-            // tendd was stopped is still found.
-            FollowupState::Unknown => {
-                let kept = if self.outcome.tracked {
-                    outcome::LATE_REPLY_KEPT
-                } else {
-                    UNKNOWN_KEPT_ASKING
-                };
-                now - self.updated_at < kept
+            // Read back for a day; a tracked one, alert or not, until its
+            // host answers a read made after six days (so a hand-off that
+            // landed while tendd was stopped is still found), at most
+            // [`outcome::MAX_TRACKED`].
+            FollowupState::Unknown if self.outcome.tracked => {
+                !self.outcome.final_read && now - self.updated_at < outcome::MAX_TRACKED
             }
+            FollowupState::Unknown => now - self.updated_at < UNKNOWN_KEPT_ASKING,
             // Delivered, and its reply is still read back.
             FollowupState::Delivered => outcome::reading(self, now),
             FollowupState::Failed => false,
@@ -1296,10 +1293,17 @@ async fn record(state: &AppState, followup: &Followup) {
 }
 
 /// Store and audit a change, if there was one.
-async fn settle(state: &AppState, before: &Followup, mut after: Followup, read: bool) -> Followup {
+/// `read`: this pass looked its request up on its host (`Some`), and
+/// whether the host answered.
+async fn settle(
+    state: &AppState,
+    before: &Followup,
+    mut after: Followup,
+    read: Option<bool>,
+) -> Followup {
     let now = now_unix();
-    // A no-reply or unconfirmed alert waits for the host to answer (or
-    // long enough): what it would report may have changed meanwhile.
+    // A no-reply or unconfirmed alert is judged only right after a lookup:
+    // what it would report may have changed while tendd was stopped.
     outcome::flag(&mut after, now, read);
     if &after == before {
         return after;
@@ -1624,12 +1628,12 @@ async fn advance(state: &AppState, id: &str, wait: Option<Duration>) -> Option<F
     let fleet = state.fleet.as_ref()?;
     let mut after = before.clone();
     // The host answered about its request this pass.
-    let mut read = false;
+    let mut read = None;
     if after.maybe_on_host() || outcome::reading(&after, now_unix()) {
         if before.next_check_at.is_some_and(|at| now_unix() < at) {
             return Some(before);
         }
-        read = follow(fleet, &mut after, hub_node(state).as_ref()).await;
+        read = Some(follow(fleet, &mut after, hub_node(state).as_ref()).await);
         schedule_check(&before, &mut after);
     } else {
         let snapshot = fleet.store.snapshot_selected(None).await;
@@ -2286,6 +2290,13 @@ async fn follow(
         ),
         Lookup::Absent | Lookup::Unreachable => {}
     }
+    // Still unknown when its host answered past six days: the last read.
+    if followup.state == FollowupState::Unknown
+        && host_said
+        && now_unix() - followup.updated_at >= outcome::LATE_REPLY_KEPT
+    {
+        followup.outcome.final_read = true;
+    }
     host_said
 }
 
@@ -2346,7 +2357,7 @@ async fn raise_alerts(state: &AppState, flag_new: bool) {
         };
         let now = now_unix();
         if flag_new {
-            outcome::flag(&mut followup, now, false);
+            outcome::flag(&mut followup, now, None);
         }
         let Some(alert) = followup.outcome.alert.clone().filter(|a| a.item.is_none()) else {
             continue;
