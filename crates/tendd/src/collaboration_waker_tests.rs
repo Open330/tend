@@ -3686,7 +3686,6 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
     let mut launched = collaboration_pane("%2", "1");
     launched.agent_role = Some("peer".into());
     launched.agent_program = Some("codex".into());
-    launched.current_command = "node".into();
     let panes = vec![collaboration_pane("%1", "0"), launched];
     let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
     let sender = participants
@@ -3727,6 +3726,9 @@ async fn a_fresh_unregistered_primary_pane_gets_the_pointer() {
         time::Duration::minutes(2),
     )
     .await;
+    // The codex process is in the foreground of the pane now.
+    let mut panes = panes;
+    panes[1].current_command = "codex".into();
     let sends = Arc::new(Mutex::new(Vec::new()));
     let screen = Arc::new(Mutex::new(CODEX_EMPTY.to_string()));
     let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
@@ -3927,9 +3929,17 @@ async fn a_pending_primary_pane_taken_over_by_another_provider_gets_nothing() {
 /// screen: the foreground program is not the agent, so nothing is typed.
 #[tokio::test]
 async fn an_old_prompt_over_a_shell_gets_no_pointer() {
+    for foreground in ["zsh", "python3", "node"] {
+        old_prompt_over(foreground).await;
+    }
+}
+
+/// `foreground` runs in the pane with no process evidence that it hosts the
+/// agent (the fixture pane has no pid).
+async fn old_prompt_over(foreground: &str) {
     let fixture = idle_primary(time::Duration::minutes(2)).await;
     let mut panes = fixture.backend.list_panes();
-    panes[1].current_command = "zsh".into();
+    panes[1].current_command = foreground.into();
     let shell: tend::SharedBackend = Arc::new(ScreenWakeBackend {
         inner: CollaborationWakeBackend {
             panes,
@@ -3947,5 +3957,5 @@ async fn an_old_prompt_over_a_shell_gets_no_pointer() {
         &mut HashSet::new(),
     )
     .await;
-    assert!(fixture.typed().is_empty());
+    assert!(fixture.typed().is_empty(), "{foreground}");
 }

@@ -1670,9 +1670,9 @@ async fn addressed_pane(
     .then_some(pane)
 }
 
-/// The pane's foreground program can be the agent itself (not a shell left
-/// behind under its old screen), and its raw screen positively shows an
-/// empty, idle prompt at the bottom.
+/// The pane's foreground program is positively the agent itself (not a
+/// shell or another program left running under its old screen), and its raw
+/// screen positively shows an empty, idle prompt at the bottom.
 async fn idle_primary_prompt_empty(
     recipient: &tend::collaboration::Participant,
     backends: &[tend::SharedBackend],
@@ -1682,9 +1682,7 @@ async fn idle_primary_prompt_empty(
     };
     if !Box::pin(addressed_pane(backend.clone(), recipient))
         .await
-        .is_some_and(|pane| {
-            tend::discovery::foreground_may_be_agent(&pane.current_command, recipient.agent_kind)
-        })
+        .is_some_and(|pane| tend::discovery::foreground_is_agent(&pane, recipient.agent_kind))
     {
         return false;
     }

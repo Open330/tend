@@ -122,16 +122,35 @@ fn is_version_named(cmd: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// Whether the pane's foreground command (`#{pane_current_command}`) can be
-/// the `kind` agent itself: its own binary, a loader or account wrapper it
-/// runs behind (`node`, `aas`, …), Claude's version-named native install, or
-/// Tend's Codex relay. A shell or any other program is not.
+/// Whether `pane`'s foreground program is positively the `kind` agent: its
+/// own binary by name, or an ambiguous name (a loader or account wrapper such
+/// as `node`/`aas`/`python3`, Claude's version-named native install, Tend's
+/// Codex relay) only when the process tree confirms that agent — the pane
+/// root's own argv names it, or it runs below the pane root. A shell or an
+/// unrelated interpreter is not; without process evidence (`pane_pid` 0)
+/// an ambiguous name is refused.
 #[must_use]
-pub fn foreground_may_be_agent(cmd: &str, kind: AgentKind) -> bool {
-    classify_command(cmd) == Some(kind)
-        || is_wrapper_command(cmd)
+pub fn foreground_is_agent(pane: &PaneInfo, kind: AgentKind) -> bool {
+    let cmd = pane.current_command.as_str();
+    if classify_command(cmd) == Some(kind) {
+        return true;
+    }
+    let ambiguous = is_wrapper_command(cmd)
         || (kind == AgentKind::ClaudeCode && is_version_named(cmd))
-        || (kind == AgentKind::Codex && command_name(cmd) == "tend")
+        || (kind == AgentKind::Codex && command_name(cmd) == "tend");
+    if !ambiguous || pane.pane_pid == 0 {
+        return false;
+    }
+    let root_names_it = crate::process_snapshot::process_argv(pane.pane_pid).is_some_and(|argv| {
+        argv.iter().take(2).any(|arg| {
+            classify_command(arg) == Some(kind)
+                || (kind == AgentKind::ClaudeCode
+                    && std::path::Path::new(arg)
+                        .parent()
+                        .is_some_and(|dir| dir.ends_with("claude/versions")))
+        })
+    });
+    root_names_it || classify_descendants(pane.pane_pid) == Some(kind)
 }
 
 // The private Codex approval relay remains the pane process while its TUI
@@ -673,6 +692,29 @@ mod tests {
             pane_pid: 0,
             current_path: String::new(),
         }
+    }
+
+    #[test]
+    fn a_foreground_is_the_agent_only_by_name_or_process_evidence() {
+        assert!(foreground_is_agent(
+            &pane("%1", "claude"),
+            AgentKind::ClaudeCode
+        ));
+        assert!(!foreground_is_agent(
+            &pane("%1", "claude"),
+            AgentKind::Codex
+        ));
+        for other in ["zsh", "python3", "node", "aas", "2.1.333", "vim"] {
+            // No pane pid: an ambiguous name has no process evidence.
+            assert!(
+                !foreground_is_agent(&pane("%1", other), AgentKind::ClaudeCode),
+                "{other}"
+            );
+        }
+        // This test process is neither agent, nor does it run one below.
+        let mut interpreter = pane("%1", "python3");
+        interpreter.pane_pid = std::process::id();
+        assert!(!foreground_is_agent(&interpreter, AgentKind::Codex));
     }
 
     #[test]
