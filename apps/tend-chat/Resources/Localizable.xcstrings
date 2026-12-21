@@ -2486,6 +2486,16 @@
         }
       }
     },
+    "Run `tend fleet trust-hub add` on %@ to trust this hub.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 허브를 신뢰하려면 %@에서 `tend fleet trust-hub add`를 실행하세요."
+          }
+        }
+      }
+    },
     "Run the tests": {
       "localizations": {
         "ko": {
@@ -3182,12 +3192,82 @@
         }
       }
     },
+    "Unverified: %@ did not confirm it came from you": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 안 됨: %@에서 내가 보낸 것인지 확인하지 못했어요"
+          }
+        }
+      }
+    },
+    "Unverified: %@ doesn't trust this hub yet": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 안 됨: 아직 %@에서 이 허브를 신뢰하지 않아요"
+          }
+        }
+      }
+    },
+    "Unverified: %@ needs a newer tend": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 안 됨: %@의 tend를 업데이트해야 해요"
+          }
+        }
+      }
+    },
+    "Update tend on %@.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@의 tend를 업데이트하세요."
+          }
+        }
+      }
+    },
     "Use the dashboard's https:// address, without a path.": {
       "localizations": {
         "ko": {
           "stringUnit": {
             "state": "translated",
             "value": "경로 없이 대시보드의 https:// 주소를 써 주세요."
+          }
+        }
+      }
+    },
+    "Verified as you on %@": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인됨: %@에서 내가 보낸 것으로 기록"
+          }
+        }
+      }
+    },
+    "Verified: you, via this device (hub %@)": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인됨: 내가 이 기기로 보냄 (허브 %@)"
+          }
+        }
+      }
+    },
+    "Verifying…": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확인 중…"
           }
         }
       }

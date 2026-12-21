@@ -477,3 +477,77 @@ async fn a_devices_reads_and_writes_on_another_host_are_pinned_to_its_node() {
         "{pins:?}"
     );
 }
+
+/// What the clients read: an operate device learns it approves another
+/// host's card here (`remote_approvals`, the host's `owner_approvals`), a
+/// decide-only device does not, and the host's history names the device
+/// and hub that made the decision.
+#[tokio::test]
+async fn clients_learn_where_a_device_approves_and_history_names_it() {
+    let rig = approval_rig(true, true, HostAccessMode::Control).await;
+    let (operate, _) = pair_with(&rig.app, "phone", Some("operate"), Some("operate")).await;
+    let (decide, _) = pair_with(&rig.app, "tablet", Some("decide"), Some("decide")).await;
+    // A relay that filters external cards, so a device reads its queue.
+    let mut mini = rig
+        .store
+        .snapshot_selected(None)
+        .await
+        .hosts
+        .into_iter()
+        .find(|host| host.alias == "mini")
+        .unwrap();
+    mini.capabilities.extend([
+        crate::fleet::FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY.into(),
+        crate::fleet::FLEET_DECISION_QUEUE_CAPABILITY.into(),
+        crate::fleet::FLEET_DEVICE_REDACTION_CAPABILITY.into(),
+    ]);
+    rig.store.upsert_host(mini).await;
+    let (status, out) = call(&rig.app, "GET", "/api/decisions", Some(&operate), None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["remote_approvals"], true);
+    let mini = out["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["alias"] == "mini")
+        .cloned()
+        .unwrap();
+    assert_eq!(mini["owner_approvals"], true, "{mini}");
+    let (_, out) = call(&rig.app, "GET", "/api/decisions", Some(&decide), None).await;
+    assert_eq!(out["remote_approvals"], false);
+    // The app's Home and Your turn say the same.
+    for route in ["/api/device/home", "/api/decisions/turn"] {
+        let (status, out) = call(&rig.app, "GET", route, Some(&operate), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {out}");
+        assert_eq!(out["remote_approvals"], true, "{route}");
+        let mini = out["decision_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["alias"] == "mini")
+            .cloned()
+            .unwrap();
+        assert_eq!(mini["owner_approvals"], true, "{route}: {mini}");
+    }
+
+    let (status, out) = rig.approve(&operate, "approved", &key()).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let request = rig
+        .remote
+        .peek_for(&Participant::operator_console(), &rig.card)
+        .await
+        .unwrap();
+    let stamp = request
+        .reply
+        .as_ref()
+        .and_then(|reply| reply.operator_approval.as_ref())
+        .and_then(|approval| approval.attested.as_deref())
+        .cloned()
+        .unwrap();
+    let history = crate::decision_queue::assemble_history(Vec::new(), &[request], 10);
+    let shown = serde_json::to_value(&history.items[0]).unwrap();
+    assert_eq!(
+        shown["verified_by"],
+        json!({"device": stamp.device_label, "hub": stamp.hub_label, "hub_node_id": stamp.hub_node})
+    );
+}

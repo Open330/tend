@@ -160,6 +160,16 @@ impl VerifiedOwner {
         }
     }
 
+    /// What a client shows for this stamp ([`VerifiedSender`]).
+    #[must_use]
+    pub fn sender(&self) -> VerifiedSender {
+        VerifiedSender {
+            device: self.device_label.clone(),
+            hub: self.hub_label.clone(),
+            hub_node_id: self.hub_node.clone(),
+        }
+    }
+
     /// One line for a wake or a card: who, through which device and hub.
     #[must_use]
     pub fn sender_line(&self) -> String {
@@ -168,6 +178,20 @@ impl VerifiedOwner {
             self.device_label, self.owner, self.hub_label
         )
     }
+}
+
+/// A verified owner as the clients show it ("verified: owner via <device>
+/// (hub <node>)"): on a request the owner's paired device sent
+/// (`verified_owner`) and on a decision it recorded (`verified_by`). Only
+/// ever derived from a [`VerifiedOwner`] the daemon recorded for that very
+/// row; never read from a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedSender {
+    /// The paired device's label (`app:Muse#1a2b3c4d`).
+    pub device: String,
+    /// The Fleet hub that authenticated the device, by its alias.
+    pub hub: String,
+    pub hub_node_id: NodeId,
 }
 
 /// Printable, one line, bounded: labels end up in wake text.

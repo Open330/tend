@@ -76,6 +76,9 @@ struct MessageRow: View, Equatable {
                 .font(.caption2)
                 .foregroundStyle(deliveryFailed ? Color.red : deliveredAll ? Theme.accent : Color.secondary)
                 .animation(.snappy, value: deliveryLine)
+                if let provenance = Provenance.summary(message.recipients.map { message.provenance?[$0] }) {
+                    ProvenanceLine(provenance: provenance, hub: store.hubName)
+                }
                 if deliveryFailed, !readOnly {
                     Button { store.retry(message.id) } label: { Label("Try Again", systemImage: "arrow.clockwise") }
                         .font(.rounded(.caption, weight: .semibold))
@@ -86,6 +89,37 @@ struct MessageRow: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 56)
+    }
+
+    /// Whether the computer took it as the person's own command: quiet
+    /// when it did, orange when it did not.
+    private struct ProvenanceLine: View {
+        let provenance: Provenance
+        let hub: String?
+
+        var body: some View {
+            let label = provenance.label(hub: hub)
+            HStack(spacing: 3) {
+                Image(systemName: symbol).contentTransition(.symbolEffect(.replace))
+                Text(label).contentTransition(.opacity)
+            }
+            .font(.caption2)
+            .foregroundStyle(provenance.status == .unverified ? Color.orange : Color.secondary)
+            .lineLimit(2)
+            .multilineTextAlignment(.trailing)
+            .help(provenance.hint ?? label)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(provenance.hint ?? "")
+            .animation(.snappy, value: label)
+        }
+
+        private var symbol: String {
+            switch provenance.status {
+            case .pending: "ellipsis"
+            case .verified: "checkmark.seal"
+            case .unverified: "exclamationmark.shield"
+            }
+        }
     }
 
     private var recipientLine: String {

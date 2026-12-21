@@ -34,6 +34,9 @@ struct KeptDecision: Codable, Equatable, Sendable {
     // What was sent, so Send again sends exactly it.
     var answer: String?
     var declined: Bool?
+    /// An approval card's `approval` (`approved` or `declined`); absent
+    /// from a record kept by an older app, and for every other question.
+    var approval: String?
     var disposition: String?
     var note: String?
     var option: String?

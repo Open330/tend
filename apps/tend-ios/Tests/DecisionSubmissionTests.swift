@@ -123,6 +123,107 @@ final class DecisionSubmissionTests: XCTestCase {
         XCTAssertEqual(Set(sentBodies().compactMap { $0["submission"] as? String }).count, 1, "one key throughout")
     }
 
+    // MARK: Approval cards
+
+    private static let operate = device.replacingOccurrences(of: #""decide""#, with: #""operate""#)
+    /// An approval card on another host that takes the owner's verified
+    /// decision, read by a dashboard that signs this device's approvals.
+    private static let remoteApproval = #"{"remote_approvals":true,"hosts":[{"alias":"mini","node_id":"n-mini","local":false,"control":true,"owner_approvals":true,"covers":[],"unavailable":[],"queue":{"items":[{"kind":"human_request","request_id":"r1","action":"approval","body":"Deploy to staging?","from_session_id":"s1","from_pane":"%1","created_at":"2026-12-21T10:00:00Z","generation":2}],"truncated":false,"unavailable":[]}}]}"#
+
+    private func model(device: String, queue: String, scope: DeviceScope) async -> AppModel {
+        let origin = try! ServerOrigin(parsing: "https://tend.test")
+        CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: "dev_1", name: "phone"), token: "tdv_x", scope: scope))
+        StubProtocol.on("/api/device", .init(status: 200, body: device))
+        StubProtocol.on("/api/device/fleet", .init(status: 200, body: #"{"hosts":[]}"#))
+        StubProtocol.on("/api/decisions", .init(status: 200, body: queue))
+        StubProtocol.on("/api/decisions/history", .init(status: 200, body: #"{"hosts":[]}"#))
+        let model = AppModel()
+        await model.refreshDevice()
+        await model.refresh()
+        return model
+    }
+
+    func testAnApprovalOnAnotherHostIsSentAsAnExplicitKeyedApproval() async throws {
+        let model = await model(device: Self.operate, queue: Self.remoteApproval, scope: .operate)
+        let card = try XCTUnwrap(model.pending.first)
+        XCTAssertTrue(card.isApproval)
+        XCTAssertTrue(model.approves(card))
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded))
+        let ok = await model.answer(card, text: "", approved: true)
+        XCTAssertTrue(ok)
+        let body = try XCTUnwrap(sentBodies().first)
+        XCTAssertEqual(body["approval"] as? String, "approved")
+        XCTAssertEqual(body["answer"] as? String, "", "an empty note: tendd records Approved.")
+        XCTAssertEqual(body["declined"] as? Bool, false)
+        XCTAssertEqual(body["host"] as? String, "mini")
+        XCTAssertEqual(body["generation"] as? Int, 2)
+        XCTAssertNotNil((body["submission"] as? String).flatMap(UUID.init(uuidString:)))
+        XCTAssertEqual(model.outcome, "Approved. Recorded.")
+    }
+
+    func testAnApprovalCardIsNeverAnsweredWithText() async throws {
+        let model = await model(device: Self.operate, queue: Self.remoteApproval, scope: .operate)
+        let card = try XCTUnwrap(model.pending.first)
+        let ok = await model.answer(card, text: "yes")
+        XCTAssertFalse(ok)
+        XCTAssertTrue(sentBodies().isEmpty, "a typed answer is not an approval")
+    }
+
+    func testDecliningAnApprovalSaysSoExplicitly() async throws {
+        let model = await model(device: Self.operate, queue: Self.remoteApproval, scope: .operate)
+        let card = try XCTUnwrap(model.pending.first)
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded))
+        let ok = await model.answer(card, text: "not today", declined: true)
+        XCTAssertTrue(ok)
+        let body = try XCTUnwrap(sentBodies().first)
+        XCTAssertEqual(body["declined"] as? Bool, true)
+        XCTAssertEqual(body["approval"] as? String, "declined")
+        XCTAssertEqual(body["answer"] as? String, "not today")
+        XCTAssertEqual(model.outcome, "Declined. Recorded.")
+    }
+
+    func testAnotherHostsApprovalIsDecidedThereUnlessBothSidesTakeIt() async throws {
+        for queue in [
+            Self.remoteApproval.replacingOccurrences(of: #""owner_approvals":true,"#, with: ""),
+            Self.remoteApproval.replacingOccurrences(of: #""remote_approvals":true,"#, with: ""),
+        ] {
+            StubProtocol.reset()
+            let model = await model(device: Self.operate, queue: queue, scope: .operate)
+            let card = try XCTUnwrap(model.pending.first)
+            XCTAssertTrue(card.decidable)
+            XCTAssertFalse(model.approves(card))
+            let ok = await model.answer(card, text: "", approved: true)
+            XCTAssertFalse(ok)
+            XCTAssertTrue(sentBodies().isEmpty)
+        }
+    }
+
+    func testALocalApprovalIsApprovedFromADecidingDevice() async throws {
+        let queue = Self.queue.replacingOccurrences(of: #""kind":"human_request","#, with: #""kind":"human_request","action":"approval","#)
+        let model = await model(device: Self.device, queue: queue, scope: .decide)
+        let card = try XCTUnwrap(model.pending.first)
+        XCTAssertTrue(model.approves(card))
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded))
+        let ok = await model.answer(card, text: "ship it", approved: true)
+        XCTAssertTrue(ok)
+        let body = try XCTUnwrap(sentBodies().first)
+        XCTAssertEqual(body["approval"] as? String, "approved")
+        XCTAssertNil(body["host"])
+        XCTAssertEqual(body["generation"] as? Int, 3)
+    }
+
+    func testAnOrdinaryQuestionCarriesNoApproval() async throws {
+        let model = await model()
+        let question = try XCTUnwrap(model.pending.first)
+        XCTAssertFalse(question.isApproval)
+        let refused = await model.answer(question, text: "eu-west", approved: true)
+        XCTAssertFalse(refused, "only an approval card is approved")
+        StubProtocol.on(Self.path, .init(status: 200, body: Self.recorded))
+        let ok = await model.answer(question, text: "eu-west")
+        XCTAssertTrue(ok)
+        XCTAssertNil(try XCTUnwrap(sentBodies().first)["approval"])
+    }
+
     func testAnOlderDashboardGetsNeitherField() async throws {
         let origin = try! ServerOrigin(parsing: "https://tend.test")
         CredentialStore.save(Pairing(origin: origin, device: PairedDevice(id: "dev_1", name: "phone"), token: "tdv_x"))

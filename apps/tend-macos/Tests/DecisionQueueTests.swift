@@ -732,6 +732,33 @@ private func fyiMessage(host: TendFleetHostIdentity, id: String, fyi: Bool) thro
         #expect(rows[0].said == nil, "not the reply Seen sent")
         #expect(rows[1].said == "Yes")
     }
+
+    /// A decision the owner's paired device recorded says who, as its host
+    /// verified (`verified_by`); a stamp that names nobody, or none, shows
+    /// nothing and never hides the entry.
+    @Test func aVerifiedOwnerDecisionNamesTheDeviceAndHub() throws {
+        let json = """
+        {"items":[
+          {"kind":"human_answer","request_id":"rq_v","body":"Deploy?","action":"approval","from_session_id":"s",
+           "from_pane":"%1","created_at":"2026-12-21T01:00:00Z","status":"completed","answer":"Approved.",
+           "answered_at":"2026-12-21T02:00:00Z",
+           "verified_by":{"device":"app:Muse#1a2b3c4d","hub":"jiun-mini","hub_node_id":"6f1c0e9a-0000-4000-8000-000000000001"}},
+          {"kind":"human_answer","request_id":"rq_e","body":"Ship?","from_session_id":"s","from_pane":"%1",
+           "created_at":"2026-12-21T01:00:00Z","status":"completed","answer":"Yes","answered_at":"2026-12-21T02:00:00Z",
+           "verified_by":{"device":"","hub":"jiun-mini"}},
+          {"kind":"human_answer","request_id":"rq_p","body":"Ship?","from_session_id":"s","from_pane":"%1",
+           "created_at":"2026-12-21T01:00:00Z","status":"completed","answer":"Yes","answered_at":"2026-12-21T02:00:00Z"}
+        ]}
+        """
+        let history = try JSONDecoder().decode(TendDecisionHistory.self, from: Data(json.utf8))
+        #expect(history.undecoded == 0)
+        guard case .humanAnswer(let answer) = history.items[0] else { Issue.record("not an answer"); return }
+        #expect(answer.verifiedBy == TendVerifiedSender(device: "app:Muse#1a2b3c4d", hub: "jiun-mini", hubNodeID: "6f1c0e9a-0000-4000-8000-000000000001"))
+        let rows = history.items.map(FleetDecidedRow.init)
+        #expect(rows[0].verifiedBy?.text == "Verified: owner via app:Muse#1a2b3c4d (hub jiun-mini)")
+        #expect(rows[1].verifiedBy == nil, "a stamp naming no device shows nothing")
+        #expect(rows[2].verifiedBy == nil)
+    }
 }
 
 /// A "did not start" item's answers operate its own host (`start_failed_card_v1`):

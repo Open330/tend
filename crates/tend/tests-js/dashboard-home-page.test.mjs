@@ -555,6 +555,59 @@ test("a Fleet approval opens the exact request on its own authenticated dashboar
   await home.refresh();
 });
 
+test("a paired device with operate access approves another host's approval card here; an operator is told why not", async () => {
+  const saved = queue.hosts;
+  const card = { kind: "human_request", request_id: "req_far", action: "approval", body: "Change the config?", created_at: recent, generation: 2 };
+  const mini = { alias: "mini", local: false, control: true, owner_approvals: true, approval_dashboard: "https://mini.example.invalid/needs", queue: { items: [card] } };
+  queue.hosts = [{ alias: "mba", local: true, control: true, queue: { items: [] } }, mini];
+  queue.remote_approvals = true;
+  status.home = 404;
+  layoutButtons[1].click();
+  window.location.hash = "#item=req_far&host=mini";
+  await home.refresh();
+  const inspector = () => document.getElementById("inspector");
+  find(inspector(), (n) => n.tag === "button" && /^Approve/.test(n.text.trim())).click();
+  find(inspector(), (n) => n.tag === "button" && n.text.trim() === "Approve").click();
+  await settle();
+  const sent = JSON.parse(posts.at(-1).init.body);
+  assert.equal(posts.at(-1).path, "/api/decisions/requests/req_far");
+  assert.equal(sent.approval, "approved");
+  assert.equal(sent.host, "mini");
+  assert.equal(sent.generation, 2);
+  assert.ok(sent.submission, "keyed, as the attested path requires");
+  // An operator session (no remote_approvals) keeps the host's dashboard,
+  // and says what would approve it from here.
+  queue.remote_approvals = false;
+  await home.refresh();
+  assert.ok(find(inspector(), (n) => n.tag === "a" && /Open approval on mini/.test(n.text)));
+  assert.match(inspector().text, /paired device with operate access/);
+  assert.equal(find(inspector(), (n) => n.tag === "button" && /^Approve/.test(n.text.trim())), null);
+  // A host that cannot take it keeps the link, even for such a device.
+  queue.remote_approvals = true;
+  mini.owner_approvals = false;
+  await home.refresh();
+  assert.equal(find(inspector(), (n) => n.tag === "button" && /^Approve/.test(n.text.trim())), null);
+  assert.match(inspector().text, /only on its own dashboard/);
+  assert.doesNotMatch(inspector().text, /approve it from anywhere/);
+  delete queue.remote_approvals;
+  queue.hosts = saved;
+  posts.length = 0;
+  window.location.hash = "";
+  layoutButtons[0].click();
+  await home.refresh();
+});
+
+test("a decision the owner's paired device made says who, verified", async () => {
+  historyBody = { hosts: [{ alias: "mba", local: true, history: { items: [
+    { kind: "human_answer", request_id: "r_ver", body: "Ship?", from_session_id: "s", from_pane: "%1", created_at: recent, status: "completed", answer: "Approved.", answered_at: recent,
+      verified_by: { device: "app:Muse#1a2b3c4d", hub: "jiun-mini", hub_node_id: "node-1" } },
+  ] } }] };
+  await home.refresh();
+  assert.match(lanes().text, /Verified: owner via app:Muse#1a2b3c4d \(hub jiun-mini\)/);
+  historyBody = { hosts: [] };
+  await home.refresh();
+});
+
 test("one review id on two hosts: a link and a click open the named host's, and decide it there", async () => {
   const review = (host, local) => ({
     type: "decision", id: local ? "review:rv_same" : `review:${host}:rv_same`, host, local, actionable: true, since: recent,

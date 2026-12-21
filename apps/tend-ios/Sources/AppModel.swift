@@ -29,6 +29,11 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     /// older tend, or an agent waiting in its pane).
     let decidable: Bool
     var hostNode: String?
+    /// An approval card (`action: "approval"`) this device approves or
+    /// declines: on its own host, or on a Fleet host that takes the
+    /// owner's verified decision (`owner_approvals` with
+    /// `remote_approvals`). Otherwise it is decided on its host.
+    var approvesHere = false
     /// Its asker said it only tells (`attention: "fyi"`): listed under FYI,
     /// outside Your turn and every badge, cleared with Seen. Only a
     /// question can be one; absent from an older tendd, it is a decision.
@@ -56,6 +61,13 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
     }
 
     var isQuestion: Bool { if case .question = kind { true } else { false } }
+
+    /// A question asking for an approval: approved or declined, never
+    /// answered with text (the web dashboard's Approve…/Decline…).
+    var isApproval: Bool {
+        if case .question(let entry) = kind { return entry.action == "approval" }
+        return false
+    }
 
     /// tendd's "did not start" items (`start_failed_card_v1`).
     static let startFailedSession = "tend:start-failed"
@@ -159,12 +171,13 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
         }
     }
 
-    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, hostNode: String? = nil, fyi: Bool = false) {
+    init(kind: Kind, host: String, hostIsLocal: Bool, decidable: Bool, hostNode: String? = nil, fyi: Bool = false, approvesHere: Bool? = nil) {
         self.kind = kind
         self.host = host
         self.hostIsLocal = hostIsLocal
         self.decidable = decidable
         self.hostNode = hostNode
+        self.approvesHere = approvesHere ?? hostIsLocal
         // Only a question tells; one nobody can answer stays a question
         // (tendd's rule: Can't be answered wins).
         if case .question(let entry) = kind {
@@ -196,7 +209,8 @@ struct PendingDecision: Identifiable, Hashable, Sendable {
                 PendingDecision(kind: .question(entry), host: section.alias, hostIsLocal: section.local,
                                 decidable: section.local || (section.control && (entry.fromSessionID != Self.startFailedSession || section.recoversStarts)),
                                 hostNode: section.nodeID,
-                                fyi: section.fyiRequests.contains(entry.requestID))
+                                fyi: section.fyiRequests.contains(entry.requestID),
+                                approvesHere: section.approvesHere)
             case .review(let review):
                 PendingDecision(kind: .result(review), host: section.alias, hostIsLocal: section.local, decidable: section.local || section.decidesReviews,
                                 hostNode: section.nodeID)
@@ -293,6 +307,12 @@ struct PastDecision: Identifiable, Hashable, Sendable {
 
     var by: String? {
         if case .review(let review) = item { return review.disposition?.by.label }
+        return nil
+    }
+
+    /// The owner's paired device made this decision, as its host verified.
+    var verifiedBy: TendVerifiedSender? {
+        if case .humanAnswer(let answer) = item { return answer.verifiedBy }
         return nil
     }
 }
@@ -1486,25 +1506,49 @@ final class AppModel {
         }
     }
 
-    func answer(_ decision: PendingDecision, text: String, declined: Bool = false) async -> Bool {
+    /// Whether an approval card is approved or declined from here: its
+    /// host takes it (`PendingDecision.approvesHere`), and on another host
+    /// the decision is keyed to the generation read, as the attested path
+    /// requires.
+    func approves(_ decision: PendingDecision) -> Bool {
+        guard decision.isApproval, decision.decidable, decision.approvesHere else { return false }
+        guard !decision.hostIsLocal else { return true }
+        guard case .question(let entry) = decision.kind else { return false }
+        return submitsDecisions && entry.generation != nil
+    }
+
+    /// Answer a question. An approval card takes only Approve or Decline
+    /// (`approved: true`, or `declined`), sent as `approval`; a typed answer
+    /// to one is never sent as an approval.
+    func answer(_ decision: PendingDecision, text: String, declined: Bool = false, approved: Bool = false) async -> Bool {
         guard case .question(let entry) = decision.kind else { return false }
         if decision.isRemoteStart {
             guard operates, decision.decidable, submitsDecisions, entry.generation != nil,
                   !recoveryNeedsCheck(decision.id), !declined, text == "Retry" || text == "Discard" else { return false }
         }
+        let approval: String?
+        if decision.isApproval {
+            guard approves(decision), approved != declined else { return false }
+            approval = approved ? "approved" : "declined"
+        } else {
+            guard !approved else { return false }
+            approval = nil
+        }
         let host = decision.hostIsLocal ? nil : decision.host
         let generation = submitsDecisions ? entry.generation : nil
-        let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)"
+        let sent = "answer\u{0}\(declined)\u{0}\(generation.map(String.init) ?? "")\u{0}\(text)" + (approval.map { "\u{0}approval=\($0)" } ?? "")
         let keeping = { (key: String) in
-            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
+            KeptDecision(card: decision.id, kind: .request, item: entry.requestID, host: host, hostNode: decision.hostNode, submission: key, generation: generation, sent: sent, title: decision.title, answer: text, declined: declined, approval: approval, startRecovery: decision.isRemoteStart ? true : nil, at: Date())
         }
         let done = if decision.isRemoteStart {
             String(localized: "Recovery request recorded on \(decision.host).")
+        } else if approved {
+            String(localized: "Approved.")
         } else {
             declined ? String(localized: "Declined.") : String(localized: "Answered.")
         }
         return await act(decision, done: done, sent: sent, keeping: keeping) {
-            _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, host: host, submission: $1, generation: generation)
+            _ = try await $0.answer(requestID: entry.requestID, answer: text, declined: declined, approval: approval, host: host, submission: $1, generation: generation)
         }
     }
 
@@ -1862,7 +1906,7 @@ extension AppModel {
             var receipt: DecisionReceipt?
             switch entry.kind {
             case .request:
-                receipt = try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, host: entry.host, submission: entry.submission, generation: entry.generation)
+                receipt = try await client.answer(requestID: entry.item, answer: entry.answer ?? "", declined: entry.declined ?? false, approval: entry.approval, host: entry.host, submission: entry.submission, generation: entry.generation)
             case .review:
                 guard let disposition = entry.disposition.flatMap(TendReviewDisposition.init(rawValue:)) else { return }
                 receipt = try await client.review(id: entry.item, disposition: disposition, note: entry.note, option: entry.option, host: entry.host, submission: entry.submission, generation: entry.generation)
@@ -2234,6 +2278,8 @@ extension AppModel {
                 return .done(String(localized: "Returned."))
             case (PushCategory.answer, .question(let entry)):
                 guard !decision.isRemoteStart, let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .refused(.changed) }
+                // A typed answer is not an approval: Approve or Decline at Home.
+                guard !decision.isApproval else { return .refused(.otherKind) }
                 // The generation the notification showed: the question as
                 // asked. One the host cannot say is decided at Home.
                 if keyed, entry.generation != 0 { return .refused(.changed) }

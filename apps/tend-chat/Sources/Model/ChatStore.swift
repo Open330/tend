@@ -583,6 +583,13 @@ final class ChatStore {
     /// The language the app speaks now ("ko", "en").
     static var language: String { Bundle.main.preferredLocalizations.first ?? "en" }
 
+    /// The paired dashboard (the hub that vouches for this device's
+    /// replies), by its address; nil in the demo.
+    var hubName: String? {
+        if case .dashboard(let pairing) = source { return pairing.origin.host() ?? pairing.origin.absoluteString }
+        return nil
+    }
+
     private var archiveKey: String {
         switch source {
         case .demo: "demo"
@@ -1228,7 +1235,7 @@ final class ChatStore {
         return ChatMessage(id: id, author: message.author, text: message.text, at: message.at, kind: message.kind, attachments: message.attachments,
                            thread: message.thread, recipients: message.recipients, replyTo: message.replyTo, inMain: message.inMain,
                            delivery: message.delivery, answered: message.answered, line: message.line, settled: message.settled,
-                           payload: message.payload, followupKeys: message.followupKeys, room: message.room, seq: message.seq)
+                           payload: message.payload, followupKeys: message.followupKeys, provenance: message.provenance, room: message.room, seq: message.seq)
     }
 
     /// New sessions' rooms go on the right; rooms whose helpers all left go.
@@ -1569,6 +1576,7 @@ final class ChatStore {
             var state = try await client.followup(host: helper.host, sessionID: helper.sessionID, text: text, key: key)
             let deadline = Date().addingTimeInterval(300)
             while Date() < deadline {
+                setProvenance(messageID, helper.id, Provenance(status: state.provenance, reason: state.provenanceReason, host: helper.host))
                 switch state.state {
                 case "delivered":
                     setDelivery(messageID, helper.id, .delivered)
@@ -1592,6 +1600,13 @@ final class ChatStore {
         } catch {
             setDelivery(messageID, helper.id, .failed(error.localizedDescription))
         }
+    }
+
+    private func setProvenance(_ messageID: String, _ helperID: String, _ provenance: Provenance?) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }), messages[index].provenance?[helperID] != provenance else { return }
+        var all = messages[index].provenance ?? [:]
+        all[helperID] = provenance
+        messages[index].provenance = all.isEmpty ? nil : all
     }
 
     private func followupKey(_ messageID: String, _ helperID: String) -> String {
@@ -1688,6 +1703,7 @@ final class ChatStore {
                 continue
             }
             messages[index].delivery[helperID] = .sending
+            messages[index].provenance?[helperID] = nil
             sendPulse += 1
             Task { await self.followup(sent, to: helper, messageID: messageID) }
         }

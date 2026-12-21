@@ -3502,6 +3502,11 @@ fn decision_host(section: &Value, mut host: Value) -> Value {
     if section.get("needs_update") == Some(&Value::Bool(true)) {
         host["needs_update"] = Value::Bool(true);
     }
+    // A paired device with operate access approves its approval cards
+    // here, as the owner's verified decision (`owner_approvals`).
+    if section.get("owner_approvals") == Some(&Value::Bool(true)) {
+        host["owner_approvals"] = Value::Bool(true);
+    }
     // The operator's only, when set: its external cards were cut or could
     // not be read, apart from what its ordinary cards' read covered.
     for field in ["external_truncated", "external_unavailable"] {
