@@ -17,6 +17,7 @@ mod pipelines;
 mod sessions;
 mod streams;
 mod swap_jobs;
+mod trusted_hubs;
 mod work_ops;
 mod workers;
 
@@ -445,6 +446,11 @@ fn route<'a>(
         | RequestBody::AskProviderDefault { .. }
         | RequestBody::AskProviderRemove { .. }) => {
             Box::pin(ask_ops::handle(ctx, conn, turn, body))
+        }
+        body @ (RequestBody::TrustedHubsList
+        | RequestBody::TrustedHubAdd { .. }
+        | RequestBody::TrustedHubRemove { .. }) => {
+            Box::pin(trusted_hubs::handle(ctx, conn, turn, body))
         }
         body @ (RequestBody::FleetSnapshot { .. }
         | RequestBody::FleetCommand { .. }

@@ -51,6 +51,8 @@
 #[cfg(test)]
 mod approval_attested_tests;
 mod events;
+#[cfg(test)]
+mod fleet_journey_tests;
 mod followup;
 #[cfg(test)]
 pub(in crate::dashboard) mod followup_tests;

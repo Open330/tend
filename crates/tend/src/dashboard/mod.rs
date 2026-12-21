@@ -77,6 +77,9 @@ pub(crate) mod turn_people;
 pub mod work_store;
 
 pub use config::{DashboardConfig, DashboardConfigError, DashboardOverrides};
+/// The dashboard's audit file writer, for the local trust-hub requests.
+#[cfg(feature = "dashboard")]
+pub(crate) use decisions::try_audit;
 pub use pane_scan::multi_host_pane_scan;
 #[cfg(feature = "dashboard")]
 pub use server::{router, serve, AppState, DashboardRuntimeConfig};

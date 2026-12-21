@@ -893,6 +893,31 @@ pub(super) enum RequestBody {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// `trusted_hubs_local_v1`: the Fleet hubs this host trusts (node id,
+    /// label, key fingerprint): public data, open to any caller.
+    TrustedHubsList,
+    /// `trusted_hubs_local_v1`: trust a Fleet hub's owner attestations
+    /// without a dashboard (`tend fleet trust-hub add`). Refused for a
+    /// caller under an agent; authorized by the one-time enrolment code
+    /// the person read from this host's private file (`trust_enrolment`).
+    #[cfg_attr(not(feature = "dashboard"), allow(dead_code))]
+    TrustedHubAdd {
+        node_id: String,
+        public_key: String,
+        fingerprint: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        replace: bool,
+        code: EnrolmentCode,
+    },
+    /// `trusted_hubs_local_v1`: stop trusting a hub, as
+    /// [`Self::TrustedHubAdd`] is authorized.
+    #[cfg_attr(not(feature = "dashboard"), allow(dead_code))]
+    TrustedHubRemove {
+        node_id: String,
+        code: EnrolmentCode,
+    },
     /// Queue a headless question. Returns the pending entry immediately;
     /// the answer lands in the store when the agent exits.
     AskSend {
@@ -1481,6 +1506,17 @@ pub(super) enum RequestBody {
     },
 }
 
+/// The enrolment code a person typed: never printed, logged or echoed.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct EnrolmentCode(pub String);
+
+impl std::fmt::Debug for EnrolmentCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EnrolmentCode(<redacted>)")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct Request {
     /// Wire protocol version the client expects. Must equal `PROTOCOL_VERSION`.
@@ -1983,6 +2019,9 @@ pub struct Response {
     /// snapshot, or a restore plan — passed through untouched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mux_snapshot: Option<serde_json::Value>,
+    /// `trusted_hubs_local_v1`: `{hubs, code_path}` (public data only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_hubs: Option<serde_json::Value>,
     /// `mux_snapshot_v1`: a restore operation and, once done, its report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mux_snapshot_operation: Option<crate::mux_snapshot_control::MuxSnapshotOperation>,
@@ -2127,6 +2166,7 @@ impl Response {
             task_start_error: None,
             work_hold: None,
             mux_snapshot: None,
+            trusted_hubs: None,
             mux_snapshot_operation: None,
             work_compose: None,
             ask_one_shot: None,
