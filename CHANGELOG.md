@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.85] - 2026-12-21
+
+### Changed
+- A lead can send execute tasks to several workers that share the main checkout but each work in their own `git worktree`, without turning off the overlap check: name the worker's worktree in `paths` (preferably as an absolute path, for example `paths=["/src/repo-wt-x"]`). The worktree does not have to exist yet, and such a task reserves only that directory. The overlap refusal text (daemon and Fleet), the MCP `paths` description, `docs/COLLABORATION.md` and its Korean version, and the collaboration skill now recommend this instead of `allow_path_overlap=true`. (#882)
+
+### Fixed
+- On macOS and Windows, the overlap check now ignores letter case when one claim nests in another, as those default volumes do. This can only add conflicts, never remove one. Unicode folding and normalization are not applied, so spell a worktree name the same way in every request. (#882)
+
 ## [0.10.84] - 2026-12-21
 
 ### Added
