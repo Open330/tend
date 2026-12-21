@@ -17,7 +17,8 @@
 //! When a tracked follow-up expires, fails after it was accepted, gets a
 //! reply other than completed, is lost by its host, gets no reply within
 //! [`REPLY_WAIT`], or is never confirmed by its host, the person gets exactly
-//! one alert: a question in this dashboard's own Your turn (so every client
+//! one alert: a question in this dashboard's own Your turn (naming the
+//! follow-up and its host, never the caller-given session id) (so every client
 //! and push sees it), created under a dispatch id derived from the
 //! follow-up, so a retry after a lost answer or a restart finds the same
 //! item. The alert is recorded in the follow-up's durable row before it is
@@ -91,7 +92,7 @@ pub(in crate::dashboard) struct ReplySummary {
     pub at: i64,
     #[serde(default)]
     pub evidence: EvidenceCounts,
-    /// `http(s)` artifact links, bounded.
+    /// GitHub pull request, commit and issue links ([`web_link`]), bounded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
     /// Artifacts not shown (local paths and other locators).
@@ -417,15 +418,6 @@ pub(in crate::dashboard) fn alert_dispatch_id(followup_id: &str) -> String {
         .to_string()
 }
 
-/// A caller-given name as one short line.
-fn bounded(text: &str) -> String {
-    let mut out: String = text.chars().filter(|c| !c.is_control()).take(80).collect();
-    if text.chars().count() > 80 {
-        out.push('…');
-    }
-    out
-}
-
 /// The alert's words: what happened, that nothing was sent again, and what
 /// the person can do. Built only from what does not change once alerted.
 pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) -> String {
@@ -441,12 +433,11 @@ pub(in crate::dashboard) fn alert_body(followup: &Followup, alert: &OwnerAlert) 
     };
     let accepted = super::followup::rfc3339(followup.created_at).unwrap_or_default();
     format!(
-        "Your follow-up {id} to session {session} on {host} (accepted {accepted}) {happened}. \
+        "Your follow-up {id} to a session on {host} (accepted {accepted}) {happened}. \
          Tend did not send it again. Read it with get_followup {id} from the device that sent it: delivery, the reply and its \
          evidence are shown separately. If you still want it done, send it again with a new \
          idempotency_key or start new work; answer here to close this.",
         id = followup.id,
-        session = bounded(&followup.session_id),
         host = followup.host,
     )
 }
@@ -686,13 +677,5 @@ mod unit {
         };
         keep_alert(&stored, &mut other);
         assert_eq!(other.alert, Some(alert), "the first words stand");
-    }
-
-    #[test]
-    fn a_caller_given_session_is_one_short_line() {
-        let long = format!("a\nb{}", "x".repeat(20_000));
-        let out = bounded(&long);
-        assert!(!out.contains('\n'));
-        assert!(out.chars().count() <= 81);
     }
 }

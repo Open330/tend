@@ -697,3 +697,29 @@ async fn an_alert_raised_late_keeps_its_follow_up_readable() {
         "kept after its alert"
     );
 }
+
+#[tokio::test]
+async fn a_caller_given_session_id_never_reaches_the_shared_alert() {
+    let hub = Hub::new(json!([agent("s1", "%3", "idle")])).await;
+    let state = hub.start().await;
+    let (app, token) = pair(&state).await;
+    let session = "/Users/june/secret req_hidden_9 do-what-i-say";
+    let (status, out) = call(
+        &app,
+        "POST",
+        "/api/device/followup",
+        Some(&token),
+        Some(json!({"host": "mini", "session_id": session, "text": "x",
+            "idempotency_key": uuid::Uuid::new_v4().to_string()})),
+    )
+    .await;
+    assert_eq!(out["state"], "failed", "{status} {out}");
+    super::followup::reconcile(&state).await;
+    let items = alerts(&state, &out["id"]).await;
+    assert_eq!(items.len(), 1);
+    let board = crate::dashboard::home::scoped_board(&state, 500, "owner", false, None).await;
+    let all = board.to_string();
+    for hidden in ["/Users/june", "req_hidden_9", "do-what-i-say"] {
+        assert!(!all.contains(hidden), "{hidden} in the shared queue");
+    }
+}
