@@ -430,8 +430,28 @@ tend review backlog --older-than 3d --limit 50
 tend review backlog --summaries        # 결과 summary 첫 줄도 표시
 tend review backlog --queued           # 아무도 claim하지 않은 요청도 표시
 tend review backlog --queued --plan    # 개수와 겹치지 않는 triage 묶음
+tend review backlog --critical         # 붙잡힌 P0 recovery만, 나이와 무관하게
 tend review backlog --json
 ```
+
+`--critical`은 tend가 P0 recovery로 붙잡아 둔 요청(`worker_launch_closed`,
+`binding_unavailable`)만, claim됐든 queued든 아무리 새것이라도 보여 줍니다. 기본
+24h 기준은 이런 요청이 가장 중요한 첫 몇 시간 동안 숨기므로, 다른 출력은 모두 마지막에
+이 옵션을 가리키는 줄을 붙입니다. `--queued` 없이도 queued 섹션을 읽고, review 결과는
+읽지 않으며, 기본값만 바꿉니다(나이 무관, 100줄). 직접 준 `--older-than`이나
+`--limit`은 그대로 적용됩니다. JSON에는 `"critical": true`가 더해지고, 이 옵션이
+없으면 형태가 바뀌지 않습니다.
+
+붙잡힌 요청은 일반 요청 뒤에 얼마든지 묻혀 있을 수 있으므로 `--critical`은 첫
+페이지에서 멈추지 않습니다. 섹션마다 가장 최근 요청을 최대 1000개(100개씩 10페이지,
+메타데이터만, 같은 요청은 한 번만)까지 훑어 붙잡힌 요청만 남기고, 오래된 순으로 정렬한
+뒤에야 `--limit`을 적용합니다. 그래서 일반 요청 수백 개가 더 최근이어도
+`--critical --limit 1`은 붙잡힌 요청 하나를 보여 줍니다. 가장 오래된 요청에 닿기 전에
+훑기를 멈추면(1000개 한도, 새 요청이 없는 페이지, 첫 페이지 이후 실패한 페이지) 그
+섹션에 `+`가 붙고, 텍스트는 더 있을 수 있다고 알리며, JSON은 그 섹션에
+`"scan_incomplete": true`를 넣습니다. 이때는 `--limit`을 키워도 소용없고,
+`--older-than DUR`로 더 이전부터 훑게 할 수 있습니다. 이미 찾은 줄은 남기며, 첫 페이지
+이후 실패한 페이지는 `unavailable`에 적습니다.
 
 각 줄에는 고정 id(`rv_…` 또는 `req_…`), 나이(review는 요청 시점부터, claim된
 요청은 claim 시점부터, queued 요청은 생성 시점부터), 그리고 `next:` 명령이
@@ -446,6 +466,7 @@ tend review backlog --json
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all`로 pane 확인 |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` 미리보기 |
 | queued | `worker_launch_closed` | `tend workers`, 그다음 `tend review queue --filter questions --limit 500`의 recovery 항목; expire·재전송 금지 |
+| claim/queued | `binding_unavailable` | 수신자를 `tend status --all`로 찾고, tend가 recovery 항목을 열었다면 `tend msg list --scope all --request-id RECOVERY`로 읽은 뒤 `tend review queue --filter questions --limit 500`에서 명시적인 결정으로 답함; 무작정 retire·expire·재전송 금지 |
 
 신호 없는 살아 있는 수신자의 queued 요청에는 조회 단계만 붙습니다. 그 agent의 다음
 턴 경계에서 전달되기 때문입니다. 이 명령 자체는 아무것도 바꾸지 않습니다.
@@ -464,6 +485,13 @@ wake를 읽었을 수도 있어 전달 여부가 불확실하기 때문입니다
 (`tend workers`, 해당 pane)와 `tend review queue --filter questions --limit 500`의
 recovery 결정뿐입니다(기본 페이지는 항목이 많으면 이를 빠뜨릴 수 있고, tend가 그
 recovery 항목을 이미 열었다면 줄의 안내에 그 id가 함께 나옵니다).
+`binding_unavailable`은 전달이 시작된 뒤(wake가 기록됐거나 claim된 뒤) 수신자의
+agent 행이 사라져 tend가 붙잡아 둔 요청의 P0 recovery입니다. 그 줄에서는
+`interrupted`와 수신자 신호를 대신합니다. 행이 없다고 프로세스가 끝났다는 증거는
+아니고, 수신자가 wake를 읽었거나 작업을 돌렸을 수 있으므로 `tend msg retire`나
+expire 미리보기를 붙이지 않습니다. 다음 단계는 수신자 찾기(`tend status --all`),
+tend가 이미 연 recovery 항목을 id로 읽기, 그리고 그 항목에 명시적인 결정(기다렸다
+다시 확인, 확인한 worker로의 안전한 인계, 또는 중단)으로 답하기뿐입니다.
 `session_not_tracked`와
 `deadline_passed`는 review 결과에 붙습니다. Fleet으로 중계된 수신자와 external
 수신자는 판단하지 않고, daemon이 agent를 하나도 보여 주지 않으면 모두를 표시하는
@@ -480,14 +508,15 @@ JSON은 모든 줄을 그대로 두고 `plan` 배열을 더합니다. `--plan`�
 나오지 않고 JSON도 예전과 같습니다. 묶음은 서로 겹치지 않으며, 묶음마다 정확한
 id, 그 id 전부를 보는 `inspect:` 명령 하나, 항목별로 할 일을 적은 `then:` 줄이
 붙습니다. 신호가 여럿인 줄은 첫 묶음에만 들어갑니다. 결과는 `deadline_passed`,
-`session_not_tracked`, `waiting`, claim은 `interrupted`, `recipient_unregistered`,
-`recipient_not_tracked`, `waiting`, `--queued`면 queued는 `worker_launch_closed`(P0,
-맨 앞), `interrupted`, `recipient_unregistered`, `quiet_notice`,
+`session_not_tracked`, `waiting`, claim은 `binding_unavailable`(P0, 맨 앞),
+`interrupted`, `recipient_unregistered`, `recipient_not_tracked`, `waiting`,
+`--queued`면 queued는 `worker_launch_closed`(P0, 맨 앞), `binding_unavailable`(P0),
+`interrupted`, `recipient_unregistered`, `quiet_notice`,
 `recipient_not_tracked`, `waiting` 순입니다. `preview:`는 `interrupted` 묶음에만
 붙으며, `--execute` 없이는 아무것도 바꾸지 않는 `tend msg retire` 미리보기
 반복문입니다. 어떤 묶음도 accept, return, withdraw, decline, expire, 재전송, 삭제를
 하지 않습니다. queued expire는 줄마다의 `--dry-run` 미리보기로만 남고,
-`worker_launch_closed` 묶음은 조회만 제시합니다. 추적되지 않는 세션은 끝났다는
+`worker_launch_closed`와 `binding_unavailable` 묶음은 조회만 제시합니다. 추적되지 않는 세션은 끝났다는
 증거가 아니라 확인할 대상으로만 표시합니다. `+`가 붙으면 묶음은 읽은 줄만 다룹니다.
 
 읽기는 제한됩니다. 열린 review 항목은 오래된 순 한 페이지, 요청은 섹션마다(claim,

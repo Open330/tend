@@ -6139,7 +6139,12 @@ impl CollaborationStore {
     /// Operator housekeeping: mark every request still `Queued` (never
     /// claimed) and created before `cutoff` as `Expired`, and return them.
     /// Human decisions are protected, including recovery questions: expiring
-    /// them would strand their still-open parent without an answer.
+    /// them would strand their still-open parent without an answer. So is an
+    /// actively interrupted original (`binding_unavailable`,
+    /// `worker_launch_closed` after a wake, ...): recovery owns it, and the
+    /// only operator close is `retire_request` with evidence. This matches
+    /// `health().stale_queued`, so the summary never offers an expiry that
+    /// the explicit single or bulk expiry would then refuse, or vice versa.
     /// Covers what nobody else can close: a sender may cancel only its own
     /// request, and the sender of a request stuck for weeks is usually an
     /// agent session that no longer exists. `dry_run` reports without
@@ -6170,6 +6175,7 @@ impl CollaborationStore {
             .filter(|r| {
                 r.status == RequestStatus::Queued
                     && !r.needs_human_response()
+                    && !r.peer_interrupted()
                     && r.created_at < cutoff
                     && (!quiet_only || r.is_undelivered_quiet_notice())
                     && request_id.is_none_or(|id| r.id == id)
@@ -12372,6 +12378,92 @@ mod tests {
         let status = |id: &str| sent.iter().find(|r| r.id == id).unwrap().status;
         assert_eq!(status(&stale.id), RequestStatus::Expired);
         assert_eq!(status(&claimed.id), RequestStatus::Claimed);
+    }
+
+    #[tokio::test]
+    async fn expiry_skips_active_interrupted_originals_in_preview_execute_single_and_bulk() {
+        let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+        let sender = participant("%1", "sender");
+        let recipient = participant("%2", "recipient");
+        let mut make = Vec::new();
+        for body in ["binding gone", "launch closed after wake", "ordinary"] {
+            make.push(
+                mailbox
+                    .create(
+                        sender.clone(),
+                        recipient.clone(),
+                        NewRequest {
+                            body: body.into(),
+                            ..NewRequest::default()
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let interrupt = |request: &CollaborationRequest, reason: &str, active: bool| {
+            let mut request = request.clone();
+            request.interruption = Some(PeerInterruption {
+                request_id: request.id.clone(),
+                reason: reason.into(),
+                active,
+                observed_at: request.created_at,
+                reset_at: None,
+                action_request_id: None,
+                decision: None,
+                healthy_since: None,
+                reason_since: None,
+            });
+            request
+        };
+        let binding = interrupt(&make[0], "binding_unavailable", true);
+        let launch = interrupt(&make[1], spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE, true);
+        // An inactive (reset) episode is ordinary queued work again.
+        let ordinary = interrupt(&make[2], "binding_unavailable", false);
+        mailbox
+            .commit_request_rows(&[binding.clone(), launch.clone(), ordinary.clone()])
+            .await
+            .unwrap();
+        let future = OffsetDateTime::now_utc() + time::Duration::seconds(1);
+        let before = mailbox.requests.read().await.clone();
+
+        for held in [&binding, &launch] {
+            for dry_run in [true, false] {
+                assert!(
+                    mailbox
+                        .expire_queued_filtered(future, dry_run, false, Some(&held.id))
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "explicit expiry must not close {} (dry_run={dry_run})",
+                    held.id
+                );
+            }
+        }
+        assert_eq!(*mailbox.requests.read().await, before);
+
+        let preview = mailbox.expire_queued_before(future, true).await.unwrap();
+        assert_eq!(
+            preview.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            [&ordinary.id]
+        );
+        let expired = mailbox.expire_queued_before(future, false).await.unwrap();
+        assert_eq!(
+            expired.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            [&ordinary.id]
+        );
+        assert_eq!(expired[0].status, RequestStatus::Expired);
+        let rows = mailbox.requests.read().await;
+        assert_eq!(rows[&binding.id], binding);
+        assert_eq!(rows[&launch.id], launch);
+        drop(rows);
+
+        // Retire with evidence stays the operator's close for them.
+        let retired = mailbox
+            .retire_request(&binding.id, "verified handoff", "update:1", false)
+            .await
+            .unwrap();
+        assert_eq!(retired.status, RequestStatus::Cancelled);
     }
 
     #[tokio::test]
