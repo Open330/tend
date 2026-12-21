@@ -462,11 +462,11 @@ tend review backlog --json
 | 결과 | 모두 | `tend review show`, 그다음 `accept\|return\|withdraw` |
 | 결과 | `session_not_tracked` | 세션이 사라졌는지 `tend status --all`로 확인 |
 | claim/queued | 모두 | `tend msg list --scope all --request-id` |
-| claim/queued | `interrupted` | `tend msg retire` 미리보기(`--execute`로 retire) |
+| claim/queued | `interrupted` | recovery 상태에 따름(아래); `tend msg retire` 미리보기(`--execute`로 retire)는 guidance가 `retire_preview`일 때만 |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all`로 pane 확인 |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` 미리보기 |
-| queued | `worker_launch_closed` | `tend workers`, 그다음 `tend review queue --filter questions --limit 500`의 recovery 항목; expire·재전송 금지 |
-| claim/queued | `binding_unavailable` | 수신자를 `tend status --all`로 찾고, tend가 recovery 항목을 열었다면 `tend msg list --scope all --request-id RECOVERY`로 읽은 뒤 `tend review queue --filter questions --limit 500`에서 명시적인 결정으로 답함; 무작정 retire·expire·재전송 금지 |
+| queued | `worker_launch_closed` | `tend workers`, 그다음 recovery 상태에 따름(아래); expire·재전송 금지 |
+| claim/queued | `binding_unavailable` | 수신자를 `tend status --all`로 찾고, 그다음 recovery 상태에 따름(아래); 무작정 retire·expire·재전송 금지 |
 
 신호 없는 살아 있는 수신자의 queued 요청에는 조회 단계만 붙습니다. 그 agent의 다음
 턴 경계에서 전달되기 때문입니다. 이 명령 자체는 아무것도 바꾸지 않습니다.
@@ -482,21 +482,42 @@ launch에 wake가 입력된(또는 입력 중이던) 뒤 아무도 claim하기 �
 `recipient_unregistered`를 대신합니다. 아직 등록을 기다리는 요청이 아니고, worker가
 wake를 읽었을 수도 있어 전달 여부가 불확실하기 때문입니다. expire하면 전달되지 않은
 것으로 잘못 기록되고 재전송하면 작업이 두 번 돌 수 있으므로, 다음 단계는 조회
-(`tend workers`, 해당 pane)와 `tend review queue --filter questions --limit 500`의
-recovery 결정뿐입니다(기본 페이지는 항목이 많으면 이를 빠뜨릴 수 있고, tend가 그
-recovery 항목을 이미 열었다면 줄의 안내에 그 id가 함께 나옵니다).
+(`tend workers`, 해당 pane)와 recovery 상태에 따른 단계입니다.
 `binding_unavailable`은 전달이 시작된 뒤(wake가 기록됐거나 claim된 뒤) 수신자의
 agent 행이 사라져 tend가 붙잡아 둔 요청의 P0 recovery입니다. 그 줄에서는
 `interrupted`와 수신자 신호를 대신합니다. 행이 없다고 프로세스가 끝났다는 증거는
-아니고, 수신자가 wake를 읽었거나 작업을 돌렸을 수 있으므로 `tend msg retire`나
-expire 미리보기를 붙이지 않습니다. 다음 단계는 수신자 찾기(`tend status --all`),
-tend가 이미 연 recovery 항목을 id로 읽기, 그리고 그 항목에 명시적인 결정(기다렸다
-다시 확인, 확인한 worker로의 안전한 인계, 또는 중단)으로 답하기뿐입니다.
+아니고, 수신자가 wake를 읽었거나 작업을 돌렸을 수 있으므로 expire 미리보기는
+붙이지 않고, retire 미리보기도 결정이 기록되거나 항목이 닫히기 전에는 붙이지
+않습니다. 다음 단계는 수신자 찾기(`tend status --all`)와 recovery 상태에 따른
+단계입니다.
 `session_not_tracked`와
 `deadline_passed`는 review 결과에 붙습니다. Fleet으로 중계된 수신자와 external
 수신자는 판단하지 않고, daemon이 agent를 하나도 보여 주지 않으면 모두를 표시하는
 대신 liveness를 확인하지 않았다고 출력합니다. retire, expire, withdraw 전에
 `tend status --all`로 확인하세요.
+
+중단된 원 요청에는 `recovery STATE`도 붙습니다(JSON `recovery`: `state`, `kind`,
+`guidance`, 기록된 `action_request_id`. id는 항목이 있다는 증거가 아닙니다). 상태는
+그 줄을 보여 준 바로 그 운영자 페이지(console caller, `--scope all`, metadata만,
+transaction lock 하나 아래에서 읽음)에 daemon이 함께 실어 보내며, id마다 따로
+조회하지 않으므로 보이는 줄과 정확히 일치합니다. 이를 보내지 않는 오래된 daemon이나
+대상이 아닌 읽기에서는 연결된 줄이 모두 `unverified`로 남습니다. 아무것도 가정하지
+않고 자동으로 하지도 않습니다. 단계는 공용 guidance를 따릅니다
+([recovery lifecycle](design/recovery-lifecycle.md)).
+
+| 상태 | guidance | 단계 |
+|---|---|---|
+| `open` | `answer` | 항목을 id로 읽고 `tend review queue --filter questions --limit 500`에서 명시적인 결정(기다렸다 다시 확인, 확인한 worker로의 안전한 인계, 또는 중단)으로 답함. 답하라고 제시하는 상태는 `open`뿐입니다. |
+| `answered`, `closed` | `retire_preview` | 항목이나 기록된 결정을 읽음. `tend msg retire` 미리보기는 결정이 중단이었을 때만(닫혔다면 작업을 멈춰야 한다는 증거가 있을 때만). 다시 답하거나 재전송하지 않음. |
+| `answered`, `closed` | `inspect_hold` | execute 요청: `tend msg hold ID`로 예약을 읽기 전용으로 검토. retire는 제시하지 않음. |
+| `answered`, `closed` | `inspect` | 지금은 retire할 수 없음(wake 전달 중일 수 있음): 조회만. |
+| `unverified` | `inspect` | id로 조회. open·answered·승인으로 보지 말고, 확인될 때까지 retire·expire·재전송 금지. |
+| `unlinked` | `inspect` | 아직 연결된 항목이 없고 열린다는 보장도 없음: 원 요청과 수신자를 조회(붙잡힌 P0면 기다렸다 `--critical`로 다시 확인). |
+
+`closed`인 붙잡힌 P0에는 보류가 계속되는지 `--critical`로 다시 확인하라는 단계도
+붙습니다. 답은 결정을 기록할 뿐 다른 무엇도 승인하지 않습니다. 줄에는 recovery
+guidance만 나오며, daemon health의 개수(`recovery_actions`)는 mailbox 전체를 따로
+센 것입니다.
 
 섹션마다 첫머리의 `by signal:` 줄이 신호별 줄 수를 셉니다(JSON은 `signal_counts`,
 비어 있으면 생략). 한 줄에 신호가 여럿일 수 있습니다. 읽은 줄만 세므로 `+`가 붙으면
@@ -512,12 +533,16 @@ id, 그 id 전부를 보는 `inspect:` 명령 하나, 항목별로 할 일을 �
 `interrupted`, `recipient_unregistered`, `recipient_not_tracked`, `waiting`,
 `--queued`면 queued는 `worker_launch_closed`(P0, 맨 앞), `binding_unavailable`(P0),
 `interrupted`, `recipient_unregistered`, `quiet_notice`,
-`recipient_not_tracked`, `waiting` 순입니다. `preview:`는 `interrupted` 묶음에만
-붙으며, `--execute` 없이는 아무것도 바꾸지 않는 `tend msg retire` 미리보기
-반복문입니다. 어떤 묶음도 accept, return, withdraw, decline, expire, 재전송, 삭제를
-하지 않습니다. queued expire는 줄마다의 `--dry-run` 미리보기로만 남고,
-`worker_launch_closed`와 `binding_unavailable` 묶음은 조회만 제시합니다. 추적되지 않는 세션은 끝났다는
-증거가 아니라 확인할 대상으로만 표시합니다. `+`가 붙으면 묶음은 읽은 줄만 다룹니다.
+`recipient_not_tracked`, `waiting` 순입니다. 세 recovery 범주는 다시 recovery
+상태(실행할 일이 분명한 순: `open`, `answered`, `closed`, `unverified`, `unlinked`)와
+guidance로 나뉘어 `[recovery STATE]`로 표시되므로(JSON `recovery_state`,
+`recovery_guidance`), 미리보기가 맞는 줄과 맞지 않는 줄이 한 묶음에 섞이지 않습니다.
+`preview:`는 `retire_preview` 묶음에만 붙으며, `--execute` 없이는 아무것도 바꾸지
+않는 `tend msg retire` 미리보기 반복문입니다. `inspect_hold` 묶음은 `tend msg hold`로
+조회합니다. 어떤 묶음도 accept, return, withdraw, decline, 답, expire, 재전송, 삭제를
+하지 않습니다. queued expire는 줄마다의 `--dry-run` 미리보기로만 남습니다. 추적되지
+않는 세션은 끝났다는 증거가 아니라 확인할 대상으로만 표시합니다. `+`가 붙으면
+묶음은 읽은 줄만 다룹니다.
 
 읽기는 제한됩니다. 열린 review 항목은 오래된 순 한 페이지, 요청은 섹션마다(claim,
 그리고 `--queued`면 queued) cutoff 이전에 생성된 것만 metadata 한 페이지로 읽으므로

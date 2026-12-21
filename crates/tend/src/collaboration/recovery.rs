@@ -8,6 +8,8 @@ use crate::{Agent, AgentKind, AgentState};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+#[cfg(test)]
+mod lifecycle_replay;
 mod overdue_cooldown;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -325,13 +327,7 @@ fn refresh_recovery_action(
     // Older bulk expiry could retire an unanswered recovery question while
     // its parent remained open. Restore that exact daemon-owned question;
     // explicit cancellation and actual replies remain terminal.
-    if info.active
-        && action.status == RequestStatus::Expired
-        && action.reply.is_none()
-        && action.kind == RequestKind::Question
-        && action.to.console
-        && action.parent_request_id.as_deref() == Some(info.request_id.as_str())
-    {
+    if super::lifecycle::restorable_expired_recovery_item(action, info) {
         refreshed.status = RequestStatus::Queued;
         refreshed.notified_at = None;
     }

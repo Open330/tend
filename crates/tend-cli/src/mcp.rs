@@ -2711,7 +2711,7 @@ fn collaboration_guide(
                 "handoff": "Cancel queued local requests with tend_update_request(action=cancel) and verify success. Claimed requests need supported authorized stop/handoff or isolated replacement work; a cap/offline state does not prevent resumption. Preserve request/thread identities and never impersonate the peer.",
                 "human": "Only if a real choice/approval/information is needed, follow human_feedback with one linked request; reuse its ID and existing authorization. Preserve remote endpoint identity.",
                 "completion": "Do not fabricate the peer reply. If ending your own incoming attempt, reply blocked with dependency/handoff evidence; keep it open during an active human decision.",
-                "limitation": "Upgraded daemons return peer_interrupted without completing work. A running coordinator handles recovery first; if unavailable or unacknowledged for two minutes the daemon creates one durable human action. Reuse interruption.action_request_id; inspect interruption.decision without interpreting completion as consent. Older hosts still need bounded health checks."
+                "limitation": "Upgraded daemons return peer_interrupted without completing work. A running coordinator handles recovery first; if unavailable or unacknowledged for two minutes the daemon creates one durable human action. Read recovery.state: only open means that action is answerable, so point to interruption.action_request_id instead of asking again; unlinked, unverified (the default when this caller cannot read the action) and closed never mean open, so inspect the request and recipient's actual state. answered means interruption.decision is recorded; never interpret it or completion as consent to other work. Older hosts still need bounded health checks."
             },
             "human_feedback": {
                 "when": "Only when an actual operator approval, choice, or missing information is required; never for routine peer traffic or already-authorized work.",
@@ -6285,6 +6285,47 @@ fn request_outcome(request: &CollaborationRequest) -> Value {
     crate::collaboration_output::outcome(request)
 }
 
+/// An interrupted wait over MCP: the compact envelope keeps the recovery
+/// state, never more than `unverified` without the action, plus the
+/// original action ID and decision for compatibility.
+#[cfg(test)]
+#[test]
+fn interrupted_wait_reports_unverified_recovery_without_reading_the_action() {
+    let mut request = crate::collaboration_output::fixture();
+    request.status = RequestStatus::Claimed;
+    request.interruption = Some(tend::collaboration::PeerInterruption {
+        request_id: request.id.clone(),
+        reason: "rate_limited".into(),
+        active: true,
+        observed_at: time::OffsetDateTime::UNIX_EPOCH,
+        reset_at: None,
+        action_request_id: Some("human-choice".into()),
+        decision: None,
+        healthy_since: None,
+        reason_since: None,
+    });
+    assert!(request.peer_interrupted());
+    let value = lean_outcome(&request, request_outcome(&request), &json!({}));
+    assert_eq!(value["reason"], "peer_interrupted");
+    assert_eq!(value["request_id"], request.id);
+    assert_eq!(value["recovery"]["state"], "unverified");
+    assert_eq!(value["recovery"]["action_request_id"], "human-choice");
+    assert_eq!(value["interruption"]["action_request_id"], "human-choice");
+    assert_eq!(
+        value["delivery_diagnostics"]["recovery_request_id"],
+        "human-choice"
+    );
+    assert_eq!(
+        value["delivery_diagnostics"]["recovery_state"],
+        "unverified"
+    );
+    let next = value["delivery_diagnostics"]["next_action"]
+        .as_str()
+        .unwrap();
+    assert!(!next.contains("continue through"), "{next}");
+    assert!(value["recovery"].get("body").is_none());
+}
+
 /// The launch that held a saved request closed while this call was starting
 /// it. Its daemon-side expiry carries the same reason; report it now so the
 /// caller does not wait on a request that can no longer be delivered.
@@ -9564,6 +9605,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("running coordinator"));
+        // Reuse of the action id is conditional on a verified open state.
+        let limitation = recovery["limitation"].as_str().unwrap();
+        assert!(limitation.contains("only open means"), "{limitation}");
+        assert!(!limitation.contains("Reuse interruption.action_request_id"));
         let human = &guide["workflows"]["human_feedback"];
         assert_eq!(human["tool"], "tend_request_attention");
         assert_eq!(human["request"]["action"], "choice");

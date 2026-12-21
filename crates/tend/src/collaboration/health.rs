@@ -7,6 +7,10 @@ use crate::event::AgentState;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+mod recovery_actions;
+pub use recovery_actions::RecoveryActionCounts;
+use recovery_actions::{is_active_original, RecoveryTally};
+
 pub const COLLABORATION_HEALTH_CAPABILITY: &str = "collaboration_health_v1";
 /// v2 uses a distinct operation name, so a downgrade between connections
 /// cannot make an old daemon ignore the filters and perform broad expiry.
@@ -154,6 +158,11 @@ pub struct CollaborationHealth {
     /// evidence. Absent from older daemons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weekly_outcomes: Vec<WeeklyOutcome>,
+    /// Where the recovery of each interrupted original stands, by the
+    /// shared classifier; sums to `interrupted_requests`. `None` means
+    /// unknown (an older daemon), never "nothing to recover".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_actions: Option<RecoveryActionCounts>,
 }
 
 /// Outcomes of the agent-to-agent requests created in one 7-day bucket.
@@ -548,7 +557,7 @@ impl CollaborationRequest {
             && !self.to.console
             && self.system_ask.is_none()
             && !self.from.agent_session_id.starts_with("tend:")
-            && !self.peer_interrupted()
+            && !is_active_original(self)
             && self.claimed_at.is_some_and(|at| at < cutoff)
     }
 
@@ -559,7 +568,7 @@ impl CollaborationRequest {
     /// launch closed) is counted with interruptions instead.
     fn is_awaiting_registration(&self, cutoff: OffsetDateTime) -> bool {
         self.status == RequestStatus::Queued
-            && !self.peer_interrupted()
+            && !is_active_original(self)
             && !self.to.console
             && !self.to.is_external()
             && super::is_pending_session(&self.to.agent_session_id)
@@ -600,7 +609,14 @@ impl CollaborationStore {
         let mut quiet_examples = Vec::new();
         let mut stale_claimed_examples = Vec::new();
         let mut registration_examples = Vec::new();
+        let mut recovery = RecoveryTally::default();
         for request in requests.values() {
+            // Human recovery records mirror the parent's interruption; only
+            // the exact original request owns an interruption episode.
+            let active_original = recovery.record(request, &requests);
+            if active_original {
+                sample(&mut interrupted_examples, request);
+            }
             if request.is_awaiting_registration(registration_cutoff) {
                 health.awaiting_registration += 1;
                 sample(&mut registration_examples, request);
@@ -609,20 +625,12 @@ impl CollaborationStore {
                 request.from.agent_session_id == "tend:peer-recovery"
                     && request.needs_human_response(),
             );
-            // Human recovery records mirror the parent's interruption; only
-            // the exact original request owns an interruption episode.
-            if request.peer_interrupted() {
-                health.interrupted_requests += 1;
-                let info = request.interruption.as_ref().expect("active interruption");
-                health.binding_unavailable += usize::from(info.reason == "binding_unavailable");
-                sample(&mut interrupted_examples, request);
-            }
             // Interrupted originals are reported above, not as ordinary
             // queued cleanup.
             if request.status == RequestStatus::Queued
                 && request.created_at < cutoff
                 && !request.needs_human_response()
-                && !request.peer_interrupted()
+                && !active_original
             {
                 health.stale_queued += 1;
                 if request.is_undelivered_quiet_notice() {
@@ -635,6 +643,9 @@ impl CollaborationStore {
                 sample(&mut stale_claimed_examples, request);
             }
         }
+        health.interrupted_requests = recovery.active();
+        health.binding_unavailable = recovery.binding_unavailable();
+        health.recovery_actions = Some(recovery.counts());
         health.example_awaiting_registration_ids = registration_examples
             .into_iter()
             .map(|(_, id)| id)
@@ -1186,10 +1197,23 @@ mod tests {
             let mut action = parent.clone();
             action.id = format!("action-{index}");
             action.parent_request_id = Some(parent.id.clone());
+            // Every daemon service mark `recovery::recovery_action` writes.
+            action.from = Participant::console(parent.from.room.clone());
+            action.from.console = false;
+            action.from.agent_kind = crate::AgentKind::Task;
             action.from.agent_session_id = "tend:peer-recovery".into();
+            action.from.pane = "tend-recovery".into();
+            action.from.alias = Some("Tend recovery".into());
             action.to = Participant::console(parent.from.room.clone());
+            action.initiator = None;
+            action.provenance = None;
             action.kind = RequestKind::Question;
+            action.work_mode = crate::collaboration::WorkMode::ReadOnly;
             action.human_action = Some(HumanAction::Choice);
+            action.system_ask = Some(crate::collaboration::system_asks::SystemAskState {
+                subject_session: parent.to.agent_session_id.clone(),
+                ..Default::default()
+            });
             action.status = if index < 3 {
                 RequestStatus::Queued
             } else {
@@ -1205,6 +1229,11 @@ mod tests {
         assert_eq!(health.interrupted_requests, 5);
         assert_eq!(health.binding_unavailable, 4);
         assert_eq!(health.pending_recovery_decisions, 3);
+        // The three queued actions are open; the completed parent and every
+        // mirrored action row are outside the lifecycle counts.
+        let recovery = health.recovery_actions.unwrap();
+        assert_eq!(recovery.open, 3);
+        assert_eq!(recovery.total(), health.interrupted_requests);
         assert_eq!(health.example_request_ids.len(), 3);
         let serialized = serde_json::to_string(&health).unwrap();
         assert!(!serialized.contains("PRIVATE"));

@@ -2,6 +2,8 @@
 use serde_json::{json, Value};
 use tend::collaboration::{CollaborationRequest, Participant, RequestStatus};
 
+pub(crate) mod recovery;
+
 /// Escape terminal control characters in untrusted text so it cannot move the
 /// cursor, rewrite the operator's screen, or inject escape sequences. Printable
 /// characters, plus `\n` and `\t`, pass through; every other control character
@@ -104,14 +106,10 @@ pub(crate) fn awaits_registration(request: &CollaborationRequest) -> bool {
 /// Recovery marked this original `worker_launch_closed`: a wake was typed or
 /// part-way into a worker launch that then closed before anyone claimed it.
 pub(crate) fn launch_closed_after_wake(request: &CollaborationRequest) -> bool {
-    request.peer_interrupted()
-        && request
-            .interruption
-            .as_ref()
-            .is_some_and(|info| info.reason == "worker_launch_closed")
+    request.peer_interrupted() && recovery::launch_closed(request)
 }
 
-pub(crate) const LAUNCH_CLOSED_AFTER_WAKE_HINT: &str = "The worker launch closed after delivery began and before any claim; delivery is uncertain. Inspect the work (pane output, branch, files) for this request ID before any retry, and continue through its recovery request. Never blindly resend.";
+pub(crate) const LAUNCH_CLOSED_AFTER_WAKE_HINT: &str = "The worker launch closed after delivery began and before any claim; delivery is uncertain. Inspect the work (pane output, branch, files) for this request ID before any retry; use its recovery request only when recovery.state is open. Never blindly resend.";
 
 pub(crate) const REGISTRATION_HINT: &str = "The addressed pane's agent has not registered a session yet; delivery waits for that registration, not for a primary turn. A user-authorized request gets one claim-by-id pointer once the pane sits idle at an empty prompt, which registers it. Check the pane. This does not show the process is gone. Do not resend it.";
 
@@ -217,6 +215,9 @@ pub(crate) fn mutation_receipt(request: &CollaborationRequest) -> Value {
         value["interruption"] = json!({"active":interruption.active,
             "reason":interruption.reason, "action_request_id":interruption.action_request_id});
     }
+    if let Some(state) = recovery::compact(request) {
+        value["recovery"] = state;
+    }
     value
 }
 
@@ -238,8 +239,13 @@ fn delivery_stage(
         )
     } else if launch_closed_after_wake(request) {
         ("recovery_pending", LAUNCH_CLOSED_AFTER_WAKE_HINT)
-    } else if request.peer_interrupted() {
-        ("recovery_pending", "Check the interruption and continue through its linked recovery request. Keep this request ID.")
+    } else if let Some(next) = request
+        .peer_interrupted()
+        .then(|| recovery::next_step(request.recovery_state(None)))
+        .flatten()
+    {
+        // No action object is read here: never more than `unverified`.
+        ("recovery_pending", next)
     } else if request.status == RequestStatus::Queued && request.review_held() {
         (
             "held",
@@ -341,6 +347,9 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
     {
         value["recovery_request_id"] = json!(recovery_id);
     }
+    if let Some(state) = recovery::compact(request) {
+        value["recovery_state"] = state["state"].clone();
+    }
     if let Some(closure) = launch_closure(request) {
         value["stage"] = json!("closed_before_delivery");
         value["next_action"] = closure["next_action"].clone();
@@ -419,6 +428,11 @@ pub(crate) fn outcome(request: &CollaborationRequest) -> Value {
     }
     if request.peer_interrupted() {
         value["reason"] = json!("peer_interrupted");
+    }
+    // Exact reads hold no recovery action object (the item is the person's,
+    // not this caller's), so the state stays `unverified` at most.
+    if let Some(state) = recovery::value(request, None) {
+        value["recovery"] = state;
     }
     if launch_closed_after_wake(request) {
         value["delivery_uncertain"] = json!(true);

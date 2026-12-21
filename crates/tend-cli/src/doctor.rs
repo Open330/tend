@@ -857,13 +857,54 @@ fn awaiting_registration_line(health: &tend::collaboration::CollaborationHealth)
     )
 }
 
+/// Interrupted originals and recovery decisions. The lifecycle split comes
+/// from the daemon's shared classifier (`recovery_actions`); an older daemon
+/// omits it, which reads as unknown, never as nothing to recover. Originals
+/// linked to an open action and pending decisions are counted apart: one
+/// decision can cover several originals or outlive its original.
+fn interrupted_verdict(health: &tend::collaboration::CollaborationHealth) -> CheckResult {
+    if health.interrupted_requests == 0 && health.pending_recovery_decisions == 0 {
+        return CheckResult::Ok("no interrupted original collaboration requests".into());
+    }
+    let lifecycle = match &health.recovery_actions {
+        None => " Recovery action states unknown: tendd predates recovery_actions.".to_string(),
+        Some(c) => {
+            let gap = if c.total() == health.interrupted_requests {
+                String::new()
+            } else {
+                format!(
+                    " Gap: action states cover {} of {} interrupted original(s); treat the rest as unknown.",
+                    c.total(),
+                    health.interrupted_requests
+                )
+            };
+            format!(
+                " Recovery actions: {} open, {} answered, {} closed without answer, {} not linked, {} unverified (a link not confirmed; never read as open).{gap}",
+                c.open, c.answered, c.closed, c.unlinked, c.unverified
+            )
+        }
+    };
+    let critical = if health.interrupted_requests > 0 {
+        " Read-only list of held binding-unavailable and worker-launch-closed originals: `tend review backlog --critical`; other interruptions do not appear there."
+    } else {
+        ""
+    };
+    let examples = if health.example_request_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" Examples: {}.", health.example_request_ids.join(", "))
+    };
+    CheckResult::Warn(format!(
+        "{} interrupted original request(s), {} with unavailable recipient bindings; {} pending recovery decision(s) (counted separately; one decision may be shared by several originals or outlive its original).{lifecycle}{examples}{critical} Inspect with `tend msg list --request-id REQUEST --full`; check existing work before a safe handoff. Missing bindings do not establish process exit; do not blindly resend.",
+        health.interrupted_requests,
+        health.binding_unavailable,
+        health.pending_recovery_decisions
+    ))
+}
+
 fn health_verdicts(health: &tend::collaboration::CollaborationHealth) -> Vec<CheckResult> {
     let mut results = synthetic_verdicts(&health.synthetic_agents);
-    results.push(if health.interrupted_requests == 0 && health.pending_recovery_decisions == 0 {
-        CheckResult::Ok("no interrupted original collaboration requests".into())
-    } else {
-        CheckResult::Warn(format!("{} interrupted original request(s), {} with unavailable recipient bindings; {} pending recovery decision(s). Examples: {}. Inspect with `tend msg list --request-id REQUEST --full`; check existing work before a safe handoff. Missing bindings do not establish process exit; do not blindly resend.",health.interrupted_requests,health.binding_unavailable,health.pending_recovery_decisions,health.example_request_ids.join(", ")))
-    });
+    results.push(interrupted_verdict(health));
     results.push(if health.stale_queued == 0 {
         CheckResult::Ok("no ordinary queued request has waited over 24h".into())
     } else if health.stale_quiet_notices == 0 {
@@ -2117,6 +2158,7 @@ mod tests {
     }
 
     use super::*;
+    use tend::collaboration::RecoveryActionCounts;
 
     #[test]
     fn the_account_module_verdict_says_what_to_switch_on() {
@@ -2355,6 +2397,59 @@ mod tests {
         assert!(health_verdicts(&orphan).iter().any(
             |r| matches!(r, CheckResult::Warn(_)) && message(r).contains("1 pending recovery")
         ));
+    }
+
+    #[test]
+    fn interrupted_verdict_splits_recovery_lifecycle_and_flags_unknowns() {
+        let mut health = tend::collaboration::CollaborationHealth {
+            interrupted_requests: 4,
+            binding_unavailable: 2,
+            pending_recovery_decisions: 1,
+            example_request_ids: vec!["orig-a".into()],
+            ..Default::default()
+        };
+        // Older daemon: unknown, never zero, still points at the safe list.
+        let legacy = message(&interrupted_verdict(&health)).to_string();
+        assert!(legacy.contains("states unknown"), "{legacy}");
+        assert!(!legacy.contains("0 open"), "{legacy}");
+        assert!(
+            legacy.contains("tend review backlog --critical"),
+            "{legacy}"
+        );
+        health.recovery_actions =
+            serde_json::from_value(serde_json::json!({"open": 2, "answered": 1, "unverified": 1}))
+                .unwrap();
+        let verdict = interrupted_verdict(&health);
+        assert!(matches!(verdict, CheckResult::Warn(_)));
+        let text = message(&verdict);
+        assert!(text.contains("2 open, 1 answered, 0 closed"), "{text}");
+        assert!(text.contains("1 unverified"), "{text}");
+        assert!(
+            text.contains("1 pending recovery decision(s) (counted separately"),
+            "{text}"
+        );
+        assert!(!text.contains("Gap"), "{text}");
+        assert!(text.contains("do not blindly resend"), "{text}");
+        // Counts that do not cover every original are a gap, not a total.
+        health.interrupted_requests = 6;
+        let gap = message(&interrupted_verdict(&health)).to_string();
+        assert!(gap.contains("cover 4 of 6"), "{gap}");
+        // An orphaned decision alone warns but offers no --critical list.
+        let orphan = tend::collaboration::CollaborationHealth {
+            pending_recovery_decisions: 1,
+            recovery_actions: Some(RecoveryActionCounts::default()),
+            ..Default::default()
+        };
+        let text = message(&interrupted_verdict(&orphan)).to_string();
+        assert!(text.contains("1 pending recovery"), "{text}");
+        assert!(!text.contains("--critical"), "{text}");
+        assert!(!text.contains("Gap"), "{text}");
+        assert!(!text.contains("Examples"), "{text}");
+        let healthy = tend::collaboration::CollaborationHealth {
+            recovery_actions: Some(RecoveryActionCounts::default()),
+            ..Default::default()
+        };
+        assert!(matches!(interrupted_verdict(&healthy), CheckResult::Ok(_)));
     }
 
     #[test]

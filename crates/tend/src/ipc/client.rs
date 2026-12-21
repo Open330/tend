@@ -8,6 +8,10 @@ pub struct CollaborationQueryResult {
     pub page: collaboration::CollaborationPage,
     pub scope: MailboxScope,
     pub legacy_requests: Option<Vec<CollaborationRequest>>,
+    /// Body-free recovery states for the page's originals, keyed by original
+    /// request id. Sent only for an operator console's whole-fleet metadata
+    /// page; empty from an older daemon or any other read.
+    pub recovery_states: std::collections::HashMap<String, collaboration::RecoveryState>,
 }
 
 /// Client-side helper. Single-shot request/response.

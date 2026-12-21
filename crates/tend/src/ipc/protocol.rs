@@ -218,6 +218,12 @@ pub(super) enum RequestBody {
         /// in full.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         if_unchanged: Option<String>,
+        /// Audit-only hint: `tend relay` is reading for a Fleet controller.
+        /// Caller-declared and unverified; it only tags the console read's
+        /// audit line (`decision_relay`) and changes nothing else. Older
+        /// daemons ignore it.
+        #[serde(default)]
+        relay: bool,
     },
     /// Decided review items and answered human requests, newest first
     /// (`decision_queue_v1`).
@@ -1774,6 +1780,12 @@ pub struct Response {
     pub collaboration_open_counts: Option<collaboration::CollaborationOpenCounts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_byte_budget: Option<usize>,
+    /// Body-free recovery states for an operator console's whole-fleet
+    /// metadata page, keyed by original request id. Omitted otherwise (and
+    /// when empty), so older clients and every other caller see no change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collaboration_recovery_states:
+        Option<std::collections::HashMap<String, collaboration::RecoveryState>>,
     /// Present only when the daemon can restart itself. It increments across
     /// each re-exec so a client can distinguish the replacement image from
     /// the old daemon still finishing an in-flight response.
@@ -2076,6 +2088,7 @@ impl Response {
             collaboration_mailbox_snapshot: None,
             collaboration_open_counts: None,
             collaboration_byte_budget: None,
+            collaboration_recovery_states: None,
             generation: None,
             boot_id: None,
             dashboard_url: None,

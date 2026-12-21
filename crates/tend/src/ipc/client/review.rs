@@ -30,6 +30,58 @@ fn conditional_queue(
     field(response, "decision_queue").map(Some)
 }
 
+/// A `decision_queue` request. Optional fields are sent only when set, so an
+/// untagged read is the same request it always was; `relay` adds only the
+/// audit-only `"relay": true` hint.
+fn decision_queue_request(
+    origin: &crate::collaboration::CollaborationOrigin,
+    limit: usize,
+    external: crate::collaboration::ExternalCards,
+    if_unchanged: Option<&str>,
+    relay: bool,
+) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "protocol": PROTOCOL_VERSION,
+        "kind": "decision_queue",
+        "limit": limit,
+        "origin": origin,
+    });
+    if let Some(if_unchanged) = if_unchanged {
+        req["if_unchanged"] = serde_json::json!(if_unchanged);
+    }
+    if !external.is_include() {
+        req["external"] = serde_json::json!(external);
+    }
+    if relay {
+        req["relay"] = serde_json::json!(true);
+    }
+    req
+}
+
+#[cfg(test)]
+mod decision_queue_request_tests {
+    use super::decision_queue_request;
+    use crate::collaboration::ExternalCards;
+
+    #[test]
+    fn only_a_relay_read_carries_the_hint() {
+        let origin = crate::decision_queue::operator_origin();
+        for held in [None, Some("dq1:ab")] {
+            let plain = decision_queue_request(&origin, 10, ExternalCards::Include, held, false);
+            assert!(plain.get("relay").is_none(), "{plain}");
+            assert_eq!(plain.get("if_unchanged").is_some(), held.is_some());
+            let relayed = decision_queue_request(&origin, 10, ExternalCards::Include, held, true);
+            assert_eq!(relayed["relay"], serde_json::json!(true));
+            let mut without = relayed.clone();
+            without.as_object_mut().unwrap().remove("relay");
+            assert_eq!(without, plain, "the hint is the only difference");
+            assert!(relayed.get("via_fleet").is_none());
+        }
+        let hidden = decision_queue_request(&origin, 10, ExternalCards::Hide, None, true);
+        assert!(hidden.get("external").is_some() && hidden["relay"] == true);
+    }
+}
+
 impl Client {
     /// A paired device's capture of the exact pane `pane`, taken by the
     /// daemon and redacted there
@@ -373,16 +425,35 @@ impl Client {
         limit: usize,
         external: crate::collaboration::ExternalCards,
     ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
-        let mut req = serde_json::json!({
-            "protocol": PROTOCOL_VERSION,
-            "kind": "decision_queue",
-            "limit": limit,
-            "origin": origin,
-        });
-        if !external.is_include() {
-            req["external"] = serde_json::json!(external);
-        }
+        let req = decision_queue_request(origin, limit, external, None, false);
         field(&self.call_checked(&req).await?, "decision_queue")
+    }
+
+    /// [`Self::decision_queue_filtered`], as `tend relay` reading for a Fleet
+    /// controller: the read is tagged for the audit ledger only
+    /// (`decision_relay`). The tag is caller-declared and changes nothing
+    /// the daemon answers; an older daemon ignores it.
+    pub async fn decision_queue_filtered_for_relay(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        external: crate::collaboration::ExternalCards,
+    ) -> Result<crate::decision_queue::PendingQueue, RuntimeError> {
+        let req = decision_queue_request(origin, limit, external, None, true);
+        field(&self.call_checked(&req).await?, "decision_queue")
+    }
+
+    /// [`Self::decision_queue_if_changed`], tagged as a relay read like
+    /// [`Self::decision_queue_filtered_for_relay`].
+    pub async fn decision_queue_if_changed_for_relay(
+        &self,
+        origin: &crate::collaboration::CollaborationOrigin,
+        limit: usize,
+        external: crate::collaboration::ExternalCards,
+        if_unchanged: &str,
+    ) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
+        let req = decision_queue_request(origin, limit, external, Some(if_unchanged), true);
+        conditional_queue(&self.call_checked(&req).await?, if_unchanged)
     }
 
     /// A conditional [`Self::decision_queue`]: `None` when the daemon's fresh
@@ -397,16 +468,7 @@ impl Client {
         external: crate::collaboration::ExternalCards,
         if_unchanged: &str,
     ) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
-        let mut req = serde_json::json!({
-            "protocol": PROTOCOL_VERSION,
-            "kind": "decision_queue",
-            "limit": limit,
-            "origin": origin,
-            "if_unchanged": if_unchanged,
-        });
-        if !external.is_include() {
-            req["external"] = serde_json::json!(external);
-        }
+        let req = decision_queue_request(origin, limit, external, Some(if_unchanged), false);
         conditional_queue(&self.call_checked(&req).await?, if_unchanged)
     }
 

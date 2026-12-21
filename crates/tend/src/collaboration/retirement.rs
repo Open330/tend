@@ -82,14 +82,9 @@ impl CollaborationStore {
                 "request {request_id} holds an execute reservation; review it with `tend msg hold {request_id}` and release it with `tend msg release-hold`"
             )));
         }
-        if original.human_action.is_some()
-            || original.to.console
-            || original.from.agent_session_id == "tend:peer-recovery"
-            || original.wake_delivery.is_some()
-            || original.kind == RequestKind::Notice
-            || !original.expects_reply
-            || !original.peer_interrupted()
-        {
+        // Terminal rows already returned `AlreadyTerminal` above, so the
+        // shared predicate's own terminal check never changes this error.
+        if !original.retirable_original() {
             return Err(CollaborationError::InvalidRetirement("only an interrupted original request without in-flight wake delivery can be retired; human decisions are protected".into()));
         }
         let mut retired = original.clone();
@@ -365,6 +360,60 @@ mod tests {
             .await
             .insert(parent.id.clone(), parent.clone());
         assert_eq!(*store.requests.read().await, before);
+    }
+
+    #[tokio::test]
+    async fn retirement_errors_keep_their_order_over_the_shared_predicate() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let parent = interrupted(&store).await;
+        let set = |row: CollaborationRequest| {
+            let store = &store;
+            async move {
+                store.requests.write().await.insert(row.id.clone(), row);
+            }
+        };
+        // Terminal outranks every row predicate.
+        let mut terminal = parent.clone();
+        terminal.status = RequestStatus::Cancelled;
+        terminal.to.console = true;
+        set(terminal).await;
+        assert!(matches!(
+            store.retire_request(&parent.id, "r", "e", true).await,
+            Err(CollaborationError::AlreadyTerminal(_))
+        ));
+        // Every row disqualifier is the same InvalidRetirement.
+        let disqualified: [fn(&mut CollaborationRequest); 4] = [
+            |r| r.to.console = true,
+            |r| r.from.agent_session_id = "tend:peer-recovery".into(),
+            |r| r.expects_reply = false,
+            |r| r.interruption.as_mut().unwrap().active = false,
+        ];
+        for (i, mutate) in disqualified.into_iter().enumerate() {
+            let mut row = parent.clone();
+            mutate(&mut row);
+            assert!(!row.retirable_original(), "case {i}");
+            set(row).await;
+            assert!(
+                matches!(
+                    store.retire_request(&parent.id, "r", "e", true).await,
+                    Err(CollaborationError::InvalidRetirement(_))
+                ),
+                "case {i}"
+            );
+        }
+        // An idempotent replay still returns before any eligibility check.
+        set(parent.clone()).await;
+        let retired = store
+            .retire_request(&parent.id, "r", "e", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .retire_request(&parent.id, "r", "e", true)
+                .await
+                .unwrap(),
+            retired
+        );
     }
 
     #[tokio::test]

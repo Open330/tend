@@ -63,6 +63,9 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 context.scope = Some(MailboxScope::All);
                 context.read_view = Some(collaboration::CollaborationReadView::Full);
                 context.query_limit = Some(*limit);
+                // Audit-only, caller-declared: never `via_fleet`.
+                context.decision_relay =
+                    matches!(body, RequestBody::DecisionQueue { relay: true, .. });
                 context
             }),
         RequestBody::DecisionKeep {
@@ -1060,6 +1063,33 @@ mod capture_tests {
         assert!(text.len() <= crate::fleet::FLEET_MAX_CAPTURE_BYTES);
         assert!(!text.contains(&id[id.len() - 12..]), "{}", &text[..40]);
         assert!(text.ends_with("www"));
+    }
+}
+
+#[cfg(test)]
+mod relay_audit_tests {
+    use super::{decision_audit, RequestBody};
+
+    fn audit(mut body: serde_json::Value) -> crate::collaboration_audit::CollaborationAuditContext {
+        body["origin"] = serde_json::json!(crate::decision_queue::operator_origin());
+        let body: RequestBody = serde_json::from_value(body).unwrap();
+        decision_audit(&body).expect("a console read is audited")
+    }
+
+    #[test]
+    fn only_a_relay_tagged_queue_read_is_marked() {
+        let tagged = audit(serde_json::json!({
+            "kind": "decision_queue", "limit": 10, "relay": true,
+        }));
+        assert!(tagged.decision_relay);
+        assert!(tagged.via_fleet.is_none(), "never Fleet attribution");
+        for body in [
+            serde_json::json!({ "kind": "decision_queue", "limit": 10 }),
+            serde_json::json!({ "kind": "decision_queue", "limit": 10, "relay": false }),
+            serde_json::json!({ "kind": "decision_history", "limit": 10 }),
+        ] {
+            assert!(!audit(body.clone()).decision_relay, "{body}");
+        }
     }
 }
 

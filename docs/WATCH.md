@@ -548,11 +548,11 @@ requested, the request was claimed, or a queued request was created), and
 | result | any | `tend review show`, then `accept\|return\|withdraw` |
 | result | `session_not_tracked` | also `tend status --all` to confirm the session is gone |
 | claim/queued | any | `tend msg list --scope all --request-id` |
-| claim/queued | `interrupted` | `tend msg retire` preview (`--execute` retires) |
+| claim/queued | `interrupted` | by recovery state (below); a `tend msg retire` preview (`--execute` retires) only where the guidance is `retire_preview` |
 | claim/queued | `recipient_unregistered`, `recipient_not_tracked` | `tend status --all` to check the pane |
 | queued | `recipient_*`, `quiet_notice` | `tend msg expire --request-id … --dry-run` preview |
-| queued | `worker_launch_closed` | `tend workers`, then `tend review queue --filter questions --limit 500` for its recovery item; never expire or resend |
-| claim/queued | `binding_unavailable` | `tend status --all` for the recipient, `tend msg list --scope all --request-id RECOVERY` once tend opened the recovery item, then answer it in `tend review queue --filter questions --limit 500` with an explicit decision; never retire, expire or resend blindly |
+| queued | `worker_launch_closed` | `tend workers`, then by recovery state (below); never expire or resend |
+| claim/queued | `binding_unavailable` | `tend status --all` for the recipient, then by recovery state (below); never retire, expire or resend blindly |
 
 A queued request for a live recipient with no signal gets only the inspect
 step: it is delivered at that agent's next turn boundary. The command itself
@@ -570,23 +570,44 @@ typed (or part-way) but before anyone claimed it. It replaces `interrupted`
 and `recipient_unregistered` on that row: the request is not still awaiting
 registration, and delivery is uncertain, since the worker may have read the
 wake. Expiring would wrongly call it undelivered and resending could run the
-work twice, so its steps only inspect (`tend workers`, the pane) and point to
-the recovery decision in `tend review queue --filter questions --limit 500`
-(the default page can omit it on a busy host; once tend has opened that
-recovery item, the row's hint names its id); `binding_unavailable` is a P0
+work twice, so its steps inspect (`tend workers`, the pane) and follow its
+recovery state; `binding_unavailable` is a P0
 recovery tend holds on a request whose recipient's agent row vanished after
 delivery began (a wake was recorded, or the request was claimed). It replaces
 `interrupted` and the recipient signals on that row: a missing row does not
 prove the process exited, the recipient may have read the wake or run the
-work, so the row offers no `tend msg retire` or expiry preview. Its steps look
-for the recipient (`tend status --all`), read the existing recovery item by id
-once tend has opened it, and send you to answer that item with an explicit
-decision (wait and recheck, a safe handoff to a worker you checked, or stop);
+work, so the row offers no expiry preview and no retire preview until a
+decision is recorded or its item closed. Its steps look for the recipient
+(`tend status --all`) and follow its recovery state;
 `session_not_tracked` and
 `deadline_passed` apply to review results. Fleet-relayed and external
 recipients are never judged, and when the daemon lists no agents at all the
 output says liveness was not checked instead of flagging everyone. Confirm with
 `tend status --all` before retiring, expiring or withdrawing anything.
+
+An interrupted original also shows `recovery STATE` (JSON `recovery`: `state`,
+`kind`, `guidance`, and the recorded `action_request_id`, which is not proof
+the item exists). The states come from the daemon on the same operator page
+that lists the row (console caller, `--scope all`, metadata only, read under
+one transaction lock), never from a per-id lookup, so they describe exactly
+the rows shown. A daemon too old to send them, or a read that was not
+eligible, leaves every linked row `unverified`: nothing is assumed and
+nothing is done automatically. The steps follow the shared guidance
+([recovery lifecycle](design/recovery-lifecycle.md)):
+
+| State | Guidance | Steps |
+|---|---|---|
+| `open` | `answer` | read the item by id, then answer it in `tend review queue --filter questions --limit 500` with an explicit decision (wait and recheck, safe handoff to a worker you checked, or stop). Only `open` is ever offered as something to answer. |
+| `answered`, `closed` | `retire_preview` | read the item or recorded decision; a `tend msg retire` preview only if the decision was to stop (or, when closed, with evidence the work must stop). Never answer again or resend. |
+| `answered`, `closed` | `inspect_hold` | an execute request: review its reservation read-only with `tend msg hold ID`; no retire is offered. |
+| `answered`, `closed` | `inspect` | not retirable now (a wake may be in flight): inspect only. |
+| `unverified` | `inspect` | inspect by id; not open, answered or approved; do not retire, expire or resend until verified. |
+| `unlinked` | `inspect` | no item is linked yet, and none is promised: inspect the original and recipient (a held P0: wait and recheck with `--critical`). |
+
+A held P0 that is `closed` also suggests rechecking with `--critical` whether
+the hold persists. An answer records a decision, not an approval of anything
+else. Rows show recovery guidance only; the counts in daemon health
+(`recovery_actions`) are a separate, whole-mailbox tally.
 
 Each section opens with a `by signal:` line counting its rows per signal
 (`signal_counts` in JSON, omitted when empty); a row can carry more than one.
@@ -603,12 +624,17 @@ batch: results `deadline_passed`, `session_not_tracked`, `waiting`; claims
 `recipient_not_tracked`, `waiting`; with `--queued`, queued
 `worker_launch_closed` (P0, first), `binding_unavailable` (P0), `interrupted`,
 `recipient_unregistered`, `quiet_notice`, `recipient_not_tracked`, `waiting`.
-Only `interrupted` batches carry a `preview:`, a loop of `tend msg retire`
-previews that change nothing without `--execute`. No batch accepts, returns,
-withdraws, declines, expires, resends or deletes anything; queued expiry stays a
-per-row `--dry-run` preview, and the `worker_launch_closed` and
-`binding_unavailable` batches offer only inspection. A not-tracked session is shown as something to confirm, not as
-proof it ended. With `+`, the batches cover only the rows read.
+The three recovery categories split further by recovery state (most
+actionable first: `open`, `answered`, `closed`, `unverified`, `unlinked`) and
+then by guidance, shown as `[recovery STATE]` (JSON `recovery_state`,
+`recovery_guidance`), so one batch never mixes rows a preview suits with rows
+it does not. Only a `retire_preview` batch carries a `preview:`, a loop of
+`tend msg retire` previews that change nothing without `--execute`; an
+`inspect_hold` batch inspects with `tend msg hold`. No batch accepts, returns,
+withdraws, declines, answers, expires, resends or deletes anything; queued
+expiry stays a per-row `--dry-run` preview. A not-tracked session is shown as
+something to confirm, not as proof it ended. With `+`, the batches cover only
+the rows read.
 
 Reads are bounded: one oldest-first page of open review items and one
 metadata-only page per request section (claimed, and queued with `--queued`)

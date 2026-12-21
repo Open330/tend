@@ -645,9 +645,11 @@ async fn answer_request(
             // not the whole queue again. The daemon checks the token against
             // its own fresh read, so the queue does not cross IPC either; a
             // daemon that answers in full (an older one) is compared here.
+            // `_for_relay` tags the daemon's audit line (`decision_relay`)
+            // and nothing else: no authority, no identity.
             let result = match if_unchanged {
                 Some(token) => match client
-                    .decision_queue_if_changed(&origin, limit, external, &token)
+                    .decision_queue_if_changed_for_relay(&origin, limit, external, &token)
                     .await
                     .context("reading the decision queue")?
                 {
@@ -658,7 +660,7 @@ async fn answer_request(
                 },
                 None => FleetCommandResult::decision_queue_since(
                     client
-                        .decision_queue_filtered(&origin, limit, external)
+                        .decision_queue_filtered_for_relay(&origin, limit, external)
                         .await
                         .context("reading the decision queue")?,
                     None,
@@ -1673,6 +1675,74 @@ mod tests {
     }
     use super::*;
     use tend::{BackendEndpoint, SessionKey, WindowKey};
+
+    /// A queue read the relay serves is tagged `decision_relay` in the
+    /// daemon's audit ledger; a plain console read is not, and the two
+    /// never coalesce into one line. Neither is Fleet attribution.
+    #[tokio::test]
+    async fn relay_queue_reads_are_tagged_apart_in_the_audit() {
+        use tend::collaboration::{CollaborationOptions, CollaborationStore};
+        use tend::collaboration_audit::{CollaborationAuditLog, CollaborationAuditOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("audit-relay.sock");
+        let ledger = dir.path().join("collaboration-audit.ndjson");
+        let audit = CollaborationAuditLog::at_path(ledger.clone());
+        let server = tend::ipc::Server::new(socket.clone(), tend::Store::shared())
+            .with_collaboration(CollaborationStore::in_memory(
+                CollaborationOptions::default(),
+            ))
+            .with_collaboration_audit(audit.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        for if_unchanged in [None, Some("dq1:held".to_string())] {
+            handle_request(
+                RelayRequest::DecisionQueue {
+                    request_id: "q".into(),
+                    limit: 100,
+                    if_unchanged,
+                    external: tend::collaboration::ExternalCards::Include,
+                },
+                client.clone(),
+                vec![],
+                Arc::new(AtomicU64::new(0)),
+            )
+            .await
+            .unwrap();
+        }
+        client
+            .decision_queue(&tend::decision_queue::operator_origin(), 100)
+            .await
+            .unwrap();
+        let _ = shutdown.send(());
+        handle.await.unwrap();
+        audit.flush().await;
+
+        let reads: Vec<_> = tend::collaboration_audit::load(&ledger)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.operation == CollaborationAuditOperation::DecisionQueue)
+            .collect();
+        let relayed: u64 = reads
+            .iter()
+            .filter(|e| e.decision_relay)
+            .map(|e| e.coalesced_reads.unwrap_or(1))
+            .sum();
+        let untagged: u64 = reads
+            .iter()
+            .filter(|e| !e.decision_relay)
+            .map(|e| e.coalesced_reads.unwrap_or(1))
+            .sum();
+        assert_eq!((relayed, untagged), (2, 1), "{reads:?}");
+        assert!(reads.iter().all(|e| e.via_fleet.is_none()), "{reads:?}");
+    }
 
     /// The relay passes the controller's token on to the daemon: an unchanged
     /// queue comes back as its token alone, a changed one in full. A read

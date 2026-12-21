@@ -13,14 +13,22 @@
 //! ever transferred. `--critical` alone walks up to [`CRITICAL_PAGES`]
 //! metadata pages per section, because held rows can sit behind ordinary
 //! ones; `--limit` then cuts the held rows found, not the rows read.
+//!
+//! Each interrupted original carries its shared recovery state
+//! ([`recovery`]), projected by the daemon on the same metadata page; a
+//! linked original the page carries no state for stays `unverified`.
+
+mod recovery;
 
 use anyhow::Result;
+use recovery::{Actions, Recovery};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use tend::collaboration::{
     CollaborationCursor, CollaborationPage, CollaborationQuery, CollaborationReadView,
-    CollaborationRequest, MailboxScope, Participant, RequestMailbox, RequestStatus,
+    CollaborationRequest, MailboxScope, Participant, RecoveryGuidance, RecoveryState,
+    RequestMailbox, RequestStatus,
 };
 use tend::ipc::Client;
 use tend::review::{ReviewItem, ReviewQuery, ReviewTarget};
@@ -193,6 +201,9 @@ pub(super) struct ClaimRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
     pub signals: Vec<&'static str>,
+    /// Present only for an actively interrupted original.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     pub next: Vec<String>,
 }
 
@@ -209,6 +220,9 @@ pub(super) struct QueuedRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<String>,
     pub signals: Vec<&'static str>,
+    /// Present only for an actively interrupted original.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
     pub next: Vec<String>,
 }
 
@@ -240,6 +254,14 @@ pub(super) struct Backlog {
 pub(super) struct Batch {
     pub section: &'static str,
     pub category: &'static str,
+    /// The shared recovery state every row of a recovery batch shares; a
+    /// recovery category splits into one batch per state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_state: Option<RecoveryState>,
+    /// The shared guidance every row of a recovery batch shares; a state
+    /// splits further by it, so a preview never covers an unsuitable row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_guidance: Option<RecoveryGuidance>,
     pub reason: &'static str,
     pub ids: Vec<String>,
     pub inspect: String,
@@ -269,13 +291,21 @@ const REVIEW_BATCHES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The per-item step for a held `binding_unavailable` request.
+/// The per-item step for a held `binding_unavailable` request with no
+/// recovery item linked yet; a known recovery state replaces it.
 const BINDING_MANUAL: &str = "do not retire or resend blindly; inspect the request and \
-     tend status --all (a missing agent row does not prove the process exited), then answer \
-     its recovery item in tend review queue --filter questions --limit 500 with an explicit \
-     decision (wait and recheck, safe handoff, or stop), one id at a time";
+     tend status --all (a missing agent row does not prove the process exited); no recovery \
+     item is linked yet: wait and recheck with tend review backlog --critical, and answer one \
+     in tend review queue --filter questions --limit 500 only once it is listed open, one id \
+     at a time";
 const BINDING_REASON: &str = "P0 recovery: the recipient's agent binding is unavailable after \
      delivery began; delivery and execution are uncertain";
+
+/// The per-item step for an interrupted request with no recovery item
+/// linked yet; a known recovery state replaces it.
+const INTERRUPTED_MANUAL: &str = "no recovery item is linked yet: inspect each one and its \
+     recipient (tend status --all), one id at a time; nothing here answers, retires or resends \
+     it";
 
 /// Claim batches, most actionable first.
 const CLAIM_BATCHES: &[(&str, &str, &str)] = &[
@@ -283,7 +313,7 @@ const CLAIM_BATCHES: &[(&str, &str, &str)] = &[
     (
         INTERRUPTED,
         "tend recorded the attempt as interrupted",
-        "retire runs one id at a time and only with --execute, reason and evidence",
+        INTERRUPTED_MANUAL,
     ),
     (
         RECIPIENT_UNREGISTERED,
@@ -308,14 +338,16 @@ const QUEUED_BATCHES: &[(&str, &str, &str)] = &[
     (
         WORKER_LAUNCH_CLOSED,
         "P0 recovery: the worker launch closed after delivery began; delivery is uncertain",
-        "do not expire or resend; check tend workers and the pane, then answer the \
-         recovery item in tend review queue --filter questions --limit 500, one id at a time",
+        "do not expire or resend; check tend workers and the pane; no recovery item is \
+         linked yet: wait and recheck with tend review backlog --critical, and answer one in \
+         tend review queue --filter questions --limit 500 only once it is listed open, one id \
+         at a time",
     ),
     (BINDING_UNAVAILABLE, BINDING_REASON, BINDING_MANUAL),
     (
         INTERRUPTED,
         "tend recorded the attempt as interrupted",
-        "retire runs one id at a time and only with --execute, reason and evidence",
+        INTERRUPTED_MANUAL,
     ),
     (
         RECIPIENT_UNREGISTERED,
@@ -369,84 +401,118 @@ fn each(ids: &[String], command: &str) -> String {
     format!("for id in {}; do {command}; done", words.join(" "))
 }
 
+/// One row as the plan sees it: id, signals, recovery state and guidance.
+type PlanRow<'a> = (
+    &'a str,
+    &'a [&'static str],
+    Option<RecoveryState>,
+    Option<RecoveryGuidance>,
+);
+
+type Group = (Option<RecoveryState>, Option<RecoveryGuidance>, Vec<String>);
+
 fn batches(
     section: &'static str,
     table: &[(&'static str, &'static str, &'static str)],
-    rows: &[(&str, &[&'static str])],
+    rows: &[PlanRow<'_>],
     inspect: &str,
-    preview: impl Fn(&str) -> Option<&'static str>,
 ) -> Vec<Batch> {
-    let mut grouped: Vec<Vec<String>> = vec![Vec::new(); table.len()];
-    for (id, signals) in rows {
-        grouped[batch_of(table, signals)].push((*id).to_owned());
+    // A recovery category splits by state, most actionable state first,
+    // then by guidance, so one batch never mixes rows a retire preview
+    // suits with rows it does not (an execute request, a wake in flight).
+    let mut grouped: BTreeMap<(usize, u8, u8), Group> = BTreeMap::new();
+    for (id, signals, state, guidance) in rows {
+        let index = batch_of(table, signals);
+        let is_recovery =
+            [WORKER_LAUNCH_CLOSED, BINDING_UNAVAILABLE, INTERRUPTED].contains(&table[index].0);
+        let state = state.filter(|_| is_recovery);
+        let guidance = guidance.filter(|_| is_recovery);
+        let rank = state.map_or(u8::MAX, recovery::rank);
+        let guidance_rank = guidance.map_or(u8::MAX, recovery::guidance_rank);
+        grouped
+            .entry((index, rank, guidance_rank))
+            .or_insert_with(|| (state, guidance, Vec::new()))
+            .2
+            .push((*id).to_owned());
     }
-    table
-        .iter()
-        .zip(grouped)
-        .filter(|(_, ids)| !ids.is_empty())
-        .map(|(&(category, reason, manual), ids)| Batch {
-            section,
-            category,
-            reason,
-            inspect: each(&ids, inspect),
-            preview: preview(category).map(|command| each(&ids, command)),
-            manual,
-            ids,
+    grouped
+        .into_iter()
+        .map(|((index, _, _), (state, guidance, ids))| {
+            let (category, reason, manual) = table[index];
+            let (inspect, preview) = match guidance {
+                Some(RecoveryGuidance::RetirePreview) => (inspect, Some(RETIRE_PREVIEW)),
+                Some(RecoveryGuidance::InspectHold) => (HOLD_INSPECT, None),
+                _ => (inspect, None),
+            };
+            Batch {
+                section,
+                category,
+                recovery_state: state,
+                recovery_guidance: guidance,
+                reason,
+                inspect: each(&ids, inspect),
+                preview: preview.map(|command| each(&ids, command)),
+                manual: recovery::manual(state, guidance, manual),
+                ids,
+            }
         })
         .collect()
 }
 
 const MSG_INSPECT: &str = "tend msg list --scope all --request-id \"$id\"";
+/// An execute request's read-only inspect: the request, then its hold.
+const HOLD_INSPECT: &str = "tend msg list --scope all --request-id \"$id\"; tend msg hold \"$id\"";
 const RETIRE_PREVIEW: &str = "tend msg retire \"$id\" --reason TEXT --evidence TEXT";
 
 /// Disjoint batches over the review, claim and (with `--queued`) queued
-/// rows read. Only a request tend itself recorded as interrupted gets a
-/// preview: `tend msg retire` previews unless given `--execute`. A closed
-/// worker launch gets none: its delivery is uncertain.
+/// rows read. A retire preview (`tend msg retire` previews unless given
+/// `--execute`) is offered only for a batch whose every row the shared
+/// policy guides to [`RecoveryGuidance::RetirePreview`]: never an open,
+/// unverified or unlinked recovery, an execute request or a wake in flight.
 pub(super) fn plan(
     reviews: &Section<ReviewRow>,
     claims: &Section<ClaimRow>,
     queued: Option<&Section<QueuedRow>>,
 ) -> Vec<Batch> {
-    let review_rows: Vec<(&str, &[&'static str])> = reviews
+    let review_rows: Vec<PlanRow<'_>> = reviews
         .items
         .iter()
-        .map(|row| (row.id.as_str(), row.signals.as_slice()))
+        .map(|row| (row.id.as_str(), row.signals.as_slice(), None, None))
         .collect();
-    let claim_rows: Vec<(&str, &[&'static str])> = claims
+    let claim_rows: Vec<PlanRow<'_>> = claims
         .items
         .iter()
-        .map(|row| (row.id.as_str(), row.signals.as_slice()))
+        .map(|row| plan_row(&row.id, &row.signals, row.recovery.as_ref()))
         .collect();
     let mut plan = batches(
         "reviews",
         REVIEW_BATCHES,
         &review_rows,
         "tend review show \"$id\"",
-        |_| None,
     );
-    plan.extend(batches(
-        "claims",
-        CLAIM_BATCHES,
-        &claim_rows,
-        MSG_INSPECT,
-        |category| (category == INTERRUPTED).then_some(RETIRE_PREVIEW),
-    ));
+    plan.extend(batches("claims", CLAIM_BATCHES, &claim_rows, MSG_INSPECT));
     if let Some(queued) = queued {
-        let rows: Vec<(&str, &[&'static str])> = queued
+        let rows: Vec<PlanRow<'_>> = queued
             .items
             .iter()
-            .map(|row| (row.id.as_str(), row.signals.as_slice()))
+            .map(|row| plan_row(&row.id, &row.signals, row.recovery.as_ref()))
             .collect();
-        plan.extend(batches(
-            "queued",
-            QUEUED_BATCHES,
-            &rows,
-            MSG_INSPECT,
-            |category| (category == INTERRUPTED).then_some(RETIRE_PREVIEW),
-        ));
+        plan.extend(batches("queued", QUEUED_BATCHES, &rows, MSG_INSPECT));
     }
     plan
+}
+
+fn plan_row<'a>(
+    id: &'a str,
+    signals: &'a [&'static str],
+    recovery: Option<&Recovery>,
+) -> PlanRow<'a> {
+    (
+        id,
+        signals,
+        recovery.map(|recovery| recovery.state),
+        recovery.map(|recovery| recovery.guidance),
+    )
 }
 
 /// What one call reads, after defaults: an explicit `--older-than` or
@@ -508,23 +574,31 @@ pub(super) struct HeldScan {
     cursor: Option<CollaborationCursor>,
     /// The scan stopped before the oldest request.
     incomplete: bool,
+    /// Projected recovery states, first page occurrence kept.
+    states: Actions,
 }
 
 impl HeldScan {
-    /// Keeps the page's held requests not seen before and returns the
+    /// Keeps the page's held requests not seen before, and its projected
+    /// states for originals no earlier page projected, and returns the
     /// cursor of the next page to read, or `None` once the scan is over.
     /// It stops early, marked incomplete, at the page cap, on a page that
     /// brought no new request, or when the cursor is missing or does not
     /// move: a misbehaving store can never keep it looping.
-    pub(super) fn take(&mut self, page: CollaborationPage) -> Option<CollaborationCursor> {
+    pub(super) fn take(
+        &mut self,
+        page: CollaborationPage,
+        states: Actions,
+    ) -> Option<CollaborationCursor> {
         self.pages += 1;
+        recovery::absorb(&mut self.states, states);
         let mut progressed = false;
         for request in page.requests {
             if !self.seen.insert(request.id.clone()) {
                 continue;
             }
             progressed = true;
-            if launch_closed(&request) || binding_lost(&request) {
+            if recovery::held(&request) {
                 self.held.push(request);
             }
         }
@@ -552,19 +626,21 @@ pub(super) struct HeldRead {
 }
 
 /// Walks at most [`CRITICAL_PAGES`] metadata pages of requests in `status`
-/// created before the cutoff, keeping only held recoveries. Only a failed
-/// first page fails the section.
+/// created before the cutoff, keeping only held recoveries and adding the
+/// pages' projected states to `projections`. Only a failed first page fails
+/// the section.
 async fn read_held(
     client: &Client,
     status: RequestStatus,
     cutoff: OffsetDateTime,
+    projections: &mut Actions,
 ) -> Result<HeldRead, String> {
     let mut scan = HeldScan::default();
     let mut cursor = None;
     let mut stopped = None;
     loop {
         match read_page(client, status, cutoff, MAX_LIMIT, cursor.take()).await {
-            Ok(page) => match scan.take(page) {
+            Ok((page, page_states)) => match scan.take(page, page_states) {
                 Some(next) => cursor = Some(next),
                 None => break,
             },
@@ -576,6 +652,7 @@ async fn read_held(
             }
         }
     }
+    recovery::absorb(projections, scan.states);
     Ok(HeldRead {
         requests: scan.held,
         incomplete: scan.incomplete,
@@ -648,40 +725,7 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
         }
     };
     let older_than_secs = scope.older_than.whole_seconds();
-    let (claims, queued) = if scope.critical {
-        // Held rows can sit behind any number of ordinary ones, so scan
-        // pages for them and apply the limit to what was found.
-        let claims = held_section(
-            read_held(client, RequestStatus::Claimed, cutoff).await,
-            limit,
-            |requests, more| claim_rows(requests, more, now, cutoff, live.as_ref()),
-            |row: &ClaimRow| row.signals.as_slice(),
-        );
-        let queued = held_section(
-            read_held(client, RequestStatus::Queued, cutoff).await,
-            limit,
-            |requests, more| queued_rows(requests, more, now, older_than_secs, live.as_ref()),
-            |row: &QueuedRow| row.signals.as_slice(),
-        );
-        (claims, Some(queued))
-    } else {
-        let claims = match read_requests(client, RequestStatus::Claimed, cutoff, limit).await {
-            Ok((requests, has_more)) => claim_rows(&requests, has_more, now, cutoff, live.as_ref()),
-            Err(why) => Section::unavailable(why),
-        };
-        let queued = if scope.queued {
-            let read = read_requests(client, RequestStatus::Queued, cutoff, limit).await;
-            Some(match read {
-                Ok((requests, has_more)) => {
-                    queued_rows(&requests, has_more, now, older_than_secs, live.as_ref())
-                }
-                Err(why) => Section::unavailable(why),
-            })
-        } else {
-            None
-        };
-        (claims, queued)
-    };
+    let (claims, queued) = request_sections(client, &scope, now, cutoff, live.as_ref()).await;
     let backlog = Backlog {
         older_than_secs,
         cutoff,
@@ -700,28 +744,109 @@ pub(super) async fn run(client: &Client, args: BacklogArgs) -> Result<()> {
     Ok(())
 }
 
+/// The claimed and (with `--queued`) queued sections. Every row's recovery
+/// state comes from the states projected on its own section's pages, merged
+/// across those pages with the first occurrence kept; a section never takes
+/// a state another section's read projected.
+async fn request_sections(
+    client: &Client,
+    scope: &Scope,
+    now: OffsetDateTime,
+    cutoff: OffsetDateTime,
+    live: Option<&HashSet<String>>,
+) -> (Section<ClaimRow>, Option<Section<QueuedRow>>) {
+    let (limit, older_than_secs) = (scope.limit, scope.older_than.whole_seconds());
+    let mut claim_actions = Actions::new();
+    let mut queued_actions = Actions::new();
+    if scope.critical {
+        // Held rows can sit behind any number of ordinary ones, so scan
+        // pages for them and apply the limit to what was found.
+        let claims_read =
+            read_held(client, RequestStatus::Claimed, cutoff, &mut claim_actions).await;
+        let queued_read =
+            read_held(client, RequestStatus::Queued, cutoff, &mut queued_actions).await;
+        let claims = held_section(
+            claims_read,
+            limit,
+            |requests, more| claim_rows(requests, more, now, cutoff, live, &claim_actions),
+            |row: &ClaimRow| row.signals.as_slice(),
+        );
+        let queued = held_section(
+            queued_read,
+            limit,
+            |requests, more| {
+                queued_rows(requests, more, now, older_than_secs, live, &queued_actions)
+            },
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        return (claims, Some(queued));
+    }
+    let claims_read = read_requests(
+        client,
+        RequestStatus::Claimed,
+        cutoff,
+        limit,
+        &mut claim_actions,
+    )
+    .await;
+    let queued_read = if scope.queued {
+        Some(
+            read_requests(
+                client,
+                RequestStatus::Queued,
+                cutoff,
+                limit,
+                &mut queued_actions,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let claims = match claims_read {
+        Ok((requests, has_more)) => {
+            claim_rows(&requests, has_more, now, cutoff, live, &claim_actions)
+        }
+        Err(why) => Section::unavailable(why),
+    };
+    let queued = queued_read.map(|read| match read {
+        Ok((requests, has_more)) => queued_rows(
+            &requests,
+            has_more,
+            now,
+            older_than_secs,
+            live,
+            &queued_actions,
+        ),
+        Err(why) => Section::unavailable(why),
+    });
+    (claims, queued)
+}
+
 /// One bounded metadata page of requests in `status` created before the
-/// cutoff, with whether more follow.
+/// cutoff, with whether more follow; its projected states join `projections`.
 async fn read_requests(
     client: &Client,
     status: RequestStatus,
     cutoff: OffsetDateTime,
     limit: usize,
+    projections: &mut Actions,
 ) -> Result<(Vec<CollaborationRequest>, bool), String> {
-    read_page(client, status, cutoff, limit, None)
-        .await
-        .map(|page| (page.requests, page.has_more))
+    let (page, page_states) = read_page(client, status, cutoff, limit, None).await?;
+    recovery::absorb(projections, page_states);
+    Ok((page.requests, page.has_more))
 }
 
 /// One metadata page of requests in `status` created before the cutoff,
-/// starting after `cursor` when one is given.
+/// starting after `cursor` when one is given, with the recovery states the
+/// daemon projected for its originals (none from an older daemon).
 async fn read_page(
     client: &Client,
     status: RequestStatus,
     cutoff: OffsetDateTime,
     limit: usize,
     cursor: Option<CollaborationCursor>,
-) -> Result<CollaborationPage, String> {
+) -> Result<(CollaborationPage, Actions), String> {
     // A claim is never older than its request, so filtering creation time
     // in the store keeps every candidate; the claim time is judged later.
     let query = CollaborationQuery {
@@ -747,7 +872,7 @@ async fn read_page(
         Ok(result) if result.legacy_requests.is_some() => {
             Err("this tendd cannot page requests; restart it with the same tend build".into())
         }
-        Ok(result) => Ok(result.page),
+        Ok(result) => Ok((result.page, result.recovery_states)),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -813,118 +938,38 @@ pub(super) fn claim_rows(
     now: OffsetDateTime,
     cutoff: OffsetDateTime,
     live: Option<&HashSet<String>>,
+    actions: &Actions,
 ) -> Section<ClaimRow> {
     let mut rows: Vec<ClaimRow> = requests
         .iter()
         .filter(|request| request.status == RequestStatus::Claimed && !request.to.console)
         .filter_map(|request| {
             let claimed_at = request.claimed_at.unwrap_or(request.created_at);
-            (claimed_at <= cutoff).then(|| claim_row(request, claimed_at, now, live))
+            (claimed_at <= cutoff).then(|| claim_row(request, claimed_at, now, live, actions))
         })
         .collect();
     rows.sort_by_key(|row| (row.claimed_at, row.id.clone()));
     Section::new(rows, has_more, |row| row.signals.as_slice())
 }
 
-/// Signals shared by claimed and queued requests. Only the original request
-/// owns an interruption: recovery records merely mirror it.
+/// Signals shared by claimed and queued requests, from the shared
+/// classifier: only the original owns an interruption, recovery records
+/// merely mirror it.
 fn request_signals(
     request: &CollaborationRequest,
     live: Option<&HashSet<String>>,
 ) -> Vec<&'static str> {
-    let mut signals = Vec::new();
-    if launch_closed(request) {
-        // Its placeholder recipient is a closed launch, not one still
-        // registering, so no recipient signal joins it.
-        signals.push(WORKER_LAUNCH_CLOSED);
-        return signals;
+    match request.recovery_kind() {
+        // A held P0 replaces `interrupted`, whose retire preview would treat
+        // a missing row as proof the recipient is gone, and the recipient
+        // signals (a closed launch is not one still registering).
+        Some(kind) if recovery::held(request) => vec![recovery::signal(kind)],
+        kind => kind
+            .map(recovery::signal)
+            .into_iter()
+            .chain(recipient_signal(request, live))
+            .collect(),
     }
-    if binding_lost(request) {
-        // It replaces `interrupted`, whose retire preview would treat a
-        // missing row as proof the recipient is gone, and the recipient
-        // signals, which say the same thing less precisely.
-        signals.push(BINDING_UNAVAILABLE);
-        return signals;
-    }
-    if request.peer_interrupted() {
-        signals.push(INTERRUPTED);
-    }
-    if let Some(signal) = recipient_signal(request, live) {
-        signals.push(signal);
-    }
-    signals
-}
-
-/// A queued original that tend holds because its worker launch closed after
-/// delivery began. Recovery records mirroring it do not qualify.
-fn launch_closed(request: &CollaborationRequest) -> bool {
-    request.status == RequestStatus::Queued
-        && request.peer_interrupted()
-        && request
-            .interruption
-            .as_ref()
-            .is_some_and(|info| info.reason == WORKER_LAUNCH_CLOSED)
-}
-
-/// An original tend holds because its recipient's agent binding vanished
-/// after delivery began. Recovery records mirroring it do not qualify.
-fn binding_lost(request: &CollaborationRequest) -> bool {
-    request.peer_interrupted()
-        && request
-            .interruption
-            .as_ref()
-            .is_some_and(|info| info.reason == BINDING_UNAVAILABLE)
-}
-
-/// `recovery ID; ` for an open recovery item tend has already opened.
-fn recovery_id(request: &CollaborationRequest) -> Option<String> {
-    request
-        .interruption
-        .as_ref()
-        .filter(|info| info.active)
-        .and_then(|info| info.action_request_id.as_deref())
-        .filter(|action| !action.is_empty())
-        .map(|action| shell_word(&clean(action)))
-}
-
-/// Read-only steps for a held `binding_unavailable` request: inspect, look
-/// for the recipient, read the existing recovery item, and answer it with
-/// an explicit decision. Nothing retires, expires or resends.
-fn binding_steps(request: &CollaborationRequest) -> Vec<String> {
-    let session = clean(&request.to.agent_session_id);
-    let mut steps = vec![format!(
-        "tend status --all   (look for recipient {} in pane {}; a missing agent row does not \
-         prove the process exited)",
-        if session.is_empty() {
-            "?"
-        } else {
-            session.as_str()
-        },
-        clean(&request.to.pane)
-    )];
-    let recovery = recovery_id(request);
-    if let Some(action) = &recovery {
-        steps.push(format!(
-            "tend msg list --scope all --request-id {action}   (read recovery item {action} \
-             before deciding)"
-        ));
-    }
-    let why = if request.status == RequestStatus::Claimed {
-        "it was claimed, so work may have run"
-    } else if request.wake_delivery.is_some() || request.notified_at.is_some() {
-        "a wake was recorded, so the recipient may have read it"
-    } else {
-        "delivery is uncertain"
-    };
-    let item = recovery.map_or_else(
-        || "answer its recovery item once it appears".to_owned(),
-        |action| format!("recovery {action}; answer it"),
-    );
-    steps.push(format!(
-        "{RECOVERY_QUEUE}   ({item} with an explicit decision: wait and recheck, safe handoff \
-         to a worker you checked, or stop; {why}: do not retire or resend blindly)"
-    ));
-    steps
 }
 
 /// The read-only next step for a recipient signal, if any.
@@ -939,10 +984,6 @@ fn recipient_hint(signals: &[&'static str], pane: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn retire_preview(id: &str) -> String {
-    format!("tend msg retire {id} --reason TEXT --evidence TEXT   (preview; --execute retires)")
 }
 
 fn kind_name(request: &CollaborationRequest) -> String {
@@ -965,16 +1006,16 @@ fn claim_row(
     claimed_at: OffsetDateTime,
     now: OffsetDateTime,
     live: Option<&HashSet<String>>,
+    actions: &Actions,
 ) -> ClaimRow {
     let signals = request_signals(request, live);
+    let recovery = recovery::of(request, actions);
     let id = &request.id;
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
-    // An interrupted attempt has a dedicated, previewed exit; a claim whose
-    // recipient merely looks gone has none, so only confirm first.
-    if signals.contains(&BINDING_UNAVAILABLE) {
-        next.extend(binding_steps(request));
-    } else if signals.contains(&INTERRUPTED) {
-        next.push(retire_preview(id));
+    // An interrupted attempt follows its recovery state; a claim whose
+    // recipient merely looks gone has no exit, so only confirm first.
+    if let Some(recovery) = &recovery {
+        next.extend(recovery::steps(request, recovery));
     } else if let Some(hint) = recipient_hint(&signals, &request.to.pane) {
         next.push(hint);
     }
@@ -988,6 +1029,7 @@ fn claim_row(
         to: who(&request.to),
         work: work_of(request),
         signals,
+        recovery,
         next,
     }
 }
@@ -1000,6 +1042,7 @@ pub(super) fn queued_rows(
     now: OffsetDateTime,
     older_than_secs: i64,
     live: Option<&HashSet<String>>,
+    actions: &Actions,
 ) -> Section<QueuedRow> {
     let cutoff = now - time::Duration::seconds(older_than_secs);
     let mut rows: Vec<QueuedRow> = requests
@@ -1009,7 +1052,7 @@ pub(super) fn queued_rows(
                 && !request.to.console
                 && request.created_at <= cutoff
         })
-        .map(|request| queued_row(request, now, older_than_secs, live))
+        .map(|request| queued_row(request, now, older_than_secs, live, actions))
         .collect();
     rows.sort_by_key(|row| (row.created_at, row.id.clone()));
     Section::new(rows, has_more, |row| row.signals.as_slice())
@@ -1020,31 +1063,21 @@ fn queued_row(
     now: OffsetDateTime,
     older_than_secs: i64,
     live: Option<&HashSet<String>>,
+    actions: &Actions,
 ) -> QueuedRow {
     let mut signals = request_signals(request, live);
     let quiet = request.is_undelivered_quiet_notice();
     if quiet {
         signals.push(QUIET_NOTICE);
     }
+    let recovery = recovery::of(request, actions);
     let id = &request.id;
     let mut next = vec![format!("tend msg list --scope all --request-id {id}")];
-    if signals.contains(&WORKER_LAUNCH_CLOSED) {
-        // A wake may have reached the worker: expiring would call it
-        // undelivered and resending could run the work twice.
-        next.push("tend workers   (inspect the closed launch and its pane)".into());
-        // The default queue page can omit the recovery item on a busy host.
-        let recovery = recovery_id(request)
-            .map(|action| format!("recovery {action}; "))
-            .unwrap_or_default();
-        next.push(format!(
-            "{RECOVERY_QUEUE}   ({recovery}answer its recovery item once it appears; delivery \
-             is uncertain: do not expire or resend)"
-        ));
-    } else if signals.contains(&BINDING_UNAVAILABLE) {
-        // Expiry would call a possibly-read wake undelivered.
-        next.extend(binding_steps(request));
-    } else if signals.contains(&INTERRUPTED) {
-        next.push(retire_preview(id));
+    if let Some(recovery) = &recovery {
+        // A held P0's wake may have been read: expiry would call it
+        // undelivered and a resend could run the work twice, so its steps
+        // never expire and retire only after a decision or a closed item.
+        next.extend(recovery::steps(request, recovery));
     } else {
         let hint = recipient_hint(&signals, &request.to.pane);
         // Expiry is only suggested where delivery looks unlikely; a live
@@ -1067,6 +1100,7 @@ fn queued_row(
         to: who(&request.to),
         work: work_of(request),
         signals,
+        recovery,
         next,
     }
 }
@@ -1159,7 +1193,13 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
             &row.from,
             &row.to,
         );
-        request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
+        request_tail(
+            &mut out,
+            row.work.as_deref(),
+            &row.signals,
+            row.recovery.as_ref(),
+            &row.next,
+        );
     }
     more_hint(&mut out, claims);
     if let Some(queued) = &backlog.queued {
@@ -1178,7 +1218,13 @@ pub(super) fn render(backlog: &Backlog, now: OffsetDateTime) -> String {
                 &row.from,
                 &row.to,
             );
-            request_tail(&mut out, row.work.as_deref(), &row.signals, &row.next);
+            request_tail(
+                &mut out,
+                row.work.as_deref(),
+                &row.signals,
+                row.recovery.as_ref(),
+                &row.next,
+            );
         }
         more_hint(&mut out, queued);
     }
@@ -1275,9 +1321,13 @@ fn render_plan(out: &mut String, backlog: &Backlog) {
         out.push_str("  covers only the rows read; more qualify: --limit N\n");
     }
     for batch in plan {
+        let state = batch
+            .recovery_state
+            .map(|state| format!(" [recovery {}]", recovery::state_name(state)))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  {} · {} ({}): {}",
+            "  {} · {}{state} ({}): {}",
             batch.section,
             batch.category,
             batch.ids.len(),
@@ -1317,12 +1367,24 @@ fn request_line(
     );
 }
 
-fn request_tail(out: &mut String, work: Option<&str>, signals: &[&str], next: &[String]) {
+fn request_tail(
+    out: &mut String,
+    work: Option<&str>,
+    signals: &[&str],
+    recovery: Option<&Recovery>,
+    next: &[String],
+) {
     if let Some(work) = work {
         let _ = write!(out, "  {}", clean(work));
     }
     if !signals.is_empty() {
         let _ = write!(out, "  [{}]", signals.join(", "));
+    }
+    if let Some(recovery) = recovery {
+        let _ = write!(out, "  recovery {}", recovery::state_name(recovery.state));
+        if let Some(action) = &recovery.action_request_id {
+            let _ = write!(out, " ({})", clean(action));
+        }
     }
     out.push('\n');
     let _ = writeln!(out, "      next: {}", clean(&next.join("  ·  ")));
@@ -1483,7 +1545,7 @@ mod tests {
             ),
             relayed,
         ];
-        let section = claim_rows(&requests, false, now, cutoff, Some(&live));
+        let section = claim_rows(&requests, false, now, cutoff, Some(&live), &Actions::new());
         let ids: Vec<_> = section.items.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["req_relayed", "req_live", "req_gone", "req_pending"]);
         let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
@@ -1498,7 +1560,7 @@ mod tests {
         assert_eq!(by_id("req_pending").signals, [RECIPIENT_UNREGISTERED]);
 
         // No live table: only the placeholder recipient is judged.
-        let unchecked = claim_rows(&requests, true, now, cutoff, None);
+        let unchecked = claim_rows(&requests, true, now, cutoff, None, &Actions::new());
         assert!(unchecked.more);
         assert!(unchecked
             .items
@@ -1601,13 +1663,25 @@ mod tests {
             ),
             mirror,
         ];
-        let section = claim_rows(&requests, true, now, cutoff, Some(&live));
+        let section = claim_rows(&requests, true, now, cutoff, Some(&live), &Actions::new());
         let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
         assert_eq!(
             by_id("req_int").signals,
             [INTERRUPTED, RECIPIENT_NOT_TRACKED]
         );
-        assert!(by_id("req_int").next[1].starts_with("tend msg retire req_int"));
+        // No recovery item linked: the shared policy says inspect, so no
+        // retire is suggested until its recovery is answered or closed.
+        assert_eq!(
+            by_id("req_int").recovery.as_ref().map(|r| r.guidance),
+            Some(RecoveryGuidance::Inspect)
+        );
+        assert!(
+            by_id("req_int").next[1]
+                .starts_with("tend status --all   (no recovery item is linked yet"),
+            "{:?}",
+            by_id("req_int").next
+        );
+        assert!(!by_id("req_int").next.join(" ").contains("tend msg retire"));
         assert_eq!(by_id("req_unreg").signals, [RECIPIENT_UNREGISTERED]);
         assert!(
             by_id("req_unreg").next[1].contains("pane %7 never registered"),
@@ -1685,6 +1759,7 @@ mod tests {
             now,
             cutoff,
             Some(&live),
+            &Actions::new(),
         );
         (reviews, claims)
     }
@@ -1715,17 +1790,15 @@ mod tests {
             "for id in rv_due_gone rv_due; do tend review show \"$id\"; done"
         );
         assert_eq!(batches[1].inspect, "tend review show rv_plain");
+        // Unlinked interruptions are inspected, not previewed for retire.
         assert_eq!(
-            batches[2].preview.as_deref(),
-            Some(
-                "for id in req_int1 req_int2; do tend msg retire \"$id\" \
-                 --reason TEXT --evidence TEXT; done"
-            )
+            batches[2].recovery_guidance,
+            Some(RecoveryGuidance::Inspect)
         );
-        // Only the interrupted batch previews anything; none executes,
-        // accepts, declines or deletes.
+        assert!(batches[2].manual.contains("no recovery item is linked yet"));
+        // Nothing previews, executes, accepts, declines or deletes.
         for batch in &batches {
-            assert_eq!(batch.preview.is_some(), batch.category == INTERRUPTED);
+            assert!(batch.preview.is_none(), "{batch:?}");
             let commands = format!("{} {:?}", batch.inspect, batch.preview);
             for verb in [
                 "--execute",
@@ -1769,13 +1842,9 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("next:"), "{out}");
-        assert_eq!(
-            out.matches("req_int1").count(),
-            3,
-            "ids, inspect, preview: {out}"
-        );
+        assert_eq!(out.matches("req_int1").count(), 2, "ids, inspect: {out}");
         assert!(
-            out.contains("  claims · interrupted (2): tend recorded the attempt as interrupted\n    ids:     req_int1 req_int2\n"),
+            out.contains("  claims · interrupted [recovery unlinked] (2): tend recorded the attempt as interrupted\n    ids:     req_int1 req_int2\n"),
             "{out}"
         );
         assert!(out.ends_with("read-only: nothing was changed\n"), "{out}");
@@ -1837,7 +1906,7 @@ mod tests {
                 false,
             ),
         ];
-        let section = queued_rows(&requests, false, now, 86_400, Some(&live));
+        let section = queued_rows(&requests, false, now, 86_400, Some(&live), &Actions::new());
         let ids: Vec<_> = section.items.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["req_pending", "req_quiet", "req_waiting"]);
         let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
@@ -1913,7 +1982,7 @@ mod tests {
             queued("req_waiting_reg", "2026-12-10T00:00:00Z", launch, false),
             mirror,
         ];
-        let section = queued_rows(&requests, false, now, 86_400, Some(&live));
+        let section = queued_rows(&requests, false, now, 86_400, Some(&live), &Actions::new());
         let by_id = |id: &str| section.items.iter().find(|r| r.id == id).unwrap();
 
         let closed = by_id("req_closed");
@@ -1927,10 +1996,12 @@ mod tests {
             "{:?}",
             closed.next
         );
-        assert!(
-            closed.next[2].starts_with("tend review queue --filter questions --limit 500   ("),
-            "{:?}",
-            closed.next
+        // No recovery item yet: wait and recheck, never "answer it".
+        let wait = "tend review backlog --critical   (no recovery item is linked yet";
+        assert!(closed.next[2].starts_with(wait), "{:?}", closed.next);
+        assert_eq!(
+            closed.recovery.as_ref().map(|r| r.state),
+            Some(RecoveryState::Unlinked)
         );
         let steps = closed.next.join(" ");
         for verb in [
@@ -1995,8 +2066,9 @@ mod tests {
         let out = render(&backlog, now);
         assert!(
             out.contains(
-                "  queued · worker_launch_closed (1): P0 recovery: the worker launch closed \
-                 after delivery began; delivery is uncertain\n    ids:     req_closed\n    \
+                "  queued · worker_launch_closed [recovery unlinked] (1): P0 recovery: the \
+                 worker launch closed after delivery began; delivery is uncertain\n    ids:     \
+                 req_closed\n    \
                  inspect: tend msg list --scope all --request-id req_closed\n"
             ),
             "{out}"
@@ -2019,14 +2091,25 @@ mod tests {
             ));
             let info = request.interruption.as_mut().unwrap();
             info.action_request_id = action.map(str::to_owned);
-            queued_row(&request, now, 86_400, None)
+            queued_row(&request, now, 86_400, None, &Actions::new())
         };
 
+        // Named but never read: unverified, so inspected, never "answer it".
         let named = row(Some("req_recovery-1"));
         assert!(
             named.next[2].starts_with(
-                "tend review queue --filter questions --limit 500   (recovery req_recovery-1; "
+                "tend msg list --scope all --request-id req_recovery-1   (recovery \
+                 req_recovery-1 could not be verified"
             ),
+            "{:?}",
+            named.next
+        );
+        assert_eq!(
+            named.recovery.as_ref().unwrap().state,
+            RecoveryState::Unverified
+        );
+        assert!(
+            !named.next.join(" ").contains(RECOVERY_QUEUE),
             "{:?}",
             named.next
         );
@@ -2040,11 +2123,65 @@ mod tests {
         );
         for unnamed in [row(None), row(Some(""))] {
             assert!(
-                unnamed.next[2].contains("(answer its recovery item"),
+                unnamed.next[2].contains("(no recovery item is linked yet"),
                 "{:?}",
                 unnamed.next
             );
         }
+    }
+
+    /// A Tend recovery item for `parent`, body-free, in the daemon's own
+    /// service shape: a person's choice question from the `tend-recovery`
+    /// task pane, with no IPC provenance.
+    fn action_row(id: &str, parent: &str, status: &str) -> CollaborationRequest {
+        let mut action = queued(
+            id,
+            "2026-12-12T00:05:00Z",
+            participant("", None, true),
+            false,
+        );
+        action.parent_request_id = Some(parent.to_owned());
+        action.from.agent_kind = tend::AgentKind::Task;
+        action.from.agent_session_id = "tend:peer-recovery".into();
+        action.from.pane = "tend-recovery".into();
+        action.kind = tend::collaboration::RequestKind::Question;
+        action.human_action = Some(tend::collaboration::HumanAction::Choice);
+        action.status = serde_json::from_value(serde_json::json!(status)).unwrap();
+        action.body.clear();
+        action
+    }
+
+    fn reply(body: &str) -> tend::collaboration::CollaborationReply {
+        tend::collaboration::CollaborationReply {
+            status: RequestStatus::Completed,
+            body: body.into(),
+            report: None,
+            operator_approval: None,
+            artifacts: Vec::new(),
+            at: datetime!(2026-12-12 01:00 UTC),
+            submission: None,
+        }
+    }
+
+    /// What a current daemon projects on the page listing `originals`: each
+    /// linked original's state against its item in `items`, by the shared
+    /// classifier, keyed by the original.
+    fn project<'a>(
+        originals: impl IntoIterator<Item = &'a CollaborationRequest>,
+        items: &[CollaborationRequest],
+    ) -> Actions {
+        originals
+            .into_iter()
+            .filter_map(|original| {
+                let link = original
+                    .interruption
+                    .as_ref()?
+                    .action_request_id
+                    .as_deref()?;
+                let item = items.iter().find(|item| item.id == link)?;
+                Some((original.id.clone(), original.recovery_state(Some(item))))
+            })
+            .collect()
     }
 
     /// A request held because its recipient's binding vanished after a
@@ -2072,19 +2209,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_lost_binding_after_a_wake_is_held_never_retired_and_names_its_recovery() {
-        let now = datetime!(2026-12-16 12:00 UTC);
-        let live: HashSet<String> = ["s-live".to_owned()].into();
-        let mut fresh = queued(
-            "req_lost",
-            "2026-12-16T11:55:00Z",
-            participant("s-gone", None, false),
-            false,
-        );
-        fresh.notified_at = Some(datetime!(2026-12-16 11:55:05 UTC));
-        let held = binding_lost_row(fresh, Some("req_rec1"));
-        let row = queued_row(&held, now, 0, Some(&live));
+    /// The queued lost-binding row whose recovery item is open: held under
+    /// its own signal, its steps name the item and say to answer it, and no
+    /// step retires, expires or resends.
+    fn assert_open_binding_lost_next(row: &QueuedRow) {
+        assert_eq!(row.recovery.as_ref().unwrap().state, RecoveryState::Open);
         // Not `interrupted` (retire) nor `recipient_not_tracked` (expiry).
         assert_eq!(row.signals, [BINDING_UNAVAILABLE]);
         assert_eq!(
@@ -2104,8 +2233,8 @@ mod tests {
         );
         assert!(
             row.next[3].starts_with(
-                "tend review queue --filter questions --limit 500   (recovery req_rec1; answer \
-                 it with an explicit decision: wait and recheck, safe handoff"
+                "tend review queue --filter questions --limit 500   (recovery req_rec1 is open; \
+                 answer it with an explicit decision: wait and recheck, safe handoff"
             ),
             "{:?}",
             row.next
@@ -2114,6 +2243,29 @@ mod tests {
         assert!(steps.contains("a wake was recorded"), "{steps}");
         assert!(steps.contains("do not retire or resend blindly"), "{steps}");
         forbidden_in(&steps);
+    }
+
+    #[test]
+    fn a_lost_binding_after_a_wake_is_held_never_retired_and_names_its_recovery() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let live: HashSet<String> = ["s-live".to_owned()].into();
+        let mut fresh = queued(
+            "req_lost",
+            "2026-12-16T11:55:00Z",
+            participant("s-gone", None, false),
+            false,
+        );
+        fresh.notified_at = Some(datetime!(2026-12-16 11:55:05 UTC));
+        let held = binding_lost_row(fresh, Some("req_rec1"));
+        // The daemon projected its recovery item open: the one answerable state.
+        let read = project([&held], &[action_row("req_rec1", "req_lost", "queued")]);
+        assert_eq!(
+            read["req_lost"],
+            RecoveryState::Open,
+            "the real classifier agrees"
+        );
+        let row = queued_row(&held, now, 0, Some(&live), &read);
+        assert_open_binding_lost_next(&row);
 
         // Before tend opens the recovery item: no invented id.
         let unnamed = queued_row(
@@ -2129,9 +2281,11 @@ mod tests {
             now,
             0,
             None,
+            &Actions::new(),
         );
         assert_eq!(unnamed.next.len(), 3, "{:?}", unnamed.next);
-        assert!(unnamed.next[2].contains("(answer its recovery item once it appears with"));
+        assert!(unnamed.next[2].contains("(no recovery item is linked yet"));
+        assert!(!unnamed.next[2].contains("answer it"), "{:?}", unnamed.next);
 
         // A claimed one: work may have run, so retire is not offered either.
         let claimed = binding_lost_row(
@@ -2149,11 +2303,17 @@ mod tests {
             now,
             now - time::Duration::days(1),
             Some(&live),
+            &Actions::new(),
         );
         assert_eq!(claims.items[0].signals, [BINDING_UNAVAILABLE]);
         let steps = claims.items[0].next.join(" ");
         assert!(steps.contains("work may have run"), "{steps}");
-        assert!(steps.contains("recovery req_rec2;"), "{steps}");
+        // Its item was not read: unverified, never offered as answerable.
+        assert!(
+            steps.contains("recovery req_rec2 could not be verified"),
+            "{steps}"
+        );
+        assert!(!steps.contains(RECOVERY_QUEUE), "{steps}");
         forbidden_in(&steps);
 
         // A recovery record mirroring the parent is not itself held.
@@ -2167,12 +2327,14 @@ mod tests {
             None,
         );
         mirror.interruption.as_mut().unwrap().request_id = "req_lost".into();
-        assert!(queued_row(&mirror, now, 0, Some(&live)).signals.is_empty());
+        let mirror = queued_row(&mirror, now, 0, Some(&live), &Actions::new());
+        assert!(mirror.signals.is_empty() && mirror.recovery.is_none());
         assert_binding_lost_batches(row, &claims);
     }
 
-    /// Both lost bindings, claimed and queued, batch as P0 recoveries with
-    /// no preview and no retire, expire or resend step.
+    /// Both lost bindings, claimed (unverified) and queued (open), batch as
+    /// P0 recoveries with no preview and no retire, expire or resend step;
+    /// only the open one says to answer.
     fn assert_binding_lost_batches(row: QueuedRow, claims: &Section<ClaimRow>) {
         let queued_section = Section::new(vec![row], false, |r: &QueuedRow| r.signals.as_slice());
         let batches = plan(&Section::default(), claims, Some(&queued_section));
@@ -2187,11 +2349,15 @@ mod tests {
                 ("queued", BINDING_UNAVAILABLE, "req_lost".into()),
             ]
         );
+        assert_eq!(batches[0].recovery_state, Some(RecoveryState::Unverified));
+        assert_eq!(batches[1].recovery_state, Some(RecoveryState::Open));
+        assert!(batches[0].manual.contains("could not be verified"));
+        assert!(!batches[0].manual.contains(RECOVERY_QUEUE));
+        assert!(batches[1].manual.contains(RECOVERY_QUEUE));
+        assert!(batches[1].manual.contains("not an approval"));
         for batch in &batches {
             assert!(batch.preview.is_none(), "{batch:?}");
             assert!(batch.reason.starts_with("P0 recovery"), "{batch:?}");
-            assert!(batch.manual.starts_with("do not retire or resend blindly"));
-            assert!(batch.manual.contains(RECOVERY_QUEUE));
             forbidden_in(&batch.inspect);
         }
     }
@@ -2223,6 +2389,7 @@ mod tests {
             now,
             default.older_than.whole_seconds(),
             None,
+            &Actions::new(),
         );
         assert!(hidden.items.is_empty(), "the 24h default hides it");
 
@@ -2232,6 +2399,7 @@ mod tests {
             now,
             critical.older_than.whole_seconds(),
             None,
+            &Actions::new(),
         );
         assert_eq!(read.items.len(), 2);
         let only = critical_only(read, |r: &QueuedRow| r.signals.as_slice());
@@ -2363,7 +2531,10 @@ mod tests {
         let mut scan = HeldScan::default();
         // The first page is all ordinary rows: the old single read showed
         // nothing for --critical --limit 1 here.
-        let next = scan.take(page(ordinary("req_a", MAX_LIMIT), Some("c1")));
+        let next = scan.take(
+            page(ordinary("req_a", MAX_LIMIT), Some("c1")),
+            Actions::new(),
+        );
         assert_eq!(next.map(|c| c.id).as_deref(), Some("c1"));
         // The second repeats a row (a shifted page) and holds two recoveries.
         let mut second = ordinary("req_a", 1);
@@ -2371,7 +2542,7 @@ mod tests {
         second.extend(ordinary("req_b", 5));
         second.push(held("req_held_old", "2026-12-15T10:00:00Z"));
         second.push(held("req_held_new", "2026-12-16T10:00:00Z"));
-        assert!(scan.take(page(second, None)).is_none());
+        assert!(scan.take(page(second, None), Actions::new()).is_none());
         assert!(!scan.incomplete);
         let read = HeldRead {
             requests: scan.held,
@@ -2381,7 +2552,7 @@ mod tests {
         let section = held_section(
             Ok(read),
             1,
-            |requests, more| queued_rows(requests, more, now, 0, None),
+            |requests, more| queued_rows(requests, more, now, 0, None, &Actions::new()),
             |row: &QueuedRow| row.signals.as_slice(),
         );
         let ids: Vec<_> = section.items.iter().map(|r| r.id.as_str()).collect();
@@ -2406,7 +2577,7 @@ mod tests {
             pages += 1;
             let id = format!("c{pages}");
             let rows = ordinary(&format!("req_p{pages}_"), 2);
-            if capped.take(page(rows, Some(&id))).is_none() {
+            if capped.take(page(rows, Some(&id)), Actions::new()).is_none() {
                 break;
             }
             assert!(pages < CRITICAL_PAGES, "the scan must stop");
@@ -2418,17 +2589,22 @@ mod tests {
 
         // A cursor that does not move.
         let mut stuck = HeldScan::default();
-        assert!(stuck.take(page(ordinary("req_x", 2), Some("c1"))).is_some());
-        assert!(stuck.take(page(ordinary("req_y", 2), Some("c1"))).is_none());
+        let none = Actions::new;
+        assert!(stuck
+            .take(page(ordinary("req_x", 2), Some("c1")), none())
+            .is_some());
+        assert!(stuck
+            .take(page(ordinary("req_y", 2), Some("c1")), none())
+            .is_none());
         assert!(stuck.incomplete);
 
         // A page that brings nothing new, though its cursor moved.
         let mut repeat = HeldScan::default();
         assert!(repeat
-            .take(page(ordinary("req_x", 2), Some("c1")))
+            .take(page(ordinary("req_x", 2), Some("c1")), none())
             .is_some());
         assert!(repeat
-            .take(page(ordinary("req_x", 2), Some("c2")))
+            .take(page(ordinary("req_x", 2), Some("c2")), none())
             .is_none());
         assert!(repeat.incomplete);
 
@@ -2436,7 +2612,7 @@ mod tests {
         let mut lost = HeldScan::default();
         let mut no_cursor = page(vec![held("req_h", "2026-12-16T10:00:00Z")], None);
         no_cursor.has_more = true;
-        assert!(lost.take(no_cursor).is_none());
+        assert!(lost.take(no_cursor, none()).is_none());
         assert!(lost.incomplete);
         assert_eq!(lost.held.len(), 1);
 
@@ -2449,7 +2625,7 @@ mod tests {
                 stopped: Some("scan stopped after page 1: gone".into()),
             }),
             MAX_LIMIT,
-            |requests, more| queued_rows(requests, more, now, 0, None),
+            |requests, more| queued_rows(requests, more, now, 0, None, &Actions::new()),
             |row: &QueuedRow| row.signals.as_slice(),
         );
         assert_eq!(section.items.len(), 1);
@@ -2473,7 +2649,7 @@ mod tests {
         let failed: Section<QueuedRow> = held_section(
             Err("old tendd".into()),
             1,
-            |requests, more| queued_rows(requests, more, now, 0, None),
+            |requests, more| queued_rows(requests, more, now, 0, None, &Actions::new()),
             |row: &QueuedRow| row.signals.as_slice(),
         );
         assert_eq!(failed.unavailable.as_deref(), Some("old tendd"));
@@ -2502,5 +2678,429 @@ mod tests {
         assert_eq!(cli.args.older_than, Some(time::Duration::hours(2)));
         assert_eq!(cli.args.limit, Some(7));
         assert!(Cli::try_parse_from(["backlog", "--older-than", "0s"]).is_err());
+    }
+
+    /// The observed held backlog: nine claimed `binding_unavailable`
+    /// originals whose recovery items are 6 closed, 1 answered, 1 open, and
+    /// one with no item linked yet.
+    fn observed_backlog() -> (Vec<CollaborationRequest>, Actions) {
+        let claimed = |id: &str, action: Option<&str>| {
+            binding_lost_row(
+                claim(
+                    id,
+                    "2026-12-12T00:00:00Z",
+                    Some("2026-12-12T00:01:00Z"),
+                    participant("s-gone", None, false),
+                ),
+                action,
+            )
+        };
+        let mut requests = Vec::new();
+        let mut read = Vec::new();
+        for n in 0..6 {
+            requests.push(claimed(&format!("req_c{n}"), Some(&format!("rec_c{n}"))));
+            read.push(action_row(
+                &format!("rec_c{n}"),
+                &format!("req_c{n}"),
+                "cancelled",
+            ));
+        }
+        let mut answered = claimed("req_a", Some("rec_a"));
+        answered.interruption.as_mut().unwrap().decision = Some(reply("secret decision text"));
+        requests.push(answered);
+        let mut decided = action_row("rec_a", "req_a", "completed");
+        decided.reply = Some(reply(""));
+        read.push(decided);
+        requests.push(claimed("req_o", Some("rec_o")));
+        read.push(action_row("rec_o", "req_o", "queued"));
+        requests.push(claimed("req_u", None));
+        let projected = project(&requests, &read);
+        (requests, projected)
+    }
+
+    #[test]
+    fn observed_recovery_states_get_safe_specific_steps_and_only_open_says_answer() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let (requests, read) = observed_backlog();
+        let claims = claim_rows(&requests, false, now, now, None, &read);
+        let state = |id: &str| {
+            claims
+                .items
+                .iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.recovery.as_ref())
+                .map(|r| r.state)
+        };
+        for n in 0..6 {
+            assert_eq!(state(&format!("req_c{n}")), Some(RecoveryState::Closed));
+        }
+        assert_eq!(state("req_a"), Some(RecoveryState::Answered));
+        assert_eq!(state("req_o"), Some(RecoveryState::Open));
+        assert_eq!(state("req_u"), Some(RecoveryState::Unlinked));
+        for row in &claims.items {
+            let steps = row.next.join(" ");
+            let open = row.id == "req_o";
+            // No false assurance: only the verified open item is "answer it".
+            assert_eq!(steps.contains(RECOVERY_QUEUE), open, "{}: {steps}", row.id);
+            assert_eq!(steps.contains("answer it"), open, "{}: {steps}", row.id);
+            assert_eq!(steps.contains("is open"), open, "{}: {steps}", row.id);
+            assert!(!steps.contains("tend msg send"), "{steps}");
+            assert!(!steps.contains("tend msg expire"), "{steps}");
+            assert!(!steps.contains("secret decision text"), "{steps}");
+            assert!(
+                steps.contains("does not prove the process exited"),
+                "{steps}"
+            );
+            // Retire is a preview, offered only once decided or closed.
+            let retire = steps.contains("tend msg retire");
+            assert_eq!(retire, row.id != "req_o" && row.id != "req_u", "{steps}");
+            if retire {
+                assert!(
+                    steps.contains("--evidence TEXT   (preview, only"),
+                    "{steps}"
+                );
+            }
+        }
+        let by_id = |id: &str| claims.items.iter().find(|r| r.id == id).unwrap();
+        let closed = by_id("req_c0").next.join(" ");
+        assert!(closed.contains("--request-id rec_c0   (recovery rec_c0 closed without a decision"));
+        assert!(closed.contains("no approval is implied"), "{closed}");
+        let answered = by_id("req_a").next.join(" ");
+        assert!(
+            answered.contains("read the recorded decision"),
+            "{answered}"
+        );
+        assert!(answered.contains("only if the recorded decision was to stop"));
+        let unlinked = by_id("req_u").next.join(" ");
+        assert!(unlinked.contains("tend review backlog --critical   (no recovery item"));
+        assert_observed_plan(claims, now);
+    }
+
+    /// The plan splits the observed rows by state, most actionable first,
+    /// previews retire only for decided or closed items, and shows the
+    /// state in JSON and text without any decision text.
+    fn assert_observed_plan(claims: Section<ClaimRow>, now: OffsetDateTime) {
+        let batches = plan(&Section::default(), &claims, None);
+        let groups: Vec<_> = batches
+            .iter()
+            .map(|b| {
+                (
+                    b.category,
+                    b.recovery_state,
+                    b.ids.len(),
+                    b.preview.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (BINDING_UNAVAILABLE, Some(RecoveryState::Open), 1, false),
+                (BINDING_UNAVAILABLE, Some(RecoveryState::Answered), 1, true),
+                (BINDING_UNAVAILABLE, Some(RecoveryState::Closed), 6, true),
+                (BINDING_UNAVAILABLE, Some(RecoveryState::Unlinked), 1, false),
+            ]
+        );
+        assert!(batches[0].manual.contains(RECOVERY_QUEUE));
+        // Decided and closed items are never sent to the queue to answer;
+        // the unlinked one only once an item is listed open.
+        for batch in &batches[1..3] {
+            assert!(!batch.manual.contains(RECOVERY_QUEUE), "{batch:?}");
+        }
+        assert!(batches[3].manual.contains("only once it is listed open"));
+        assert!(batches[1].manual.contains("do not answer again"));
+        assert!(batches[2].manual.contains("closed without a decision"));
+        for batch in &batches {
+            let commands = format!("{} {:?}", batch.inspect, batch.preview);
+            assert!(!commands.contains("--execute"), "{commands}");
+        }
+        let backlog = Backlog {
+            older_than_secs: 0,
+            cutoff: now,
+            liveness_checked: true,
+            critical: true,
+            reviews: Section::default(),
+            claims,
+            queued: None,
+            plan: Some(batches),
+        };
+        let json = serde_json::to_value(&backlog).unwrap();
+        assert_eq!(json["plan"][2]["recovery_state"], "closed");
+        assert_eq!(json["plan"][2]["ids"].as_array().unwrap().len(), 6);
+        let rows = json["claims"]["items"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["id"] == "req_o").unwrap();
+        assert_eq!(row["recovery"]["state"], "open");
+        assert_eq!(row["recovery"]["kind"], "binding_unavailable");
+        assert_eq!(row["recovery"]["action_request_id"], "rec_o");
+        let text = serde_json::to_string(&json).unwrap();
+        assert!(!text.contains("secret decision text"), "{text}");
+        let out = render(&backlog, now);
+        assert!(
+            out.contains("  claims · binding_unavailable [recovery closed] (6): P0 recovery"),
+            "{out}"
+        );
+        assert!(out.contains("[recovery open] (1)"), "{out}");
+        assert!(!out.contains("secret decision text"), "{out}");
+        // The rows view names each state too.
+        let rows_view = Backlog {
+            plan: None,
+            ..backlog
+        };
+        let out = render(&rows_view, now);
+        assert!(
+            out.contains("[binding_unavailable]  recovery closed (rec_c0)\n"),
+            "{out}"
+        );
+    }
+
+    /// Closed binding-lost claims a person may stop: two read-only, one
+    /// execute request and one whose wake delivery is still in flight.
+    fn mixed_closed_claims(now: OffsetDateTime) -> Section<ClaimRow> {
+        let closed = |id: &str| {
+            binding_lost_row(
+                claim(
+                    id,
+                    "2026-12-12T00:00:00Z",
+                    Some("2026-12-12T00:01:00Z"),
+                    participant("s-gone", None, false),
+                ),
+                Some(&format!("rec_{id}")),
+            )
+        };
+        let mut execute = closed("req_exec");
+        execute.work_mode = tend::collaboration::WorkMode::Execute;
+        let mut in_flight = closed("req_wake");
+        in_flight.wake_delivery = Some(tend::collaboration::WakeDeliveryState::PromptWritten);
+        let requests = [closed("req_ro1"), execute, in_flight, closed("req_ro2")];
+        let items: Vec<_> = requests
+            .iter()
+            .map(|r| action_row(&format!("rec_{}", r.id), &r.id, "cancelled"))
+            .collect();
+        let read = project(&requests, &items);
+        claim_rows(&requests, false, now, now, None, &read)
+    }
+
+    #[test]
+    fn execute_and_in_flight_rows_never_get_a_retire_step() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let claims = mixed_closed_claims(now);
+        let row = |id: &str| claims.items.iter().find(|r| r.id == id).unwrap();
+        let guidance = |id: &str| row(id).recovery.as_ref().map(|r| (r.state, r.guidance));
+        let closed = RecoveryState::Closed;
+        assert_eq!(
+            guidance("req_ro1"),
+            Some((closed, RecoveryGuidance::RetirePreview))
+        );
+        assert_eq!(
+            guidance("req_exec"),
+            Some((closed, RecoveryGuidance::InspectHold))
+        );
+        assert_eq!(
+            guidance("req_wake"),
+            Some((closed, RecoveryGuidance::Inspect))
+        );
+
+        assert!(row("req_ro1")
+            .next
+            .join(" ")
+            .contains("tend msg retire req_ro1"));
+        let exec = row("req_exec").next.join(" ");
+        forbidden_in(&exec);
+        assert!(
+            exec.contains("tend msg hold req_exec   (read-only"),
+            "{exec}"
+        );
+        assert!(
+            exec.contains("nothing is released, replayed or resent"),
+            "{exec}"
+        );
+        let wake = row("req_wake").next.join(" ");
+        forbidden_in(&wake);
+        assert!(wake.contains("not retirable now"), "{wake}");
+        assert!(!wake.contains("tend msg hold"), "{wake}");
+        for id in ["req_exec", "req_wake"] {
+            let steps = row(id).next.join(" ");
+            assert!(!steps.contains(RECOVERY_QUEUE), "{steps}");
+            assert!(!steps.contains("new recovery item"), "{steps}");
+        }
+        // The JSON row names the guidance.
+        let json = serde_json::to_value(row("req_exec")).unwrap();
+        assert_eq!(json["recovery"]["guidance"], "inspect_hold");
+    }
+
+    #[test]
+    fn a_mixed_plan_batch_splits_so_retire_never_covers_execute_or_in_flight_rows() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let claims = mixed_closed_claims(now);
+        let batches = plan(&Section::default(), &claims, None);
+        let groups: Vec<_> = batches
+            .iter()
+            .map(|b| (b.recovery_guidance, b.ids.join(" "), b.preview.is_some()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    Some(RecoveryGuidance::RetirePreview),
+                    "req_ro1 req_ro2".into(),
+                    true
+                ),
+                (
+                    Some(RecoveryGuidance::InspectHold),
+                    "req_exec".into(),
+                    false
+                ),
+                (Some(RecoveryGuidance::Inspect), "req_wake".into(), false),
+            ]
+        );
+        for batch in &batches {
+            assert_eq!(batch.category, BINDING_UNAVAILABLE);
+            assert_eq!(batch.recovery_state, Some(RecoveryState::Closed));
+            let commands = format!("{} {:?}", batch.inspect, batch.preview);
+            assert!(!commands.contains("--execute"), "{commands}");
+            if let Some(preview) = &batch.preview {
+                assert!(!preview.contains("req_exec") && !preview.contains("req_wake"));
+            }
+        }
+        assert!(batches[0].manual.contains("retire (preview)"));
+        // The hold batch inspects its hold read-only and never mentions a
+        // retire preview as a step; neither does the in-flight batch.
+        assert_eq!(
+            batches[1].inspect,
+            "tend msg list --scope all --request-id req_exec; tend msg hold req_exec"
+        );
+        for batch in &batches[1..] {
+            assert!(!batch.manual.contains("retire (preview)"), "{batch:?}");
+            assert!(
+                batch.manual.contains("do not retire")
+                    || batch.manual.contains("retire is not offered"),
+                "{batch:?}"
+            );
+        }
+        assert!(batches[1].manual.contains("tend msg hold ID"));
+        assert!(batches[2].manual.contains("wake delivery may be in flight"));
+        let json = serde_json::to_value(&batches).unwrap();
+        assert_eq!(json[1]["recovery_guidance"], "inspect_hold");
+    }
+
+    #[test]
+    fn missing_or_misfiled_projections_stay_unverified_and_never_open_an_unlinked_row() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let (requests, read) = observed_backlog();
+        // The projection covers exactly the linked originals, keyed by them.
+        let mut keys: Vec<&str> = read.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["req_a", "req_c0", "req_c1", "req_c2", "req_c3", "req_c4", "req_c5", "req_o"]
+        );
+        // An older tendd sends no `recovery_states`: every link is unverified.
+        let blind = claim_rows(&requests, false, now, now, None, &Actions::new());
+        for row in &blind.items {
+            let state = row.recovery.as_ref().unwrap().state;
+            if row.id == "req_u" {
+                assert_eq!(state, RecoveryState::Unlinked);
+            } else if row.id == "req_a" {
+                // The decision recorded on the original itself is evidence.
+                assert_eq!(state, RecoveryState::Answered);
+            } else {
+                assert_eq!(state, RecoveryState::Unverified, "{}", row.id);
+                assert!(!row.next.join(" ").contains(RECOVERY_QUEUE));
+                assert!(!row.next.join(" ").contains("tend msg retire"));
+            }
+        }
+        // A state filed under the recovery item's id, not the original's,
+        // never proves the link.
+        let mut misfiled = read.clone();
+        misfiled.remove("req_o");
+        misfiled.insert("rec_o".into(), RecoveryState::Open);
+        let rows = claim_rows(&requests, false, now, now, None, &misfiled);
+        let state_of_row = |rows: &Section<ClaimRow>, id: &str| {
+            rows.items
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .recovery
+                .as_ref()
+                .unwrap()
+                .state
+        };
+        assert_eq!(state_of_row(&rows, "req_o"), RecoveryState::Unverified);
+
+        // A projection only fills in a link's item: it never opens an
+        // unlinked row, never overrides a recorded decision, never makes a
+        // mirror an original, and one contradicting the link is ignored.
+        let mut mirror = requests[7].clone();
+        mirror.id = "req_mirror".into();
+        let rows_with_mirror: Vec<CollaborationRequest> =
+            requests.iter().cloned().chain([mirror]).collect();
+        let mut forged = read.clone();
+        for id in ["req_u", "req_a", "req_mirror"] {
+            forged.insert(id.into(), RecoveryState::Open);
+        }
+        forged.insert("req_c0".into(), RecoveryState::Inactive);
+        forged.insert("req_c1".into(), RecoveryState::Unlinked);
+        let rows = claim_rows(&rows_with_mirror, false, now, now, None, &forged);
+        assert_eq!(state_of_row(&rows, "req_u"), RecoveryState::Unlinked);
+        assert_eq!(state_of_row(&rows, "req_a"), RecoveryState::Answered);
+        assert_eq!(state_of_row(&rows, "req_c0"), RecoveryState::Unverified);
+        assert_eq!(state_of_row(&rows, "req_c1"), RecoveryState::Unverified);
+        assert_eq!(state_of_row(&rows, "req_o"), RecoveryState::Open);
+        let mirror = rows.items.iter().find(|r| r.id == "req_mirror").unwrap();
+        assert!(
+            mirror.recovery.is_none() && mirror.signals.is_empty(),
+            "{mirror:?}"
+        );
+    }
+
+    #[test]
+    fn projected_states_accumulate_across_pages_and_the_first_occurrence_wins() {
+        let now = datetime!(2026-12-16 12:00 UTC);
+        let linked = |id: &str, created: &str| {
+            let request = queued(id, created, participant("s-gone", None, false), false);
+            binding_lost_row(request, Some(&format!("rec_{id}")))
+        };
+        let a = linked("req_a", "2026-12-15T10:00:00Z");
+        let b = linked("req_b", "2026-12-14T10:00:00Z");
+        let mut scan = HeldScan::default();
+        let first = project([&a], &[action_row("rec_req_a", "req_a", "queued")]);
+        assert_eq!(first["req_a"], RecoveryState::Open);
+        assert!(scan
+            .take(page(vec![a.clone()], Some("c1")), first)
+            .is_some());
+        // A shifted second page repeats req_a, now projected closed, and
+        // brings req_b, which only it projects.
+        let mut second = project([&a], &[action_row("rec_req_a", "req_a", "cancelled")]);
+        second.extend(project(
+            [&b],
+            &[action_row("rec_req_b", "req_b", "cancelled")],
+        ));
+        assert_eq!(second["req_a"], RecoveryState::Closed);
+        assert!(scan.take(page(vec![a, b], None), second).is_none());
+        assert!(!scan.incomplete);
+        assert_eq!(scan.states.len(), 2);
+        let read = HeldRead {
+            requests: scan.held,
+            incomplete: false,
+            stopped: None,
+        };
+        let section = held_section(
+            Ok(read),
+            MAX_LIMIT,
+            |requests, more| queued_rows(requests, more, now, 0, None, &scan.states),
+            |row: &QueuedRow| row.signals.as_slice(),
+        );
+        let states: Vec<_> = section
+            .items
+            .iter()
+            .map(|r| (r.id.as_str(), r.recovery.as_ref().map(|r| r.state)))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("req_b", Some(RecoveryState::Closed)),
+                ("req_a", Some(RecoveryState::Open)),
+            ]
+        );
     }
 }
