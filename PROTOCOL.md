@@ -68,7 +68,15 @@ the relay capability `work_command`; a controller talking to an older relay
 runs the same argv over a one-shot OpenSSH command instead (see
 [`work_command`](#work-control-work_up-work_up_status-work_command)). See
 [`docs/FLEET.md`](docs/FLEET.md); `FLEET_PROTOCOL_VERSION` is negotiated
-separately from this local IPC protocol.
+separately from this local IPC protocol. A relay advertising
+`fleet_snapshot_delta_v1` answers a `snapshot` request carrying `"delta": true`
+with a `token` on its `snapshot` frame; a later request that also names one of
+those tokens as `basis` (from the same connection) may be answered with a
+`snapshot_delta` frame instead: each list (`agents`, `panes`, `sessions`,
+`backends`, `pipeline_runs`, `owned_tasks`) rebuilt in order from
+`{"keep": [start, count]}` runs of the basis and `{"new": item}` entries, and
+`projects` present only when it changed. The relay keeps the last few
+snapshots it sent; an unknown basis gets the whole snapshot again.
 
 The controller itself is always represented as host `local`. Its snapshot and
 commands use the same `FleetSnapshot`/`FleetOperation` schema and exact pane

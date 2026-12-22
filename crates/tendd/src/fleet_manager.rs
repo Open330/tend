@@ -16,7 +16,7 @@ use tend::fleet::{
     FleetCapturedWindowPane, FleetCommandEnvelope, FleetCommandReceiver, FleetCommandResult,
     FleetHostSnapshot, FleetHostState, FleetOperation, FleetRuntime, FleetStore,
     FleetWindowCapture, HostAccessMode, NodeId, RelayFrame, RelayHello, RelayRequest,
-    RemoteSnapshot, FLEET_BOUNDED_CLAIM_CAPABILITY, FLEET_CAPABILITIES,
+    RemoteSnapshot, SnapshotBases, FLEET_BOUNDED_CLAIM_CAPABILITY, FLEET_CAPABILITIES,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY, FLEET_DECISION_HISTORY_CAPABILITY,
     FLEET_DECISION_QUEUE_CAPABILITY, FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_MAX_DIAGNOSTIC_BYTES, FLEET_MAX_FRAME_BYTES, FLEET_PROTOCOL_VERSION,
@@ -2410,6 +2410,7 @@ impl HostTask {
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(self.fleet.command_timeout_secs)),
+            snapshots: SnapshotBases::default(),
         })
     }
 
@@ -2530,7 +2531,7 @@ impl HostTask {
     ) -> Result<(), String> {
         let mut pending = HashMap::<String, PendingRequest>::new();
         let initial = connected.auto_snapshot.periodic(Instant::now());
-        if let Err(error) = send_auto_snapshot(&mut connected.stdin, initial).await {
+        if let Err(error) = send_auto_snapshot(&mut connected, initial).await {
             let mut registry = self.node_registry.write().await;
             if registry.get(&connected.hello.node_id) == Some(&self.alias) {
                 registry.remove(&connected.hello.node_id);
@@ -2808,7 +2809,7 @@ impl HostTask {
                                 id.clone(),
                                 PendingRequest::new(PendingReply::Refresh(command.reply), command_timeout),
                             );
-                            RelayRequest::Snapshot { request_id: id }
+                            connected.snapshot_request(id)
                         }
                         FleetOperation::Capture { pane, device } => {
                             audit_operation(&self.alias, "capture", 0);
@@ -3084,7 +3085,7 @@ impl HostTask {
                 }
                 _ = refresh.tick() => {
                     let scan = connected.auto_snapshot.periodic(Instant::now());
-                    if let Err(error) = send_auto_snapshot(&mut connected.stdin, scan).await {
+                    if let Err(error) = send_auto_snapshot(&mut connected, scan).await {
                         break Err(error);
                     }
                 }
@@ -3114,7 +3115,7 @@ impl HostTask {
                         Err(error) => break Err(error.to_string()),
                     }
                     let retry = connected.auto_snapshot.due(Instant::now());
-                    if let Err(error) = send_auto_snapshot(&mut connected.stdin, retry).await {
+                    if let Err(error) = send_auto_snapshot(&mut connected, retry).await {
                         break Err(error);
                     }
                 }
@@ -3178,55 +3179,43 @@ impl HostTask {
                 request_id,
                 snapshot,
                 trusted_hubs,
+                token,
             } => {
-                let observed = snapshot.observed_at;
-                let revision = snapshot.revision;
-                let current = self.store.host_snapshot(&self.alias).await;
-                let changed = current
-                    .as_ref()
-                    .and_then(|host| host.remote.as_ref())
-                    .is_none_or(|remote| remote_payload_changed(remote, &snapshot));
-                let held = current
-                    .as_ref()
-                    .and_then(|host| host.remote.as_ref())
-                    .map_or(revision, |remote| remote.revision.max(revision));
-                let behind = connected.auto_snapshot.behind(held);
-                let update = |host: &mut FleetHostSnapshot| {
-                    // Never regress a newer transition that raced a slow
-                    // full scan. Pane/session inventories are still fresh,
-                    // but agent state and revision remain monotonic.
-                    let snapshot = merge_remote_snapshot(host.remote.take(), snapshot);
-                    host.remote = Some(snapshot);
-                    (host.state, host.error) = if behind {
-                        (FleetHostState::Degraded, Some(REMOTE_AHEAD.into()))
-                    } else {
-                        (FleetHostState::Online, None)
-                    };
-                    host.last_seen_at = Some(observed);
-                    host.received_at = Some(OffsetDateTime::now_utc());
-                    if let Some(hubs) = trusted_hubs {
-                        host.trusted_hubs = hubs;
-                    }
-                };
-                if changed {
-                    connected.decision_reuse.invalidate();
-                    self.store.mutate_host(&self.alias, update).await;
-                } else {
-                    self.store.mutate_host_silent(&self.alias, update).await;
+                if let Some(token) = token {
+                    connected.snapshots.insert(token, snapshot.clone());
                 }
-                if let Some(request) = pending.remove(&request_id) {
-                    match request.reply {
-                        PendingReply::Refresh(reply) | PendingReply::Command(reply) => {
-                            let _ = reply.send(Ok(FleetCommandResult::accepted(format!(
-                                "refreshed revision {revision}"
-                            ))));
+                self.apply_snapshot(request_id, snapshot, trusted_hubs, connected, pending)
+                    .await?;
+            }
+            RelayFrame::SnapshotDelta {
+                request_id,
+                basis,
+                token,
+                delta,
+                trusted_hubs,
+            } => {
+                let rebuilt = connected
+                    .snapshots
+                    .get(&basis)
+                    .ok_or_else(|| "snapshot delta on a basis no longer held".to_string())
+                    .and_then(|held| delta.apply(held));
+                match rebuilt {
+                    Ok(snapshot) => {
+                        connected.snapshots.insert(token, snapshot.clone());
+                        self.apply_snapshot(request_id, snapshot, trusted_hubs, connected, pending)
+                            .await?;
+                    }
+                    Err(error) => {
+                        // The next request asks for the whole snapshot.
+                        connected.snapshots.clear();
+                        tracing::warn!(host = %self.alias, %error, "snapshot delta not applied");
+                        if let Some(request) = pending.remove(&request_id) {
+                            request.fail(error);
+                        } else {
+                            connected.auto_snapshot.failed(&request_id, Instant::now());
                         }
                     }
                 }
-                let trailing = connected
-                    .auto_snapshot
-                    .applied(&request_id, held, Instant::now());
-                send_auto_snapshot(&mut connected.stdin, trailing).await?;
             }
             RelayFrame::Transition {
                 revision,
@@ -3267,7 +3256,7 @@ impl HostTask {
                 if needs_resync {
                     self.store.mutate_host(&self.alias, |_| {}).await;
                     let scan = connected.auto_snapshot.ahead(revision, Instant::now());
-                    send_auto_snapshot(&mut connected.stdin, scan).await?;
+                    send_auto_snapshot(connected, scan).await?;
                 }
             }
             RelayFrame::Result { request_id, result } => {
@@ -3340,6 +3329,66 @@ impl HostTask {
         Ok(())
     }
 
+    /// A whole snapshot from the relay, as sent or rebuilt from a delta.
+    async fn apply_snapshot(
+        &self,
+        request_id: String,
+        snapshot: RemoteSnapshot,
+        trusted_hubs: Option<Vec<NodeId>>,
+        connected: &mut Connected,
+        pending: &mut HashMap<String, PendingRequest>,
+    ) -> Result<(), String> {
+        let observed = snapshot.observed_at;
+        let revision = snapshot.revision;
+        let current = self.store.host_snapshot(&self.alias).await;
+        let changed = current
+            .as_ref()
+            .and_then(|host| host.remote.as_ref())
+            .is_none_or(|remote| remote_payload_changed(remote, &snapshot));
+        let held = current
+            .as_ref()
+            .and_then(|host| host.remote.as_ref())
+            .map_or(revision, |remote| remote.revision.max(revision));
+        let behind = connected.auto_snapshot.behind(held);
+        let update = |host: &mut FleetHostSnapshot| {
+            // Never regress a newer transition that raced a slow
+            // full scan. Pane/session inventories are still fresh,
+            // but agent state and revision remain monotonic.
+            let snapshot = merge_remote_snapshot(host.remote.take(), snapshot);
+            host.remote = Some(snapshot);
+            (host.state, host.error) = if behind {
+                (FleetHostState::Degraded, Some(REMOTE_AHEAD.into()))
+            } else {
+                (FleetHostState::Online, None)
+            };
+            host.last_seen_at = Some(observed);
+            host.received_at = Some(OffsetDateTime::now_utc());
+            if let Some(hubs) = trusted_hubs {
+                host.trusted_hubs = hubs;
+            }
+        };
+        if changed {
+            connected.decision_reuse.invalidate();
+            self.store.mutate_host(&self.alias, update).await;
+        } else {
+            self.store.mutate_host_silent(&self.alias, update).await;
+        }
+        if let Some(request) = pending.remove(&request_id) {
+            match request.reply {
+                PendingReply::Refresh(reply) | PendingReply::Command(reply) => {
+                    let _ = reply.send(Ok(FleetCommandResult::accepted(format!(
+                        "refreshed revision {revision}"
+                    ))));
+                }
+            }
+        }
+        let trailing = connected
+            .auto_snapshot
+            .applied(&request_id, held, Instant::now());
+        send_auto_snapshot(connected, trailing).await?;
+        Ok(())
+    }
+
     async fn record_disconnect(&self, error: &str) {
         let error = sanitize_remote_error(error);
         let state = classify_error(&error);
@@ -3368,6 +3417,28 @@ struct Connected {
     decision_reuse: DecisionQueueReuse,
     /// Coalesces the snapshots the manager asks for on its own.
     auto_snapshot: AutoSnapshot,
+    /// The snapshots this connection sent lately, as sent, for the relay to
+    /// answer the next with only its changes.
+    snapshots: SnapshotBases,
+}
+
+impl Connected {
+    /// A `snapshot` request: one that takes the changes from the newest
+    /// snapshot held when the relay offers them.
+    fn snapshot_request(&self, request_id: String) -> RelayRequest {
+        let delta = self
+            .hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == tend::fleet::FLEET_SNAPSHOT_DELTA_CAPABILITY);
+        RelayRequest::Snapshot {
+            request_id,
+            delta,
+            basis: delta
+                .then(|| self.snapshots.latest().map(str::to_owned))
+                .flatten(),
+        }
+    }
 }
 
 /// Cancel safe: `partial` keeps an unfinished frame for the next call.
@@ -3406,9 +3477,12 @@ where
 }
 
 /// Send the background snapshot [`AutoSnapshot`] asked for, if any.
-async fn send_auto_snapshot(stdin: &mut ChildStdin, id: Option<String>) -> Result<(), String> {
+async fn send_auto_snapshot(connected: &mut Connected, id: Option<String>) -> Result<(), String> {
     match id {
-        Some(request_id) => send_request(stdin, &RelayRequest::Snapshot { request_id }).await,
+        Some(request_id) => {
+            let request = connected.snapshot_request(request_id);
+            send_request(&mut connected.stdin, &request).await
+        }
         None => Ok(()),
     }
 }
@@ -3681,6 +3755,7 @@ mod relay_io_tests {
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
+            snapshots: SnapshotBases::default(),
         };
         let mut served = tokio::spawn(async move {
             let mut desired = true;
@@ -5613,6 +5688,7 @@ mod tests {
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
+            snapshots: SnapshotBases::default(),
         }
     }
 
@@ -5623,10 +5699,172 @@ mod tests {
             .split_inclusive('\n')
             .filter(|line| line.ends_with('\n'))
             .filter_map(|line| match serde_json::from_str(line).unwrap() {
-                RelayRequest::Snapshot { request_id } => Some(request_id),
+                RelayRequest::Snapshot { request_id, .. } => Some(request_id),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The snapshot requests recorded so far, as sent.
+    fn recorded_snapshot_requests(requests: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(requests)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|request| request["kind"] == "snapshot")
+            .collect()
+    }
+
+    fn agent_saying(session: &str, response: &str) -> tend::Agent {
+        serde_json::from_value(serde_json::json!({
+            "kind": "codex", "agent_session_id": session, "pane": "%1", "state": "working",
+            "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+            "state_entered_at": "2026-12-14T00:00:00Z", "last_response": response,
+        }))
+        .unwrap()
+    }
+
+    /// Over a relay that offers deltas, each poll names the newest snapshot
+    /// held and a delta on it lands as the whole snapshot; a delta on a
+    /// basis no longer held fails that scan and the next asks for it whole.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // three polls, each sent and answered
+    async fn a_snapshot_delta_lands_as_the_whole_snapshot() {
+        let task = host_task(HostAccessMode::Observe);
+        task.store
+            .upsert_host(base_host("dev", &task.config, true))
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let mut connected = recorded_connection(&requests);
+        let mut pending = HashMap::new();
+        let mut first = remote_at(1);
+        first.agents = vec![agent_saying("one", "same"), agent_saying("two", "old")];
+        let mut second = remote_at(2);
+        second.agents = vec![agent_saying("one", "same"), agent_saying("two", "new")];
+        let held = |task: &HostTask| {
+            let task_store = Arc::clone(&task.store);
+            async move {
+                let remote = task_store
+                    .host_snapshot("dev")
+                    .await
+                    .unwrap()
+                    .remote
+                    .unwrap();
+                let responses = remote
+                    .agents
+                    .iter()
+                    .map(|agent| agent.last_response.clone().unwrap())
+                    .collect::<Vec<_>>();
+                (remote.revision, responses)
+            }
+        };
+
+        let initial = connected.auto_snapshot.periodic(Instant::now()).unwrap();
+        send_auto_snapshot(&mut connected, Some(initial.clone()))
+            .await
+            .unwrap();
+        task.handle_frame(
+            RelayFrame::Snapshot {
+                request_id: initial,
+                snapshot: first.clone(),
+                trusted_hubs: None,
+                token: Some("t1".into()),
+            },
+            &mut connected,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(&task).await, (1, vec!["same".into(), "old".into()]));
+
+        let next = connected.auto_snapshot.periodic(Instant::now()).unwrap();
+        send_auto_snapshot(&mut connected, Some(next.clone()))
+            .await
+            .unwrap();
+        let delta = tend::fleet::RemoteSnapshotDelta::between(&first, &second).unwrap();
+        task.handle_frame(
+            RelayFrame::SnapshotDelta {
+                request_id: next,
+                basis: "t1".into(),
+                token: "t2".into(),
+                delta: Box::new(tend::fleet::as_received(&delta).unwrap()),
+                trusted_hubs: None,
+            },
+            &mut connected,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(&task).await, (2, vec!["same".into(), "new".into()]));
+        assert_eq!(connected.snapshots.latest(), Some("t2"));
+
+        let stale = connected.auto_snapshot.periodic(Instant::now()).unwrap();
+        send_auto_snapshot(&mut connected, Some(stale.clone()))
+            .await
+            .unwrap();
+        task.handle_frame(
+            RelayFrame::SnapshotDelta {
+                request_id: stale,
+                basis: "gone".into(),
+                token: "t3".into(),
+                delta: Box::new(delta),
+                trusted_hubs: None,
+            },
+            &mut connected,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert!(connected.auto_snapshot.inflight.is_none());
+        assert_eq!(held(&task).await.0, 2, "an unusable delta changes nothing");
+        assert_eq!(connected.snapshots.latest(), None);
+        let retry = connected.auto_snapshot.start(false, Instant::now());
+        send_auto_snapshot(&mut connected, Some(retry))
+            .await
+            .unwrap();
+
+        let Connected {
+            mut child, stdin, ..
+        } = connected;
+        drop(stdin);
+        child.wait().await.unwrap();
+        let sent = recorded_snapshot_requests(&requests);
+        let bases = sent
+            .iter()
+            .map(|request| (request["delta"] == true, request["basis"].as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bases,
+            [
+                (true, None),
+                (true, Some("t1")),
+                (true, Some("t2")),
+                (true, None)
+            ]
+        );
+    }
+
+    /// A relay without the capability gets the request it always got.
+    #[tokio::test]
+    async fn an_older_relay_is_asked_for_the_whole_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let mut connected = recorded_connection(&requests);
+        connected.hello = decision_hello(&[]);
+        connected.snapshots.insert("t1".into(), remote_at(1));
+        send_auto_snapshot(&mut connected, Some("s".into()))
+            .await
+            .unwrap();
+        let Connected {
+            mut child, stdin, ..
+        } = connected;
+        drop(stdin);
+        child.wait().await.unwrap();
+        assert_eq!(
+            recorded_snapshot_requests(&requests),
+            [serde_json::json!({"kind": "snapshot", "request_id": "s"})]
+        );
     }
 
     #[tokio::test]
@@ -5649,10 +5887,11 @@ mod tests {
             request_id: request_id.into(),
             snapshot: remote_at(revision),
             trusted_hubs: None,
+            token: None,
         };
 
         let initial = connected.auto_snapshot.periodic(Instant::now()).unwrap();
-        send_auto_snapshot(&mut connected.stdin, Some(initial.clone()))
+        send_auto_snapshot(&mut connected, Some(initial.clone()))
             .await
             .unwrap();
         for revision in 1..=20 {
@@ -5723,6 +5962,7 @@ mod tests {
             request_id: request_id.into(),
             snapshot: remote_at(revision),
             trusted_hubs: None,
+            token: None,
         };
 
         // A refused initial scan leaves a retry behind.
