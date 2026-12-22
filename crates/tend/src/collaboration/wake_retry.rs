@@ -214,51 +214,29 @@ impl CollaborationStore {
         request_id: &str,
         started_at: OffsetDateTime,
     ) -> Result<(), CollaborationError> {
-        {
-            let _transaction = self.transaction_lock.lock().await;
-            let redelivery = {
-                let mut requests = self.requests.write().await;
-                requests.get_mut(request_id).and_then(|request| {
-                    request.notified_at?;
-                    let retry = request.wake_retry.as_mut()?;
-                    if !retry.redeliver {
-                        return None;
-                    }
-                    retry.redeliver = false;
-                    retry.attempts += 1;
-                    retry.attempt_started_at = started_at;
-                    Some(request.clone())
-                })
-            };
-            if let Some(row) = redelivery {
-                // Persisted under the transaction lock, so no newer claim or
-                // reply can be overwritten by this row.
-                let result = self.persist_requests(std::slice::from_ref(&row));
-                self.publish_change();
-                return result;
-            }
-        }
-        self.mark_notified(request_id).await?;
+        // Held throughout, so no newer claim or reply can be overwritten by
+        // the row persisted here.
         let _transaction = self.transaction_lock.lock().await;
-        let row = {
+        let redelivery = {
             let mut requests = self.requests.write().await;
             requests.get_mut(request_id).and_then(|request| {
-                (request.status == RequestStatus::Queued && request.wake_retry.is_none()).then(
-                    || {
-                        request.wake_retry = Some(WakeRetry {
-                            attempt_started_at: started_at,
-                            attempts: 1,
-                            redeliver: false,
-                        });
-                        request.clone()
-                    },
-                )
+                request.notified_at?;
+                let retry = request.wake_retry.as_mut()?;
+                if !retry.redeliver {
+                    return None;
+                }
+                retry.redeliver = false;
+                retry.attempts += 1;
+                retry.attempt_started_at = started_at;
+                Some(request.clone())
             })
         };
-        if let Some(row) = row {
-            self.persist_requests(std::slice::from_ref(&row))?;
+        if let Some(row) = redelivery {
+            let result = self.persist_requests(std::slice::from_ref(&row));
+            self.publish_change();
+            return result;
         }
-        Ok(())
+        self.record_notified(request_id, Some(started_at)).await
     }
 
     /// Store matching provider hook evidence without changing work or wake state.
@@ -785,6 +763,84 @@ mod tests {
             .unwrap()
             .created_at -= age;
         (request.id, recipient, [coordinator, peer])
+    }
+
+    async fn file_store(path: &std::path::Path) -> std::sync::Arc<CollaborationStore> {
+        CollaborationStore::load(CollaborationOptions {
+            path: Some(path.to_path_buf()),
+            ..CollaborationOptions::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The first attempt and `notified_at` are stored together or not at all.
+    /// A row stored as notified without its attempt would be stranded after a
+    /// restart: neither pending nor ever judged unsubmitted.
+    #[tokio::test]
+    async fn a_failed_first_wake_write_leaves_nothing_durable_and_keeps_the_retry_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wake.sqlite3");
+        let store = file_store(&path).await;
+        let (id, _, agents) = undelivered(&store, time::Duration::ZERO).await;
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_wake_retry BEFORE INSERT ON collaboration_requests
+             WHEN json_extract(NEW.payload, '$.wake_retry') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'injected wake_retry failure'); END;",
+        )
+        .unwrap();
+
+        let started = OffsetDateTime::now_utc();
+        assert!(matches!(
+            store.mark_wake_notified(&id, started).await,
+            Err(CollaborationError::Database(_))
+        ));
+        // The wake was typed: the live daemon must not type it again yet, but
+        // still tracks the attempt.
+        assert!(store.pending_unnotified().await.is_empty());
+        let live = row(&store, &id).await;
+        assert!(live.notified_at.is_some());
+        let retry = live.wake_retry.unwrap();
+        assert_eq!((retry.attempt_started_at, retry.attempts), (started, 1));
+
+        db.execute_batch("DROP TRIGGER reject_wake_retry;").unwrap();
+        let reloaded = file_store(&path).await;
+        let stored = row(&reloaded, &id).await;
+        assert_eq!(stored.notified_at, None, "no half-written delivery");
+        assert_eq!(stored.wake_retry, None);
+        assert_eq!(
+            ids(&reloaded.pending_unnotified().await),
+            vec![id.clone()],
+            "a restarted daemon still owes the wake"
+        );
+
+        age_attempt(&store, &id, WAKE_SUBMIT_GRACE).await;
+        assert_eq!(store.rearm_unsubmitted_wakes(&agents).await.unwrap(), 1);
+        assert_eq!(ids(&store.pending_unnotified().await), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn a_first_wake_is_one_durable_write_whose_retry_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wake.sqlite3");
+        let store = file_store(&path).await;
+        let (id, _, agents) = undelivered(&store, time::Duration::ZERO).await;
+        let revision = store.request_revision();
+        let started = OffsetDateTime::now_utc();
+        store.mark_wake_notified(&id, started).await.unwrap();
+        assert_eq!(store.request_revision(), revision + 1, "one write");
+        drop(store);
+
+        let reloaded = file_store(&path).await;
+        assert!(reloaded.pending_unnotified().await.is_empty());
+        let stored = row(&reloaded, &id).await;
+        assert!(stored.notified_at.is_some());
+        let retry = stored.wake_retry.unwrap();
+        assert_eq!((retry.attempt_started_at, retry.attempts), (started, 1));
+        age_attempt(&reloaded, &id, WAKE_SUBMIT_GRACE).await;
+        assert_eq!(reloaded.rearm_unsubmitted_wakes(&agents).await.unwrap(), 1);
+        assert_eq!(ids(&reloaded.pending_unnotified().await), vec![id]);
     }
 
     /// The 2026-11-14 stall: a task to an idle worker was never typed (its

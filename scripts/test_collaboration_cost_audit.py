@@ -131,6 +131,100 @@ class CostAuditTests(unittest.TestCase):
             for secret in ("secret-host", "person@example", "rq-secret", "Free Form", "4242"):
                 self.assertNotIn(secret, encoded)
 
+    CONDITIONAL_FIELDS = ("conditional_logical_samples", "conditional_logical_hits",
+                          "conditional_unknown_reads", "conditional_unknown_records")
+
+    @staticmethod
+    def replay_window(minute, flags, counted=True):
+        """One ledger line for a window of polls, merged as the daemon does.
+
+        Each flag is a read's `conditional_unchanged`, None when unrecorded.
+        """
+        line = {"actor": {"client_kind": "dashboard"}, "operation": "decision_queue", "ok": True,
+                "at": f"2026-10-20T01:{minute + 4:02}:00Z"}
+        if flags[-1] is not None:
+            line["conditional_unchanged"] = flags[-1]
+        if len(flags) > 1:
+            line.update(first_at=f"2026-10-20T01:{minute:02}:00Z", coalesced_reads=len(flags))
+            if counted:
+                line.update(conditional_samples=sum(flag is not None for flag in flags),
+                            conditional_hits=sum(flag is True for flag in flags))
+        return line
+
+    def replay(self, rows):
+        """Return the only decision row, after checking it against the IPC row."""
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            ledger.write_text("\n".join(json.dumps(row) for row in rows))
+            report = audit.summarize(ledger, [], dt.datetime(2026, 10, 20, tzinfo=dt.timezone.utc), 300)
+        (row,), (ipc,) = report["decision_reads"], report["ipc"]
+        self.assertEqual([ipc.get(field, 0) for field in self.CONDITIONAL_FIELDS],
+                         [row[field] for field in self.CONDITIONAL_FIELDS])
+        self.assertEqual(row["logical_calls"], row["conditional_logical_samples"] +
+                         row["conditional_unknown_reads"] + row["conditional_no_outcome_reads"])
+        return row
+
+    def conditional(self, row):
+        return tuple(row[field] for field in self.CONDITIONAL_FIELDS)
+
+    def test_conditional_replay_of_idle_polling_is_exact(self):
+        row = self.replay([
+            self.replay_window(0, [False] + [True] * 59),  # first read fills the cache
+            self.replay_window(5, [True] * 60),
+            self.replay_window(10, [True] * 59 + [False]),  # last flag alone would say "miss"
+            self.replay_window(15, [True]),  # a lone read needs no counts
+        ])
+        self.assertEqual(row["logical_calls"], 181)
+        self.assertEqual(self.conditional(row), (181, 179, 0, 0))
+        # The line-based fields keep their old meaning.
+        self.assertEqual((row["conditional_records"], row["conditional_unchanged_records"]), (4, 3))
+
+    def test_conditional_replay_keeps_legacy_coalesced_reads_unknown(self):
+        row = self.replay([
+            self.replay_window(0, [False] + [True] * 9),
+            self.replay_window(5, [True] * 20, counted=False),
+            self.replay_window(10, [None] * 5, counted=False),
+            self.replay_window(15, [False]),  # legacy single line: its flag is exact
+            self.replay_window(20, [None]),
+            self.replay_window(25, [None, True, None]),
+            self.replay_window(30, [None, None]),  # recorded zero is known, not legacy
+        ])
+        self.assertEqual(self.conditional(row), (12, 10, 25, 2))
+        self.assertEqual(row["conditional_no_outcome_reads"], 5)
+
+    def test_conditional_replay_gives_failed_reads_no_outcome(self):
+        failed = dict(self.replay_window(5, [None]), ok=False, error="unavailable")
+        row = self.replay([self.replay_window(0, [True] * 10), failed,
+                           dict(failed, conditional_unchanged=True)])
+        self.assertEqual(self.conditional(row), (10, 10, 0, 0))
+        self.assertEqual((row["failed_calls"], row["conditional_no_outcome_reads"]), (2, 2))
+
+    def test_invalid_conditional_counts_are_unknown(self):
+        line = self.replay_window(0, [True] * 4, counted=False)
+        for counts in [{"conditional_samples": 4}, {"conditional_hits": 4},
+                       {"conditional_samples": 5, "conditional_hits": 4},
+                       {"conditional_samples": 3, "conditional_hits": 4},
+                       {"conditional_samples": 4, "conditional_hits": -1},
+                       {"conditional_samples": 4, "conditional_hits": True},
+                       {"conditional_samples": "4", "conditional_hits": 4}]:
+            with self.subTest(counts=counts):
+                self.assertEqual(self.conditional(self.replay([dict(line, **counts)])), (0, 0, 4, 1))
+
+    def test_text_report_separates_exact_and_unknown_conditional_reads(self):
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        rows = [dict(self.replay_window(0, [False, True, True]), at=now, first_at=now),
+                dict(self.replay_window(0, [True, True], counted=False), at=now, first_at=now)]
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            ledger.write_text("\n".join(json.dumps(row) for row in rows))
+            with patch.object(audit.sys, "argv", ["audit", "--audit", str(ledger)]), \
+                    contextlib.redirect_stdout(out):
+                audit.main()
+        self.assertIn("conditional: 2 unchanged / 2 lines", out.getvalue())
+        self.assertIn("conditional reads: 2 unchanged / 3 exact; unknown coverage: 2 reads / 1 lines; "
+                      "no outcome: 0 reads", out.getvalue())
+
     def test_decision_relay_counts_only_boolean_true_as_relay_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = Path(directory) / "audit.ndjson"

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tend::collaboration::CollaborationOrigin;
 use tend::config::{FleetCapturePolicy, FleetConfig, FleetConnectPolicy, FleetHostConfig};
 use tend::fleet::{
-    drain_bounded, load_or_create_node_id, read_bounded_line, sanitize_capture_text,
+    drain_bounded, load_or_create_node_id, read_bounded_line_resumable, sanitize_capture_text,
     sanitize_raw_capture_base64, sanitize_terminal_text, validate_label_value,
     FleetCapturedWindowPane, FleetCommandEnvelope, FleetCommandReceiver, FleetCommandResult,
     FleetHostSnapshot, FleetHostState, FleetOperation, FleetRuntime, FleetStore,
@@ -28,13 +28,16 @@ use tend::tmux::SessionInfo;
 use tend::work_control::{self, SshWorkTarget, WorkCommandLimits, WorkCommandSurface};
 use tend::{HostKind, PaneKey, SharedBackend, SharedStore, WindowKey};
 use time::OffsetDateTime;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock, Semaphore};
 use uuid::Uuid;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_PENDING_REQUESTS: usize = 64;
+/// Longest one relay request may take to write. The connection loop does
+/// nothing else meanwhile, its liveness check included.
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[allow(clippy::too_many_arguments)] // One call site; each is a distinct daemon handle.
 pub(crate) async fn start(
@@ -1785,6 +1788,162 @@ impl PendingRequest {
     }
 }
 
+/// How long a background snapshot may stay unanswered before another may
+/// replace it (a longer configured command timeout wins). The relay cannot
+/// cancel a scan, so replacing one early would only stack a second on top.
+const AUTO_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the next scan waits after one failed, timed out, or came back
+/// behind the revision outstanding. It doubles with each scan in a row that
+/// did not do its job, up to [`AUTO_SNAPSHOT_RETRY_MAX`].
+const AUTO_SNAPSHOT_RETRY: Duration = Duration::from_secs(5);
+const AUTO_SNAPSHOT_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Shown while the host has reported a revision newer than the one held.
+const REMOTE_AHEAD: &str = "remote revision is ahead; resynchronizing";
+
+/// Coalesces the snapshots the manager asks for on its own over one
+/// connection (initial, timer, resync): one is awaited at a time, and newer
+/// revisions reported meanwhile share a single trailing scan. An operator's
+/// `Refresh` never goes through here: it always sends its own request.
+struct AutoSnapshot {
+    timeout: Duration,
+    inflight: Option<AutoScan>,
+    /// The newest revision reported ahead that no scan in flight was sent for.
+    wanted: Option<u64>,
+    /// When a scan that did not do its job is made up for, whether or not a
+    /// revision is outstanding. Holds back resync scans until then; the
+    /// refresh timer paces itself.
+    retry_at: Option<Instant>,
+    /// Scans in a row that failed, timed out, or came back behind their target.
+    failures: u32,
+}
+
+struct AutoScan {
+    id: String,
+    deadline: Instant,
+    /// The outstanding revision it was sent for, if any.
+    target: Option<u64>,
+    /// Sent on the completion of another scan, so its own completion must
+    /// not send one more at once.
+    trailing: bool,
+}
+
+impl AutoSnapshot {
+    fn new(command_timeout: Duration) -> Self {
+        Self {
+            timeout: command_timeout.max(AUTO_SNAPSHOT_TIMEOUT),
+            inflight: None,
+            wanted: None,
+            retry_at: None,
+            failures: 0,
+        }
+    }
+
+    fn start(&mut self, trailing: bool, now: Instant) -> String {
+        let id = request_id();
+        self.retry_at = None;
+        self.inflight = Some(AutoScan {
+            id: id.clone(),
+            deadline: now + self.timeout,
+            target: self.wanted.take(),
+            trailing,
+        });
+        id
+    }
+
+    /// The initial or a timer scan: skipped while one is in flight.
+    fn periodic(&mut self, now: Instant) -> Option<String> {
+        self.expire(now);
+        self.inflight.is_none().then(|| self.start(false, now))
+    }
+
+    /// The host reported `revision`, newer than the one held.
+    fn ahead(&mut self, revision: u64, now: Instant) -> Option<String> {
+        self.expire(now);
+        if self
+            .inflight
+            .as_ref()
+            .is_none_or(|scan| scan.target < Some(revision))
+        {
+            self.wanted = self.wanted.max(Some(revision));
+        }
+        self.due(now)
+    }
+
+    /// A retry whose pause is over, or a scan for an outstanding revision
+    /// that nothing holds back.
+    fn due(&mut self, now: Instant) -> Option<String> {
+        self.expire(now);
+        let due = match self.retry_at {
+            Some(at) => at <= now,
+            None => self.wanted.is_some(),
+        };
+        (due && self.inflight.is_none()).then(|| self.start(false, now))
+    }
+
+    /// Whether the host has reported a revision newer than `held`.
+    fn behind(&self, held: u64) -> bool {
+        let target = self.inflight.as_ref().and_then(|scan| scan.target);
+        self.wanted.max(target) > Some(held)
+    }
+
+    /// Any snapshot was applied and the store now holds revision `held`.
+    /// Returns the trailing scan to send, if this one leaves a need for it.
+    fn applied(&mut self, id: &str, held: u64, now: Instant) -> Option<String> {
+        self.wanted = self.wanted.filter(|wanted| *wanted > held);
+        if !self.behind(held) {
+            // Whichever request brought it, there is nothing to make up for.
+            self.retry_at = None;
+            self.failures = 0;
+        }
+        let scan = self.inflight.take_if(|scan| scan.id == id)?;
+        let newer = self.wanted.is_some();
+        if scan.target > Some(held) {
+            self.wanted = self.wanted.max(scan.target);
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failures = 0;
+        }
+        if newer && !scan.trailing {
+            return Some(self.start(true, now));
+        }
+        if self.wanted.is_some() {
+            self.pause(now);
+        }
+        None
+    }
+
+    /// The host refused request `id`; false when it is not the background scan.
+    fn failed(&mut self, id: &str, now: Instant) -> bool {
+        let Some(scan) = self.inflight.take_if(|scan| scan.id == id) else {
+            return false;
+        };
+        self.abandon(&scan, now);
+        true
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if let Some(scan) = self.inflight.take_if(|scan| scan.deadline <= now) {
+            self.abandon(&scan, now);
+        }
+    }
+
+    /// Its revision, if any, is outstanding again; it is retried after a
+    /// pause either way.
+    fn abandon(&mut self, scan: &AutoScan, now: Instant) {
+        self.wanted = self.wanted.max(scan.target);
+        self.failures = self.failures.saturating_add(1);
+        self.pause(now);
+    }
+
+    fn pause(&mut self, now: Instant) {
+        let doublings = self.failures.saturating_sub(1).min(8);
+        let pause = (AUTO_SNAPSHOT_RETRY * 2_u32.pow(doublings)).min(AUTO_SNAPSHOT_RETRY_MAX);
+        self.retry_at = Some(now + pause);
+    }
+}
+
 /// How long a host's decision queue page read over this connection answers
 /// further reads of the same page without asking the host again. Any sign
 /// the queue may have changed ends it at once: a mailbox revision, an agent
@@ -2200,7 +2359,7 @@ impl HostTask {
         let mut line = String::new();
         let read = tokio::time::timeout(
             Duration::from_secs(self.fleet.connect_timeout_secs),
-            read_relay_line(&mut reader, &mut line),
+            read_relay_line(&mut reader, &mut Vec::new(), &mut line),
         )
         .await
         .map_err(|_| "timed out waiting for the remote relay handshake".to_string())?
@@ -2250,6 +2409,7 @@ impl HostTask {
             last_frame: Instant::now(),
             decision_queues: HashMap::new(),
             decision_reuse: DecisionQueueReuse::default(),
+            auto_snapshot: AutoSnapshot::new(Duration::from_secs(self.fleet.command_timeout_secs)),
         })
     }
 
@@ -2369,14 +2529,8 @@ impl HostTask {
         desired: &mut bool,
     ) -> Result<(), String> {
         let mut pending = HashMap::<String, PendingRequest>::new();
-        if let Err(error) = send_request(
-            &mut connected.stdin,
-            &RelayRequest::Snapshot {
-                request_id: request_id(),
-            },
-        )
-        .await
-        {
+        let initial = connected.auto_snapshot.periodic(Instant::now());
+        if let Err(error) = send_auto_snapshot(&mut connected.stdin, initial).await {
             let mut registry = self.node_registry.write().await;
             if registry.get(&connected.hello.node_id) == Some(&self.alias) {
                 registry.remove(&connected.hello.node_id);
@@ -2400,6 +2554,8 @@ impl HostTask {
         let mut health = tokio::time::interval(Duration::from_secs(1));
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut line = String::new();
+        // Outlives each `select!`, which drops the read when another arm wins.
+        let mut partial = Vec::new();
 
         let outcome: Result<(), String> = loop {
             line.clear();
@@ -2927,10 +3083,8 @@ impl HostTask {
                     }
                 }
                 _ = refresh.tick() => {
-                    if let Err(error) = send_request(
-                        &mut connected.stdin,
-                        &RelayRequest::Snapshot { request_id: request_id() },
-                    ).await {
+                    let scan = connected.auto_snapshot.periodic(Instant::now());
+                    if let Err(error) = send_auto_snapshot(&mut connected.stdin, scan).await {
                         break Err(error);
                     }
                 }
@@ -2959,8 +3113,12 @@ impl HostTask {
                         Ok(None) => {}
                         Err(error) => break Err(error.to_string()),
                     }
+                    let retry = connected.auto_snapshot.due(Instant::now());
+                    if let Err(error) = send_auto_snapshot(&mut connected.stdin, retry).await {
+                        break Err(error);
+                    }
                 }
-                read = read_relay_line(&mut connected.reader, &mut line) => {
+                read = read_relay_line(&mut connected.reader, &mut partial, &mut line) => {
                     let read = match read {
                         Ok(read) => read,
                         Err(error) => break Err(error.to_string()),
@@ -3028,16 +3186,24 @@ impl HostTask {
                     .as_ref()
                     .and_then(|host| host.remote.as_ref())
                     .is_none_or(|remote| remote_payload_changed(remote, &snapshot));
+                let held = current
+                    .as_ref()
+                    .and_then(|host| host.remote.as_ref())
+                    .map_or(revision, |remote| remote.revision.max(revision));
+                let behind = connected.auto_snapshot.behind(held);
                 let update = |host: &mut FleetHostSnapshot| {
                     // Never regress a newer transition that raced a slow
                     // full scan. Pane/session inventories are still fresh,
                     // but agent state and revision remain monotonic.
                     let snapshot = merge_remote_snapshot(host.remote.take(), snapshot);
                     host.remote = Some(snapshot);
-                    host.state = FleetHostState::Online;
+                    (host.state, host.error) = if behind {
+                        (FleetHostState::Degraded, Some(REMOTE_AHEAD.into()))
+                    } else {
+                        (FleetHostState::Online, None)
+                    };
                     host.last_seen_at = Some(observed);
                     host.received_at = Some(OffsetDateTime::now_utc());
-                    host.error = None;
                     if let Some(hubs) = trusted_hubs {
                         host.trusted_hubs = hubs;
                     }
@@ -3057,6 +3223,10 @@ impl HostTask {
                         }
                     }
                 }
+                let trailing = connected
+                    .auto_snapshot
+                    .applied(&request_id, held, Instant::now());
+                send_auto_snapshot(&mut connected.stdin, trailing).await?;
             }
             RelayFrame::Transition {
                 revision,
@@ -3083,7 +3253,7 @@ impl HostTask {
                             .is_some_and(|remote| remote.revision < revision)
                         {
                             host.state = FleetHostState::Degraded;
-                            host.error = Some("remote revision is ahead; resynchronizing".into());
+                            host.error = Some(REMOTE_AHEAD.into());
                             needs_resync = true;
                         }
                     })
@@ -3096,13 +3266,8 @@ impl HostTask {
                 }
                 if needs_resync {
                     self.store.mutate_host(&self.alias, |_| {}).await;
-                    send_request(
-                        &mut connected.stdin,
-                        &RelayRequest::Snapshot {
-                            request_id: request_id(),
-                        },
-                    )
-                    .await?;
+                    let scan = connected.auto_snapshot.ahead(revision, Instant::now());
+                    send_auto_snapshot(&mut connected.stdin, scan).await?;
                 }
             }
             RelayFrame::Result { request_id, result } => {
@@ -3150,6 +3315,8 @@ impl HostTask {
                             None => format!("remote {code}: {message}"),
                         },
                     );
+                } else if connected.auto_snapshot.failed(&request_id, Instant::now()) {
+                    tracing::warn!(host = %self.alias, %code, %message, "background snapshot failed");
                 } else {
                     tracing::warn!(host = %self.alias, %code, %message, "unmatched relay error");
                 }
@@ -3199,15 +3366,21 @@ struct Connected {
     decision_queues: DecisionQueueCache,
     /// Shares one decision queue read among callers polling the same page.
     decision_reuse: DecisionQueueReuse,
+    /// Coalesces the snapshots the manager asks for on its own.
+    auto_snapshot: AutoSnapshot,
 }
 
+/// Cancel safe: `partial` keeps an unfinished frame for the next call.
 async fn read_relay_line(
     reader: &mut BufReader<tokio::process::ChildStdout>,
+    partial: &mut Vec<u8>,
     line: &mut String,
 ) -> std::io::Result<usize> {
-    read_bounded_line(reader, line, FLEET_MAX_FRAME_BYTES).await
+    read_bounded_line_resumable(reader, partial, line, FLEET_MAX_FRAME_BYTES).await
 }
 
+/// After an error the stream may end inside a frame, so the caller must drop
+/// the connection.
 async fn send_request(stdin: &mut ChildStdin, request: &RelayRequest) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(request).map_err(|error| error.to_string())?;
     if bytes.len() > FLEET_MAX_FRAME_BYTES {
@@ -3216,11 +3389,28 @@ async fn send_request(stdin: &mut ChildStdin, request: &RelayRequest) -> Result<
         ));
     }
     bytes.push(b'\n');
-    stdin
-        .write_all(&bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    stdin.flush().await.map_err(|error| error.to_string())
+    write_relay_frame(stdin, &bytes, RELAY_WRITE_TIMEOUT).await
+}
+
+async fn write_relay_frame<W>(writer: &mut W, frame: &[u8], timeout: Duration) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        writer.write_all(frame).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| format!("relay request write timed out after {timeout:?}"))?
+    .map_err(|error| error.to_string())
+}
+
+/// Send the background snapshot [`AutoSnapshot`] asked for, if any.
+async fn send_auto_snapshot(stdin: &mut ChildStdin, id: Option<String>) -> Result<(), String> {
+    match id {
+        Some(request_id) => send_request(stdin, &RelayRequest::Snapshot { request_id }).await,
+        None => Ok(()),
+    }
 }
 
 fn request_id() -> String {
@@ -3348,6 +3538,186 @@ fn unbounded_claim_refusal(
             "host '{alias}' runs a tend relay that claims its whole inbox but returns only part of it; upgrade tend on that host before claiming over Fleet"
         )
     })
+}
+
+#[cfg(test)]
+mod relay_io_tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    const RELAY_HEAD: &str = "TENDD_TEST_RELAY_HEAD";
+    const RELAY_TAIL: &str = "TENDD_TEST_RELAY_TAIL";
+    /// The line after which the child's output is its own, not the harness's.
+    const RELAY_READY: &str = "tendd-test-relay-ready";
+
+    /// Not a test of its own: the relay
+    /// `a_relay_frame_split_around_a_command_is_still_applied` runs. This
+    /// binary rather than a shell, which on Windows would re-parse the JSON.
+    #[test]
+    fn split_frame_relay_child() {
+        use std::io::{BufRead, Write};
+
+        let (Ok(head), Ok(tail)) = (std::env::var(RELAY_HEAD), std::env::var(RELAY_TAIL)) else {
+            return;
+        };
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout().lock();
+        // The harness leaves its `test … ` line unfinished.
+        write!(stdout, "\n{RELAY_READY}\n{head}").unwrap();
+        stdout.flush().unwrap();
+        // The tail follows the second request: the initial scan is the first,
+        // the test's command the second.
+        for _ in 0..2 {
+            assert_ne!(stdin.read_line(&mut String::new()).unwrap(), 0);
+        }
+        writeln!(stdout, "{tail}").unwrap();
+        stdout.flush().unwrap();
+        // Stay connected until the parent goes away.
+        std::io::copy(&mut stdin, &mut std::io::sink()).unwrap();
+    }
+
+    /// Runs `split_frame_relay_child` until its `head` is buffered, unread, in
+    /// the returned reader.
+    async fn spawn_split_frame_relay(
+        head: &str,
+        tail: &str,
+    ) -> (Child, BufReader<tokio::process::ChildStdout>) {
+        // One test thread: the harness then prints nothing while the child runs.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fleet_manager::relay_io_tests::split_frame_relay_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RELAY_HEAD, head)
+            .env(RELAY_TAIL, tail)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut line = String::new();
+            while line.trim_end() != RELAY_READY {
+                line.clear();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert_ne!(read, 0, "the relay child ended before it was ready");
+            }
+            // Buffered, not consumed: the connection reads the head itself.
+            let buffered = reader.fill_buf().await.unwrap();
+            assert_eq!(std::str::from_utf8(buffered).unwrap(), head);
+        })
+        .await
+        .expect("the relay child sends the head");
+        (child, reader)
+    }
+
+    #[tokio::test]
+    async fn a_blocked_relay_write_times_out() {
+        // The peer stays open but never reads.
+        let (mut writer, _peer) = tokio::io::duplex(4);
+        let write = write_relay_frame(&mut writer, b"12345678\n", Duration::from_millis(20));
+        let error = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("the write is bounded")
+            .unwrap_err();
+        assert!(error.contains("write timed out"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_frame_split_around_a_command_is_still_applied() {
+        let (commands, receiver) = mpsc::channel(1);
+        let (_stop, shutdown) = broadcast::channel(1);
+        let mut task = HostTask {
+            alias: "dev".into(),
+            config: FleetHostConfig::default(),
+            fleet: FleetConfig {
+                refresh_secs: 3600,
+                keepalive_secs: 3600,
+                ..FleetConfig::default()
+            },
+            store: Arc::new(FleetStore::new()),
+            permits: Arc::new(Semaphore::new(1)),
+            node_registry: Arc::default(),
+            commands: receiver,
+            shutdown,
+        };
+        task.store
+            .upsert_host(base_host("dev", &task.config, true))
+            .await;
+        let mut updates = task.store.subscribe();
+
+        let frame = serde_json::to_string(&RelayFrame::Keepalive {
+            revision: 0,
+            observed_at: OffsetDateTime::now_utc(),
+            mailbox_revision: Some(7),
+        })
+        .unwrap();
+        let (head, tail) = frame.split_at(frame.len() / 2);
+        let (mut child, reader) = spawn_split_frame_relay(head, tail).await;
+        let connected = Connected {
+            stdin: child.stdin.take().unwrap(),
+            reader,
+            child,
+            stderr_task: tokio::spawn(async { String::new() }),
+            hello: RelayHello {
+                fleet_protocol: FLEET_PROTOCOL_VERSION,
+                min_fleet_protocol: FLEET_PROTOCOL_VERSION,
+                node_id: NodeId::generate(),
+                hostname: "remote".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                tend_version: "0.0.0".into(),
+                capabilities: Vec::new(),
+                daemon_generation: None,
+                boot_id: "boot".into(),
+                backends: Vec::new(),
+                server_time: OffsetDateTime::now_utc(),
+                trusted_hubs: Vec::new(),
+            },
+            last_frame: Instant::now(),
+            decision_queues: HashMap::new(),
+            decision_reuse: DecisionQueueReuse::default(),
+            auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
+        };
+        let mut served = tokio::spawn(async move {
+            let mut desired = true;
+            task.serve_connection(connected, &mut desired).await
+        });
+
+        // Let the loop consume the head, then cancel that read.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (reply, _refreshed) = oneshot::channel();
+        let command = HostCommand {
+            expected_node: None,
+            operation: FleetOperation::Refresh,
+            reply,
+        };
+        assert!(commands.send(command).await.is_ok());
+
+        let mailbox = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let update = tokio::select! {
+                    // First, so a dropped connection reports its own error.
+                    biased;
+                    ended = &mut served => panic!("the connection ended: {ended:?}"),
+                    update = updates.recv() => update.unwrap(),
+                };
+                if let Some(revision) = update.mailbox_revision {
+                    break revision;
+                }
+            }
+        })
+        .await
+        .expect("the split frame is applied");
+        assert_eq!(mailbox, 7);
+        assert!(!served.is_finished());
+        served.abort();
+        // Drops the connection, which kills the child.
+        assert!(served.await.unwrap_err().is_cancelled());
+    }
 }
 
 #[cfg(test)]
@@ -5068,6 +5438,400 @@ mod tests {
                 .state,
             AgentState::Working
         );
+    }
+
+    #[test]
+    fn slow_scans_absorb_timer_ticks_and_repeated_revisions() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let initial = auto.periodic(now).expect("initial scan");
+        assert!(auto.periodic(now + Duration::from_secs(15)).is_none());
+        assert!(auto.applied(&initial, 3, now).is_none());
+
+        // The scan sent for a revision covers every repeat of it.
+        let resync = auto.ahead(4, now).expect("resync at once");
+        for _ in 0..50 {
+            assert!(auto.ahead(4, now).is_none());
+        }
+        assert!(auto.applied(&resync, 4, now).is_none());
+        assert!(auto.due(now + AUTO_SNAPSHOT_RETRY).is_none());
+        assert!(auto.periodic(now).is_some());
+    }
+
+    #[test]
+    fn a_stale_scan_waits_before_the_next_resync() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let mut sent = 0;
+        // Every scan comes back at revision 1 while the host reports 2.
+        for tick in 0..100 {
+            let now = now + Duration::from_millis(100 * tick);
+            let mut scan = auto.ahead(2, now);
+            while let Some(id) = scan {
+                sent += 1;
+                assert!(sent <= 2, "one scan per retry window");
+                scan = auto.applied(&id, 1, now);
+            }
+        }
+        assert_eq!(sent, 2);
+    }
+
+    #[test]
+    fn a_failed_scan_is_retried_after_a_pause_without_new_reports() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let scan = auto.ahead(2, now).unwrap();
+        assert!(!auto.failed("someone else's", now));
+        assert!(auto.failed(&scan, now));
+        assert!(auto.ahead(2, now).is_none());
+        assert!(auto.due(now).is_none());
+        assert!(auto.due(now + AUTO_SNAPSHOT_RETRY).is_some());
+    }
+
+    #[test]
+    fn a_lost_scan_times_out_and_its_late_reply_leaves_the_next_one_alone() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let lost = auto.ahead(2, now).unwrap();
+        let expired = now + AUTO_SNAPSHOT_TIMEOUT;
+        assert!(auto.periodic(now + AUTO_SNAPSHOT_TIMEOUT / 2).is_none());
+        assert!(auto.due(expired).is_none());
+        let retry_at = expired + AUTO_SNAPSHOT_RETRY;
+        let next = auto.due(retry_at).expect("retried after the pause");
+        assert!(auto.applied(&lost, 1, retry_at).is_none());
+        assert!(!auto.failed(&lost, retry_at));
+        assert!(auto.periodic(retry_at).is_none(), "still in flight");
+        assert!(auto.applied(&next, 2, retry_at).is_none());
+
+        // The timer recovers a lost scan without any revision outstanding.
+        let lost = auto.periodic(retry_at).unwrap();
+        let recovered = auto.periodic(retry_at + AUTO_SNAPSHOT_TIMEOUT).unwrap();
+        assert_ne!(lost, recovered);
+
+        let long = AutoSnapshot::new(Duration::from_secs(90));
+        assert_eq!(long.timeout, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_stale_reply_keeps_its_target_until_the_revision_held_catches_up() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let stale = auto.ahead(7, now).unwrap();
+        assert!(auto.applied(&stale, 5, now).is_none());
+        assert!(auto.behind(5));
+
+        // No further report is needed for the retry to be sent for it.
+        assert!(auto.due(now).is_none());
+        let retry_at = now + AUTO_SNAPSHOT_RETRY;
+        let retry = auto.due(retry_at).expect("retried after the pause");
+        assert_eq!(auto.inflight.as_ref().unwrap().target, Some(7));
+        assert!(auto.behind(6));
+        assert!(auto.applied(&retry, 7, retry_at).is_none());
+        assert!(!auto.behind(7));
+        assert!(auto.due(retry_at + AUTO_SNAPSHOT_RETRY_MAX).is_none());
+    }
+
+    #[test]
+    fn repeated_stale_replies_back_off_up_to_a_limit() {
+        let mut now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let mut scan = auto.ahead(2, now).unwrap();
+        for pause in [5, 10, 20, 40, 60, 60].map(Duration::from_secs) {
+            assert!(auto.applied(&scan, 1, now).is_none());
+            now += pause;
+            let early = now.checked_sub(Duration::from_millis(1)).unwrap();
+            assert!(auto.due(early).is_none());
+            scan = auto.due(now).expect("retried after the pause");
+            assert_eq!(auto.inflight.as_ref().unwrap().target, Some(2));
+        }
+
+        // Reaching the target starts the pauses over.
+        assert!(auto.applied(&scan, 2, now).is_none());
+        let scan = auto.ahead(3, now).unwrap();
+        assert!(auto.applied(&scan, 2, now).is_none());
+        assert!(auto.due(now + AUTO_SNAPSHOT_RETRY).is_some());
+    }
+
+    #[test]
+    fn an_untargeted_scan_that_fails_or_is_lost_is_retried_with_backoff() {
+        let now = Instant::now();
+        let mut auto = AutoSnapshot::new(Duration::from_secs(10));
+        let initial = auto.periodic(now).unwrap();
+        assert!(auto.failed(&initial, now));
+        assert!(auto.due(now).is_none());
+        let sent = now + AUTO_SNAPSHOT_RETRY;
+        assert!(auto.due(sent).is_some());
+
+        // That one is lost: the retry waits for its deadline, then longer.
+        let expired = sent + AUTO_SNAPSHOT_TIMEOUT;
+        assert!(auto.due(expired).is_none());
+        assert!(auto.due(expired + AUTO_SNAPSHOT_RETRY).is_none());
+        let sent = expired + AUTO_SNAPSHOT_RETRY * 2;
+        let recovered = auto.due(sent).expect("retried after a longer pause");
+        assert!(auto.applied(&recovered, 0, sent).is_none());
+        assert!(auto.due(sent + AUTO_SNAPSHOT_RETRY_MAX).is_none());
+
+        // An explicit refresh answered during the pause makes up for it.
+        let failed = auto.periodic(sent).unwrap();
+        assert!(auto.failed(&failed, sent));
+        assert!(auto.applied("explicit", 0, sent).is_none());
+        assert!(auto.due(sent + AUTO_SNAPSHOT_RETRY_MAX).is_none());
+    }
+
+    fn remote_at(revision: u64) -> RemoteSnapshot {
+        RemoteSnapshot {
+            revision,
+            observed_at: OffsetDateTime::now_utc(),
+            agents: Vec::new(),
+            panes: Vec::new(),
+            sessions: Vec::new(),
+            backends: Vec::new(),
+            pipeline_runs: Vec::new(),
+            owned_tasks: Vec::new(),
+            projects: tend::home_board::ProjectObservation::default(),
+        }
+    }
+
+    /// A connection whose requests end up in `requests`, never answered.
+    fn recorded_connection(requests: &Path) -> Connected {
+        // fd 3 keeps the output pipe open: its end would mean a closed relay.
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 3>&1; exec cat > \"$1\"", "sh"])
+            .arg(requests)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Connected {
+            stdin: child.stdin.take().unwrap(),
+            reader: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            stderr_task: tokio::spawn(async { String::new() }),
+            hello: decision_hello(FLEET_CAPABILITIES),
+            last_frame: Instant::now(),
+            decision_queues: HashMap::new(),
+            decision_reuse: DecisionQueueReuse::default(),
+            auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
+        }
+    }
+
+    /// The ids of the complete snapshot requests recorded so far.
+    fn recorded_snapshots(requests: &Path) -> Vec<String> {
+        std::fs::read_to_string(requests)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .filter_map(|line| match serde_json::from_str(line).unwrap() {
+                RelayRequest::Snapshot { request_id } => Some(request_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_ahead_keepalives_costs_one_trailing_scan() {
+        let task = host_task(HostAccessMode::Observe);
+        let mut host = base_host("dev", &task.config, true);
+        host.remote = Some(remote_at(0));
+        task.store.upsert_host(host).await;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let mut connected = recorded_connection(&requests);
+        let mut pending = HashMap::new();
+        let mut updates = task.store.subscribe();
+        let keepalive = |revision| RelayFrame::Keepalive {
+            revision,
+            observed_at: OffsetDateTime::now_utc(),
+            mailbox_revision: Some(revision),
+        };
+        let snapshot = |request_id: &str, revision| RelayFrame::Snapshot {
+            request_id: request_id.into(),
+            snapshot: remote_at(revision),
+            trusted_hubs: None,
+        };
+
+        let initial = connected.auto_snapshot.periodic(Instant::now()).unwrap();
+        send_auto_snapshot(&mut connected.stdin, Some(initial.clone()))
+            .await
+            .unwrap();
+        for revision in 1..=20 {
+            task.handle_frame(keepalive(revision), &mut connected, &mut pending)
+                .await
+                .unwrap();
+        }
+        // Every mailbox change still reaches readers and ends queue reuse.
+        assert_eq!(connected.decision_reuse.epoch, 20);
+        let mut mailbox = Vec::new();
+        while let Ok(update) = updates.try_recv() {
+            mailbox.extend(update.mailbox_revision);
+        }
+        assert_eq!(mailbox, (1..=20).collect::<Vec<u64>>());
+
+        // An explicit refresh answered meanwhile is not the scan in flight.
+        let (reply, refreshed) = oneshot::channel();
+        pending.insert(
+            "explicit".into(),
+            PendingRequest::new(PendingReply::Refresh(reply), Duration::from_secs(10)),
+        );
+        task.handle_frame(snapshot("explicit", 5), &mut connected, &mut pending)
+            .await
+            .unwrap();
+        assert!(refreshed.await.unwrap().is_ok());
+        let inflight = |connected: &Connected| {
+            connected
+                .auto_snapshot
+                .inflight
+                .as_ref()
+                .map(|scan| scan.id.clone())
+        };
+        assert_eq!(inflight(&connected), Some(initial.clone()));
+
+        task.handle_frame(snapshot(&initial, 10), &mut connected, &mut pending)
+            .await
+            .unwrap();
+        let trailing = inflight(&connected).expect("one trailing scan");
+        for revision in 21..=40 {
+            task.handle_frame(keepalive(revision), &mut connected, &mut pending)
+                .await
+                .unwrap();
+        }
+        task.handle_frame(snapshot(&trailing, 30), &mut connected, &mut pending)
+            .await
+            .unwrap();
+        assert_eq!(inflight(&connected), None);
+        assert_eq!(connected.auto_snapshot.wanted, Some(40));
+
+        let Connected {
+            mut child, stdin, ..
+        } = connected;
+        drop(stdin);
+        child.wait().await.unwrap();
+        assert_eq!(recorded_snapshots(&requests), [initial, trailing]);
+    }
+
+    #[tokio::test]
+    async fn a_host_known_to_be_ahead_is_not_online_until_a_snapshot_catches_up() {
+        let task = host_task(HostAccessMode::Observe);
+        let mut host = base_host("dev", &task.config, true);
+        host.remote = Some(remote_at(0));
+        task.store.upsert_host(host).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut connected = recorded_connection(&dir.path().join("requests"));
+        let mut pending = HashMap::new();
+        let snapshot = |request_id: &str, revision| RelayFrame::Snapshot {
+            request_id: request_id.into(),
+            snapshot: remote_at(revision),
+            trusted_hubs: None,
+        };
+
+        // A refused initial scan leaves a retry behind.
+        let initial = connected.auto_snapshot.periodic(Instant::now()).unwrap();
+        let refused = RelayFrame::Error {
+            request_id: initial,
+            code: "snapshot_failed".into(),
+            message: "busy".into(),
+        };
+        task.handle_frame(refused, &mut connected, &mut pending)
+            .await
+            .unwrap();
+        let retry_at = Instant::now() + AUTO_SNAPSHOT_RETRY;
+        let retry = connected.auto_snapshot.due(retry_at).expect("retried");
+
+        let keepalive = RelayFrame::Keepalive {
+            revision: 3,
+            observed_at: OffsetDateTime::now_utc(),
+            mailbox_revision: None,
+        };
+        task.handle_frame(keepalive, &mut connected, &mut pending)
+            .await
+            .unwrap();
+        // The second reply is the trailing scan's, stale as well.
+        let mut scan = Some(retry);
+        for revision in [1, 2] {
+            let id = scan.take().expect("a scan in flight");
+            task.handle_frame(snapshot(&id, revision), &mut connected, &mut pending)
+                .await
+                .unwrap();
+            let host = task.store.host_snapshot("dev").await.unwrap();
+            assert_eq!(host.remote.unwrap().revision, revision);
+            assert_eq!(host.state, FleetHostState::Degraded);
+            assert_eq!(host.error.as_deref(), Some(REMOTE_AHEAD));
+            scan = connected
+                .auto_snapshot
+                .inflight
+                .as_ref()
+                .map(|scan| scan.id.clone());
+        }
+        assert_eq!(scan, None);
+
+        // An explicit refresh is answered and settles it like any other.
+        let (reply, refreshed) = oneshot::channel();
+        pending.insert(
+            "explicit".into(),
+            PendingRequest::new(PendingReply::Refresh(reply), Duration::from_secs(10)),
+        );
+        task.handle_frame(snapshot("explicit", 3), &mut connected, &mut pending)
+            .await
+            .unwrap();
+        assert!(refreshed.await.unwrap().is_ok());
+        let host = task.store.host_snapshot("dev").await.unwrap();
+        assert_eq!(host.state, FleetHostState::Online);
+        assert_eq!(host.error, None);
+        let later = Instant::now() + AUTO_SNAPSHOT_RETRY_MAX;
+        assert!(connected.auto_snapshot.due(later).is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_refreshes_are_sent_while_a_background_scan_is_in_flight() {
+        let mut task = host_task(HostAccessMode::Observe);
+        let (commands, receiver) = mpsc::channel(4);
+        let (_stop, shutdown) = broadcast::channel(1);
+        task.commands = receiver;
+        task.shutdown = shutdown;
+        task.fleet.refresh_secs = 3600;
+        task.fleet.keepalive_secs = 3600;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let connected = recorded_connection(&requests);
+        let served = tokio::spawn(async move {
+            let mut desired = true;
+            task.serve_connection(connected, &mut desired).await
+        });
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            let (reply, receiver) = oneshot::channel();
+            let command = HostCommand {
+                expected_node: None,
+                operation: FleetOperation::Refresh,
+                reply,
+            };
+            assert!(commands.send(command).await.is_ok());
+            replies.push(receiver);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while recorded_snapshots(&requests).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the initial scan and both refreshes are sent");
+        let mut ids = recorded_snapshots(&requests);
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+
+        let (reply, _disconnected) = oneshot::channel();
+        let command = HostCommand {
+            expected_node: None,
+            operation: FleetOperation::Disconnect,
+            reply,
+        };
+        assert!(commands.send(command).await.is_ok());
+        served.await.unwrap().unwrap();
+        for reply in replies {
+            assert!(reply.await.unwrap().is_err(), "each waits for its own scan");
+        }
     }
 
     #[test]

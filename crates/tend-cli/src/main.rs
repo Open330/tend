@@ -22,6 +22,7 @@ mod external_cli;
 mod fleet_cli;
 mod fleet_sync;
 mod fleet_watch;
+mod health;
 mod help_groups;
 mod init;
 mod interactive_child;
@@ -498,6 +499,9 @@ enum Cmd {
         #[arg(long, requires = "observe")]
         self_test: bool,
     },
+    /// Compare recent collaboration traffic and errors with the period before.
+    /// Reads only the local audit ledger. See docs/HEALTH.md.
+    Health(health::Args),
     /// Start, stop, restart, or inspect the local tendd process.
     Daemon {
         #[command(subcommand)]

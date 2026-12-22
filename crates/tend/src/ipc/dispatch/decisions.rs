@@ -21,25 +21,33 @@ fn unchanged_extras(token: &str) -> usize {
 /// empty one, say) is sent plain, with no extras: a conditional reply could
 /// only grow the line. Callers already accept a full reply to a conditional
 /// read (older daemons send one) and recompute the token from it.
-fn conditional_queue(mut response: Response, if_unchanged: Option<&str>) -> Response {
+///
+/// The second value is the outcome for the audit ledger: whether the queue
+/// still matched the caller's validator, even when it was sent plain. `None`
+/// for an unconditional or failed read.
+fn conditional_queue(
+    mut response: Response,
+    if_unchanged: Option<&str>,
+) -> (Response, Option<bool>) {
     let Some(if_unchanged) = if_unchanged else {
-        return response;
+        return (response, None);
     };
     let Some(queue) = response.decision_queue.as_deref() else {
-        return response;
+        return (response, None);
     };
     let Some((queue_len, token)) = crate::decision_queue::sized_queue_token(queue) else {
-        return response;
+        return (response, None);
     };
+    let unchanged = token == if_unchanged;
     if r#","decision_queue":"#.len() + queue_len <= unchanged_extras(&token) {
-        return response;
+        return (response, Some(unchanged));
     }
-    if token == if_unchanged {
+    if unchanged {
         response.decision_queue = None;
         response.decision_queue_unchanged = true;
     }
     response.decision_queue_token = Some(token);
-    response
+    (response, Some(unchanged))
 }
 
 /// The ledger entry an operator's decision call leaves: a read of every
@@ -571,8 +579,13 @@ pub(super) async fn handle(
                     &response,
                 ));
             }
-            // After the audit, which records the read the same either way.
-            conditional_queue(response, if_unchanged.as_deref())
+            // After the audit entry, which describes the full read; only the
+            // conditional outcome is added to it.
+            let (response, unchanged) = conditional_queue(response, if_unchanged.as_deref());
+            if let Some(entry) = pending_audit.as_mut() {
+                entry.conditional_unchanged = unchanged;
+            }
+            response
         }
         body @ (RequestBody::DecisionKeepOnHost { .. }
         | RequestBody::DecisionSeenOnHost { .. }
@@ -1161,7 +1174,8 @@ mod conditional_queue_tests {
         let full_bytes = wire(&served(&queue));
 
         // Unchanged: only the token, a fraction of the full reply.
-        let same = conditional_queue(served(&queue), Some(&token));
+        let (same, outcome) = conditional_queue(served(&queue), Some(&token));
+        assert_eq!(outcome, Some(true));
         assert!(same.decision_queue.is_none() && same.decision_queue_unchanged);
         assert_eq!(same.decision_queue_token.as_deref(), Some(token.as_str()));
         let compact = wire(&same);
@@ -1173,14 +1187,16 @@ mod conditional_queue_tests {
         // Changed: the whole fresh queue with its new token.
         let mut changed = queue.clone();
         changed.unavailable.push("reviews".into());
-        let fresh = conditional_queue(served(&changed), Some(&token));
+        let (fresh, outcome) = conditional_queue(served(&changed), Some(&token));
+        assert_eq!(outcome, Some(false));
         assert!(!fresh.decision_queue_unchanged);
         assert_eq!(fresh.decision_queue.as_deref(), Some(&changed));
         assert_eq!(fresh.decision_queue_token, queue_token(&changed));
 
         // A stale or foreign validator never earns "unchanged".
         for stale in ["dq1:00000000000000000000000000000000", "", "garbage"] {
-            let reply = conditional_queue(served(&queue), Some(stale));
+            let (reply, outcome) = conditional_queue(served(&queue), Some(stale));
+            assert_eq!(outcome, Some(false));
             assert!(!reply.decision_queue_unchanged);
             assert_eq!(reply.decision_queue.as_deref(), Some(&queue));
             assert_eq!(reply.decision_queue_token.as_deref(), Some(token.as_str()));
@@ -1193,14 +1209,20 @@ mod conditional_queue_tests {
         let token = queue_token(&empty).expect("a token");
         let plain = serde_json::to_value(served(&empty)).unwrap();
         // Matching, stale or none: the reply is the plain one, never larger.
-        for held in [Some(token.as_str()), Some("dq1:other"), None] {
-            let reply = conditional_queue(served(&empty), held);
+        // The ledger still learns whether it matched.
+        for (held, unchanged) in [
+            (Some(token.as_str()), Some(true)),
+            (Some("dq1:other"), Some(false)),
+            (None, None),
+        ] {
+            let (reply, outcome) = conditional_queue(served(&empty), held);
+            assert_eq!(outcome, unchanged, "{held:?}");
             assert_eq!(serde_json::to_value(&reply).unwrap(), plain, "{held:?}");
             assert!(wire(&reply) <= wire(&served(&empty)));
         }
         // The caller's fallback still sees it as unchanged: the token of
         // the queue it received is the one it held.
-        let reply = conditional_queue(served(&empty), Some(&token));
+        let (reply, _) = conditional_queue(served(&empty), Some(&token));
         let got = reply.decision_queue.as_deref().expect("sent in full");
         let relayed =
             crate::fleet::FleetCommandResult::decision_queue_since(got.clone(), Some(&token));
@@ -1212,13 +1234,15 @@ mod conditional_queue_tests {
         let queue = assemble_queue(&[], &[], Vec::new(), 100);
         let token = queue_token(&queue).expect("a token");
         // No validator: byte-identical to what older clients decode.
-        let plain = conditional_queue(served(&queue), None);
+        let (plain, outcome) = conditional_queue(served(&queue), None);
+        assert_eq!(outcome, None);
         assert_eq!(
             serde_json::to_value(&plain).unwrap(),
             serde_json::to_value(served(&queue)).unwrap()
         );
         // A failed read never claims "unchanged".
-        let failed = conditional_queue(Response::err("denied"), Some(&token));
+        let (failed, outcome) = conditional_queue(Response::err("denied"), Some(&token));
+        assert_eq!(outcome, None);
         assert!(!failed.decision_queue_unchanged && failed.decision_queue_token.is_none());
     }
 

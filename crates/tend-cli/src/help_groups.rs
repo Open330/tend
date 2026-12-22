@@ -48,7 +48,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     (
         "Setup",
         &[
-            "init", "onboard", "doctor", "config", "upgrade", "daemon", "registry", "mcp",
+            "init", "onboard", "doctor", "health", "config", "upgrade", "daemon", "registry", "mcp",
         ],
     ),
 ];

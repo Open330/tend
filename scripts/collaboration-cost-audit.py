@@ -121,6 +121,25 @@ def count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def conditional_reads(row, reads):
+    """Return (samples, hits, unknown reads) for the reads a line stands for.
+
+    A single read's own flag is exact. A coalesced line is exact only with
+    valid `conditional_samples`/`conditional_hits`; otherwise all its reads are
+    unknown, since the flag describes only the last one. Failed reads have no
+    conditional outcome.
+    """
+    if row.get("ok") is False:
+        return 0, 0, 0
+    if reads > 1:
+        samples, hits = count(row.get("conditional_samples")), count(row.get("conditional_hits"))
+        if samples is not None and hits is not None and hits <= samples <= reads:
+            return samples, hits, 0
+        return 0, 0, reads
+    unchanged = row.get("conditional_unchanged")
+    return (1, int(unchanged), 0) if isinstance(unchanged, bool) else (0, 0, 0)
+
+
 def decision_read_route(row):
     """Route evidence recorded on the line itself, never inferred.
 
@@ -153,7 +172,10 @@ def new_decision_reads(operation):
             "records_straddling_since": 0, "calls_straddling_since": 0,
             "by_route": collections.Counter(), "via_fleet_surfaces": collections.Counter(),
             "by_client": collections.Counter(), "by_query_limit": collections.Counter(),
-            "conditional_records": 0, "conditional_unchanged_records": 0}
+            "conditional_records": 0, "conditional_unchanged_records": 0,
+            "conditional_logical_samples": 0, "conditional_logical_hits": 0,
+            "conditional_unknown_reads": 0, "conditional_unknown_records": 0,
+            "conditional_no_outcome_reads": 0}
 
 
 def add_decision_read(table, row, reads, since, at, client):
@@ -206,6 +228,12 @@ def add_decision_read(table, row, reads, since, at, client):
         # On a coalesced line the flag is the LAST read's only.
         entry["conditional_records"] += 1
         entry["conditional_unchanged_records"] += int(row["conditional_unchanged"])
+    samples, hits, unknown = conditional_reads(row, reads)
+    entry["conditional_logical_samples"] += samples
+    entry["conditional_logical_hits"] += hits
+    entry["conditional_unknown_reads"] += unknown
+    entry["conditional_unknown_records"] += int(unknown > 0)
+    entry["conditional_no_outcome_reads"] += reads - samples - unknown
 
 
 def finish_decision_reads(table):
@@ -295,6 +323,13 @@ def summarize(audit, sessions, since, repeat_seconds):
                 # extrapolate it to the reads a coalesced line stands for.
                 ipc_metrics[key]["conditional_samples"] += 1
                 ipc_metrics[key]["conditional_hits"] += int(row["conditional_unchanged"])
+            samples, hits, unknown = conditional_reads(row, reads)
+            if samples or reads > 1:
+                metrics = ipc_metrics[key]
+                metrics["conditional_logical_samples"] += samples
+                metrics["conditional_logical_hits"] += hits
+                metrics["conditional_unknown_reads"] += unknown
+                metrics["conditional_unknown_records"] += int(unknown > 0)
             if row.get("ok") is False:
                 ipc_failed[key] += reads
     stats = {}
@@ -371,7 +406,7 @@ def summarize(audit, sessions, since, repeat_seconds):
                     "Identical short-window results are candidates for review, not proven waste.",
                     "Only supplied session files are measured; provider caching/tokenization is unknown.",
                     "IPC shapes use recorded view, limit, status and scope; human_only and cursor/page position are not recorded.",
-                    "IPC conditional_samples/conditional_hits count ledger lines; a coalesced line records only its last read's flag, so the other reads' outcomes are unknown."],
+                    "IPC conditional_samples/conditional_hits count ledger lines by their flag, which on a coalesced line is only its last read's. conditional_logical_* count reads with an exact outcome; conditional_unknown_* are coalesced lines without valid per-read counts (legacy), never assumed hits or misses."],
         "audit_available": bool(ledgers),
         "audit_files": [str(path) for path in ledgers],
         "observed_from": observed_from.isoformat() if observed_from else None,
@@ -383,7 +418,8 @@ def summarize(audit, sessions, since, repeat_seconds):
             "logical_calls counts the reads a coalesced line stands for; physical_records counts ledger lines.",
             "Successful console decision reads are held for a 5-minute coalescing window: reads at the end of the window may not be written yet, and a line straddling `since` counts reads from before it (records_straddling_since).",
             "Coalesced byte totals are sums over the reads that reported them; *_records counts lines, not reads.",
-            "conditional_* counts lines; on a coalesced line the flag describes only its last read.",
+            "conditional_records/conditional_unchanged_records count lines; on a coalesced line the flag describes only its last read.",
+            "logical_calls = conditional_logical_samples + conditional_unknown_reads + conditional_no_outcome_reads. Unknown reads are on coalesced lines without valid per-read counts (legacy); no-outcome reads failed or recorded no conditional result, which is not proof of an unconditional request.",
             "by_route is via_fleet only when the line records it; relay_reported is the CLI's own unverified decision_relay claim, not daemon-observed routing; unrecorded is not proof of a local caller. by_client is the OS-observed client kind; caller pid and query_limit are never used as attribution.",
             "This section never reports error text, caller pids or Fleet controller/actor names."],
         "sessions_scanned": len(seen_files),
@@ -447,6 +483,11 @@ def main():
         if row["conditional_records"]:
             print(f"    conditional: {row['conditional_unchanged_records']} unchanged / "
                   f"{row['conditional_records']} lines")
+        if row["conditional_logical_samples"] or row["conditional_unknown_reads"]:
+            print(f"    conditional reads: {row['conditional_logical_hits']} unchanged / "
+                  f"{row['conditional_logical_samples']} exact; unknown coverage: "
+                  f"{row['conditional_unknown_reads']} reads / {row['conditional_unknown_records']} lines; "
+                  f"no outcome: {row['conditional_no_outcome_reads']} reads")
     if report["decision_reads"]:
         for caveat in report["decision_read_caveats"]:
             print(f"  Note: {caveat}")

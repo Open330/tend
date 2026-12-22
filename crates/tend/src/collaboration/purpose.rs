@@ -61,24 +61,25 @@ impl ProcessFence {
 
     /// Unknown liveness is not permission to type into a reused pane.
     pub fn is_current(&self) -> bool {
-        process_birth(self.pid).as_deref() == Some(self.birth.as_str())
+        self.exited_status() == Some(false)
     }
 
+    /// `None` when the process could not be observed: neither live nor exited.
     pub(crate) fn exited_status(&self) -> Option<bool> {
-        if let Some(birth) = process_birth(self.pid) {
-            Some(birth != self.birth)
-        } else if self.definitely_exited() {
-            Some(true)
-        } else {
-            None
+        match observe_process(self.pid) {
+            Some(process) => Some(process.exited || process.birth != self.birth),
+            None => self.pid_is_gone().then_some(true),
         }
+    }
+
+    /// Only positive evidence counts: a reaped or reused pid, or a zombie
+    /// with no thread left to run.
+    pub(crate) fn definitely_exited(&self) -> bool {
+        self.exited_status() == Some(true)
     }
 
     /// Missing birth data alone can mean an observation failure, not exit.
-    pub(crate) fn definitely_exited(&self) -> bool {
-        if let Some(birth) = process_birth(self.pid) {
-            return birth != self.birth;
-        }
+    fn pid_is_gone(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
             matches!(
@@ -253,16 +254,46 @@ fn parse_births(stdout: &str) -> std::collections::HashMap<u32, String> {
 #[cfg(all(unix, not(target_os = "linux")))]
 use crate::pid_liveness::pid_gone;
 
+struct ProcessObservation {
+    birth: String,
+    /// Proven to have no live thread although its pid still exists. Only
+    /// Linux reports this; elsewhere it is always false.
+    exited: bool,
+}
+
 fn process_birth(pid: u32) -> Option<String> {
+    observe_process(pid).map(|process| process.birth)
+}
+
+/// Start ticks and proven exit from one `/proc/<pid>/stat` read, so both
+/// describe the same process even if the pid is reused.
+///
+/// An unreaped process keeps its pid and start time. State alone does not
+/// prove exit: a leader is also `Z` while its other threads still run, and an
+/// `exec` from another thread briefly shows the old leader with 0 threads.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Option<(&str, bool)> {
+    // The command name may itself contain spaces and parentheses.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?;
+    let threads: u64 = fields.nth(16)?.parse().ok()?;
+    let ticks = fields.nth(1)?;
+    Some((ticks, matches!(state, "Z" | "X") && threads == 1))
+}
+
+fn observe_process(pid: u32) -> Option<ProcessObservation> {
     if pid == 0 {
         return None;
     }
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let ticks = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+        let (ticks, exited) = parse_proc_stat(&stat)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        Some(format!("{}:{ticks}", boot.trim()))
+        Some(ProcessObservation {
+            birth: format!("{}:{ticks}", boot.trim()),
+            exited,
+        })
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
@@ -271,15 +302,39 @@ fn process_birth(pid: u32) -> Option<String> {
             .output()
             .ok()?;
         let birth = String::from_utf8(output.stdout).ok()?;
-        (output.status.success() && !birth.trim().is_empty()).then(|| birth.trim().to_owned())
+        (output.status.success() && !birth.trim().is_empty()).then(|| ProcessObservation {
+            birth: birth.trim().to_owned(),
+            exited: false,
+        })
     }
     #[cfg(windows)]
     {
-        crate::process_snapshot::start_time(pid).map(|value| value.to_string())
+        crate::process_snapshot::start_time(pid).map(|value| ProcessObservation {
+            birth: value.to_string(),
+            exited: false,
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
         None
+    }
+}
+
+/// Wait for a killed, deliberately unreaped child to become a zombie. Reads
+/// the state directly so tests do not rely on the code they check.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn wait_for_zombie(pid: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        if stat.contains(") Z ") {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child did not become a zombie: {stat}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -921,6 +976,66 @@ mod tests {
         // The pane closed and the pid is gone: release must be able to prove it.
         assert!(fence.definitely_exited());
         assert_eq!(fence.exited_status(), Some(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreaped_zombie_is_definitely_exited() {
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Child(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let fence = ProcessFence::capture(child.0.id()).expect("a running child has a birth");
+        assert!(fence.is_current());
+        assert!(!fence.definitely_exited());
+        child.0.kill().unwrap();
+        wait_for_zombie(fence.pid);
+        // The pid and birth are still there; only the state shows the exit.
+        assert_eq!(process_birth(fence.pid).as_ref(), Some(&fence.birth));
+        assert!(fence.definitely_exited());
+        assert_eq!(fence.exited_status(), Some(true));
+        assert!(!fence.is_current());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_proves_exit_only_for_a_dead_leader_without_other_threads() {
+        let stat = |state: &str, threads: &str| {
+            format!(
+                "42 (a) Z 1 (b) {state} 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 777 0 0"
+            )
+        };
+        for (state, threads, exited) in [
+            ("Z", "1", true),
+            ("X", "1", true),
+            // The leader called pthread_exit; other threads still run.
+            ("Z", "2", false),
+            ("X", "2", false),
+            // The old leader during another thread's exec.
+            ("X", "0", false),
+            ("Z", "0", false),
+            ("S", "1", false),
+            ("R", "8", false),
+        ] {
+            assert_eq!(
+                parse_proc_stat(&stat(state, threads)),
+                Some(("777", exited)),
+                "{state} with {threads} threads"
+            );
+        }
+        // Unreadable evidence is unknown, never an exit.
+        assert_eq!(parse_proc_stat(&stat("Z", "?")), None);
+        assert_eq!(parse_proc_stat("42 (sleep) Z 1 42"), None);
+        assert_eq!(parse_proc_stat(""), None);
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]

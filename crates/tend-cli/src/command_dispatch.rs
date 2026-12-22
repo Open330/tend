@@ -380,6 +380,7 @@ pub(super) async fn main(args: Args) -> Result<()> {
             self_test,
         } => doctor::run_observe(&socket, config_path.as_deref(), verbose, self_test).await,
         Cmd::Doctor { verbose, .. } => doctor::run(socket, config_path.as_deref(), verbose).await,
+        Cmd::Health(health_args) => crate::health::run(&health_args, &cfg),
         Cmd::Daemon { action } => {
             daemon::run(action, &client, &socket, config_path.as_deref()).await
         }

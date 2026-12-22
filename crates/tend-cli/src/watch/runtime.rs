@@ -1,3 +1,5 @@
+use std::pin::Pin;
+
 use super::{
     append_human_interaction, apply_hello, apply_outcome_to_app, apply_rename,
     apply_startup_mailbox, ask_revision_updates, board_message_stale, board_screen, board_window,
@@ -26,8 +28,9 @@ use super::{
     SessionInfo, SortContext, Stdout, Terminal, WatchConfig, WatchLayout, WatchOpenTarget,
     WatchRow, WatchScreen, WatchView, WindowKey, WorkComposer, WorkRow, BOARD_COLLAB_INTERVAL,
     BOARD_REFRESH_INTERVAL, BOARD_STATS_INTERVAL, BOARD_WORKERS_INTERVAL, BOARD_WORKER_IDLE_SECS,
-    IDLE_REDRAW_INTERVAL, INPUT_POLL, OUTCOME_CAPACITY, POLL_INTERVAL, STREAMING_FALLBACK_INTERVAL,
-    SWARM_REDRAW_INTERVAL, TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
+    IDLE_REDRAW_INTERVAL, INPUT_POLL, OUTCOME_CAPACITY, POLL_INTERVAL, RESUBSCRIBE_MAX_DELAY,
+    RESUBSCRIBE_MIN_DELAY, STREAMING_FALLBACK_INTERVAL, SWARM_REDRAW_INTERVAL,
+    TREE_REDRAW_INTERVAL, WAKE_CAPACITY, WINDOW_CAPTURE_INTERVAL,
 };
 
 /// Restore the terminal to a sane state on drop.
@@ -178,7 +181,8 @@ fn apply_outcome_inner(app: &mut App, outcome: RefreshOutcome) {
                     sessions: app.sessions.clone(),
                     session_activity: app.session_activity.clone(),
                     pipeline_runs: app.pipeline_runs.clone(),
-                    error: app.last_error.clone(),
+                    // The daemon answered, so an earlier failure is over.
+                    error: None,
                 },
             );
         }
@@ -399,15 +403,47 @@ fn apply_single_agent_to_work(app: &mut App, agent: Agent) {
     })));
 }
 
+/// Every agent from the last applied refresh, including the paneless ones
+/// that `hide_paneless` keeps out of the rows.
+fn last_good_agents(app: &App) -> Vec<Agent> {
+    let mut agents = app.current_agents();
+    if app.watch_cfg.hide_paneless {
+        agents.extend(
+            app.topology
+                .unassigned_agents
+                .iter()
+                .filter(|agent| agent.pane.is_none() && agent.kind != AgentKind::Task)
+                .cloned(),
+        );
+    }
+    agents
+}
+
 fn apply_full(app: &mut App, full: FullRefresh) {
     let FullRefresh {
         agents: mut new_agents,
-        panes,
+        mut panes,
         sessions,
         session_activity,
         error,
-        pipeline_runs,
+        mut pipeline_runs,
     } = full;
+
+    // A failed read carries no daemon data, which is not the same as the
+    // daemon having none: keep the last good rows under the error line.
+    if error.is_some() {
+        if new_agents.is_empty() {
+            new_agents = last_good_agents(app);
+        }
+        // The sidebar keeps only panes with an agent, so its failed reads
+        // arrive without any.
+        if panes.is_empty() {
+            panes.clone_from(&app.panes);
+        }
+        if pipeline_runs.is_empty() {
+            pipeline_runs.clone_from(&app.pipeline_runs);
+        }
+    }
 
     app.last_error = error;
     app.pipeline_runs = pipeline_runs;
@@ -560,61 +596,208 @@ pub(super) async fn compute_refresh(
     RefreshOutcome::Full(full)
 }
 
+/// One subscribe attempt for [`refresh_task`]. Any failure (older daemon,
+/// socket unreachable, connection refused) leaves the task polling until its
+/// next attempt. The client bounds the handshake.
+pub(super) async fn connect_agent_changes(client: Client) -> Option<tend::ipc::TransitionStream> {
+    match client.subscribe_agent_changes().await {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            tracing::debug!(%error, "subscribe unavailable; polling until the next attempt");
+            None
+        }
+    }
+}
+
+/// The registry invalidation stream, reconnecting for as long as it is polled.
+struct AgentChanges<S, SFut> {
+    connect: S,
+    link: AgentChangesLink<SFut>,
+    retry_delay: Duration,
+}
+
+enum AgentChangesLink<SFut> {
+    Waiting(tokio::time::Instant),
+    Connecting(Pin<Box<SFut>>),
+    Live {
+        stream: tend::ipc::TransitionStream,
+        since: tokio::time::Instant,
+    },
+}
+
+enum AgentChangesEvent {
+    Connected,
+    Changed,
+    Lost,
+}
+
+impl<S, SFut> AgentChanges<S, SFut>
+where
+    S: FnMut() -> SFut,
+    SFut: Future<Output = Option<tend::ipc::TransitionStream>>,
+{
+    fn new(mut connect: S) -> Self {
+        let first = Box::pin(connect());
+        Self {
+            connect,
+            link: AgentChangesLink::Connecting(first),
+            retry_delay: RESUBSCRIBE_MIN_DELAY,
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self.link, AgentChangesLink::Live { .. })
+    }
+
+    /// Dropping this future keeps the pending handshake or retry deadline, so
+    /// `select!` can serve ticks and wakes without restarting either.
+    async fn next(&mut self) -> AgentChangesEvent {
+        loop {
+            match &mut self.link {
+                AgentChangesLink::Waiting(until) => {
+                    tokio::time::sleep_until(*until).await;
+                    self.link = AgentChangesLink::Connecting(Box::pin((self.connect)()));
+                }
+                AgentChangesLink::Connecting(attempt) => {
+                    let connected = attempt.as_mut().await;
+                    if let Some(stream) = connected {
+                        self.link = AgentChangesLink::Live {
+                            stream,
+                            since: tokio::time::Instant::now(),
+                        };
+                        return AgentChangesEvent::Connected;
+                    }
+                    self.schedule_retry();
+                }
+                AgentChangesLink::Live { stream, since } => {
+                    let since = *since;
+                    let change = stream.recv_change().await;
+                    if matches!(change, Ok(Some(()))) {
+                        return AgentChangesEvent::Changed;
+                    }
+                    // Closed, or a parse/IO error. Only a stream that lasted
+                    // resets the delay: a daemon that accepts and then drops
+                    // every subscription must still be backed off.
+                    if since.elapsed() >= RESUBSCRIBE_MAX_DELAY {
+                        self.retry_delay = RESUBSCRIBE_MIN_DELAY;
+                    }
+                    self.schedule_retry();
+                    return AgentChangesEvent::Lost;
+                }
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self) {
+        self.link = AgentChangesLink::Waiting(tokio::time::Instant::now() + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+    }
+}
+
+/// The early full refresh owed after a failed one while streaming. The pushed
+/// change that asked for it is already consumed, and the next tick may be a
+/// whole `STREAMING_FALLBACK_INTERVAL` away. While polling, the tick is
+/// already the retry.
+struct RefreshRetry {
+    due_at: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl RefreshRetry {
+    fn new() -> Self {
+        Self {
+            due_at: None,
+            delay: RESUBSCRIBE_MIN_DELAY,
+        }
+    }
+
+    /// Resolves once the pending retry is due; never while none is pending.
+    async fn due(&self) {
+        match self.due_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Owe one retry. A pending one keeps its deadline, so a burst of failing
+    /// changes can neither postpone it nor add more.
+    fn schedule(&mut self) {
+        if self.due_at.is_none() {
+            self.due_at = Some(tokio::time::Instant::now() + self.delay);
+            self.delay = (self.delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+        }
+    }
+
+    /// Settle the retry against a full refresh's result.
+    fn record_full(&mut self, outcome: &RefreshOutcome, streaming: bool) {
+        let failed = matches!(outcome, RefreshOutcome::Full(full) if full.error.is_some());
+        if !failed {
+            *self = Self::new();
+        } else if streaming {
+            self.schedule();
+        }
+    }
+}
+
+/// A refresh tick whose first firing is one full `period` away.
+fn refresh_interval(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    // If a refresh runs longer than one tick (slow daemon, slow tmux),
+    // don't pile up backlog ticks — skip them.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick
+}
+
 /// Background task that owns its own `Client` clone and produces refresh
-/// outcomes on a 500 ms tick or whenever the input loop sends a wake
-/// request. The task exits cleanly when *either* end of either channel
-/// closes — main drops `wake_tx` to signal shutdown.
+/// outcomes on a periodic tick, on a registry change, or whenever the input
+/// loop sends a wake request. The task exits cleanly when *either* end of
+/// either channel closes — main drops `wake_tx` to signal shutdown.
+///
+/// While subscribed, pushed changes handle the common case and the slow tick
+/// reconciles topology and missed updates. While not (connecting, refused or
+/// disconnected), the 500 ms tick keeps the view current and `connect` is
+/// retried with backoff. A refresh that fails while subscribed is retried
+/// ahead of the slow tick, see [`RefreshRetry`].
 ///
 /// Generic over the fetcher so unit tests can swap in a closure that
 /// returns a canned `RefreshOutcome` without touching tmux or the daemon.
-pub(super) async fn refresh_task<F, Fut, S, A, AFut>(
+pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
     mut fetch: F,
     mut fetch_activity: A,
     mut wake: mpsc::Receiver<()>,
     out: mpsc::Sender<RefreshOutcome>,
-    sub_init: S,
+    connect: S,
 ) where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = RefreshOutcome> + Send,
-    S: Future<Output = Option<tend::ipc::TransitionStream>> + Send + 'static,
+    S: FnMut() -> SFut + Send + 'static,
+    SFut: Future<Output = Option<tend::ipc::TransitionStream>> + Send + 'static,
     A: FnMut() -> AFut + Send + 'static,
     AFut: Future<Output = Option<Vec<Agent>>> + Send,
 {
-    // Acquire the streaming subscription as the first thing the
-    // background task does — `run` doesn't await it any more, so the
-    // popup gets to paint its empty frame before we pay this latency.
-    // `None` falls back to historical polling.
-    let mut sub = sub_init.await;
-
-    // When we have a streaming subscription, push updates handle the
-    // common case with a bounded 100 ms coalescing delay. The polling
-    // tick reconciles topology and any missed updates. Without the
-    // subscription we fall back to the historical 500 ms cadence so
-    // the watch still updates against an old daemon.
-    let interval_dur = if sub.is_some() {
-        STREAMING_FALLBACK_INTERVAL
-    } else {
-        POLL_INTERVAL
-    };
-    let mut tick = tokio::time::interval(interval_dur);
-    // If a refresh runs longer than one tick (slow daemon, slow tmux),
-    // don't pile up backlog ticks — skip them.
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // The first `tick()` fires immediately. We don't want a duplicate
-    // refresh right after the priming snapshot in `run`, so consume it.
-    tick.tick().await;
+    let mut changes = AgentChanges::new(connect);
+    let mut tick = refresh_interval(POLL_INTERVAL);
+    // The view may predate the next subscription, so changes made in between
+    // were never pushed: reconcile fully once connected.
+    let mut reconcile_on_connect = false;
+    let mut retry = RefreshRetry::new();
 
     loop {
-        // Reduce subscribe-arm noise: the `if sub.is_some()` guard
-        // on the select branch keeps the helper out of the wait set
-        // entirely when we don't have a stream — `pending()` would
-        // never resolve but tokio still polls it once per loop, which
-        // would burn a tiny bit of CPU and obscure traces.
         tokio::select! {
             _ = tick.tick() => {
+                reconcile_on_connect |= !changes.is_live();
                 // Periodic full sync — catches up after lagged drops
                 // or any state we missed via the push stream.
                 let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
+                if out.send(outcome).await.is_err() {
+                    return;
+                }
+            }
+            () = retry.due() => {
+                retry.due_at = None;
+                let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
                 if out.send(outcome).await.is_err() {
                     return;
                 }
@@ -624,38 +807,43 @@ pub(super) async fn refresh_task<F, Fut, S, A, AFut>(
                 if req.is_none() {
                     return;
                 }
+                reconcile_on_connect |= !changes.is_live();
                 // User-triggered (`r` key, or the priming wake from
                 // `run`) → also a full sync.
                 let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
                 if out.send(outcome).await.is_err() {
                     return;
                 }
             }
-            res = recv_agent_change(&mut sub), if sub.is_some() => {
-                if res.is_some() {
+            event = changes.next() => match event {
+                AgentChangesEvent::Changed => {
                     if let Some(agents) = fetch_activity().await {
                         if out.send(RefreshOutcome::Agents(agents)).await.is_err() {
                             return;
                         }
+                    } else {
+                        retry.schedule();
                     }
-                } else {
-                    // Daemon closed the stream OR parse/IO error.
-                    // Drop the subscription and continue with pure
-                    // polling so the user keeps a working (if
-                    // higher-latency) view.
-                    sub = None;
-                    tick = tokio::time::interval(POLL_INTERVAL);
-                    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                    tick.tick().await;
+                }
+                AgentChangesEvent::Connected => {
+                    if std::mem::take(&mut reconcile_on_connect) {
+                        let outcome = fetch().await;
+                        retry.record_full(&outcome, changes.is_live());
+                        if out.send(outcome).await.is_err() {
+                            return;
+                        }
+                    }
+                    tick = refresh_interval(STREAMING_FALLBACK_INTERVAL);
+                }
+                AgentChangesEvent::Lost => {
+                    reconcile_on_connect = true;
+                    retry = RefreshRetry::new();
+                    tick = refresh_interval(POLL_INTERVAL);
                 }
             }
         }
     }
-}
-
-/// Await a compact invalidation; a closed/failed stream enables fallback polling.
-async fn recv_agent_change(sub: &mut Option<tend::ipc::TransitionStream>) -> Option<()> {
-    sub.as_mut()?.recv_change().await.ok().flatten()
 }
 
 /// Resolve the server identity that owns the invoking pane. This is kept as a
@@ -806,19 +994,6 @@ pub async fn run(
     let (window_capture_tx, mut window_capture_rx) = mpsc::channel::<CapturedWindow>(1);
     let mut window_capture_task: Option<(WindowKey, tokio::task::JoinHandle<()>)> = None;
 
-    // Subscribe lazily inside the refresh task so its `await` doesn't
-    // block the first paint. Falls back to polling on any error
-    // (older daemon, socket unreachable, connection refused).
-    let subscription_init = async move {
-        match sub_client.subscribe_agent_changes().await {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::debug!(error = %e, "subscribe unavailable; falling back to polling");
-                None
-            }
-        }
-    };
-
     let activity_client = client.clone();
     let bg = tokio::spawn(refresh_task(
         move || {
@@ -833,7 +1008,7 @@ pub async fn run(
         },
         wake_rx,
         outcome_tx,
-        subscription_init,
+        move || connect_agent_changes(sub_client.clone()),
     ));
 
     // Force the priming refresh immediately so the empty frame above

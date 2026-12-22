@@ -22,7 +22,7 @@ async fn wake_request_drives_a_refresh_outcome() {
         || async { None },
         wake_rx,
         out_tx,
-        async { None },
+        || async { None },
     ));
 
     // The 500 ms tick is paused; force the wake path.
@@ -99,12 +99,11 @@ async fn periodic_tick_drives_a_refresh_outcome() {
         || async { None },
         wake_rx,
         out_tx,
-        async { None },
+        || async { None },
     ));
 
-    // Time is paused; advance past one full POLL_INTERVAL so the
-    // interval fires its second tick (the first is consumed inside
-    // refresh_task before the loop).
+    // Time is paused; the first tick lands one full POLL_INTERVAL after
+    // refresh_task starts.
     tokio::time::advance(POLL_INTERVAL + Duration::from_millis(50)).await;
     let outcome = out_rx.recv().await.expect("refresh outcome on tick");
     let RefreshOutcome::Full(full) = outcome else {
@@ -150,6 +149,7 @@ async fn streaming_activity_refresh_is_event_driven() {
     let count = full_calls.clone();
     let (wake_tx, wake_rx) = mpsc::channel(1);
     let (out_tx, mut out_rx) = mpsc::channel(1);
+    let mut stream = Some(stream);
     let task = tokio::spawn(refresh_task(
         move || {
             count.fetch_add(1, Ordering::SeqCst);
@@ -164,7 +164,7 @@ async fn streaming_activity_refresh_is_event_driven() {
         },
         wake_rx,
         out_tx,
-        async move { Some(stream) },
+        move || std::future::ready(stream.take()),
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(1100), out_rx.recv())
@@ -184,6 +184,486 @@ async fn streaming_activity_refresh_is_event_driven() {
     drop(wake_tx);
     task.await.unwrap();
     server.abort();
+}
+
+/// One real subscribe handshake answered with `ack`. The daemon's write half
+/// pushes changes; dropping it ends the stream.
+async fn agent_changes_handshake(
+    ack: &str,
+) -> (
+    Option<tend::ipc::TransitionStream>,
+    tend::transport::WriteHalf,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent-changes.sock");
+    let listener = tend::transport::Listener::bind(&socket).unwrap();
+    let daemon = async {
+        let (reader, mut writer) = listener.accept().await.unwrap().into_split();
+        let mut reader = BufReader::new(reader);
+        for reply in ["{\"ok\":true}", ack] {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        writer
+    };
+    tokio::join!(connect_agent_changes(Client::new(socket.clone())), daemon)
+}
+
+/// What `compute_refresh` reports when the daemon read fails.
+fn failed_outcome(panes: Vec<PaneInfo>) -> RefreshOutcome {
+    RefreshOutcome::Full(FullRefresh {
+        agents: vec![],
+        panes,
+        sessions: vec![],
+        session_activity: vec![],
+        pipeline_runs: vec![],
+        error: Some(DaemonError {
+            self_describing: false,
+            message: "boom".into(),
+        }),
+    })
+}
+
+type Instants = std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+/// How long each scripted handshake takes. Off the 500 ms polling grid, so a
+/// reconcile on connect cannot be mistaken for a tick.
+const SCRIPTED_HANDSHAKE: Duration = Duration::from_millis(150);
+
+/// `refresh_task` on scripted subscribe results; attempts past the script are
+/// refused.
+struct ScriptedRefresh {
+    attempts: Instants,
+    fulls: Instants,
+    activities: Instants,
+    wake: mpsc::Sender<()>,
+    out: mpsc::Receiver<RefreshOutcome>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScriptedRefresh {
+    fn spawn(script: Vec<Option<tend::ipc::TransitionStream>>) -> Self {
+        Self::spawn_with(script, |_| false, Some(Vec::new()))
+    }
+
+    /// `full_fails` is asked with each full refresh's index; `activity` is
+    /// what every activity read returns.
+    fn spawn_with(
+        script: Vec<Option<tend::ipc::TransitionStream>>,
+        full_fails: impl Fn(usize) -> bool + Send + 'static,
+        activity: Option<Vec<Agent>>,
+    ) -> Self {
+        let attempts = Instants::default();
+        let fulls = Instants::default();
+        let activities = Instants::default();
+        let (wake, wake_rx) = mpsc::channel(WAKE_CAPACITY);
+        let (out_tx, out) = mpsc::channel(OUTCOME_CAPACITY);
+        let (attempt_log, full_log) = (attempts.clone(), fulls.clone());
+        let activity_log = activities.clone();
+        let mut script = script.into_iter();
+        let task = tokio::spawn(refresh_task(
+            move || {
+                let mut log = full_log.lock().unwrap();
+                let outcome = if full_fails(log.len()) {
+                    failed_outcome(vec![])
+                } else {
+                    outcome_with_marker("full")
+                };
+                log.push(tokio::time::Instant::now());
+                std::future::ready(outcome)
+            },
+            move || {
+                activity_log
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                std::future::ready(activity.clone())
+            },
+            wake_rx,
+            out_tx,
+            move || {
+                attempt_log
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                let result = script.next().flatten();
+                async move {
+                    tokio::time::sleep(SCRIPTED_HANDSHAKE).await;
+                    result
+                }
+            },
+        ));
+        Self {
+            attempts,
+            fulls,
+            activities,
+            wake,
+            out,
+            task,
+        }
+    }
+
+    /// Push one change and return when its activity read ran. The short steps
+    /// keep the paused clock from jumping to a later tick before the socket
+    /// delivers the change.
+    async fn push_change(
+        &mut self,
+        daemon: &mut tend::transport::WriteHalf,
+    ) -> tokio::time::Instant {
+        use tokio::io::AsyncWriteExt;
+        let before = self.activities.lock().unwrap().len();
+        daemon
+            .write_all(b"{\"event\":\"agents_changed\"}\n")
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            self.run_for(Duration::from_millis(10)).await;
+            if let Some(at) = self.activities.lock().unwrap().get(before) {
+                return *at;
+            }
+        }
+        panic!("the pushed change was never read");
+    }
+
+    /// Drain outcomes for `duration` of paused time.
+    async fn run_for(&mut self, duration: Duration) {
+        let _ = tokio::time::timeout(duration, async { while self.out.recv().await.is_some() {} })
+            .await;
+    }
+
+    fn attempts(&self) -> Vec<tokio::time::Instant> {
+        self.attempts.lock().unwrap().clone()
+    }
+
+    fn fulls_between(&self, from: tokio::time::Instant, to: tokio::time::Instant) -> usize {
+        let fulls = self.fulls.lock().unwrap();
+        fulls.iter().filter(|at| **at >= from && **at < to).count()
+    }
+
+    async fn quit(self) {
+        drop(self.wake);
+        drop(self.out);
+        tokio::time::timeout(Duration::from_millis(100), self.task)
+            .await
+            .expect("quit must not wait for the subscription")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn refused_subscribe_attempts_report_no_stream() {
+    let (stream, _daemon) =
+        agent_changes_handshake("{\"ok\":false,\"error\":\"unsupported\"}").await;
+    assert!(stream.is_none(), "a rejection is a failed attempt");
+    let dir = tempfile::tempdir().unwrap();
+    let absent = Client::new(dir.path().join("absent.sock"));
+    assert!(connect_agent_changes(absent).await.is_none());
+}
+
+#[tokio::test]
+async fn refused_first_subscription_polls_backs_off_and_recovers() {
+    let (stream, _daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    assert!(stream.is_some());
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn(vec![None, None, None, stream]);
+    refresh.run_for(Duration::from_secs(20)).await;
+
+    let attempts = refresh.attempts();
+    assert_eq!(attempts.len(), 4, "a live stream needs no retries");
+    for (pair, seconds) in attempts.windows(2).zip([1, 2, 4]) {
+        let waited = pair[1] - pair[0];
+        let expected = SCRIPTED_HANDSHAKE + Duration::from_secs(seconds);
+        assert!(waited >= expected, "waited {waited:?}");
+        assert!(waited < expected + POLL_INTERVAL, "waited {waited:?}");
+    }
+    let connected = attempts[3] + SCRIPTED_HANDSHAKE;
+    assert!(
+        refresh.fulls_between(attempts[0], connected) >= 10,
+        "polling continues while the subscription is down"
+    );
+    let reconciled = connected + Duration::from_millis(50);
+    assert_eq!(
+        refresh.fulls_between(connected, reconciled),
+        1,
+        "recovery reconciles fully at once"
+    );
+    let next_tick = connected + STREAMING_FALLBACK_INTERVAL;
+    assert_eq!(
+        refresh.fulls_between(reconciled, next_tick),
+        0,
+        "recovery ends the 500 ms polling"
+    );
+    assert_eq!(
+        refresh.fulls_between(next_tick, next_tick + Duration::from_millis(50)),
+        1,
+        "the slow topology tick is back"
+    );
+    refresh.quit().await;
+}
+
+#[tokio::test]
+async fn lost_subscription_polls_then_streams_again() {
+    use tokio::io::AsyncWriteExt;
+    let (first, first_daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    let (second, mut second_daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn(vec![first, second]);
+    refresh.run_for(Duration::from_secs(2)).await;
+    assert_eq!(refresh.attempts().len(), 1);
+
+    let lost = tokio::time::Instant::now();
+    drop(first_daemon);
+    refresh.run_for(Duration::from_secs(10)).await;
+    let attempts = refresh.attempts();
+    assert_eq!(attempts.len(), 2, "a lost stream is replaced once");
+    assert!(attempts[1] >= lost + RESUBSCRIBE_MIN_DELAY);
+    assert!(
+        refresh.fulls_between(lost, attempts[1]) >= 1,
+        "polling covers the gap"
+    );
+    let connected = attempts[1] + SCRIPTED_HANDSHAKE;
+    assert_eq!(
+        refresh.fulls_between(connected, connected + Duration::from_millis(50)),
+        1,
+        "changes missed during the gap are reconciled at once"
+    );
+
+    second_daemon
+        .write_all(b"{\"event\":\"agents_changed\"}\n")
+        .await
+        .unwrap();
+    let pushed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let RefreshOutcome::Agents(_) = refresh.out.recv().await.unwrap() {
+                break;
+            }
+        }
+    });
+    pushed.await.expect("the new stream delivers changes");
+    refresh.quit().await;
+}
+
+/// A daemon that accepts and at once drops every subscription must not turn
+/// recovery into a reconnect-and-reconcile loop.
+#[tokio::test]
+async fn short_lived_subscriptions_keep_backing_off() {
+    let mut script = Vec::new();
+    for _ in 0..4 {
+        let (stream, daemon) = agent_changes_handshake("{\"ok\":true}").await;
+        assert!(stream.is_some());
+        drop(daemon);
+        script.push(stream);
+    }
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn(script);
+    refresh.run_for(Duration::from_secs(200)).await;
+
+    let attempts = refresh.attempts();
+    assert!(attempts.len() >= 8, "retries never stop: {attempts:?}");
+    for (pair, seconds) in attempts.windows(2).zip([1, 2, 4, 8, 16, 30, 30]) {
+        let waited = pair[1] - pair[0];
+        assert!(
+            waited >= Duration::from_secs(seconds),
+            "retried after {waited:?}, expected at least {seconds}s"
+        );
+    }
+    refresh.quit().await;
+}
+
+/// Slack for timer rounding when matching a refresh to its deadline.
+const TIMER_SLACK: Duration = Duration::from_millis(50);
+
+/// The pushed change is consumed by the failed read, so the task itself must
+/// come back for it, and keep backing off until a refresh succeeds.
+#[tokio::test]
+async fn failed_activity_read_is_retried_until_a_refresh_succeeds() {
+    let (stream, mut daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn_with(vec![stream], |call| call == 0, None);
+    refresh.run_for(Duration::from_millis(200)).await;
+    let failed = refresh.push_change(&mut daemon).await;
+    refresh.run_for(Duration::from_secs(8)).await;
+
+    let first = failed + Duration::from_secs(1);
+    let second = first + Duration::from_secs(2);
+    assert_eq!(refresh.fulls_between(failed, first), 0, "no tight loop");
+    assert_eq!(refresh.fulls_between(first, first + TIMER_SLACK), 1);
+    assert_eq!(refresh.fulls_between(first + TIMER_SLACK, second), 0);
+    assert_eq!(refresh.fulls_between(second, second + TIMER_SLACK), 1);
+    let next_tick = refresh.attempts()[0] + SCRIPTED_HANDSHAKE + STREAMING_FALLBACK_INTERVAL;
+    assert_eq!(
+        refresh.fulls_between(second + TIMER_SLACK, next_tick),
+        0,
+        "a successful refresh ends the retries"
+    );
+    refresh.quit().await;
+}
+
+#[tokio::test]
+async fn failed_reconcile_on_connect_is_retried_before_the_slow_tick() {
+    let (stream, _daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    tokio::time::pause();
+    // Polls at 0.5 s and 1 s succeed; the reconcile at 1.3 s fails.
+    let mut refresh = ScriptedRefresh::spawn_with(vec![None, stream], |call| call == 2, None);
+    refresh.run_for(Duration::from_secs(5)).await;
+
+    let connected = refresh.attempts()[1] + SCRIPTED_HANDSHAKE;
+    let retried = connected + Duration::from_secs(1);
+    assert_eq!(
+        refresh.fulls_between(connected, connected + TIMER_SLACK),
+        1,
+        "the failing reconcile"
+    );
+    assert_eq!(refresh.fulls_between(connected + TIMER_SLACK, retried), 0);
+    assert_eq!(refresh.fulls_between(retried, retried + TIMER_SLACK), 1);
+    refresh.quit().await;
+}
+
+#[tokio::test]
+async fn persistent_refresh_failure_backs_off_and_still_quits() {
+    let (stream, mut daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn_with(vec![stream], |_| true, None);
+    refresh.run_for(Duration::from_millis(200)).await;
+    let failed = refresh.push_change(&mut daemon).await;
+    refresh.run_for(Duration::from_secs(60)).await;
+
+    // Slow ticks every 5 s, plus retries after 1, 2, 4, 8 and 16 s.
+    let fulls = refresh.fulls_between(failed, failed + Duration::from_secs(60));
+    assert!((14..=20).contains(&fulls), "{fulls} refreshes in 60 s");
+    refresh.quit().await;
+}
+
+#[tokio::test]
+async fn wake_is_served_during_a_pending_retry_and_settles_it() {
+    let (stream, mut daemon) = agent_changes_handshake("{\"ok\":true}").await;
+    tokio::time::pause();
+    let mut refresh = ScriptedRefresh::spawn_with(vec![stream], |_| false, None);
+    refresh.run_for(Duration::from_millis(200)).await;
+    let failed = refresh.push_change(&mut daemon).await;
+    refresh.wake.try_send(()).unwrap();
+    refresh.run_for(Duration::from_secs(3)).await;
+
+    let retry = failed + Duration::from_secs(1);
+    assert_eq!(refresh.fulls_between(failed, retry), 1, "served at once");
+    assert_eq!(
+        refresh.fulls_between(retry, retry + Duration::from_secs(1)),
+        0,
+        "a successful wake leaves nothing to retry"
+    );
+    refresh.quit().await;
+}
+
+#[test]
+fn failed_refresh_keeps_the_last_good_agents_until_the_daemon_answers() {
+    let agent = |session: &str, pane: Option<&str>| {
+        fake_agent(
+            session,
+            pane,
+            AgentKind::ClaudeCode,
+            AgentState::Working,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let sessions = |app: &App| -> Vec<String> {
+        app.current_agents()
+            .into_iter()
+            .map(|agent| agent.session_id)
+            .collect()
+    };
+    let mut app = App::new();
+    app.watch_cfg.hide_paneless = true;
+
+    apply_outcome(&mut app, failed_outcome(vec![]));
+    assert!(app.rows.is_empty(), "nothing good to keep yet");
+    assert!(app.last_error.is_some());
+
+    let pane = fake_pane("%1", "main", 0, 0, "claude");
+    apply_outcome(
+        &mut app,
+        RefreshOutcome::Full(FullRefresh {
+            agents: vec![agent("s1", Some("%1")), agent("hidden", None)],
+            panes: vec![pane.clone()],
+            sessions: vec![],
+            session_activity: vec![],
+            pipeline_runs: vec![],
+            error: None,
+        }),
+    );
+    assert!(app.last_error.is_none());
+
+    // Twice: the retained state must survive repeated failures.
+    for _ in 0..2 {
+        let panes = vec![pane.clone(), fake_pane("%2", "side", 0, 0, "vim")];
+        apply_outcome(&mut app, failed_outcome(panes));
+        assert_eq!(sessions(&app), ["s1"]);
+        assert_eq!(app.paneless_hidden, 1, "hidden agents are kept too");
+        assert_eq!(app.panes.len(), 2, "the pane inventory stays fresh");
+        assert_eq!(app.last_error.as_ref().unwrap().message, "boom");
+    }
+    apply_outcome(&mut app, failed_outcome(vec![]));
+    assert_eq!(app.panes.len(), 2, "a failure without panes keeps them");
+
+    apply_outcome(
+        &mut app,
+        RefreshOutcome::Agents(vec![agent("s2", Some("%1"))]),
+    );
+    assert_eq!(sessions(&app), ["s2"], "a good read replaces kept rows");
+    assert!(app.last_error.is_none(), "and clears the error");
+
+    apply_outcome(&mut app, RefreshOutcome::Agents(vec![]));
+    assert!(sessions(&app).is_empty(), "a good empty read is believed");
+}
+
+/// A daemon that accepts but never answers the handshake must not hold back
+/// ticks, wakes or quit, and quitting drops the attempt.
+#[tokio::test(start_paused = true)]
+async fn pending_handshake_blocks_neither_refresh_nor_quit() {
+    use std::sync::Arc;
+    let attempt = Arc::new(());
+    let held = attempt.clone();
+    let (wake_tx, wake_rx) = mpsc::channel(WAKE_CAPACITY);
+    let (out_tx, mut out_rx) = mpsc::channel(OUTCOME_CAPACITY);
+    let mut connects = 0;
+    let task = tokio::spawn(refresh_task(
+        || async { outcome_with_marker("full") },
+        || async { None },
+        wake_rx,
+        out_tx,
+        move || {
+            connects += 1;
+            assert_eq!(connects, 1, "ticks and wakes must not restart the attempt");
+            let held = held.clone();
+            async move {
+                std::future::pending::<()>().await;
+                // Keeps `held` captured until the pending attempt is dropped.
+                drop(held);
+                None
+            }
+        },
+    ));
+
+    let started = tokio::time::Instant::now();
+    wake_tx.try_send(()).unwrap();
+    assert!(out_rx.recv().await.is_some());
+    assert!(started.elapsed() < POLL_INTERVAL, "the wake is served now");
+    assert!(out_rx.recv().await.is_some(), "polling still runs");
+    assert_eq!(Arc::strong_count(&attempt), 3, "the handshake is pending");
+
+    drop(wake_tx);
+    tokio::time::timeout(Duration::from_millis(100), task)
+        .await
+        .expect("quit must not wait for the handshake")
+        .unwrap();
+    assert_eq!(Arc::strong_count(&attempt), 1, "quit drops the handshake");
 }
 
 // ---- detail row -------------------------------------------------------

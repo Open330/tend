@@ -194,6 +194,15 @@ pub struct CollaborationAuditEntry {
     /// Largest single `response_bytes` among the coalesced reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<usize>,
+    /// How many of the coalesced reads recorded a `conditional_unchanged`
+    /// flag (which itself keeps only the last read's). Present, possibly `0`,
+    /// on every coalesced line written since the counter existed; absent on a
+    /// coalesced line means unknown, and on a single read means use the flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_samples: Option<u64>,
+    /// How many of `conditional_samples` were unchanged; present with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_hits: Option<u64>,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -323,6 +332,8 @@ impl CollaborationAuditContext {
             coalesced_reads: None,
             first_at: None,
             max_response_bytes: None,
+            conditional_samples: None,
+            conditional_hits: None,
             ok: error.is_none(),
             error: error.map(str::to_string),
         }
@@ -521,7 +532,18 @@ fn open_read(mut entry: CollaborationAuditEntry) -> CollaborationAuditEntry {
     entry.coalesced_reads = Some(1);
     entry.first_at = Some(entry.at);
     entry.max_response_bytes = entry.response_bytes;
+    let (samples, hits) = conditional_counts(&entry);
+    entry.conditional_samples = Some(samples);
+    entry.conditional_hits = Some(hits);
     entry
+}
+
+/// One read's contribution to `conditional_samples` and `conditional_hits`.
+fn conditional_counts(read: &CollaborationAuditEntry) -> (u64, u64) {
+    (
+        u64::from(read.conditional_unchanged.is_some()),
+        u64::from(read.conditional_unchanged == Some(true)),
+    )
 }
 
 fn merge_read(open: &mut CollaborationAuditEntry, entry: &CollaborationAuditEntry) {
@@ -535,6 +557,9 @@ fn merge_read(open: &mut CollaborationAuditEntry, entry: &CollaborationAuditEntr
     open.at = open.at.max(entry.at);
     open.result_count = entry.result_count;
     open.conditional_unchanged = entry.conditional_unchanged;
+    let (samples, hits) = conditional_counts(entry);
+    sum(&mut open.conditional_samples, Some(samples));
+    sum(&mut open.conditional_hits, Some(hits));
     open.max_response_bytes = open.max_response_bytes.max(entry.response_bytes);
     sum(&mut open.response_bytes, entry.response_bytes);
     sum(&mut open.request_bytes, entry.request_bytes);
@@ -571,6 +596,8 @@ fn finish_read(mut entry: CollaborationAuditEntry) -> CollaborationAuditEntry {
         entry.coalesced_reads = None;
         entry.first_at = None;
         entry.max_response_bytes = None;
+        entry.conditional_samples = None;
+        entry.conditional_hits = None;
     }
     entry
 }
@@ -915,6 +942,67 @@ mod tests {
         assert_eq!(old.first_at, None);
         assert_eq!(old.max_response_bytes, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("coalesced"));
+    }
+
+    #[tokio::test]
+    async fn coalesced_reads_count_every_conditional_outcome() {
+        let conditional = |second: i64, unchanged: Option<bool>| {
+            let mut read = console_read(t0() + time::Duration::seconds(second), 100, 10);
+            read.conditional_unchanged = unchanged;
+            read
+        };
+        // The last flag alone cannot give these totals.
+        for (flags, samples, hits) in [
+            (vec![Some(true), Some(true), Some(false)], 3, 2),
+            (vec![Some(false), None, Some(true)], 2, 1),
+            (vec![Some(true), None], 1, 1),
+            (vec![None, None], 0, 0),
+        ] {
+            let log = CollaborationAuditLog::in_memory();
+            for (second, flag) in (0_i64..).zip(&flags) {
+                log.append(conditional(second, *flag)).await;
+            }
+            log.flush().await;
+            let entries = log.entries().await;
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let line = &entries[0];
+            assert_eq!(line.coalesced_reads, Some(flags.len() as u64));
+            assert_eq!(line.conditional_samples, Some(samples), "{flags:?}");
+            assert_eq!(line.conditional_hits, Some(hits), "{flags:?}");
+            assert_eq!(
+                line.conditional_unchanged,
+                flags[flags.len() - 1],
+                "the flag stays the last read's"
+            );
+            let encoded = serde_json::to_value(line).unwrap();
+            assert_eq!(encoded["conditional_samples"], serde_json::json!(samples));
+            assert_eq!(encoded["conditional_hits"], serde_json::json!(hits));
+            let decoded: CollaborationAuditEntry = serde_json::from_value(encoded).unwrap();
+            assert_eq!(&decoded, line);
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_counters_are_absent_on_single_reads_and_old_lines() {
+        let log = CollaborationAuditLog::in_memory();
+        let mut single = console_read(t0(), 100, 10);
+        single.conditional_unchanged = Some(true);
+        log.append(single.clone()).await;
+        log.flush().await;
+        assert_eq!(log.entries().await, vec![single.clone()]);
+        let encoded = serde_json::to_value(&single).unwrap();
+        assert_eq!(encoded["conditional_unchanged"], serde_json::json!(true));
+        assert!(encoded.get("conditional_samples").is_none(), "{encoded}");
+        assert!(encoded.get("conditional_hits").is_none(), "{encoded}");
+
+        // A coalesced line written before the counters existed: unknown, not 0.
+        let mut old = encoded;
+        old["coalesced_reads"] = serde_json::json!(7);
+        let old: CollaborationAuditEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(old.coalesced_reads, Some(7));
+        assert_eq!(old.conditional_unchanged, Some(true));
+        assert_eq!(old.conditional_samples, None);
+        assert_eq!(old.conditional_hits, None);
     }
 
     #[tokio::test]

@@ -238,6 +238,9 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
 /// memory past `limit`. The terminator is retained, matching `read_line`.
+///
+/// Not cancel safe: a dropped call loses the bytes it consumed. Use
+/// [`read_bounded_line_resumable`] in a `select!` loop.
 pub async fn read_bounded_line<R>(
     reader: &mut R,
     line: &mut String,
@@ -246,8 +249,24 @@ pub async fn read_bounded_line<R>(
 where
     R: AsyncBufRead + Unpin,
 {
-    let mut bytes = Vec::new();
+    read_bounded_line_resumable(reader, &mut Vec::new(), line, limit).await
+}
+
+/// [`read_bounded_line`] that is cancel safe: the bytes of an unfinished line
+/// stay in `bytes`, and the next call with the same buffer continues it.
+/// `limit` covers the whole line, however many calls it takes. `line` is
+/// written, and `bytes` emptied, only once the line is complete.
+pub async fn read_bounded_line_resumable<R>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    line: &mut String,
+    limit: usize,
+) -> std::io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
     loop {
+        // The only await: nothing is consumed before it is kept in `bytes`.
         let available = reader.fill_buf().await?;
         if available.is_empty() {
             if bytes.is_empty() {
@@ -270,7 +289,7 @@ where
             break;
         }
     }
-    *line = String::from_utf8(bytes)
+    *line = String::from_utf8(std::mem::take(bytes))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(line.len())
 }
@@ -3176,6 +3195,54 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("exceeds 8 bytes"));
         sender.await.unwrap();
+    }
+
+    /// Polls a resumable read until it waits for more input, then drops it.
+    async fn cancel_read<R: AsyncBufRead + Unpin>(reader: &mut R, bytes: &mut Vec<u8>) {
+        let mut line = String::new();
+        let read = read_bounded_line_resumable(reader, bytes, &mut line, 8);
+        assert!(tokio::time::timeout(Duration::from_millis(5), read)
+            .await
+            .is_err());
+        assert!(line.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resumable_line_keeps_a_fragment_across_cancelled_reads() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        // The cuts also split the two bytes of `é`.
+        writer.write_all(b"ab\xc3").await.unwrap();
+        cancel_read(&mut reader, &mut bytes).await;
+        assert_eq!(bytes, b"ab\xc3");
+        writer.write_all(b"\xa9c").await.unwrap();
+        cancel_read(&mut reader, &mut bytes).await;
+        writer.write_all(b"d\nnext\n").await.unwrap();
+
+        let mut line = String::new();
+        for expected in ["abécd\n", "next\n"] {
+            let read = read_bounded_line_resumable(&mut reader, &mut bytes, &mut line, 8)
+                .await
+                .unwrap();
+            assert_eq!((read, line.as_str()), (expected.len(), expected));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn resumable_line_counts_earlier_fragments_against_the_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let mut bytes = Vec::new();
+        writer.write_all(b"12345").await.unwrap();
+        cancel_read(&mut reader, &mut bytes).await;
+        writer.write_all(b"678\n").await.unwrap();
+        let error = read_bounded_line_resumable(&mut reader, &mut bytes, &mut String::new(), 8)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exceeds 8 bytes"));
+        assert_eq!(bytes, b"12345");
     }
 
     #[tokio::test]
