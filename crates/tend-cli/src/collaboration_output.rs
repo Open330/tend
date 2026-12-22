@@ -1,6 +1,9 @@
 //! Transport observations, separate from the recipient's declared work result.
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use tend::collaboration::turn_offer::{PointerHold, PointerHoldReason};
 use tend::collaboration::{CollaborationRequest, Participant, RequestStatus};
+use time::OffsetDateTime;
 
 pub(crate) mod recovery;
 
@@ -79,7 +82,22 @@ fn has_turn_offer(request: &CollaborationRequest) -> bool {
     })
 }
 
-pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> &'static str {
+pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> Cow<'static, str> {
+    let Some(hold) = pointer_hold(request).filter(|_| !has_turn_offer(request)) else {
+        return primary_turn_wait_hint(request).into();
+    };
+    let reason = PointerHoldReason::parse(&hold.reason)
+        .map_or("a delivery check refused it", PointerHoldReason::describe);
+    format!(
+        "Queued {}. Tend has not typed its claim-by-id pointer into the primary: {reason} (for {}). Tend retries while the primary is idle; its next turn end or prompt also offers it. Do not resend it.",
+        elapsed(request.created_at),
+        elapsed(hold.since),
+    )
+    .into()
+}
+
+/// [`primary_turn_hint`] without a recorded pointer hold.
+fn primary_turn_wait_hint(request: &CollaborationRequest) -> &'static str {
     if request.notified_at.is_some() {
         "Tend attempted its one claim-by-id pointer into the idle primary (or the primary was notified); delivery is unverified and a claim is still pending. Do not resend it."
     } else if has_turn_offer(request) {
@@ -89,6 +107,30 @@ pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> &'static str 
     } else {
         "Waiting for the primary's turn to end or its next prompt. Do not resend it."
     }
+}
+
+/// The daemon's latest reason for holding back a queued user-authorized
+/// request's idle-primary pointer.
+fn pointer_hold(request: &CollaborationRequest) -> Option<&PointerHold> {
+    request
+        .turn_offer
+        .as_ref()
+        .and_then(|offer| offer.pointer_hold.as_ref())
+        .filter(|_| request.user_authorized && request.notified_at.is_none())
+}
+
+/// `1m35s` since `at` (never negative).
+fn elapsed(at: OffsetDateTime) -> String {
+    let secs = held_secs(at);
+    match (secs / 3600, secs % 3600 / 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s:02}s"),
+        (h, m, _) => format!("{h}h{m:02}m"),
+    }
+}
+
+fn held_secs(at: OffsetDateTime) -> u64 {
+    u64::try_from((OffsetDateTime::now_utc() - at).whole_seconds()).unwrap_or(0)
 }
 
 /// Queued for a non-Worker pane whose agent has not registered a session
@@ -259,7 +301,7 @@ fn delivery_stage(
     } else if awaits_registration(request) {
         ("awaiting_registration", REGISTRATION_HINT)
     } else if request.status == RequestStatus::Queued && request.awaits_turn_boundary(&request.to) {
-        ("awaiting_primary_turn", primary_turn_hint(request))
+        ("awaiting_primary_turn", primary_turn_wait_hint(request))
     } else if request.status == RequestStatus::Queued
         && !request.bypasses_primary_protection()
         && !request.to.accepts_peer_work()
@@ -296,6 +338,16 @@ pub(crate) fn delivery_diagnostics(request: &CollaborationRequest) -> Value {
         .filter(|_| request.observes_execution());
     let (stage, next_action) = delivery_stage(request, pending_approval.is_some());
     let mut value = json!({ "stage": stage, "next_action": next_action });
+    if stage == "awaiting_primary_turn" {
+        value["next_action"] = json!(primary_turn_hint(request));
+        if let Some(hold) = pointer_hold(request) {
+            value["pointer_hold"] = json!({
+                "reason": hold.reason,
+                "since": hold.since.format(&time::format_description::well_known::Rfc3339).ok(),
+                "held_secs": held_secs(hold.since),
+            });
+        }
+    }
     if let Some(state) = execution_state(request) {
         let recipient_state = observation.and_then(|observed| observed.recipient_state);
         value["execution_state"] = json!(state);
@@ -1045,6 +1097,52 @@ mod tests {
         let claimed = outcome(&request);
         assert_eq!(claimed["delivery_state"], "claimed");
         assert!(claimed.get("deferred").is_none());
+    }
+
+    /// A pointer the daemon held back says which check held it and for how
+    /// long, instead of reading as if the pointer were about to be typed.
+    #[test]
+    fn a_held_primary_pointer_says_why_and_for_how_long() {
+        use tend::collaboration::turn_offer::{PointerHold, PointerHoldReason};
+        let mut request = fixture();
+        request.status = RequestStatus::Queued;
+        request.from.console = false;
+        request.to.launch_purpose = tend::collaboration::LaunchPurpose::Primary;
+        request.user_authorized = true;
+        let now = OffsetDateTime::now_utc();
+        request.created_at = now - time::Duration::minutes(7);
+        request.turn_offer.get_or_insert_default().pointer_hold = Some(PointerHold {
+            reason: PointerHoldReason::PromptHasDraft.as_str().into(),
+            since: now - time::Duration::seconds(95),
+        });
+
+        let held = outcome(&request);
+        let step = held["next_step"].as_str().unwrap();
+        assert!(step.contains("not typed"), "{step}");
+        assert!(step.contains("text in its prompt"), "{step}");
+        assert!(step.contains("1m35s"), "{step}");
+        assert!(step.contains("Do not resend"), "{step}");
+        let diagnostics = &held["delivery_diagnostics"];
+        assert_eq!(diagnostics["stage"], "awaiting_primary_turn");
+        assert_eq!(diagnostics["next_action"], held["next_step"]);
+        assert_eq!(diagnostics["pointer_hold"]["reason"], "prompt_has_draft");
+        assert!(diagnostics["pointer_hold"]["held_secs"].as_u64().unwrap() >= 95);
+
+        // A reason this CLI does not know still reads as held, not imminent.
+        request.turn_offer.as_mut().unwrap().pointer_hold = Some(PointerHold {
+            reason: "from_a_newer_daemon".into(),
+            since: now,
+        });
+        let step = outcome(&request)["next_step"].as_str().unwrap().to_string();
+        assert!(step.contains("not typed"), "{step}");
+
+        // Once typed, the hold no longer drives the hint.
+        request.notified_at = Some(now);
+        let step = outcome(&request)["next_step"].as_str().unwrap().to_string();
+        assert!(
+            step.contains("attempted its one claim-by-id pointer"),
+            "{step}"
+        );
     }
 
     #[test]

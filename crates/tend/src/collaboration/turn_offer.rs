@@ -145,6 +145,100 @@ pub struct TurnOffer {
         skip_serializing_if = "Option::is_none"
     )]
     pub typed_wake_at: Option<OffsetDateTime>,
+    /// Why the waker has not typed the idle-primary pointer yet, recorded
+    /// when a scan finds the user-authorized request's primary idle but a
+    /// check refuses. Diagnostics only: it gates nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_hold: Option<PointerHold>,
+}
+
+/// The check that held back an idle primary's claim-by-id pointer, and
+/// since when that check has been the reason.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointerHold {
+    /// A [`PointerHoldReason`] name. Kept as text so a reader older than the
+    /// daemon that wrote it still loads the request.
+    pub reason: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+}
+
+/// Why the waker did not type an idle primary's pointer on a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerHoldReason {
+    /// A row on the pane is not Idle (or the pane's state is unknown).
+    RecipientNotIdle,
+    /// Idle for less than the quiet period: the person may be about to type.
+    IdleTooShort,
+    /// The session waits on the person: an open question or decision.
+    AwaitingPerson,
+    /// The recipient is draining, a console, or external.
+    RecipientUnavailable,
+    /// The pane no longer holds the session (or provider) the request names.
+    OccupantChanged,
+    /// The addressed session has no hook-reported (deterministic) Idle row.
+    NoHookIdleRow,
+    /// The pane's foreground program is not the agent.
+    ForegroundNotAgent,
+    /// The prompt holds typed text.
+    PromptHasDraft,
+    /// The screen could not be read as an empty prompt.
+    PromptUnreadable,
+    /// The request's caller evidence does not vouch for its sender.
+    SenderUnverified,
+}
+
+impl PointerHoldReason {
+    pub const ALL: [Self; 10] = [
+        Self::RecipientNotIdle,
+        Self::IdleTooShort,
+        Self::AwaitingPerson,
+        Self::RecipientUnavailable,
+        Self::OccupantChanged,
+        Self::NoHookIdleRow,
+        Self::ForegroundNotAgent,
+        Self::PromptHasDraft,
+        Self::PromptUnreadable,
+        Self::SenderUnverified,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecipientNotIdle => "recipient_not_idle",
+            Self::IdleTooShort => "idle_too_short",
+            Self::AwaitingPerson => "awaiting_person",
+            Self::RecipientUnavailable => "recipient_unavailable",
+            Self::OccupantChanged => "occupant_changed",
+            Self::NoHookIdleRow => "no_hook_idle_row",
+            Self::ForegroundNotAgent => "foreground_not_agent",
+            Self::PromptHasDraft => "prompt_has_draft",
+            Self::PromptUnreadable => "prompt_unreadable",
+            Self::SenderUnverified => "sender_unverified",
+        }
+    }
+
+    /// One plain sentence fragment for the sender.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::RecipientNotIdle => "the primary is not idle",
+            Self::IdleTooShort => "the primary has been idle for less than 30s",
+            Self::AwaitingPerson => "the primary is waiting for the person to answer its question",
+            Self::RecipientUnavailable => "the recipient is draining, a console or external",
+            Self::OccupantChanged => "the pane no longer holds the addressed session",
+            Self::NoHookIdleRow => "the addressed session has no hook-reported Idle state",
+            Self::ForegroundNotAgent => "the pane's foreground program is not the agent",
+            Self::PromptHasDraft => "the person has text in its prompt",
+            Self::PromptUnreadable => "its screen could not be read as an empty prompt",
+            Self::SenderUnverified => "the request's caller evidence does not vouch for its sender",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == name)
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
@@ -309,9 +403,9 @@ impl CollaborationStore {
                 return Ok(TypedWake::Refused);
             };
             let mut row = request.clone();
-            row.turn_offer
-                .get_or_insert_with(TurnOffer::default)
-                .typed_wake_at = Some(now);
+            let offer = row.turn_offer.get_or_insert_with(TurnOffer::default);
+            offer.typed_wake_at = Some(now);
+            offer.pointer_hold = None;
             // The one attempt is durable before anything is typed: a restart
             // mid-delivery must not type it again.
             row.notified_at = Some(now);
@@ -321,6 +415,41 @@ impl CollaborationStore {
         Ok(TypedWake::Allowed {
             reserved_at: Some(now),
         })
+    }
+
+    /// Record why a scan held back the idle-primary pointer for a queued,
+    /// user-authorized request still due one. Written only when the reason
+    /// changes, so `since` is when this reason first held it.
+    pub async fn note_idle_primary_pointer_hold(
+        &self,
+        request_id: &str,
+        reason: PointerHoldReason,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(request_id).filter(|request| {
+                request.user_authorized
+                    && request.idle_primary_pointer_due(now)
+                    && request
+                        .turn_offer
+                        .as_ref()
+                        .and_then(|offer| offer.pointer_hold.as_ref())
+                        .is_none_or(|hold| hold.reason != reason.as_str())
+            }) else {
+                return Ok(());
+            };
+            let mut row = request.clone();
+            row.turn_offer
+                .get_or_insert_with(TurnOffer::default)
+                .pointer_hold = Some(PointerHold {
+                reason: reason.as_str().into(),
+                since: now,
+            });
+            row
+        };
+        self.commit_request_rows(std::slice::from_ref(&row)).await
     }
 
     /// Undo the idle-primary pointer reservation taken at `reserved_at`
