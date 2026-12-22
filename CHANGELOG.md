@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.86] - 2026-12-22
+
+### Added
+- `tend health` gives read-only traffic health verdicts from the collaboration audit, with per-read counters for conditional queue reads and coverage reporting for older records, and flags rising queue read rates. See `docs/HEALTH.md`. (#883)
+- While tendd holds back the claim-by-id pointer to a primary, the sender's `tend_wait`, `tend_inbox` and `tend msg` output says why and for how long, and `delivery_diagnostics.pointer_hold` carries `reason`, `since` and `held_secs`. (#884)
+
+### Fixed
+- Watch, sidebar and Fleet subscriptions reconnect after an interruption and keep the last good view during transient errors. Overlapping background Fleet scans are coalesced, stale scans retry with bounded backoff, and fragmented Fleet frames are preserved. (#883)
+- A wake and its retry are recorded in one write, and on Linux worker capacity is released when process exit is proven. (#883)
+- The claim-by-id pointer is now typed to an idle Codex 0.178 primary: its empty composer paints colours ahead of the dim placeholder and was read as not empty. A draft in the prompt still holds the pointer. (#884)
+- Mailbox requests are dispatched with a small stack frame, so debug builds no longer risk a stack overflow. (#884)
+
 ## [0.10.85] - 2026-12-21
 
 ### Changed
