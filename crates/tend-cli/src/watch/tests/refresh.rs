@@ -432,8 +432,10 @@ async fn pending_handshake_blocks_neither_refresh_nor_quit() {
             assert_eq!(connects, 1, "ticks and wakes must not restart the attempt");
             let held = held.clone();
             async move {
-                let _held = held;
-                std::future::pending().await
+                std::future::pending::<()>().await;
+                // Keeps `held` captured until the pending attempt is dropped.
+                drop(held);
+                None
             }
         },
     ));

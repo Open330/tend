@@ -151,6 +151,18 @@ struct Row {
     ok: bool,
 }
 
+impl Row {
+    /// Whether the coalescing fields can be true. The daemon merges only
+    /// successful reads, so a line claiming otherwise is damaged, and its
+    /// multiplier must not reach the counts.
+    fn consistent(&self) -> bool {
+        self.first_at.is_none_or(|first| first <= self.at)
+            && self
+                .coalesced_reads
+                .is_none_or(|reads| reads == 1 || (reads > 1 && self.ok))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum FileState {
@@ -225,7 +237,7 @@ struct Counts {
 
 impl Counts {
     fn add(&mut self, row: Row, window_start: OffsetDateTime) {
-        let calls = row.coalesced_reads.unwrap_or(1).max(1);
+        let calls = row.coalesced_reads.unwrap_or(1);
         // Print only names this build knows; the ledger is still just a file.
         let known = serde_json::from_value::<CollaborationAuditOperation>(
             serde_json::Value::String(row.operation.clone()),
@@ -257,6 +269,8 @@ impl Counts {
             }
         }
         match (row.conditional_samples, row.conditional_hits) {
+            // A failed read has no conditional outcome, whatever it claims.
+            _ if !row.ok => {}
             (Some(samples), Some(hits)) if hits <= samples && samples <= calls => {
                 add(&mut self.conditional.samples, samples);
                 add(&mut self.conditional.hits, hits);
@@ -303,6 +317,10 @@ impl Scan {
         };
         if row.v != COLLABORATION_AUDIT_SCHEMA_VERSION {
             self.ledger.unsupported_version_lines += 1;
+            return;
+        }
+        if !row.consistent() {
+            self.ledger.malformed_lines += 1;
             return;
         }
         let at = row.at.to_offset(UtcOffset::UTC);
@@ -612,9 +630,10 @@ fn compare(ledger: &Ledger, current: &Window, baseline: &Window) -> Vec<Comparis
         blocked.or_else(|| (!(enough(current) && enough(baseline))).then_some(reason))
     };
     let failures = current.counts.as_ref().map_or(0, |counts| counts.failed);
+    let sparse_queue = sparse(|c| c.queue_reads, "under 100 queue reads in a window");
     vec![
-        // Queue polling has its own line: counting it here would report one
-        // chatty console, or a daemon that began recording it, twice.
+        // Queue polling has its own lines: counting it here would blame other
+        // traffic for a chatty console, or a daemon that began recording it.
         judge(
             "non_queue_calls_per_hour",
             current.non_queue_calls_per_hour,
@@ -644,11 +663,24 @@ fn compare(ledger: &Ledger, current: &Window, baseline: &Window) -> Vec<Comparis
                 )
                 && grew(current.failed_per_hour, baseline.failed_per_hour, 0.0),
         ),
+        // Judged apart from the share, which cannot rise 20 points once
+        // polling is already most of the traffic.
+        judge(
+            "queue_reads_per_hour",
+            current.queue_reads_per_hour,
+            baseline.queue_reads_per_hour,
+            sparse_queue,
+            grew(
+                current.queue_reads_per_hour,
+                baseline.queue_reads_per_hour,
+                0.0,
+            ),
+        ),
         judge(
             "queue_share",
             current.queue_share,
             baseline.queue_share,
-            sparse(|c| c.queue_reads, "under 100 queue reads in a window"),
+            sparse_queue,
             rose(
                 current.queue_share,
                 baseline.queue_share,
@@ -790,6 +822,7 @@ fn render(report: &Report, explain: bool) -> String {
         let (label, value): (_, fn(Option<f64>) -> String) = match item.metric {
             "error_share" => ("error share", percent),
             "queue_share" => ("queue share", percent),
+            "queue_reads_per_hour" => ("queue reads/h", number),
             _ => ("non-queue calls/h", number),
         };
         let verdict = match item.verdict {
@@ -931,7 +964,10 @@ mod tests {
     }
 
     fn ndjson(rows: &[Value]) -> String {
-        rows.iter().map(|row| format!("{row}\n")).collect()
+        rows.iter().fold(String::new(), |mut out, row| {
+            writeln!(out, "{row}").unwrap();
+            out
+        })
     }
 
     fn stamp(at: OffsetDateTime) -> String {
@@ -1078,6 +1114,43 @@ mod tests {
     }
 
     #[test]
+    fn failed_queue_reads_are_polling_without_a_conditional_outcome() {
+        let ledger = Fixture::new();
+        let mut failed = row(NOW - Duration::minutes(5), "decision_queue", false);
+        failed["conditional_unchanged"] = json!(true);
+        ledger.current(&[failed]);
+        let report = ledger.report(Duration::hours(1), Duration::hours(1));
+        let counts = report.current.counts.as_ref().unwrap();
+        assert_eq!((counts.queue_reads, counts.failed), (1, 1));
+        assert_eq!(counts.conditional.samples, 0);
+        assert_eq!(counts.conditional.unknown_calls, 0);
+        assert_eq!(report.current.conditional_hit_share, None);
+    }
+
+    #[test]
+    fn impossible_coalesced_lines_are_malformed_not_traffic() {
+        let ledger = Fixture::new();
+        let at = NOW - Duration::minutes(5);
+        let mut failed = coalesced(at, at, 5_000);
+        failed["ok"] = json!(false);
+        let reversed = coalesced(at + Duration::minutes(1), at, 5_000);
+        let mut text = coalesced(at, at, 1);
+        text["coalesced_reads"] = json!("5000");
+        ledger.current(&[
+            coalesced(at, at, 3),
+            coalesced(at, at, 0),
+            failed,
+            reversed,
+            text,
+        ]);
+        let report = ledger.report(Duration::hours(1), Duration::hours(1));
+        assert_eq!((report.ledger.lines, report.ledger.malformed_lines), (5, 4));
+        let counts = report.current.counts.as_ref().unwrap();
+        assert_eq!((counts.calls, counts.queue_reads, counts.failed), (3, 3, 0));
+        assert_eq!(report.current.coverage, Coverage::Partial);
+    }
+
+    #[test]
     fn a_missing_ledger_is_unknown_not_zero() {
         let report = Fixture::new().report(Duration::hours(24), Duration::days(7));
         assert_eq!(report.ledger.current_file, FileState::Missing);
@@ -1172,6 +1245,68 @@ mod tests {
         assert!(render(&report, false).contains("ELEVATED, 30.0 from 10.0"));
     }
 
+    /// Thirty hours of 10 other calls an hour, with these queue reads in the
+    /// last 10 hours and in the 20 before them.
+    fn polling(current: u64, baseline: u64) -> Fixture {
+        let ledger = Fixture::new();
+        let mut rows = spread(NOW - Duration::hours(30), Duration::hours(30), 300, 0);
+        for (hours_ago, reads) in [(15, baseline), (5, current)] {
+            let at = NOW - Duration::hours(hours_ago);
+            rows.push(coalesced(at, at, reads));
+        }
+        ledger.current(&rows);
+        ledger
+    }
+
+    #[test]
+    fn polling_growth_is_elevated_when_it_already_dominates() {
+        let ledger = polling(2_500, 2_000);
+        let report = ledger.report(Duration::hours(10), Duration::hours(20));
+        close(report.baseline.queue_share, 2_000.0 / 2_200.0);
+        close(report.current.queue_share, 2_500.0 / 2_600.0);
+        let rate = report
+            .comparisons
+            .iter()
+            .find(|item| item.metric == "queue_reads_per_hour")
+            .unwrap();
+        assert_eq!((rate.verdict, rate.reason), (Verdict::Elevated, None));
+        close(rate.current, 250.0);
+        close(rate.baseline, 100.0);
+        close(rate.ratio, 2.5);
+        // Only the polling itself is reported.
+        for metric in ["queue_share", "non_queue_calls_per_hour", "error_share"] {
+            assert_eq!(verdict(&report, metric), Verdict::NotElevated, "{metric}");
+        }
+        let text = render(&report, false);
+        assert!(text.contains("ELEVATED, 250.0 from 100.0"), "{text}");
+
+        // The same ledger, with only half the baseline window retained.
+        let report = ledger.report(Duration::hours(20), Duration::hours(20));
+        assert_eq!(
+            verdict(&report, "queue_reads_per_hour"),
+            Verdict::Insufficient
+        );
+    }
+
+    #[test]
+    fn polling_growth_needs_twice_the_rate_and_enough_reads() {
+        for (current, baseline, expected) in [
+            (2_000, 2_000, Verdict::Elevated),
+            (1_999, 2_000, Verdict::NotElevated),
+            (100, 100, Verdict::Elevated),
+            (99, 100, Verdict::Insufficient),
+            (2_500, 99, Verdict::Insufficient),
+        ] {
+            let report =
+                polling(current, baseline).report(Duration::hours(10), Duration::hours(20));
+            assert_eq!(
+                verdict(&report, "queue_reads_per_hour"),
+                expected,
+                "{current} reads against {baseline}"
+            );
+        }
+    }
+
     #[test]
     fn newly_recorded_queue_reads_are_not_growth() {
         let ledger = Fixture::new();
@@ -1181,6 +1316,10 @@ mod tests {
         ledger.current(&rows);
         let report = ledger.report(Duration::hours(24), Duration::days(7));
         assert_eq!(verdict(&report, "queue_share"), Verdict::Insufficient);
+        assert_eq!(
+            verdict(&report, "queue_reads_per_hour"),
+            Verdict::Insufficient
+        );
         assert_eq!(
             verdict(&report, "non_queue_calls_per_hour"),
             Verdict::NotElevated

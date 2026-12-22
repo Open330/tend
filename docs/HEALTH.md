@@ -47,7 +47,14 @@ is not a clean bill of health, and falls in traffic are not flagged.
 | --- | --- |
 | `non_queue_calls_per_hour` | At least 2x the baseline |
 | `error_share` | At least 2x and 1 point higher, 10 or more failures, and failures per hour at least 2x |
+| `queue_reads_per_hour` (`decision_queue` reads) | At least 2x the baseline |
 | `queue_share` (`decision_queue` reads / all calls) | 20 points higher, and queue reads per hour at least 2x |
+
+The two queue metrics answer different questions: the rate catches more
+polling even when it already was most of the traffic, the share catches polling
+taking over. One chatty console can raise both. If the daemon began recording
+queue reads partway through the baseline, their baseline rate is understated
+and growth can be reported that did not happen.
 
 Each needs 100 matching calls on both sides, an hour retained in the current
 window, and a baseline retaining at least as much time as the current window.
@@ -59,7 +66,11 @@ collaboration is disabled in the config.
 - **Coalesced reads.** The daemon merges identical console decision reads for
   up to 5 minutes. Each line counts as all its reads, in the window of its last
   one. `boundary_calls` are those on lines that began before the window; some
-  belong to the window before. The newest reads may not be written yet.
+  belong to the window before. The newest reads may not be written yet. A line
+  whose merge cannot be real (no reads, a failed call, or a first read after
+  its last) is skipped as malformed.
+- **Failed queue reads** count as queue reads and as failures: retries are
+  polling too. They never count as conditional samples.
 - **Relay-declared reads** are a caller's own unverified claim. An undeclared
   read is not proof of a local caller.
 - **Conditional hits.** Coalesced lines may carry `conditional_samples` and

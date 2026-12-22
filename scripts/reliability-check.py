@@ -4,10 +4,10 @@
 Usage: reliability-check.py target/debug/tend
 
 No daemon, tmux server or real user data is involved: every run gets an
-environment built from scratch and a socket path nothing listens on. The
-report's schema is not pinned, only what callers rely on: strict JSON, no
-private values, bounded handling of bad input, and a report that reacts to
-load and to failures.
+environment built from scratch and a socket path nothing listens on. It pins
+what callers rely on: strict JSON, the schema version and comparisons, exact
+counts and verdicts for known load, no private values, and bounded handling of
+bad input.
 """
 import datetime as dt
 import json
@@ -23,6 +23,9 @@ NOW = dt.datetime.now(dt.timezone.utc)
 MARK = "PRIVATE-c41f"  # In every fixture value a health report must not repeat.
 IDLE_STEP = 300
 BURST_CALLS = 600
+IDLE_PER_HOUR = 3600 // IDLE_STEP
+METRICS = ["non_queue_calls_per_hour", "error_share", "queue_reads_per_hour", "queue_share"]
+COMPARISON_KEYS = {"metric", "verdict", "current", "baseline", "ratio", "reason"}
 TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d")
 BAD_DURATIONS = ("", "0h", "-1h", "24", "24x", "h", "soon", "9223372036854775807d")
 
@@ -51,6 +54,19 @@ def sustained_idle():
 def burst(**fields):
     """Ten calls a second for one minute, an hour ago."""
     return [call(3600 - index / 10, "mcp", "send", **fields) for index in range(BURST_CALLS)]
+
+
+def polling(current, baseline):
+    """One coalesced line per hour for nine days, half an hour from any window
+    edge: `current` reads each in the last day, `baseline` each before it."""
+    rows = []
+    for hour in reversed(range(9 * 24)):
+        reads, age = current if hour < 24 else baseline, hour * 3600 + 1800
+        if reads:
+            first = (NOW - dt.timedelta(seconds=age + 240)).isoformat()
+            rows.append(call(age, "watch", "decision_queue", first_at=first, coalesced_reads=reads,
+                             conditional_samples=reads, conditional_hits=reads // 2))
+    return rows
 
 
 def leaves(value, path=()):
@@ -120,11 +136,58 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout, parse_constant=reject_constant)
         self.assertIsInstance(report, dict)
-        self.assertTrue(report)
+        self.assertEqual(report["schema"], 1)
+        self.assertEqual([item["metric"] for item in report["comparisons"]], METRICS)
+        for item in report["comparisons"]:
+            self.assertEqual(item.keys(), COMPARISON_KEYS)
+            self.assertIn(item["verdict"], ("elevated", "not_elevated", "insufficient"))
+            self.assertEqual(item["reason"] is not None, item["verdict"] == "insufficient", item)
         return report
 
+    def comparison(self, report, metric):
+        return next(item for item in report["comparisons"] if item["metric"] == metric)
+
     def test_missing_ledgers_still_give_a_report(self):
-        self.parse(self.run_health())
+        report = self.parse(self.run_health())
+        for window in ("current", "baseline"):
+            self.assertEqual(report[window]["coverage"], "missing")
+            self.assertIsNone(report[window]["counts"])
+        self.assertEqual({item["verdict"] for item in report["comparisons"]}, {"insufficient"})
+
+    def test_polling_growth_shows_when_it_already_dominates(self):
+        report = self.report(sustained_idle() + polling(200, 80))
+        for window, hours, reads in (("current", 24, 200), ("baseline", 168, 80)):
+            with self.subTest(window=window):
+                got = report[window]
+                self.assertEqual(got["coverage"], "spanned")
+                self.assertEqual(got["counts"]["queue_reads"], reads * hours)
+                self.assertEqual(got["counts"]["calls"], (reads + IDLE_PER_HOUR) * hours)
+                self.assertAlmostEqual(got["queue_reads_per_hour"], reads)
+                self.assertAlmostEqual(got["queue_share"], reads / (reads + IDLE_PER_HOUR))
+                self.assertGreater(got["queue_share"], 0.8)
+                self.assertAlmostEqual(got["conditional_hit_share"], 0.5)
+        rate = self.comparison(report, "queue_reads_per_hour")
+        self.assertEqual(rate["verdict"], "elevated")
+        self.assertAlmostEqual(rate["current"], 200)
+        self.assertAlmostEqual(rate["baseline"], 80)
+        self.assertAlmostEqual(rate["ratio"], 2.5)
+        for metric in ("non_queue_calls_per_hour", "error_share", "queue_share"):
+            self.assertEqual(self.comparison(report, metric)["verdict"], "not_elevated", metric)
+
+    def test_polling_growth_threshold_and_sparse_windows(self):
+        for current, baseline, verdict, ratio in (
+                (160, 80, "elevated", 2.0),
+                (159, 80, "not_elevated", 159 / 80),
+                (4, 1, "insufficient", 4.0),  # 96 reads in the current window
+                (200, 0, "insufficient", None)):
+            with self.subTest(current=current, baseline=baseline):
+                rate = self.comparison(self.report(sustained_idle() + polling(current, baseline)),
+                                       "queue_reads_per_hour")
+                self.assertEqual(rate["verdict"], verdict)
+                if ratio is None:
+                    self.assertIsNone(rate["ratio"])
+                else:
+                    self.assertAlmostEqual(rate["ratio"], ratio)
 
     def test_burst_and_errors_show_against_sustained_idle(self):
         idle_rows = sustained_idle()
@@ -135,13 +198,24 @@ class HealthTests(unittest.TestCase):
         # Same calls at the same times: only their outcome differs.
         failing = self.report(idle_rows + burst(ok=False, error=f"unknown request {MARK}"))
         self.assertTrue(changed(busy, failing) - noise, "failures left the report unchanged")
+        for report, extra, failed in ((idle, 0, 0), (busy, BURST_CALLS, 0), (failing, BURST_CALLS, BURST_CALLS)):
+            counts = report["current"]["counts"]
+            self.assertEqual((counts["calls"], counts["failed"]), (24 * IDLE_PER_HOUR + extra, failed))
+        self.assertEqual(self.comparison(busy, "non_queue_calls_per_hour")["verdict"], "elevated")
+        self.assertEqual(self.comparison(busy, "error_share")["verdict"], "not_elevated")
+        self.assertEqual(self.comparison(failing, "error_share")["verdict"], "elevated")
 
     def test_damaged_lines_and_prompts_do_not_break_or_leak(self):
         (self.data / "prompts.ndjson").write_text(json.dumps({
             "v": 1, "kind": "claude_code", "session_id": f"{MARK}-session", "pane": "%1",
             "cwd": f"/home/{MARK}", "prompt": f"{MARK} prompt", "at": NOW.isoformat()}) + "\n")
         # A live writer can leave an incomplete last line.
-        self.report(burst(), tail=f'not json {MARK}\n{{"at":"{MARK}')
+        impossible = call(1800, "watch", "decision_queue", ok=False, coalesced_reads=5000)
+        report = self.report(burst() + [impossible], tail=f'not json {MARK}\n{{"at":"{MARK}')
+        self.assertEqual(report["ledger"]["malformed_lines"], 2)
+        self.assertEqual(report["ledger"]["incomplete_last_lines"], 1)
+        self.assertEqual(report["current"]["counts"]["calls"], BURST_CALLS)
+        self.assertEqual(report["current"]["counts"]["queue_reads"], 0)
 
     def test_invalid_durations_fail_cleanly(self):
         for option in ("since", "compare"):
