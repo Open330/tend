@@ -518,9 +518,44 @@ mod tests {
         assert!(!prompt_positively_empty(&mixed, AgentKind::Codex));
         let other = CODEX_178_IDLE.replace("Ask Codex to do anything", "deploy prod");
         assert!(!prompt_positively_empty(&other, AgentKind::Codex));
-        // A colour index (`38;5;2`) or an RGB component equal to 2 is not dim.
-        let fake_dim = CODEX_178_DRAFT.replace("[48;2;59;59;59m half", "[38;5;2m half");
-        assert!(!prompt_positively_empty(&fake_dim, AgentKind::Codex));
+        // Typed placeholder words are a draft whatever their colour: a
+        // colour index or RGB component equal to 2, 2 inside a combined
+        // sequence, dim reset by 22, or an escape that is not SGR.
+        let typed = CODEX_178_DRAFT.replace(" half a thought", " Ask Codex to");
+        assert!(!prompt_positively_empty(&typed, AgentKind::Codex));
+        let styled = |style: &str| {
+            CODEX_178_DRAFT.replace(
+                "\u{1b}[48;2;59;59;59m half a thought",
+                &format!("{style} Ask Codex to"),
+            )
+        };
+        for style in [
+            "\u{1b}[38;5;2m",
+            "\u{1b}[38;2;2;2;2m",
+            "\u{1b}[48;2;2;59;2m",
+            "\u{1b}[1;38;5;2m",
+            "\u{1b}[2;22m",
+            "\u{1b}[2m\u{1b}[22m",
+            "\u{1b}[2m\u{1b}[0m",
+            "\u{1b}[2m\u{1b}[K",
+            "\u{1b}[2:1m",
+        ] {
+            let screen = styled(style);
+            assert!(screen.contains("Ask Codex to"), "{style:?}");
+            assert!(
+                !prompt_positively_empty(&screen, AgentKind::Codex),
+                "{style:?}"
+            );
+        }
+        // The same words drawn dim are the placeholder.
+        assert!(prompt_positively_empty(
+            &styled("\u{1b}[2m"),
+            AgentKind::Codex
+        ));
+        assert!(prompt_positively_empty(
+            &styled("\u{1b}[38;5;2;2m"),
+            AgentKind::Codex
+        ));
     }
 
     fn stop(

@@ -265,6 +265,19 @@ impl TurnOffer {
         recent(self.last_stop_offer_at) || recent(self.last_prompt_offer_at)
     }
 
+    /// The latest turn-boundary offer of the request itself, if any.
+    #[must_use]
+    pub fn latest_offer_at(&self) -> Option<OffsetDateTime> {
+        [
+            self.first_offer_at,
+            self.last_stop_offer_at,
+            self.last_prompt_offer_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
     /// The reply notice was offered within the backoff.
     pub fn reply_offered_recently(&self, now: OffsetDateTime) -> bool {
         self.last_reply_offer_at
@@ -419,7 +432,8 @@ impl CollaborationStore {
 
     /// Record why a scan held back the idle-primary pointer for a queued,
     /// user-authorized request still due one. Written only when the reason
-    /// changes, so `since` is when this reason first held it.
+    /// changes (or a hook offer came after it), so `since` is when this
+    /// reason first held it.
     pub async fn note_idle_primary_pointer_hold(
         &self,
         request_id: &str,
@@ -432,11 +446,14 @@ impl CollaborationStore {
             let Some(request) = requests.get(request_id).filter(|request| {
                 request.user_authorized
                     && request.idle_primary_pointer_due(now)
-                    && request
-                        .turn_offer
-                        .as_ref()
-                        .and_then(|offer| offer.pointer_hold.as_ref())
-                        .is_none_or(|hold| hold.reason != reason.as_str())
+                    && request.turn_offer.as_ref().is_none_or(|offer| {
+                        // Rewritten when the reason changes, or when a hook
+                        // offer since superseded it and it holds again.
+                        offer.pointer_hold.as_ref().is_none_or(|hold| {
+                            hold.reason != reason.as_str()
+                                || offer.latest_offer_at().is_some_and(|at| at >= hold.since)
+                        })
+                    })
             }) else {
                 return Ok(());
             };
@@ -925,6 +942,75 @@ mod tests {
             .iter()
             .map(|offer| offer["request_id"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// A pointer hold is written once per reason, again when a hook offer
+    /// came after it and it holds once more, and never for an unauthorized
+    /// request.
+    #[tokio::test]
+    async fn a_pointer_hold_is_rewritten_only_on_a_new_reason_or_after_an_offer() {
+        let store = store();
+        let id = send(&store, "plan the import", true).await;
+        let protected = send(&store, "not authorized", false).await;
+        let hold = |id: String| {
+            let store = store.clone();
+            async move {
+                store
+                    .peek_for(&primary(), &id)
+                    .await
+                    .unwrap()
+                    .turn_offer
+                    .and_then(|offer| offer.pointer_hold)
+            }
+        };
+        for request in [&id, &protected] {
+            store
+                .note_idle_primary_pointer_hold(request, PointerHoldReason::PromptHasDraft)
+                .await
+                .unwrap();
+        }
+        assert!(hold(protected.clone()).await.is_none());
+        let first = hold(id.clone()).await.unwrap();
+        assert_eq!(first.reason, "prompt_has_draft");
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::PromptHasDraft)
+            .await
+            .unwrap();
+        assert_eq!(hold(id.clone()).await.unwrap(), first, "same reason: kept");
+
+        // A hook offer came after it; once that is a backoff old and the
+        // pointer is still held, the hold is current again.
+        store
+            .offer_turn_boundary(&primary(), TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap();
+        age_offers(&store, OFFER_BACKOFF).await;
+        {
+            let mut requests = store.requests.write().await;
+            let offer = requests.get_mut(&id).unwrap().turn_offer.as_mut().unwrap();
+            let hold = offer.pointer_hold.as_mut().unwrap();
+            hold.since -= OFFER_BACKOFF + time::Duration::seconds(1);
+        }
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::PromptHasDraft)
+            .await
+            .unwrap();
+        let renewed = hold(id.clone()).await.unwrap();
+        let offered = store
+            .peek_for(&primary(), &id)
+            .await
+            .unwrap()
+            .turn_offer
+            .unwrap()
+            .latest_offer_at()
+            .unwrap();
+        assert!(renewed.since > offered, "{renewed:?} after {offered}");
+
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::AwaitingPerson)
+            .await
+            .unwrap();
+        assert_eq!(hold(id.clone()).await.unwrap().reason, "awaiting_person");
     }
 
     #[tokio::test]

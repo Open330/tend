@@ -83,7 +83,7 @@ fn has_turn_offer(request: &CollaborationRequest) -> bool {
 }
 
 pub(crate) fn primary_turn_hint(request: &CollaborationRequest) -> Cow<'static, str> {
-    let Some(hold) = pointer_hold(request).filter(|_| !has_turn_offer(request)) else {
+    let Some(hold) = pointer_hold(request) else {
         return primary_turn_wait_hint(request).into();
     };
     let reason = PointerHoldReason::parse(&hold.reason)
@@ -110,12 +110,14 @@ fn primary_turn_wait_hint(request: &CollaborationRequest) -> &'static str {
 }
 
 /// The daemon's latest reason for holding back a queued user-authorized
-/// request's idle-primary pointer.
+/// request's idle-primary pointer, while it is the newest observation: a
+/// hook offer recorded after it supersedes it.
 fn pointer_hold(request: &CollaborationRequest) -> Option<&PointerHold> {
-    request
-        .turn_offer
+    let offer = request.turn_offer.as_ref()?;
+    offer
+        .pointer_hold
         .as_ref()
-        .and_then(|offer| offer.pointer_hold.as_ref())
+        .filter(|hold| offer.latest_offer_at().is_none_or(|at| hold.since > at))
         .filter(|_| request.user_authorized && request.notified_at.is_none())
 }
 
@@ -1127,6 +1129,31 @@ mod tests {
         assert_eq!(diagnostics["next_action"], held["next_step"]);
         assert_eq!(diagnostics["pointer_hold"]["reason"], "prompt_has_draft");
         assert!(diagnostics["pointer_hold"]["held_secs"].as_u64().unwrap() >= 95);
+
+        // An older hook offer does not hide a newer hold; a newer offer
+        // supersedes the hold in both the hint and the diagnostics.
+        request.turn_offer.as_mut().unwrap().last_stop_offer_at =
+            Some(now - time::Duration::minutes(6));
+        let held = outcome(&request);
+        assert!(held["next_step"].as_str().unwrap().contains("not typed"));
+        assert_eq!(
+            held["delivery_diagnostics"]["pointer_hold"]["reason"],
+            "prompt_has_draft"
+        );
+        request.turn_offer.as_mut().unwrap().last_prompt_offer_at =
+            Some(now - time::Duration::seconds(10));
+        let offered = outcome(&request);
+        let step = offered["next_step"].as_str().unwrap();
+        assert!(step.contains("hook recorded an offer"), "{step}");
+        assert!(offered["delivery_diagnostics"]
+            .get("pointer_hold")
+            .is_none());
+        assert_eq!(
+            offered["delivery_diagnostics"]["next_action"],
+            offered["next_step"]
+        );
+        request.turn_offer.as_mut().unwrap().last_stop_offer_at = None;
+        request.turn_offer.as_mut().unwrap().last_prompt_offer_at = None;
 
         // A reason this CLI does not know still reads as held, not imminent.
         request.turn_offer.as_mut().unwrap().pointer_hold = Some(PointerHold {
