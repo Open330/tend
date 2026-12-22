@@ -5,124 +5,133 @@
 
 use super::*;
 
+/// Like `route`, this only selects the handler: each arm's future is boxed
+/// and polled after this frame is gone, so a debug build's dispatch frame
+/// does not hold every arm's future at once.
 #[allow(clippy::too_many_lines)] // one dispatch table for the mailbox requests
-pub(super) async fn handle(
-    ctx: &ServerCtx,
-    conn: &mut Conn,
-    turn: &mut Turn,
+pub(super) fn handle<'a>(
+    ctx: &'a ServerCtx,
+    conn: &'a mut Conn,
+    turn: &'a mut Turn,
     body: RequestBody,
-) -> Result<Flow, RuntimeError> {
+) -> Routed<'a> {
     match body {
         body @ RequestBody::CollaborationContext { .. } => {
-            collaboration_context(ctx, conn, turn, body).await
+            Box::pin(collaboration_context(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationIssueHandle { .. } => {
-            collaboration_issue_handle(ctx, conn, turn, body).await
+            Box::pin(collaboration_issue_handle(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationSetIdentity { .. } => {
-            collaboration_set_identity(ctx, conn, turn, body).await
+            Box::pin(collaboration_set_identity(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationSend { .. } => {
-            collaboration_send(ctx, conn, turn, body).await
+            Box::pin(collaboration_send(ctx, conn, turn, body))
         }
         RequestBody::CollaborationFollowupAttested {
             origin,
             input,
             attestation,
-        } => collaboration_followup_attested(ctx, conn, turn, origin, input, attestation).await,
+        } => Box::pin(collaboration_followup_attested(
+            ctx,
+            conn,
+            turn,
+            origin,
+            input,
+            attestation,
+        )),
         RequestBody::CollaborationApprovalAttested {
             origin,
             input,
             attestation,
-        } => {
-            Box::pin(collaboration_approval_attested(
-                ctx,
-                conn,
-                turn,
-                origin,
-                input,
-                attestation,
-            ))
-            .await
-        }
+        } => Box::pin(collaboration_approval_attested(
+            ctx,
+            conn,
+            turn,
+            origin,
+            input,
+            attestation,
+        )),
         body @ RequestBody::CollaborationTurnBoundaryOffer { .. } => {
-            collaboration_turn_boundary_offer(ctx, conn, turn, body).await
+            Box::pin(collaboration_turn_boundary_offer(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationInbox { .. } => {
-            collaboration_inbox(ctx, conn, turn, body).await
+            Box::pin(collaboration_inbox(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationPurpose { .. } => {
-            collaboration_purpose(ctx, conn, turn, body).await
+            Box::pin(collaboration_purpose(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationPromotePurpose { .. } => {
-            collaboration_promote_purpose(ctx, conn, turn, body).await
+            Box::pin(collaboration_promote_purpose(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationOverview { .. } => {
-            collaboration_overview(ctx, conn, turn, body).await
+            Box::pin(collaboration_overview(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationOpenCounts { .. } => {
-            collaboration_open_counts(ctx, conn, turn, body).await
+            Box::pin(collaboration_open_counts(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationMailboxSnapshot { .. } => {
-            collaboration_mailbox_snapshot(ctx, conn, turn, body).await
+            Box::pin(collaboration_mailbox_snapshot(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationList { .. } => {
-            collaboration_list(ctx, conn, turn, body).await
+            Box::pin(collaboration_list(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationUpdate { .. } => {
-            Box::pin(collaboration_update(ctx, conn, turn, body)).await
+            Box::pin(collaboration_update(ctx, conn, turn, body))
         }
-        body @ RequestBody::CollaborationReply { .. } => {
+        body @ RequestBody::CollaborationReply { .. } => Box::pin(async move {
             if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
                 return Ok(refused);
             }
             Box::pin(collaboration_reply(ctx, conn, turn, body)).await
-        }
-        body @ RequestBody::CollaborationReplySubmitted { .. } => {
+        }),
+        body @ RequestBody::CollaborationReplySubmitted { .. } => Box::pin(async move {
             if let Some(refused) = refuse_start_answer(ctx, conn, turn, &body).await {
                 return Ok(refused);
             }
             Box::pin(collaboration_reply_submitted(ctx, conn, turn, body)).await
-        }
+        }),
         body @ RequestBody::CollaborationGet { .. } => {
-            collaboration_get(ctx, conn, turn, body).await
+            Box::pin(collaboration_get(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationPeek { .. } => {
-            Box::pin(collaboration_peek(ctx, conn, turn, body)).await
+            Box::pin(collaboration_peek(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationWait { .. } => {
-            collaboration_wait(ctx, conn, turn, body).await
+            Box::pin(collaboration_wait(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationHealth => {
-            collaboration_health(ctx, conn, turn, body).await
+            Box::pin(collaboration_health(ctx, conn, turn, body))
         }
         body @ (RequestBody::CollaborationExpire { .. }
         | RequestBody::CollaborationExpireFiltered { .. }) => {
-            collaboration_expire(ctx, conn, turn, body).await
+            Box::pin(collaboration_expire(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationExpireSummary { .. } => {
-            collaboration_expire_summary(ctx, conn, turn, body).await
+            Box::pin(collaboration_expire_summary(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationExpireQuietGroup { .. } => {
-            collaboration_expire_quiet_group(ctx, conn, turn, body).await
+            Box::pin(collaboration_expire_quiet_group(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationRetire { .. } => {
-            collaboration_retire(ctx, conn, turn, body).await
+            Box::pin(collaboration_retire(ctx, conn, turn, body))
         }
         body @ (RequestBody::CollaborationHoldReview { .. }
         | RequestBody::CollaborationHoldRelease { .. }) => {
-            collaboration_hold(ctx, conn, turn, body).await
+            Box::pin(collaboration_hold(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationCancel { .. } => {
-            collaboration_cancel(ctx, conn, turn, body).await
+            Box::pin(collaboration_cancel(ctx, conn, turn, body))
         }
         body @ RequestBody::CollaborationWithdrawReplyWakes { .. } => {
-            collaboration_withdraw_reply_wakes(ctx, conn, turn, body).await
+            Box::pin(collaboration_withdraw_reply_wakes(ctx, conn, turn, body))
         }
         body @ RequestBody::ExternalEvents { .. } => {
-            external_events_op(ctx, conn, turn, body).await
+            Box::pin(external_events_op(ctx, conn, turn, body))
         }
-        body @ RequestBody::ExternalPropose { .. } => external_propose(ctx, conn, turn, body).await,
+        body @ RequestBody::ExternalPropose { .. } => {
+            Box::pin(external_propose(ctx, conn, turn, body))
+        }
         other => unreachable!("dispatch routed {other:?} to mailbox"),
     }
 }
