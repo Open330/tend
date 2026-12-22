@@ -3543,6 +3543,38 @@ fn unbounded_claim_refusal(
 #[cfg(test)]
 mod relay_io_tests {
     use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    const RELAY_HEAD: &str = "TENDD_TEST_RELAY_HEAD";
+    const RELAY_TAIL: &str = "TENDD_TEST_RELAY_TAIL";
+    /// The line after which the child's output is its own, not the harness's.
+    const RELAY_READY: &str = "tendd-test-relay-ready";
+
+    /// Not a test of its own: the relay
+    /// `a_relay_frame_split_around_a_command_is_still_applied` runs. This
+    /// binary rather than a shell, which on Windows would re-parse the JSON.
+    #[test]
+    fn split_frame_relay_child() {
+        use std::io::{BufRead, Write};
+
+        let (Ok(head), Ok(tail)) = (std::env::var(RELAY_HEAD), std::env::var(RELAY_TAIL)) else {
+            return;
+        };
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout().lock();
+        // The harness leaves its `test … ` line unfinished.
+        write!(stdout, "\n{RELAY_READY}\n{head}").unwrap();
+        stdout.flush().unwrap();
+        // The tail follows the second request: the initial scan is the first,
+        // the test's command the second.
+        for _ in 0..2 {
+            assert_ne!(stdin.read_line(&mut String::new()).unwrap(), 0);
+        }
+        writeln!(stdout, "{tail}").unwrap();
+        stdout.flush().unwrap();
+        // Stay connected until the parent goes away.
+        std::io::copy(&mut stdin, &mut std::io::sink()).unwrap();
+    }
 
     #[tokio::test]
     async fn a_blocked_relay_write_times_out() {
@@ -3586,24 +3618,38 @@ mod relay_io_tests {
         })
         .unwrap();
         let (head, tail) = frame.split_at(frame.len() / 2);
-        // The tail follows the second request: the initial scan is the first,
-        // the command below the second.
-        let mut child = Command::new("sh")
+        // One test thread: the harness then prints nothing while the child runs.
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
-                "-c",
-                "printf %s \"$1\"; read -r _; read -r _; printf '%s\\n' \"$2\"; exec cat >/dev/null",
-                "sh",
-                head,
-                tail,
+                "--exact",
+                "fleet_manager::relay_io_tests::split_frame_relay_child",
+                "--nocapture",
+                "--test-threads=1",
             ])
+            .env(RELAY_HEAD, head)
+            .env(RELAY_TAIL, tail)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut line = String::new();
+            while line.trim_end() != RELAY_READY {
+                line.clear();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert_ne!(read, 0, "the relay child ended before it was ready");
+            }
+            // Buffered, not consumed: the connection reads the head itself.
+            let buffered = reader.fill_buf().await.unwrap();
+            assert_eq!(std::str::from_utf8(buffered).unwrap(), head);
+        })
+        .await
+        .expect("the relay child sends the head");
         let connected = Connected {
             stdin: child.stdin.take().unwrap(),
-            reader: BufReader::new(child.stdout.take().unwrap()),
+            reader,
             child,
             stderr_task: tokio::spawn(async { String::new() }),
             hello: RelayHello {
@@ -3626,7 +3672,7 @@ mod relay_io_tests {
             decision_reuse: DecisionQueueReuse::default(),
             auto_snapshot: AutoSnapshot::new(Duration::from_secs(10)),
         };
-        let served = tokio::spawn(async move {
+        let mut served = tokio::spawn(async move {
             let mut desired = true;
             task.serve_connection(connected, &mut desired).await
         });
@@ -3643,7 +3689,13 @@ mod relay_io_tests {
 
         let mailbox = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(revision) = updates.recv().await.unwrap().mailbox_revision {
+                let update = tokio::select! {
+                    // First, so a dropped connection reports its own error.
+                    biased;
+                    ended = &mut served => panic!("the connection ended: {ended:?}"),
+                    update = updates.recv() => update.unwrap(),
+                };
+                if let Some(revision) = update.mailbox_revision {
                     break revision;
                 }
             }
@@ -3653,6 +3705,8 @@ mod relay_io_tests {
         assert_eq!(mailbox, 7);
         assert!(!served.is_finished());
         served.abort();
+        // Drops the connection, which kills the child.
+        assert!(served.await.unwrap_err().is_cancelled());
     }
 }
 
