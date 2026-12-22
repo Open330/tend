@@ -682,7 +682,9 @@ async fn conditional_mailbox_reuses_legacy_display_rows_but_never_resends_bodies
         reads[0].response_extra_bytes,
         Some(reads[0].response_bytes.unwrap() - body.len())
     );
+    assert_eq!(reads[0].conditional_unchanged, Some(false));
     assert_eq!(reads[1].conditional_unchanged, Some(true));
+    assert_eq!(reads[3].conditional_unchanged, Some(false));
     assert_eq!(reads[1].response_body_bytes, Some(0));
     assert!(reads[1].response_bytes.unwrap() < 300);
     assert!(reads[0].response_bytes.unwrap() > reads[1].response_bytes.unwrap() * 20);
@@ -693,6 +695,89 @@ async fn conditional_mailbox_reuses_legacy_display_rows_but_never_resends_bodies
     assert!(!serde_json::to_string(&entries)
         .unwrap()
         .contains("changed guidance"));
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// The ledger records a `decision_queue` read's conditional outcome only when
+/// the caller sent a validator: matched, changed, or absent for a plain read.
+#[tokio::test]
+async fn conditional_decision_queue_reads_audit_their_real_outcome() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("conditional-queue.sock");
+    let audit = CollaborationAuditLog::in_memory();
+    let server = Server::new(socket.clone(), Store::shared())
+        .with_collaboration(CollaborationStore::in_memory(
+            CollaborationOptions::default(),
+        ))
+        .with_collaboration_audit(audit.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let add_review = |session: &'static str| {
+        let socket = socket.clone();
+        async move {
+            let reply = raw_call(
+                &socket,
+                &serde_json::json!({
+                    "protocol": PROTOCOL_VERSION, "kind": "review_create", "review": {
+                        "target": {"kind": "session", "session_id": session},
+                        "summary": "Review the queue change",
+                        "requested_by": {"kind": "agent"},
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+    };
+    // One read and the ledger line it left. Flushing after each read keeps
+    // the console's repeated reads from being coalesced into one line.
+    let read = |held: Option<String>| {
+        let (socket, audit) = (socket.clone(), audit.clone());
+        async move {
+            let mut request = serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queue", "limit": 10,
+                "origin": crate::decision_queue::operator_origin(),
+            });
+            if let Some(held) = held {
+                request["if_unchanged"] = held.into();
+            }
+            let before = audit.entries().await.len();
+            let reply = raw_call(&socket, &request).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            audit.flush().await;
+            let mut entries = audit.entries().await;
+            assert_eq!(entries.len(), before + 1);
+            let entry = entries.pop().unwrap();
+            assert_eq!(entry.operation, CollaborationAuditOperation::DecisionQueue);
+            (reply, entry.conditional_unchanged)
+        }
+    };
+    add_review("s1").await;
+
+    let (plain, outcome) = read(None).await;
+    assert!(plain["decision_queue"].is_object());
+    assert_eq!(outcome, None, "a plain read is not a conditional miss");
+
+    let (stale, outcome) = read(Some("dq1:stale".into())).await;
+    assert!(stale["decision_queue"].is_object());
+    assert_eq!(outcome, Some(false));
+    let token = stale["decision_queue_token"].as_str().unwrap().to_owned();
+
+    let (hit, outcome) = read(Some(token.clone())).await;
+    assert_eq!(hit["decision_queue_unchanged"], true);
+    assert!(hit.get("decision_queue").is_none());
+    assert_eq!(outcome, Some(true));
+
+    add_review("s2").await;
+    let (changed, outcome) = read(Some(token.clone())).await;
+    assert!(changed["decision_queue"].is_object());
+    assert_ne!(changed["decision_queue_token"], token);
+    assert_eq!(outcome, Some(false));
+
+    let (_, outcome) = read(None).await;
+    assert_eq!(outcome, None);
     shutdown.send(()).unwrap();
     serving.await.unwrap();
 }

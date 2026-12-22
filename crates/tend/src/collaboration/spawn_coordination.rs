@@ -2287,6 +2287,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn an_unreaped_zombie_worker_releases_launch_capacity() {
+        let (store, first, mut child, pane) = observed_worker().await;
+        let panes = [pane];
+        assert!(matches!(
+            store
+                .acquire_worker_spawn(&caller(), origin(), spec(None), &[], &panes)
+                .await
+                .unwrap(),
+            WorkerSpawnAcquisition::Pending { .. }
+        ));
+        child.0.kill().unwrap();
+        super::super::purpose::wait_for_zombie(child.0.id());
+        // Nothing reaps the child until its guard drops.
+        assert!(
+            matches!(store.acquire_worker_spawn(&caller(), origin(), spec(None), &[], &panes).await.unwrap(), WorkerSpawnAcquisition::LaunchToken { ticket } if ticket.launch_id != first.launch_id)
+        );
+        assert!(store
+            .worker_spawn_records()
+            .await
+            .iter()
+            .any(|r| r.launch_id == first.launch_id
+                && r.phase == WorkerSpawnPhase::Failed
+                && r.detail.as_deref() == Some("observed worker process exited")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn positively_moved_live_worker_releases_original_capacity() {
         for change_room in [true, false] {
             let (store, first, _child, mut pane) = observed_worker().await;

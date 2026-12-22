@@ -232,10 +232,10 @@ pub(super) async fn handle(
                 entry.response_structure_bytes = Some(bytes.len().saturating_sub(body.json));
                 entry.response_escape_bytes = Some(body.json.saturating_sub(body.raw));
             }
-            entry.conditional_unchanged = resp
-                .collaboration_mailbox_snapshot
-                .as_ref()
-                .map(|s| s.unchanged);
+            // A conditional `decision_queue` read set its own outcome already.
+            if let Some(snapshot) = &resp.collaboration_mailbox_snapshot {
+                entry.conditional_unchanged = Some(snapshot.unchanged);
+            }
             if entry.read_view.is_none() {
                 entry.read_view = Some(response_view);
             }

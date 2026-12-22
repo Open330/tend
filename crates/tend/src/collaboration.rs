@@ -7734,34 +7734,57 @@ impl CollaborationStore {
 
     pub async fn mark_notified(&self, request_id: &str) -> Result<(), CollaborationError> {
         let _transaction = self.transaction_lock.lock().await;
-        let changed = {
+        self.record_notified(request_id, None).await
+    }
+
+    /// Caller holds `transaction_lock`. Set `notified_at` and, for a typed
+    /// mailbox wake begun at `wake_started_at`, its first `wake_retry`, in one
+    /// durable write: a row stored as notified without its attempt would never
+    /// be judged unsubmitted nor typed again.
+    async fn record_notified(
+        &self,
+        request_id: &str,
+        wake_started_at: Option<OffsetDateTime>,
+    ) -> Result<(), CollaborationError> {
+        let (row, newly_notified) = {
             let mut requests = self.requests.write().await;
-            requests.get_mut(request_id).and_then(|request| {
-                if request.notified_at.is_none()
-                    && (request.status == RequestStatus::Queued
-                        || request.wake_delivery.is_some()
-                        || request.needs_human_response())
-                {
-                    request.notified_at = Some(OffsetDateTime::now_utc());
-                    request.wake_delivery = None;
-                    if !request.expects_reply && request.status == RequestStatus::Claimed {
-                        request.status = RequestStatus::Completed;
-                    }
-                    Some(request.clone())
-                } else {
-                    None
+            let Some(request) = requests.get_mut(request_id) else {
+                return Ok(());
+            };
+            let newly_notified = request.notified_at.is_none()
+                && (request.status == RequestStatus::Queued
+                    || request.wake_delivery.is_some()
+                    || request.needs_human_response());
+            if newly_notified {
+                request.notified_at = Some(OffsetDateTime::now_utc());
+                request.wake_delivery = None;
+                if !request.expects_reply && request.status == RequestStatus::Claimed {
+                    request.status = RequestStatus::Completed;
                 }
-            })
+            }
+            let first_attempt = wake_started_at.filter(|_| {
+                request.status == RequestStatus::Queued && request.wake_retry.is_none()
+            });
+            if let Some(attempt_started_at) = first_attempt {
+                request.wake_retry = Some(wake_retry::WakeRetry {
+                    attempt_started_at,
+                    attempts: 1,
+                    redeliver: false,
+                });
+            }
+            if !newly_notified && first_attempt.is_none() {
+                return Ok(());
+            }
+            (request.clone(), newly_notified)
         };
-        if let Some(changed) = changed {
-            // The terminal injection already happened. Keep the in-memory
-            // marker even if disk persistence fails so the live daemon does
-            // not inject the same wake on the next revision/reconcile scan.
-            let result = self.persist_requests(std::slice::from_ref(&changed));
+        // The terminal injection already happened. Keep the in-memory markers
+        // even if disk persistence fails so the live daemon does not inject
+        // the same wake on the next revision/reconcile scan.
+        let result = self.persist_requests(std::slice::from_ref(&row));
+        if newly_notified {
             self.publish_change();
-            result?;
         }
-        Ok(())
+        result
     }
 
     pub async fn unread_count(&self, participant: &Participant) -> usize {
