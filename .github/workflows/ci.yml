@@ -75,6 +75,10 @@ jobs:
       - run: python3 scripts/task-finish-fleet-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/triage-fleet-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
+      - run: python3 scripts/test_collaboration_cost_audit.py
+      # `tend health` on synthetic idle, burst and failure ledgers in a
+      # private home; no daemon and no waiting.
+      - run: python3 scripts/reliability-check.py target/debug/tend
 
       - uses: actions/setup-node@v4
         with:

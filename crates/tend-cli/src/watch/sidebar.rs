@@ -1,8 +1,8 @@
 //! Compact, read-only watch surface embedded in a native side pane.
 use super::{
-    apply_outcome, compute_refresh, refresh_task, setup_terminal, state_marker, tree_node_label,
-    watch_theme, App, RefreshOutcome, Spinner, TerminalGuard, TopologyNodeKey, TopologyNodeRef,
-    WatchConfig, WatchLayout, WatchTreeExpansion, WatchView,
+    apply_outcome, compute_refresh, connect_agent_changes, refresh_task, setup_terminal,
+    state_marker, tree_node_label, watch_theme, App, RefreshOutcome, Spinner, TerminalGuard,
+    TopologyNodeKey, TopologyNodeRef, WatchConfig, WatchLayout, WatchTreeExpansion, WatchView,
 };
 use crate::sidebar::UiLaunch;
 use anyhow::Result;
@@ -400,7 +400,7 @@ pub(crate) async fn run(
         },
         wake_rx,
         out_tx,
-        async move { sub_client.subscribe_agent_changes().await.ok() },
+        move || connect_agent_changes(sub_client.clone()),
     ));
     let _ = wake_tx.try_send(());
     let context = SidebarContext {

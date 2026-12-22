@@ -91,6 +91,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// coalesced invalidation stream. Old daemons use `POLL_INTERVAL` instead.
 const STREAMING_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Delay before the first resubscribe after a lost or refused subscription.
+/// It doubles per attempt up to `RESUBSCRIBE_MAX_DELAY`; attempts never stop,
+/// so a watch that outlives a daemon restart returns to streaming.
+const RESUBSCRIBE_MIN_DELAY: Duration = Duration::from_secs(1);
+/// Resubscribe delay cap. A stream that stayed up this long also counts as
+/// healthy, so losing it starts again from `RESUBSCRIBE_MIN_DELAY`.
+const RESUBSCRIBE_MAX_DELAY: Duration = Duration::from_secs(30);
+
 /// Max time to wait for a single keystroke when the input buffer is
 /// empty. ~60 Hz so a press feels immediate without burning CPU on an
 /// idle terminal. Held keys / fast typing are absorbed by the
@@ -254,7 +262,10 @@ use rows::{
     state_age_label, state_age_text, state_marker, state_summary_gutter_spans, state_summary_spans,
     work_label, Pulse, PulseKind, Spinner, PULSE_WINDOW,
 };
-use runtime::{compute_refresh, refresh_task, request_refresh, setup_terminal, TerminalGuard};
+use runtime::{
+    compute_refresh, connect_agent_changes, refresh_task, request_refresh, setup_terminal,
+    TerminalGuard,
+};
 use theme::{resolve_display_columns, resolve_width};
 use topology::{
     agent_matches_query, agent_needs_attention, annotate_work_rows, build_watch_topology,

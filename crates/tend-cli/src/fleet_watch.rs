@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,18 +35,20 @@ use tend::fleet::{
     FleetCommandResult, FleetHostSnapshot, FleetHostState, FleetOperation, FleetSnapshot,
     FleetWindowCapture, GlobalPaneRef,
 };
-use tend::ipc::Client;
+use tend::ipc::{Client, FleetUpdateStream};
 use tend::{
     AgentState, Config, HostKind, PaneKey, PaneNode, SessionKey, SessionNode, StateDistribution,
     TopologyInput, TopologySnapshot, WindowKey, WindowNode,
 };
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const POLL_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const STREAM_FALLBACK_INTERVAL: Duration = Duration::from_secs(15);
 const STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(75);
 const STREAM_MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const STREAM_RETRY_MIN: Duration = Duration::from_millis(500);
+const STREAM_RETRY_MAX: Duration = Duration::from_secs(30);
 const WINDOW_CAPTURE_INTERVAL: Duration = Duration::from_secs(2);
 const INPUT_POLL: Duration = Duration::from_millis(50);
 const IDLE_REDRAW_INTERVAL: Duration = Duration::from_secs(1);
@@ -946,7 +949,140 @@ fn lowest_live_session_pane(session: &SessionNode) -> Option<&PaneNode> {
         .map(|(_, pane)| pane)
 }
 
+/// What the invalidation stream last told the UI loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FleetStreamState {
+    connected: bool,
+    /// Moves on every ACK and every update. One unseen change stands for any
+    /// burst: a fresh snapshot subsumes them all.
+    epoch: u64,
+}
+
+trait FleetUpdateSource: Send {
+    /// Wait for one update; `false` once the stream has ended or failed.
+    fn next_update(&mut self) -> impl Future<Output = bool> + Send;
+}
+
+impl FleetUpdateSource for FleetUpdateStream {
+    async fn next_update(&mut self) -> bool {
+        matches!(self.recv().await, Ok(Some(_)))
+    }
+}
+
+/// Stops its task on every exit from the watch, including an early error.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_fleet_stream(
+    client: &Client,
+    selector: Option<String>,
+) -> (AbortOnDrop, watch::Receiver<FleetStreamState>) {
+    let (state, receiver) = watch::channel(FleetStreamState::default());
+    let client = client.clone();
+    let task = tokio::spawn(follow_fleet_stream(
+        move || {
+            let client = client.clone();
+            let selector = selector.clone();
+            async move { client.fleet_subscribe(selector.as_deref()).await.ok() }
+        },
+        state,
+    ));
+    (AbortOnDrop(task), receiver)
+}
+
+/// Keep one subscription open, reconnecting until the task is aborted. While
+/// it is down, or the daemon is too old to offer it, the UI loop polls.
+async fn follow_fleet_stream<Connect, Connecting, Source>(
+    mut connect: Connect,
+    state: watch::Sender<FleetStreamState>,
+) where
+    Connect: FnMut() -> Connecting + Send,
+    Connecting: Future<Output = Option<Source>> + Send,
+    Source: FleetUpdateSource,
+{
+    let mut backoff = STREAM_RETRY_MIN;
+    loop {
+        if let Some(mut stream) = connect().await {
+            let connected_at = tokio::time::Instant::now();
+            // The daemon arms its receiver before the ACK, so a snapshot taken
+            // from here on covers whatever changed while disconnected.
+            state.send_modify(|state| {
+                state.connected = true;
+                state.epoch = state.epoch.wrapping_add(1);
+            });
+            while stream.next_update().await {
+                state.send_modify(|state| state.epoch = state.epoch.wrapping_add(1));
+            }
+            state.send_modify(|state| state.connected = false);
+            // A daemon that ACKs and hangs up must not reset the backoff.
+            if connected_at.elapsed() >= STREAM_RETRY_MAX {
+                backoff = STREAM_RETRY_MIN;
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(STREAM_RETRY_MAX);
+    }
+}
+
+/// When the UI loop should fetch the next snapshot. At most one is in flight.
+struct RefreshSchedule {
+    last: Instant,
+    invalidated_at: Option<Instant>,
+    in_flight: Option<AbortOnDrop>,
+    failed: bool,
+}
+
+impl RefreshSchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            invalidated_at: None,
+            in_flight: None,
+            failed: false,
+        }
+    }
+
+    fn invalidate(&mut self, now: Instant) {
+        self.invalidated_at.get_or_insert(now);
+    }
+
+    fn due(&self, now: Instant, streaming: bool) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        // A failed fetch may have consumed the only invalidation, so an open
+        // stream does not justify the long interval until one succeeds.
+        let interval = if streaming && !self.failed {
+            STREAM_FALLBACK_INTERVAL
+        } else {
+            POLL_REFRESH_INTERVAL
+        };
+        now >= self.last + interval
+            || self.invalidated_at.is_some_and(|at| {
+                now >= (at + STREAM_COALESCE_INTERVAL).max(self.last + STREAM_MIN_REFRESH_INTERVAL)
+            })
+    }
+
+    /// Later invalidations are kept: this fetch may have read before them.
+    fn begin(&mut self, fetch: AbortOnDrop) {
+        self.in_flight = Some(fetch);
+        self.invalidated_at = None;
+    }
+
+    fn finish(&mut self, now: Instant, succeeded: bool) {
+        self.last = now;
+        self.in_flight = None;
+        self.failed = !succeeded;
+    }
+}
+
 enum BackgroundResult {
+    Snapshot(std::result::Result<FleetSnapshot, String>),
     Window {
         host: String,
         window: WindowKey,
@@ -1010,71 +1146,34 @@ pub(crate) async fn run(
     app.show_paneless = invocation.include_paneless || !cfg.watch.hide_paneless;
     app.apply_snapshot(initial);
     let (background_tx, mut background_rx) = mpsc::unbounded_channel();
-    let (fleet_update_tx, mut fleet_update_rx) = mpsc::channel(1);
-    let fleet_stream = client.fleet_subscribe(app.selector.as_deref()).await.ok();
-    let mut streaming = fleet_stream.is_some();
-    if streaming {
-        // The server installs its receiver before ACK. Fetching again here
-        // closes the initial-snapshot/subscription gap without requiring a
-        // heavyweight snapshot on every stream frame.
-        match client.fleet_snapshot(app.selector.as_deref()).await {
-            Ok(snapshot) => app.apply_snapshot(snapshot),
-            Err(error) => app.status(format!("initial fleet refresh failed: {error}")),
-        }
-    }
-    let fleet_update_task = fleet_stream.map(|mut stream| {
-        tokio::spawn(async move {
-            loop {
-                match stream.recv().await {
-                    Ok(Some(_)) => {
-                        // One pending invalidation represents the entire cache;
-                        // a fresh snapshot subsumes any burst behind it.
-                        let _ = fleet_update_tx.try_send(());
-                    }
-                    Ok(None) | Err(_) => return,
-                }
-            }
-        })
-    });
+    let (_fleet_stream_task, fleet_stream) = spawn_fleet_stream(&client, app.selector.clone());
+    let mut seen_epoch = 0;
     let now = Instant::now();
-    let mut last_refresh = now;
+    let mut refresh = RefreshSchedule::new(now);
     let mut last_ask_refresh = now;
-    let mut refresh_deadline = None;
     let mut last_render = now.checked_sub(IDLE_REDRAW_INTERVAL).unwrap_or(now);
     let mut needs_render = true;
     let mut quit = false;
 
     while !quit {
-        let mut invalidated = false;
-        while fleet_update_rx.try_recv().is_ok() {
-            invalidated = true;
+        let stream_state = *fleet_stream.borrow();
+        let now = Instant::now();
+        if stream_state.epoch != seen_epoch {
+            seen_epoch = stream_state.epoch;
+            refresh.invalidate(now);
         }
-        if streaming && fleet_update_rx.is_closed() {
-            streaming = false;
-        }
-        let refresh_interval = if streaming {
-            STREAM_FALLBACK_INTERVAL
-        } else {
-            POLL_REFRESH_INTERVAL
-        };
-        if invalidated && refresh_deadline.is_none() {
-            let now = Instant::now();
-            refresh_deadline = Some(
-                (now + STREAM_COALESCE_INTERVAL).max(last_refresh + STREAM_MIN_REFRESH_INTERVAL),
-            );
-        }
-        let streamed_refresh_due =
-            refresh_deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if streamed_refresh_due || last_refresh.elapsed() >= refresh_interval {
-            match client.fleet_snapshot(app.selector.as_deref()).await {
-                Ok(snapshot) => {
-                    app.apply_snapshot(snapshot);
-                    needs_render = true;
-                }
-                Err(error) => app.status(format!("fleet refresh failed: {error}")),
-            }
-            last_refresh = Instant::now();
-            refresh_deadline = None;
+        if refresh.due(now, stream_state.connected) {
+            // Off the UI loop: a wedged daemon holds this call to its deadline.
+            let client = client.clone();
+            let selector = app.selector.clone();
+            let background = background_tx.clone();
+            refresh.begin(AbortOnDrop(tokio::spawn(async move {
+                let result = client
+                    .fleet_snapshot(selector.as_deref())
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = background.send(BackgroundResult::Snapshot(result));
+            })));
         }
         if app.ask_panel && last_ask_refresh.elapsed() >= Duration::from_secs(1) {
             match client.ask_list().await {
@@ -1093,6 +1192,13 @@ pub(crate) async fn run(
         while let Ok(result) = background_rx.try_recv() {
             needs_render = true;
             match result {
+                BackgroundResult::Snapshot(result) => {
+                    refresh.finish(Instant::now(), result.is_ok());
+                    match result {
+                        Ok(snapshot) => app.apply_snapshot(snapshot),
+                        Err(error) => app.status(format!("fleet refresh failed: {error}")),
+                    }
+                }
                 BackgroundResult::Window {
                     host,
                     window,
@@ -1255,9 +1361,6 @@ pub(crate) async fn run(
                 | Event::Key(_) => {}
             }
         }
-    }
-    if let Some(task) = fleet_update_task {
-        task.abort();
     }
     Ok(())
 }
@@ -5102,6 +5205,203 @@ mod tests {
         let rendered = terminal.backend().to_string();
         assert!(rendered.contains("will be refused"), "{rendered}");
         assert!(rendered.contains("observe-only"), "{rendered}");
+    }
+
+    type FakeStream = mpsc::UnboundedReceiver<()>;
+    type Attempts = std::sync::Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>;
+
+    impl FleetUpdateSource for FakeStream {
+        async fn next_update(&mut self) -> bool {
+            self.recv().await.is_some()
+        }
+    }
+
+    /// Follow a fake daemon whose nth subscription attempt gets `answer(n)`.
+    fn follow_fake(
+        mut answer: impl FnMut(usize) -> Option<FakeStream> + Send + 'static,
+    ) -> (AbortOnDrop, watch::Receiver<FleetStreamState>, Attempts) {
+        let (state, receiver) = watch::channel(FleetStreamState::default());
+        let attempts = Attempts::default();
+        let log = std::sync::Arc::clone(&attempts);
+        let task = tokio::spawn(follow_fleet_stream(
+            move || {
+                let mut log = log.lock().unwrap();
+                let stream = answer(log.len());
+                log.push(tokio::time::Instant::now());
+                std::future::ready(stream)
+            },
+            state,
+        ));
+        (AbortOnDrop(task), receiver, attempts)
+    }
+
+    /// Delays between attempts, rounded past the timer's 1 ms granularity.
+    fn retry_delays(attempts: &Attempts) -> Vec<u128> {
+        attempts
+            .lock()
+            .unwrap()
+            .windows(2)
+            .map(|pair| ((pair[1] - pair[0]).as_millis() + 5) / 10 * 10)
+            .collect()
+    }
+
+    async fn wait_for_stream(
+        state: &mut watch::Receiver<FleetStreamState>,
+        connected: bool,
+        epoch: u64,
+    ) {
+        let expected = FleetStreamState { connected, epoch };
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            state.wait_for(|state| *state == expected),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the stream never reached {expected:?}"))
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_stream_retries_with_bounded_backoff() {
+        let bounded = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+
+        let (_task, state, attempts) = follow_fake(|_| None);
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(retry_delays(&attempts)[..], bounded);
+        assert_eq!(*state.borrow(), FleetStreamState::default());
+
+        // A daemon that ACKs and hangs up is backed off just the same.
+        let (_task, _state, attempts) = follow_fake(|_| Some(mpsc::unbounded_channel().1));
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(retry_delays(&attempts)[..], bounded);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_stream_reconnects_and_invalidates_on_every_ack() {
+        let (first, stream) = mpsc::unbounded_channel();
+        let (_second, later) = mpsc::unbounded_channel();
+        // Popped from the end: three failures, then the two streams.
+        let mut script = vec![Some(later), Some(stream), None, None, None];
+        let (_task, mut state, attempts) = follow_fake(move |_| script.pop().flatten());
+
+        wait_for_stream(&mut state, true, 1).await;
+        first.send(()).unwrap();
+        wait_for_stream(&mut state, true, 2).await;
+
+        tokio::time::sleep(STREAM_RETRY_MAX).await;
+        drop(first);
+        wait_for_stream(&mut state, false, 2).await;
+        let dropped_at = tokio::time::Instant::now();
+        // No update arrives after the second ACK: the ACK alone has to make
+        // the UI loop fetch what it missed.
+        wait_for_stream(&mut state, true, 3).await;
+        assert!(
+            dropped_at.elapsed() < STREAM_RETRY_MIN * 2,
+            "a stream that stayed up resets the backoff"
+        );
+        assert_eq!(attempts.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_stream_stops_with_its_guard() {
+        let (updates, stream) = mpsc::unbounded_channel();
+        let mut stream = Some(stream);
+        let (task, mut state, _) = follow_fake(move |_| stream.take());
+        wait_for_stream(&mut state, true, 1).await;
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(1), updates.closed())
+            .await
+            .expect("the open subscription is dropped");
+
+        let (task, _state, attempts) = follow_fake(|_| None);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(task);
+        let before = attempts.lock().unwrap().len();
+        tokio::time::sleep(STREAM_RETRY_MAX * 4).await;
+        assert_eq!(attempts.lock().unwrap().len(), before);
+    }
+
+    #[tokio::test]
+    async fn fleet_stream_repeats_the_same_handshake_after_rejection_and_disconnect() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        async fn answer(
+            listener: &tend::transport::Listener,
+            ack: &str,
+        ) -> (Vec<String>, BufReader<tend::transport::Stream>) {
+            let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                .await
+                .expect("the watch reconnects")
+                .unwrap();
+            let mut stream = BufReader::new(accepted);
+            let mut requests = Vec::new();
+            for reply in ["{\"ok\":true}\n", ack] {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                requests.push(line);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+            (requests, stream)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fleet.sock");
+        let listener = tend::transport::Listener::bind(&socket).unwrap();
+        let (_task, mut state) =
+            spawn_fleet_stream(&Client::new(socket), Some("tier=gpu".to_string()));
+
+        let old_daemon = "{\"ok\":false,\"error\":\"unknown variant `fleet_subscribe`\"}\n";
+        let (rejected, _) = answer(&listener, old_daemon).await;
+        assert!(
+            !state.borrow().connected,
+            "a refusal leaves the loop polling"
+        );
+
+        let (accepted, stream) = answer(&listener, "{\"ok\":true}\n").await;
+        wait_for_stream(&mut state, true, 1).await;
+        drop(stream);
+        wait_for_stream(&mut state, false, 1).await;
+
+        let (reconnected, _stream) = answer(&listener, "{\"ok\":true}\n").await;
+        wait_for_stream(&mut state, true, 2).await;
+
+        let subscribe: serde_json::Value = serde_json::from_str(&rejected[1]).unwrap();
+        assert_eq!(subscribe["kind"], "fleet_subscribe");
+        assert_eq!(subscribe["selector"], "tier=gpu");
+        assert_eq!(accepted, rejected);
+        assert_eq!(reconnected, rejected);
+    }
+
+    #[tokio::test]
+    async fn refresh_schedule_keeps_missed_events_and_retries_failed_snapshots() {
+        let fetch = || AbortOnDrop(tokio::spawn(std::future::ready(())));
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut refresh = RefreshSchedule::new(start);
+
+        assert!(!refresh.due(start + ms(999), false));
+        assert!(refresh.due(start + POLL_REFRESH_INTERVAL, false));
+        assert!(!refresh.due(start + POLL_REFRESH_INTERVAL, true));
+        assert!(refresh.due(start + STREAM_FALLBACK_INTERVAL, true));
+
+        // An ACK that lands while an older fetch is in flight needs its own.
+        refresh.begin(fetch());
+        refresh.invalidate(start + ms(100));
+        assert!(!refresh.due(start + STREAM_FALLBACK_INTERVAL, true));
+        let last = start + ms(200);
+        refresh.finish(last, true);
+        assert!(!refresh.due(last + ms(249), true));
+        assert!(refresh.due(last + STREAM_MIN_REFRESH_INTERVAL, true));
+
+        // That fetch fails: an open stream must not hide it for 15 seconds.
+        refresh.begin(fetch());
+        refresh.finish(last, false);
+        assert!(!refresh.due(last + ms(999), true));
+        assert!(refresh.due(last + POLL_REFRESH_INTERVAL, true));
+
+        refresh.begin(fetch());
+        refresh.finish(last, true);
+        assert!(!refresh.due(last + POLL_REFRESH_INTERVAL, true));
     }
 
     #[tokio::test]
