@@ -30,7 +30,11 @@ use crate::topology::{PaneKey, WindowKey};
 use crate::work_control::WorkCommandOutput;
 
 mod chat;
+mod snapshot_delta;
 pub use chat::{ChatEvent, ChatRead};
+pub use snapshot_delta::{
+    as_received, DeltaItem, RemoteSnapshotDelta, SnapshotBases, SNAPSHOT_BASES,
+};
 
 /// This machine's name: `/etc/hostname`, then `$HOSTNAME`, then Windows'
 /// `%COMPUTERNAME%`, then the operating system's own (`/proc/sys/kernel/hostname`, or
@@ -227,6 +231,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DEVICE_REDACTION_CAPABILITY,
     FLEET_DEVICE_DECISIONS_CAPABILITY,
     FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
+    FLEET_SNAPSHOT_DELTA_CAPABILITY,
     FLEET_DECISION_UNANSWERABLE_CAPABILITY,
     FLEET_CLOSE_UNANSWERABLE_CAPABILITY,
     FLEET_DECISION_SEEN_CAPABILITY,
@@ -562,6 +567,14 @@ pub struct RemoteSnapshot {
 /// [`crate::collaboration::AGENT_PUBLIC_VIEW_CAPABILITY`].
 pub const FLEET_AGENT_PUBLIC_VIEW_CAPABILITY: &str = "fleet_agent_public_view_v1";
 
+/// `hello` capability: a `snapshot` request with `delta` gets a token with
+/// its snapshot, and one that also names a `basis` this relay process sent
+/// may be answered with a `snapshot_delta` frame: only the list items that
+/// changed since that snapshot ([`RemoteSnapshotDelta`]). A controller polls
+/// the whole snapshot every `refresh_secs`; on a busy host that is hundreds
+/// of kilobytes, nearly all of it unchanged.
+pub const FLEET_SNAPSHOT_DELTA_CAPABILITY: &str = "fleet_snapshot_delta_v1";
+
 /// The fields of a Fleet host's agent row that carry no text an agent or a
 /// participant wrote: what a reader other than the operator gets of an agent
 /// on a host that does not classify its own ([`public_remote_agents`]).
@@ -826,6 +839,14 @@ pub struct RelayHello {
 pub enum RelayRequest {
     Snapshot {
         request_id: String,
+        /// The controller takes [`RelayFrame::SnapshotDelta`] and tokens
+        /// ([`FLEET_SNAPSHOT_DELTA_CAPABILITY`]); absent from older ones.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delta: bool,
+        /// The token of the newest snapshot the controller holds from this
+        /// connection, for the relay to answer with the changes from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis: Option<String>,
     },
     Ping {
         request_id: String,
@@ -1090,7 +1111,7 @@ impl RelayRequest {
     #[must_use]
     pub fn request_id(&self) -> &str {
         match self {
-            Self::Snapshot { request_id }
+            Self::Snapshot { request_id, .. }
             | Self::Ping { request_id }
             | Self::Capture { request_id, .. }
             | Self::CaptureWindow { request_id, .. }
@@ -1139,6 +1160,20 @@ pub enum RelayFrame {
         /// The host's trusted Fleet hubs now ([`RelayHello::trusted_hubs`]),
         /// so an enrolment or removal reaches a long-lived connection.
         /// `None` from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_hubs: Option<Vec<NodeId>>,
+        /// Names this snapshot as a later request's `basis`; only for a
+        /// request with `delta`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// A snapshot as the changes from the request's `basis`; only for a
+    /// request with `delta` ([`FLEET_SNAPSHOT_DELTA_CAPABILITY`]).
+    SnapshotDelta {
+        request_id: String,
+        basis: String,
+        token: String,
+        delta: Box<RemoteSnapshotDelta>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trusted_hubs: Option<Vec<NodeId>>,
     },

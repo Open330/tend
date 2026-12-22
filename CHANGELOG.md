@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Fleet snapshots poll as deltas. A controller tendd polls each host's whole snapshot every `refresh_secs` (15 s), and on a busy host that is about 400 KB (mostly every agent's last prompt and response), nearly all unchanged: each `tend relay --stdio` connection wrote about 1.2–1.6 MB a minute. A relay with the new `fleet_snapshot_delta_v1` capability now tags each snapshot with a token, and a controller that names the newest snapshot it holds gets only the list items that changed since then (a `snapshot_delta` frame), about 10x less on a live host. Mixed versions keep working: an older controller still gets whole snapshots, and an older relay is still asked for them. The controller (for example the Mac's Tend.app/tendd) and the relay host both need this version.
+
 ## [0.10.86] - 2026-12-22
 
 ### Added

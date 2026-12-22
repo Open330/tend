@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -15,8 +15,8 @@ use tend::collaboration::CollaborationOrigin;
 use tend::fleet::{
     load_or_create_node_id, read_bounded_line, sanitize_capture_text, FleetBackendInfo,
     FleetCapturedWindowPane, FleetCommandResult, FleetWindowCapture, GlobalPaneRef, RelayFrame,
-    RelayHello, RelayRequest, RemoteSnapshot, FLEET_CAPABILITIES, FLEET_MAX_FRAME_BYTES,
-    FLEET_MIN_PROTOCOL_VERSION, FLEET_PROTOCOL_VERSION,
+    RelayHello, RelayRequest, RemoteSnapshot, RemoteSnapshotDelta, SnapshotBases,
+    FLEET_CAPABILITIES, FLEET_MAX_FRAME_BYTES, FLEET_MIN_PROTOCOL_VERSION, FLEET_PROTOCOL_VERSION,
 };
 use tend::ipc::Client;
 use tend::tmux::SessionInfo;
@@ -25,6 +25,7 @@ use tend::{HostKind, PaneKey, SharedBackend};
 use time::OffsetDateTime;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Semaphore};
+use uuid::Uuid;
 
 const RELAY_OUTPUT_CAPACITY: usize = 256;
 const RELAY_REQUEST_CONCURRENCY: usize = 32;
@@ -262,6 +263,8 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut line = String::new();
     let request_permits = Arc::new(Semaphore::new(RELAY_REQUEST_CONCURRENCY));
+    // The snapshots this connection sent lately, for a controller's delta.
+    let snapshots = Arc::new(Mutex::new(SnapshotBases::default()));
     loop {
         line.clear();
         let read = read_bounded_line(&mut stdin, &mut line, FLEET_MAX_FRAME_BYTES).await?;
@@ -294,20 +297,38 @@ pub(crate) async fn run(client: Client) -> Result<()> {
             .acquire_owned()
             .await
             .context("relay request semaphore closed")?;
+        let request_snapshots = Arc::clone(&snapshots);
         tokio::spawn(async move {
             let _permit = permit;
             let request_id = request.request_id().to_string();
-            let frame =
-                match handle_request(request, request_client, request_backends, request_revision)
-                    .await
-                {
-                    Ok(frame) => frame,
-                    Err(error) => RelayFrame::Error {
+            let answer = match request {
+                RelayRequest::Snapshot {
+                    request_id,
+                    delta: true,
+                    basis,
+                } => {
+                    answer_snapshot(
                         request_id,
-                        code: "request_failed".into(),
-                        message: relay_error_message(&error),
-                    },
-                };
+                        Some((&request_snapshots, basis)),
+                        &request_client,
+                        &request_backends,
+                        request_revision,
+                    )
+                    .await
+                }
+                request => {
+                    handle_request(request, request_client, request_backends, request_revision)
+                        .await
+                }
+            };
+            let frame = match answer {
+                Ok(frame) => frame,
+                Err(error) => RelayFrame::Error {
+                    request_id,
+                    code: "request_failed".into(),
+                    message: relay_error_message(&error),
+                },
+            };
             let _ = tx.send(frame).await;
         });
     }
@@ -320,6 +341,55 @@ pub(crate) async fn run(client: Client) -> Result<()> {
     keepalive_task.abort();
     writer.await.context("joining relay writer")??;
     Ok(())
+}
+
+/// A `snapshot` answer. With `delta` (the request's, and the snapshots this
+/// connection sent lately) it carries a token naming it, and when the
+/// request's `basis` is one of those it travels as the changes from it.
+async fn answer_snapshot(
+    request_id: String,
+    delta: Option<(&Mutex<SnapshotBases>, Option<String>)>,
+    client: &Client,
+    backends: &[SharedBackend],
+    revision: Arc<AtomicU64>,
+) -> Result<RelayFrame> {
+    let snapshot = collect_snapshot(client, backends, revision).await?;
+    let trusted_hubs = Some(trusted_hubs());
+    let Some((sent, basis)) = delta else {
+        return Ok(RelayFrame::Snapshot {
+            request_id,
+            snapshot,
+            trusted_hubs,
+            token: None,
+        });
+    };
+    let token = Uuid::new_v4().simple().to_string();
+    let mut sent = sent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changes = basis
+        .as_deref()
+        .and_then(|basis| sent.get(basis))
+        .map(|held| RemoteSnapshotDelta::between(held, &snapshot))
+        .transpose()
+        .context("encoding the snapshot changes")?;
+    sent.insert(token.clone(), snapshot.clone());
+    drop(sent);
+    Ok(match (changes, basis) {
+        (Some(changes), Some(basis)) => RelayFrame::SnapshotDelta {
+            request_id,
+            basis,
+            token,
+            delta: Box::new(changes),
+            trusted_hubs,
+        },
+        _ => RelayFrame::Snapshot {
+            request_id,
+            snapshot,
+            trusted_hubs,
+            token: Some(token),
+        },
+    })
 }
 
 /// A paired device's read: answered only over a daemon that redacts it.
@@ -405,13 +475,8 @@ async fn answer_request(
     revision: Arc<AtomicU64>,
 ) -> Result<RelayFrame> {
     match request {
-        RelayRequest::Snapshot { request_id } => {
-            let snapshot = collect_snapshot(&client, &backends, revision).await?;
-            Ok(RelayFrame::Snapshot {
-                request_id,
-                snapshot,
-                trusted_hubs: Some(trusted_hubs()),
-            })
+        RelayRequest::Snapshot { request_id, .. } => {
+            answer_snapshot(request_id, None, &client, &backends, revision).await
         }
         RelayRequest::Ping { request_id } => Ok(RelayFrame::Result {
             request_id,
@@ -2240,6 +2305,107 @@ mod tests {
         assert!(message.contains("turned off"), "{message}");
     }
 
+    /// A controller that takes deltas gets the first snapshot whole with a
+    /// token, then only what changed since the one it names; a basis this
+    /// connection never sent gets the whole snapshot again.
+    #[tokio::test]
+    async fn a_named_basis_is_answered_with_its_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("delta.sock");
+        let store = tend::Store::shared();
+        let agent = |session: &str| -> tend::Agent {
+            serde_json::from_value(serde_json::json!({
+                "kind": "codex", "agent_session_id": session, "pane": "%1", "state": "working",
+                "started_at": "2026-12-14T00:00:00Z", "last_activity_at": "2026-12-14T00:00:00Z",
+                "state_entered_at": "2026-12-14T00:00:00Z",
+                "last_response": "r".repeat(20_000),
+            }))
+            .unwrap()
+        };
+        store
+            .hydrate(vec![agent("one"), agent("two"), agent("three")])
+            .await;
+        let server = tend::ipc::Server::new(socket.clone(), store.clone());
+        let (shutdown, rx) = tokio::sync::broadcast::channel(1);
+        let handle = tokio::spawn(async move { server.run(rx).await.unwrap() });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Client::new(socket);
+        let sent = Mutex::new(SnapshotBases::default());
+        let ask = |basis: Option<String>| {
+            answer_snapshot(
+                "s".into(),
+                Some((&sent, basis)),
+                &client,
+                &[],
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
+
+        let RelayFrame::Snapshot {
+            snapshot: first,
+            token: Some(first_token),
+            ..
+        } = ask(None).await.unwrap()
+        else {
+            panic!("the first snapshot travels whole, with a token");
+        };
+        assert!(
+            store
+                .update_recap_if_changed("two", "moved on".into())
+                .await
+        );
+        let frame = ask(Some(first_token.clone())).await.unwrap();
+        let encoded = serde_json::to_vec(&frame).unwrap().len();
+        let RelayFrame::SnapshotDelta {
+            basis,
+            token,
+            delta,
+            trusted_hubs,
+            ..
+        } = frame
+        else {
+            panic!("a held basis gets the changes: {frame:?}");
+        };
+        assert_eq!(basis, first_token);
+        assert!(trusted_hubs.is_some());
+        let changed = delta
+            .agents
+            .iter()
+            .filter(|item| matches!(item, tend::fleet::DeltaItem::New(_)))
+            .count();
+        assert_eq!(changed, 1, "only the changed agent travels");
+        assert!(encoded < 30_000, "the delta took {encoded} bytes");
+        let rebuilt = tend::fleet::as_received(&*delta)
+            .unwrap()
+            .apply(&first)
+            .unwrap();
+        let expected = store.snapshot().await;
+        let recap = |agents: &[tend::Agent]| {
+            agents
+                .iter()
+                .map(|agent| (agent.session_id.clone(), agent.recap.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(recap(&rebuilt.agents), recap(&expected));
+
+        // The new token is a basis too; one never sent is not.
+        assert!(matches!(
+            ask(Some(token)).await.unwrap(),
+            RelayFrame::SnapshotDelta { .. }
+        ));
+        assert!(matches!(
+            ask(Some("unknown".into())).await.unwrap(),
+            RelayFrame::Snapshot { token: Some(_), .. }
+        ));
+        shutdown.send(()).unwrap();
+        handle.await.unwrap();
+    }
+
     /// Every agent record the relay sends carries, inside the record, the
     /// fields of that record a reader other than the operator never gets, as
     /// its own daemon classifies them: here a `pending_command` naming one
@@ -2301,6 +2467,8 @@ mod tests {
         let frame = handle_request(
             RelayRequest::Snapshot {
                 request_id: "s".into(),
+                delta: false,
+                basis: None,
             },
             client,
             Vec::new(),
