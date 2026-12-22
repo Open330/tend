@@ -3407,6 +3407,22 @@ fn a_verified_owner_followup_names_its_device_and_hub_in_every_wake() {
 /// Codex draws its placeholder dim; typed input is never dim.
 const CODEX_EMPTY: &str = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n";
 
+/// Codex 0.178's empty composer as `capture-pane -e` returns it: the row's
+/// own colours come before the dim placeholder and again after its reset.
+const CODEX_178_EMPTY: &str = "• Done.\n\n\
+    \u{1b}[1m›\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m \u{1b}[2mAsk Codex to do anything\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m\n\
+    \n\
+    \u{20} \u{1b}[38;2;156;166;166m? for shortcuts\u{1b}[39m        \u{1b}[38;2;156;166;166m⚠ \u{1b}[38;2;196;167;103m3 warnings\u{1b}[39m\n";
+
+/// The same Codex composer holding the person's draft (typed text is never dim).
+const CODEX_178_DRAFT: &str = "• Done.\n\n\
+    \u{1b}[1m›\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m half a thought\u{1b}[0m\n\
+    \n\
+    \u{20} \u{1b}[38;2;156;166;166m? for shortcuts\u{1b}[39m\n";
+
+const CLAUDE_DRAFT: &str =
+    "────────────────────\n❯ half typed\n────────────────────\n? for shortcuts\n";
+
 const EMPTY_CLAUDE_PROMPT: &str =
     "previous answer\n────────────────────\n❯ \n────────────────────\n? for shortcuts\n";
 
@@ -3444,11 +3460,21 @@ struct IdlePrimary {
 }
 
 async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
+    idle_primary_of(AgentKind::ClaudeCode, idle_for).await
+}
+
+/// A human primary of `kind` that has sat idle at an empty prompt for
+/// `idle_for` before any request is sent to it.
+async fn idle_primary_of(kind: AgentKind, idle_for: time::Duration) -> IdlePrimary {
     let store = tend::Store::shared();
     add_agent(&store, "%1", "lead", AgentKind::ClaudeCode).await;
-    add_agent_idle_since(&store, "%2", "human", AgentKind::ClaudeCode, idle_for).await;
+    add_agent_idle_since(&store, "%2", "human", kind, idle_for).await;
     let mut human = collaboration_pane("%2", "1");
-    human.current_command = "claude".into();
+    human.current_command = match kind {
+        AgentKind::Codex => "codex",
+        _ => "claude",
+    }
+    .into();
     let panes = vec![collaboration_pane("%1", "0"), human];
     let participants = tend::collaboration::participants_from(&store.snapshot().await, &panes);
     let find = |pane: &str| {
@@ -3461,7 +3487,13 @@ async fn idle_primary(idle_for: time::Duration) -> IdlePrimary {
     let (sender, recipient) = (find("%1"), find("%2"));
     assert!(!recipient.accepts_peer_work(), "a protected primary");
     let sends = Arc::new(Mutex::new(Vec::new()));
-    let screen = Arc::new(Mutex::new(EMPTY_CLAUDE_PROMPT.to_string()));
+    let screen = Arc::new(Mutex::new(
+        match kind {
+            AgentKind::Codex => CODEX_178_EMPTY,
+            _ => EMPTY_CLAUDE_PROMPT,
+        }
+        .to_string(),
+    ));
     let backend: tend::SharedBackend = Arc::new(ScreenWakeBackend {
         inner: CollaborationWakeBackend {
             panes,
@@ -3605,6 +3637,141 @@ async fn an_idle_primary_gets_one_pointer_for_a_user_authorized_request() {
         .unwrap();
     assert_eq!(held.status, RequestStatus::Queued);
     assert!(held.notified_at.is_none(), "still protected");
+}
+
+/// The reported miss (2026-12-22): a user-authorized request created while
+/// the primary had *already* sat idle reaches no turn boundary, so only the
+/// waker's pointer can carry it. Both providers get exactly one pointer at
+/// an empty prompt, and none over the person's draft.
+#[tokio::test]
+async fn a_request_to_an_already_idle_primary_gets_its_pointer() {
+    for (kind, draft) in [
+        (AgentKind::Codex, CODEX_178_DRAFT),
+        (AgentKind::ClaudeCode, CLAUDE_DRAFT),
+    ] {
+        let empty = idle_primary_of(kind, time::Duration::seconds(38)).await;
+        let request = empty.send(true).await;
+        empty.scan().await;
+        empty.scan().await;
+        let typed = empty.typed();
+        assert_eq!(typed.len(), 1, "{kind:?}: one pointer: {typed:?}");
+        assert!(typed[0].1.contains(&request.id), "{kind:?}");
+
+        let drafted = idle_primary_of(kind, time::Duration::seconds(38)).await;
+        *drafted.screen.lock().unwrap() = draft.into();
+        let request = drafted.send(true).await;
+        drafted.scan().await;
+        assert!(
+            drafted.typed().is_empty(),
+            "{kind:?}: a draft is never typed over"
+        );
+        assert!(drafted
+            .mailbox
+            .peek_for(&drafted.recipient, &request.id)
+            .await
+            .unwrap()
+            .notified_at
+            .is_none());
+    }
+}
+
+/// When the pointer is held back, the request records which check held it
+/// and since when, so the sender's wait/get can say why instead of reading
+/// as if delivery were imminent. Typing the pointer clears it.
+#[tokio::test]
+async fn a_held_idle_primary_pointer_records_why() {
+    use tend::collaboration::turn_offer::PointerHoldReason;
+    async fn hold(fixture: &IdlePrimary, id: &str) -> Option<String> {
+        fixture
+            .mailbox
+            .peek_for(&fixture.recipient, id)
+            .await
+            .unwrap()
+            .turn_offer
+            .and_then(|offer| offer.pointer_hold)
+            .map(|hold| hold.reason)
+    }
+
+    let drafted = idle_primary_of(AgentKind::Codex, time::Duration::minutes(2)).await;
+    *drafted.screen.lock().unwrap() = CODEX_178_DRAFT.into();
+    let request = drafted.send(true).await;
+    drafted.scan().await;
+    assert_eq!(
+        hold(&drafted, &request.id).await.as_deref(),
+        Some(PointerHoldReason::PromptHasDraft.as_str())
+    );
+    let since = drafted
+        .mailbox
+        .peek_for(&drafted.recipient, &request.id)
+        .await
+        .unwrap()
+        .turn_offer
+        .and_then(|offer| offer.pointer_hold)
+        .unwrap()
+        .since;
+    // The same reason on a later scan keeps its first time.
+    drafted.scan().await;
+    assert_eq!(
+        drafted
+            .mailbox
+            .peek_for(&drafted.recipient, &request.id)
+            .await
+            .unwrap()
+            .turn_offer
+            .and_then(|offer| offer.pointer_hold)
+            .unwrap()
+            .since,
+        since
+    );
+    // The draft is gone: the pointer is typed and the hold cleared.
+    *drafted.screen.lock().unwrap() = CODEX_178_EMPTY.into();
+    drafted.scan().await;
+    assert_eq!(drafted.typed().len(), 1);
+    assert_eq!(hold(&drafted, &request.id).await, None);
+
+    let fresh = idle_primary(time::Duration::seconds(1)).await;
+    let request = fresh.send(true).await;
+    fresh.scan().await;
+    assert_eq!(
+        hold(&fresh, &request.id).await.as_deref(),
+        Some(PointerHoldReason::IdleTooShort.as_str())
+    );
+
+    // The primary's last answer asked the person something (the Claude
+    // miss of 2026-12-22): held for the person, and said so.
+    let asking = idle_primary(time::Duration::minutes(2)).await;
+    asking
+        .store
+        .apply(&AgentEvent::TurnStopped {
+            id: AgentId {
+                kind: AgentKind::ClaudeCode,
+                session_id: "human".into(),
+                surface: None,
+                pane: Some("%2".into()),
+                tmux_socket: Some("default".into()),
+                cwd: Some(TEST_REPO.into()),
+            },
+            response: Some("Shall I open the PR for this?".into()),
+            recap: None,
+            ai_title: None,
+            idle_confirmed: true,
+            at: OffsetDateTime::now_utc() - time::Duration::minutes(2),
+        })
+        .await;
+    let request = asking.send(true).await;
+    asking.scan().await;
+    assert!(asking.typed().is_empty());
+    assert_eq!(
+        hold(&asking, &request.id).await.as_deref(),
+        Some(PointerHoldReason::AwaitingPerson.as_str())
+    );
+
+    // An unauthorized request is never typed and records nothing.
+    let protected = idle_primary(time::Duration::minutes(2)).await;
+    let request = protected.send(false).await;
+    protected.scan().await;
+    assert!(protected.typed().is_empty());
+    assert_eq!(hold(&protected, &request.id).await, None);
 }
 
 /// The person's draft, a running turn, or a session that only just went

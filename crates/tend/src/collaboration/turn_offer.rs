@@ -145,6 +145,100 @@ pub struct TurnOffer {
         skip_serializing_if = "Option::is_none"
     )]
     pub typed_wake_at: Option<OffsetDateTime>,
+    /// Why the waker has not typed the idle-primary pointer yet, recorded
+    /// when a scan finds the user-authorized request's primary idle but a
+    /// check refuses. Diagnostics only: it gates nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_hold: Option<PointerHold>,
+}
+
+/// The check that held back an idle primary's claim-by-id pointer, and
+/// since when that check has been the reason.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointerHold {
+    /// A [`PointerHoldReason`] name. Kept as text so a reader older than the
+    /// daemon that wrote it still loads the request.
+    pub reason: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+}
+
+/// Why the waker did not type an idle primary's pointer on a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerHoldReason {
+    /// A row on the pane is not Idle (or the pane's state is unknown).
+    RecipientNotIdle,
+    /// Idle for less than the quiet period: the person may be about to type.
+    IdleTooShort,
+    /// The session waits on the person: an open question or decision.
+    AwaitingPerson,
+    /// The recipient is draining, a console, or external.
+    RecipientUnavailable,
+    /// The pane no longer holds the session (or provider) the request names.
+    OccupantChanged,
+    /// The addressed session has no hook-reported (deterministic) Idle row.
+    NoHookIdleRow,
+    /// The pane's foreground program is not the agent.
+    ForegroundNotAgent,
+    /// The prompt holds typed text.
+    PromptHasDraft,
+    /// The screen could not be read as an empty prompt.
+    PromptUnreadable,
+    /// The request's caller evidence does not vouch for its sender.
+    SenderUnverified,
+}
+
+impl PointerHoldReason {
+    pub const ALL: [Self; 10] = [
+        Self::RecipientNotIdle,
+        Self::IdleTooShort,
+        Self::AwaitingPerson,
+        Self::RecipientUnavailable,
+        Self::OccupantChanged,
+        Self::NoHookIdleRow,
+        Self::ForegroundNotAgent,
+        Self::PromptHasDraft,
+        Self::PromptUnreadable,
+        Self::SenderUnverified,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecipientNotIdle => "recipient_not_idle",
+            Self::IdleTooShort => "idle_too_short",
+            Self::AwaitingPerson => "awaiting_person",
+            Self::RecipientUnavailable => "recipient_unavailable",
+            Self::OccupantChanged => "occupant_changed",
+            Self::NoHookIdleRow => "no_hook_idle_row",
+            Self::ForegroundNotAgent => "foreground_not_agent",
+            Self::PromptHasDraft => "prompt_has_draft",
+            Self::PromptUnreadable => "prompt_unreadable",
+            Self::SenderUnverified => "sender_unverified",
+        }
+    }
+
+    /// One plain sentence fragment for the sender.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::RecipientNotIdle => "the primary is not idle",
+            Self::IdleTooShort => "the primary has been idle for less than 30s",
+            Self::AwaitingPerson => "the primary is waiting for the person to answer its question",
+            Self::RecipientUnavailable => "the recipient is draining, a console or external",
+            Self::OccupantChanged => "the pane no longer holds the addressed session",
+            Self::NoHookIdleRow => "the addressed session has no hook-reported Idle state",
+            Self::ForegroundNotAgent => "the pane's foreground program is not the agent",
+            Self::PromptHasDraft => "the person has text in its prompt",
+            Self::PromptUnreadable => "its screen could not be read as an empty prompt",
+            Self::SenderUnverified => "the request's caller evidence does not vouch for its sender",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == name)
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
@@ -169,6 +263,19 @@ impl TurnOffer {
     pub fn offered_recently(&self, now: OffsetDateTime) -> bool {
         let recent = |at: Option<OffsetDateTime>| at.is_some_and(|at| now - at < OFFER_BACKOFF);
         recent(self.last_stop_offer_at) || recent(self.last_prompt_offer_at)
+    }
+
+    /// The latest turn-boundary offer of the request itself, if any.
+    #[must_use]
+    pub fn latest_offer_at(&self) -> Option<OffsetDateTime> {
+        [
+            self.first_offer_at,
+            self.last_stop_offer_at,
+            self.last_prompt_offer_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
     }
 
     /// The reply notice was offered within the backoff.
@@ -309,9 +416,9 @@ impl CollaborationStore {
                 return Ok(TypedWake::Refused);
             };
             let mut row = request.clone();
-            row.turn_offer
-                .get_or_insert_with(TurnOffer::default)
-                .typed_wake_at = Some(now);
+            let offer = row.turn_offer.get_or_insert_with(TurnOffer::default);
+            offer.typed_wake_at = Some(now);
+            offer.pointer_hold = None;
             // The one attempt is durable before anything is typed: a restart
             // mid-delivery must not type it again.
             row.notified_at = Some(now);
@@ -321,6 +428,45 @@ impl CollaborationStore {
         Ok(TypedWake::Allowed {
             reserved_at: Some(now),
         })
+    }
+
+    /// Record why a scan held back the idle-primary pointer for a queued,
+    /// user-authorized request still due one. Written only when the reason
+    /// changes (or a hook offer came after it), so `since` is when this
+    /// reason first held it.
+    pub async fn note_idle_primary_pointer_hold(
+        &self,
+        request_id: &str,
+        reason: PointerHoldReason,
+    ) -> Result<(), CollaborationError> {
+        let _transaction = self.transaction_lock.lock().await;
+        let now = OffsetDateTime::now_utc();
+        let row = {
+            let requests = self.requests.read().await;
+            let Some(request) = requests.get(request_id).filter(|request| {
+                request.user_authorized
+                    && request.idle_primary_pointer_due(now)
+                    && request.turn_offer.as_ref().is_none_or(|offer| {
+                        // Rewritten when the reason changes, or when a hook
+                        // offer since superseded it and it holds again.
+                        offer.pointer_hold.as_ref().is_none_or(|hold| {
+                            hold.reason != reason.as_str()
+                                || offer.latest_offer_at().is_some_and(|at| at >= hold.since)
+                        })
+                    })
+            }) else {
+                return Ok(());
+            };
+            let mut row = request.clone();
+            row.turn_offer
+                .get_or_insert_with(TurnOffer::default)
+                .pointer_hold = Some(PointerHold {
+                reason: reason.as_str().into(),
+                since: now,
+            });
+            row
+        };
+        self.commit_request_rows(std::slice::from_ref(&row)).await
     }
 
     /// Undo the idle-primary pointer reservation taken at `reserved_at`
@@ -796,6 +942,75 @@ mod tests {
             .iter()
             .map(|offer| offer["request_id"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// A pointer hold is written once per reason, again when a hook offer
+    /// came after it and it holds once more, and never for an unauthorized
+    /// request.
+    #[tokio::test]
+    async fn a_pointer_hold_is_rewritten_only_on_a_new_reason_or_after_an_offer() {
+        let store = store();
+        let id = send(&store, "plan the import", true).await;
+        let protected = send(&store, "not authorized", false).await;
+        let hold = |id: String| {
+            let store = store.clone();
+            async move {
+                store
+                    .peek_for(&primary(), &id)
+                    .await
+                    .unwrap()
+                    .turn_offer
+                    .and_then(|offer| offer.pointer_hold)
+            }
+        };
+        for request in [&id, &protected] {
+            store
+                .note_idle_primary_pointer_hold(request, PointerHoldReason::PromptHasDraft)
+                .await
+                .unwrap();
+        }
+        assert!(hold(protected.clone()).await.is_none());
+        let first = hold(id.clone()).await.unwrap();
+        assert_eq!(first.reason, "prompt_has_draft");
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::PromptHasDraft)
+            .await
+            .unwrap();
+        assert_eq!(hold(id.clone()).await.unwrap(), first, "same reason: kept");
+
+        // A hook offer came after it; once that is a backoff old and the
+        // pointer is still held, the hold is current again.
+        store
+            .offer_turn_boundary(&primary(), TurnBoundaryEvent::Stop, None, None)
+            .await
+            .unwrap();
+        age_offers(&store, OFFER_BACKOFF).await;
+        {
+            let mut requests = store.requests.write().await;
+            let offer = requests.get_mut(&id).unwrap().turn_offer.as_mut().unwrap();
+            let hold = offer.pointer_hold.as_mut().unwrap();
+            hold.since -= OFFER_BACKOFF + time::Duration::seconds(1);
+        }
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::PromptHasDraft)
+            .await
+            .unwrap();
+        let renewed = hold(id.clone()).await.unwrap();
+        let offered = store
+            .peek_for(&primary(), &id)
+            .await
+            .unwrap()
+            .turn_offer
+            .unwrap()
+            .latest_offer_at()
+            .unwrap();
+        assert!(renewed.since > offered, "{renewed:?} after {offered}");
+
+        store
+            .note_idle_primary_pointer_hold(&id, PointerHoldReason::AwaitingPerson)
+            .await
+            .unwrap();
+        assert_eq!(hold(id.clone()).await.unwrap().reason, "awaiting_person");
     }
 
     #[tokio::test]

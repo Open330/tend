@@ -1557,7 +1557,7 @@ pub(super) fn print_collaboration_receipt(
             "queued  {}  to {}  ({})",
             request.id,
             request.to.label(),
-            collaboration_output::REGISTRATION_HINT
+            collaboration_output::registration_hint(request)
         ),
         RequestStatus::Queued if request.awaits_turn_boundary(&request.to) => println!(
             "queued  {}  to {}  ({})",

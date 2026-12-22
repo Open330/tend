@@ -124,7 +124,6 @@ fn read_composer(screen: &str, kind: AgentKind) -> Composer {
 /// composer's text is drawn dim — as Codex draws placeholders, never typed
 /// input — *and* is the start of a known placeholder. Both must hold.
 fn codex_placeholder_shown(raw: &str, kind: AgentKind) -> bool {
-    const DIM: &str = "\u{1b}[2m";
     if kind != AgentKind::Codex {
         return false;
     }
@@ -135,24 +134,79 @@ fn codex_placeholder_shown(raw: &str, kind: AgentKind) -> bool {
     else {
         return false;
     };
-    // After the glyph and its own styling, the text must open dim and carry
-    // no other styling before its reset.
-    let Some(after_glyph) = line.split_once('›').map(|(_, rest)| rest) else {
-        return false;
-    };
-    let after_glyph = after_glyph.trim_start_matches("\u{1b}[0m").trim_start();
-    let Some(text) = after_glyph.strip_prefix(DIM) else {
-        return false;
-    };
-    let text = text.trim_end().trim_end_matches("\u{1b}[0m");
-    if text.contains('\u{1b}') {
-        return false;
+    // Every visible character after the glyph must be drawn dim. Codex 0.178
+    // paints the composer row's own colours around the placeholder, so
+    // colour changes are allowed; any other escape is not read.
+    let mut dim = false;
+    let mut glyph_seen = false;
+    let mut shown = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() != Some('[') {
+                return false;
+            }
+            let mut params = String::new();
+            loop {
+                match chars.next() {
+                    Some('m') => break,
+                    Some(c) if c.is_ascii_digit() || c == ';' => params.push(c),
+                    _ => return false,
+                }
+            }
+            if !apply_sgr(&params, &mut dim) {
+                return false;
+            }
+        } else if !glyph_seen {
+            glyph_seen = c == '›';
+        } else {
+            if !c.is_whitespace() && !dim {
+                return false;
+            }
+            shown.push(c);
+        }
     }
-    let shown = text.trim().trim_end_matches('…').trim_end();
+    let shown = shown.trim().trim_end_matches('…').trim_end();
     !shown.is_empty()
         && crate::agent_tui::CODEX_PLACEHOLDERS
             .iter()
             .any(|placeholder| placeholder.starts_with(shown))
+}
+
+/// Apply one SGR sequence's parameters to the dim (faint) attribute.
+/// Extended colours (`38`/`48`/`58` with `5;n` or `2;r;g;b`) are skipped
+/// whole, so a component equal to 2 is not read as dim. `false` for anything
+/// not plainly a colour or an intensity change.
+fn apply_sgr(params: &str, dim: &mut bool) -> bool {
+    let mut params = params.split(';');
+    while let Some(param) = params.next() {
+        match param {
+            "" | "0" | "22" => *dim = false,
+            "2" => *dim = true,
+            "1" | "39" | "49" => {}
+            "38" | "48" | "58" => {
+                let skip = match params.next() {
+                    Some("5") => 1,
+                    Some("2") => 3,
+                    _ => return false,
+                };
+                for _ in 0..skip {
+                    if params.next().is_none_or(|n| n.parse::<u8>().is_err()) {
+                        return false;
+                    }
+                }
+            }
+            colour
+                if colour.parse::<u8>().is_ok_and(|n| {
+                    (30..=37).contains(&n)
+                        || (40..=47).contains(&n)
+                        || (90..=97).contains(&n)
+                        || (100..=107).contains(&n)
+                }) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether the raw capture `raw` (colour escapes kept) positively shows an
@@ -162,16 +216,45 @@ fn codex_placeholder_shown(raw: &str, kind: AgentKind) -> bool {
 /// dim). Any other screen, and any other provider, is not empty.
 #[must_use]
 pub fn prompt_positively_empty(raw: &str, kind: AgentKind) -> bool {
+    read_idle_prompt(raw, kind) == IdlePrompt::Empty
+}
+
+/// How [`read_idle_prompt`] read a pane's prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdlePrompt {
+    /// Positively idle and empty ([`prompt_positively_empty`]).
+    Empty,
+    /// The composer holds typed text.
+    Draft,
+    /// Not read as empty or as a draft: a running turn, a dialog, an
+    /// unrecognised screen, or another provider.
+    Unreadable,
+}
+
+/// [`prompt_positively_empty`], telling a draft apart from a screen that
+/// could not be read, for diagnostics. Only `Empty` permits typing.
+#[must_use]
+pub fn read_idle_prompt(raw: &str, kind: AgentKind) -> IdlePrompt {
     let screen = crate::screen::strip_ansi(raw);
     if !crate::agent_tui::agent_prompt_visible(&screen) {
-        return false;
+        return IdlePrompt::Unreadable;
     }
-    match (read_composer(&screen, kind), kind) {
-        (Composer::Empty, AgentKind::ClaudeCode) => claude_box_unambiguous(&screen),
-        (Composer::Empty | Composer::Draft, AgentKind::Codex) => {
-            codex_placeholder_shown(raw, kind) && codex_composer_at_bottom(&screen)
+    let empty_if = |empty: bool| {
+        if empty {
+            IdlePrompt::Empty
+        } else {
+            IdlePrompt::Unreadable
         }
-        _ => false,
+    };
+    match (read_composer(&screen, kind), kind) {
+        (Composer::Empty, AgentKind::ClaudeCode) => empty_if(claude_box_unambiguous(&screen)),
+        (Composer::Empty | Composer::Draft, AgentKind::Codex)
+            if codex_placeholder_shown(raw, kind) =>
+        {
+            empty_if(codex_composer_at_bottom(&screen))
+        }
+        (Composer::Draft, AgentKind::ClaudeCode | AgentKind::Codex) => IdlePrompt::Draft,
+        _ => IdlePrompt::Unreadable,
     }
 }
 
@@ -404,6 +487,76 @@ mod tests {
     /// Dim, but not the start of any placeholder.
     const CODEX_DIM_OTHER: &str = "• Done.\n\n\u{1b}[1m›\u{1b}[0m \u{1b}[2mdeploy prod\u{1b}[0m\n";
     const CODEX_IDLE_COLOURED: &str = "• Done.\n\n\u{1b}[1m›\u{1b}[0m \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  gpt · ~/repo\n";
+    /// Codex 0.178 as `capture-pane -e` returns it: the composer row carries
+    /// its own foreground and background colour before the dim placeholder
+    /// and again after the reset, and the footer shows a warnings count.
+    pub(crate) const CODEX_178_IDLE: &str = "• Done.\n\n\
+        \u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m\n\
+        \u{1b}[1m›\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m \u{1b}[2mAsk Codex to do anything\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m\n\
+        \n\
+        \u{1b}[39m\u{1b}[49m  \u{1b}[38;2;246;226;183mgpt medium\u{1b}[38;2;156;166;166m · \u{1b}[38;2;171;223;167m~\u{1b}[39m\n\
+        \u{20} \u{1b}[1m\u{1b}[38;2;238;255;255m←\u{1b}[0m\u{1b}[38;2;156;166;166m for agents · \u{1b}[1m\u{1b}[38;2;238;255;255m?\u{1b}[0m\u{1b}[38;2;156;166;166m for shortcuts\u{1b}[39m        \u{1b}[38;2;156;166;166m⚠ \u{1b}[38;2;196;167;103m3 warnings\u{1b}[38;2;156;166;166m · \u{1b}[1m\u{1b}[38;2;238;255;255mf2\u{1b}[0m\u{1b}[38;2;156;166;166m to view\u{1b}[39m\n";
+    /// The same composer with text typed into it: coloured, never dim.
+    pub(crate) const CODEX_178_DRAFT: &str = "• Done.\n\n\
+        \u{1b}[1m›\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m half a thought\u{1b}[0m\u{1b}[38;2;238;255;255m\u{1b}[48;2;59;59;59m\n\
+        \n\
+        \u{20} \u{1b}[38;2;156;166;166m? for shortcuts\u{1b}[39m\n";
+
+    /// The reported miss: a Codex 0.178 primary sat idle at its empty
+    /// composer, but the row's own colours ahead of the dim placeholder read
+    /// as "not provably empty", so its one pointer was never typed.
+    #[test]
+    fn a_codex_178_composer_reads_empty_and_its_draft_does_not() {
+        assert!(prompt_positively_empty(CODEX_178_IDLE, AgentKind::Codex));
+        assert!(!prompt_positively_empty(CODEX_178_DRAFT, AgentKind::Codex));
+        // Typed text after the dim placeholder, or dim text that is not a
+        // placeholder, is still not empty.
+        let mixed = CODEX_178_IDLE.replace(
+            "do anything\u{1b}[0m",
+            "do anything\u{1b}[0m\u{1b}[38;2;238;255;255m typed",
+        );
+        assert!(!prompt_positively_empty(&mixed, AgentKind::Codex));
+        let other = CODEX_178_IDLE.replace("Ask Codex to do anything", "deploy prod");
+        assert!(!prompt_positively_empty(&other, AgentKind::Codex));
+        // Typed placeholder words are a draft whatever their colour: a
+        // colour index or RGB component equal to 2, 2 inside a combined
+        // sequence, dim reset by 22, or an escape that is not SGR.
+        let typed = CODEX_178_DRAFT.replace(" half a thought", " Ask Codex to");
+        assert!(!prompt_positively_empty(&typed, AgentKind::Codex));
+        let styled = |style: &str| {
+            CODEX_178_DRAFT.replace(
+                "\u{1b}[48;2;59;59;59m half a thought",
+                &format!("{style} Ask Codex to"),
+            )
+        };
+        for style in [
+            "\u{1b}[38;5;2m",
+            "\u{1b}[38;2;2;2;2m",
+            "\u{1b}[48;2;2;59;2m",
+            "\u{1b}[1;38;5;2m",
+            "\u{1b}[2;22m",
+            "\u{1b}[2m\u{1b}[22m",
+            "\u{1b}[2m\u{1b}[0m",
+            "\u{1b}[2m\u{1b}[K",
+            "\u{1b}[2:1m",
+        ] {
+            let screen = styled(style);
+            assert!(screen.contains("Ask Codex to"), "{style:?}");
+            assert!(
+                !prompt_positively_empty(&screen, AgentKind::Codex),
+                "{style:?}"
+            );
+        }
+        // The same words drawn dim are the placeholder.
+        assert!(prompt_positively_empty(
+            &styled("\u{1b}[2m"),
+            AgentKind::Codex
+        ));
+        assert!(prompt_positively_empty(
+            &styled("\u{1b}[38;5;2;2m"),
+            AgentKind::Codex
+        ));
+    }
 
     fn stop(
         pane: &FakePane,
