@@ -181,7 +181,8 @@ fn apply_outcome_inner(app: &mut App, outcome: RefreshOutcome) {
                     sessions: app.sessions.clone(),
                     session_activity: app.session_activity.clone(),
                     pipeline_runs: app.pipeline_runs.clone(),
-                    error: app.last_error.clone(),
+                    // The daemon answered, so an earlier failure is over.
+                    error: None,
                 },
             );
         }
@@ -402,15 +403,47 @@ fn apply_single_agent_to_work(app: &mut App, agent: Agent) {
     })));
 }
 
+/// Every agent from the last applied refresh, including the paneless ones
+/// that `hide_paneless` keeps out of the rows.
+fn last_good_agents(app: &App) -> Vec<Agent> {
+    let mut agents = app.current_agents();
+    if app.watch_cfg.hide_paneless {
+        agents.extend(
+            app.topology
+                .unassigned_agents
+                .iter()
+                .filter(|agent| agent.pane.is_none() && agent.kind != AgentKind::Task)
+                .cloned(),
+        );
+    }
+    agents
+}
+
 fn apply_full(app: &mut App, full: FullRefresh) {
     let FullRefresh {
         agents: mut new_agents,
-        panes,
+        mut panes,
         sessions,
         session_activity,
         error,
-        pipeline_runs,
+        mut pipeline_runs,
     } = full;
+
+    // A failed read carries no daemon data, which is not the same as the
+    // daemon having none: keep the last good rows under the error line.
+    if error.is_some() {
+        if new_agents.is_empty() {
+            new_agents = last_good_agents(app);
+        }
+        // The sidebar keeps only panes with an agent, so its failed reads
+        // arrive without any.
+        if panes.is_empty() {
+            panes.clone_from(&app.panes);
+        }
+        if pipeline_runs.is_empty() {
+            pipeline_runs.clone_from(&app.pipeline_runs);
+        }
+    }
 
     app.last_error = error;
     app.pipeline_runs = pipeline_runs;
@@ -661,6 +694,51 @@ where
     }
 }
 
+/// The early full refresh owed after a failed one while streaming. The pushed
+/// change that asked for it is already consumed, and the next tick may be a
+/// whole `STREAMING_FALLBACK_INTERVAL` away. While polling, the tick is
+/// already the retry.
+struct RefreshRetry {
+    due_at: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl RefreshRetry {
+    fn new() -> Self {
+        Self {
+            due_at: None,
+            delay: RESUBSCRIBE_MIN_DELAY,
+        }
+    }
+
+    /// Resolves once the pending retry is due; never while none is pending.
+    async fn due(&self) {
+        match self.due_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Owe one retry. A pending one keeps its deadline, so a burst of failing
+    /// changes can neither postpone it nor add more.
+    fn schedule(&mut self) {
+        if self.due_at.is_none() {
+            self.due_at = Some(tokio::time::Instant::now() + self.delay);
+            self.delay = (self.delay * 2).min(RESUBSCRIBE_MAX_DELAY);
+        }
+    }
+
+    /// Settle the retry against a full refresh's result.
+    fn record_full(&mut self, outcome: &RefreshOutcome, streaming: bool) {
+        let failed = matches!(outcome, RefreshOutcome::Full(full) if full.error.is_some());
+        if !failed {
+            *self = Self::new();
+        } else if streaming {
+            self.schedule();
+        }
+    }
+}
+
 /// A refresh tick whose first firing is one full `period` away.
 fn refresh_interval(period: Duration) -> tokio::time::Interval {
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -678,7 +756,8 @@ fn refresh_interval(period: Duration) -> tokio::time::Interval {
 /// While subscribed, pushed changes handle the common case and the slow tick
 /// reconciles topology and missed updates. While not (connecting, refused or
 /// disconnected), the 500 ms tick keeps the view current and `connect` is
-/// retried with backoff.
+/// retried with backoff. A refresh that fails while subscribed is retried
+/// ahead of the slow tick, see [`RefreshRetry`].
 ///
 /// Generic over the fetcher so unit tests can swap in a closure that
 /// returns a canned `RefreshOutcome` without touching tmux or the daemon.
@@ -701,6 +780,7 @@ pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
     // The view may predate the next subscription, so changes made in between
     // were never pushed: reconcile fully once connected.
     let mut reconcile_on_connect = false;
+    let mut retry = RefreshRetry::new();
 
     loop {
         tokio::select! {
@@ -709,6 +789,15 @@ pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
                 // Periodic full sync — catches up after lagged drops
                 // or any state we missed via the push stream.
                 let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
+                if out.send(outcome).await.is_err() {
+                    return;
+                }
+            }
+            () = retry.due() => {
+                retry.due_at = None;
+                let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
                 if out.send(outcome).await.is_err() {
                     return;
                 }
@@ -722,6 +811,7 @@ pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
                 // User-triggered (`r` key, or the priming wake from
                 // `run`) → also a full sync.
                 let outcome = fetch().await;
+                retry.record_full(&outcome, changes.is_live());
                 if out.send(outcome).await.is_err() {
                     return;
                 }
@@ -732,11 +822,14 @@ pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
                         if out.send(RefreshOutcome::Agents(agents)).await.is_err() {
                             return;
                         }
+                    } else {
+                        retry.schedule();
                     }
                 }
                 AgentChangesEvent::Connected => {
                     if std::mem::take(&mut reconcile_on_connect) {
                         let outcome = fetch().await;
+                        retry.record_full(&outcome, changes.is_live());
                         if out.send(outcome).await.is_err() {
                             return;
                         }
@@ -745,6 +838,7 @@ pub(super) async fn refresh_task<F, Fut, S, SFut, A, AFut>(
                 }
                 AgentChangesEvent::Lost => {
                     reconcile_on_connect = true;
+                    retry = RefreshRetry::new();
                     tick = refresh_interval(POLL_INTERVAL);
                 }
             }
