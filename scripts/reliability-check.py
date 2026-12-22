@@ -104,9 +104,13 @@ class HealthTests(unittest.TestCase):
                           ("XDG_RUNTIME_DIR", "runtime"), ("TMUX_TMPDIR", "tmux"), ("TMPDIR", "tmp")):
             (self.root / name).mkdir(mode=0o700)
             self.env[key] = str(self.root / name)
-        (self.root / "config.toml").write_text("")
+        # Off by default, and health judges nothing while it is off.
+        self.configure("[collaboration]\nenabled = true\n")
         self.data = self.root / "data/tend"
         self.data.mkdir()
+
+    def configure(self, text):
+        (self.root / "config.toml").write_text(text)
 
     def run_health(self, since="24h", compare="7d"):
         result = subprocess.run([TEND, "health", f"--since={since}", f"--compare={compare}", "--json"],
@@ -188,6 +192,24 @@ class HealthTests(unittest.TestCase):
                     self.assertIsNone(rate["ratio"])
                 else:
                     self.assertAlmostEqual(rate["ratio"], ratio)
+
+    def test_disabled_collaboration_is_never_judged(self):
+        rows = sustained_idle() + polling(200, 80)
+        # The control: this surge is a signal while collaboration is on.
+        enabled = self.report(rows)
+        self.assertIs(enabled["ledger"]["recording"], True)
+        self.assertEqual(self.comparison(enabled, "queue_reads_per_hour")["verdict"], "elevated")
+        for name, config in (("default", ""), ("explicit", "[collaboration]\nenabled = false\n")):
+            with self.subTest(config=name):
+                self.configure(config)
+                report = self.report(rows)
+                self.assertIs(report["ledger"]["recording"], False)
+                for item in report["comparisons"]:
+                    self.assertEqual(item["verdict"], "insufficient", item)
+                    self.assertEqual(item["reason"], "collaboration is disabled in this config")
+                # The retained surge is still reported, only not judged.
+                self.assertEqual(report["current"]["counts"]["queue_reads"], 200 * 24)
+                self.assertAlmostEqual(self.comparison(report, "queue_reads_per_hour")["ratio"], 2.5)
 
     def test_burst_and_errors_show_against_sustained_idle(self):
         idle_rows = sustained_idle()
