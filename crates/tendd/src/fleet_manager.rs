@@ -5474,8 +5474,9 @@ mod tests {
         let mut scan = auto.ahead(2, now).unwrap();
         for pause in [5, 10, 20, 40, 60, 60].map(Duration::from_secs) {
             assert!(auto.applied(&scan, 1, now).is_none());
-            assert!(auto.due(now + pause - Duration::from_millis(1)).is_none());
             now += pause;
+            let early = now.checked_sub(Duration::from_millis(1)).unwrap();
+            assert!(auto.due(early).is_none());
             scan = auto.due(now).expect("retried after the pause");
             assert_eq!(auto.inflight.as_ref().unwrap().target, Some(2));
         }
