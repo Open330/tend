@@ -3576,6 +3576,44 @@ mod relay_io_tests {
         std::io::copy(&mut stdin, &mut std::io::sink()).unwrap();
     }
 
+    /// Runs `split_frame_relay_child` until its `head` is buffered, unread, in
+    /// the returned reader.
+    async fn spawn_split_frame_relay(
+        head: &str,
+        tail: &str,
+    ) -> (Child, BufReader<tokio::process::ChildStdout>) {
+        // One test thread: the harness then prints nothing while the child runs.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fleet_manager::relay_io_tests::split_frame_relay_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RELAY_HEAD, head)
+            .env(RELAY_TAIL, tail)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut line = String::new();
+            while line.trim_end() != RELAY_READY {
+                line.clear();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert_ne!(read, 0, "the relay child ended before it was ready");
+            }
+            // Buffered, not consumed: the connection reads the head itself.
+            let buffered = reader.fill_buf().await.unwrap();
+            assert_eq!(std::str::from_utf8(buffered).unwrap(), head);
+        })
+        .await
+        .expect("the relay child sends the head");
+        (child, reader)
+    }
+
     #[tokio::test]
     async fn a_blocked_relay_write_times_out() {
         // The peer stays open but never reads.
@@ -3618,35 +3656,7 @@ mod relay_io_tests {
         })
         .unwrap();
         let (head, tail) = frame.split_at(frame.len() / 2);
-        // One test thread: the harness then prints nothing while the child runs.
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "fleet_manager::relay_io_tests::split_frame_relay_child",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(RELAY_HEAD, head)
-            .env(RELAY_TAIL, tail)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut line = String::new();
-            while line.trim_end() != RELAY_READY {
-                line.clear();
-                let read = reader.read_line(&mut line).await.unwrap();
-                assert_ne!(read, 0, "the relay child ended before it was ready");
-            }
-            // Buffered, not consumed: the connection reads the head itself.
-            let buffered = reader.fill_buf().await.unwrap();
-            assert_eq!(std::str::from_utf8(buffered).unwrap(), head);
-        })
-        .await
-        .expect("the relay child sends the head");
+        let (mut child, reader) = spawn_split_frame_relay(head, tail).await;
         let connected = Connected {
             stdin: child.stdin.take().unwrap(),
             reader,
