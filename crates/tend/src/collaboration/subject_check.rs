@@ -1928,7 +1928,7 @@ mod open_rows_tests {
             assert!(ids(&store, view).await.is_empty());
         }
 
-        let mut asked = Vec::new();
+        let mut question_ids = Vec::new();
         for body in ["deploy?", "roll back?"] {
             let question = store
                 .create(
@@ -1943,8 +1943,8 @@ mod open_rows_tests {
                 )
                 .await
                 .unwrap();
-            asked.push(question.id);
-            let mut open = asked.clone();
+            question_ids.push(question.id);
+            let mut open = question_ids.clone();
             open.sort();
             for view in views {
                 assert_eq!(ids(&store, view).await, open, "{view:?} after {body}");
@@ -1954,7 +1954,7 @@ mod open_rows_tests {
         store
             .reply(
                 &console,
-                &asked[0],
+                &question_ids[0],
                 RequestStatus::Completed,
                 "yes".into(),
                 vec![],
@@ -1962,10 +1962,14 @@ mod open_rows_tests {
             .await
             .unwrap();
         for view in views {
-            assert_eq!(ids(&store, view).await, asked[1..], "{view:?} after answer");
+            assert_eq!(
+                ids(&store, view).await,
+                question_ids[1..],
+                "{view:?} after answer"
+            );
         }
 
-        store.cancel_for(&asker, &asked[1]).await.unwrap();
+        store.cancel_for(&asker, &question_ids[1]).await.unwrap();
         for view in views {
             assert!(ids(&store, view).await.is_empty(), "{view:?} after cancel");
         }
