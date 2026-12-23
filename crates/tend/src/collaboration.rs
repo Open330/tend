@@ -3987,7 +3987,7 @@ pub struct CollaborationStore {
     /// Indexed `SQLite` sidecar. The configured JSON path remains the migration
     /// source and is deliberately retained as a recoverable backup.
     database: Option<DurableDatabase>,
-    requests: RwLock<HashMap<String, CollaborationRequest>>,
+    requests: RwLock<subject_check::RequestRows>,
     identities: RwLock<Vec<CollaborationIdentity>>,
     purposes: RwLock<Vec<PurposeGrant>>,
     worker_spawns: Mutex<Vec<WorkerSpawnRecord>>,
@@ -4083,7 +4083,7 @@ impl CollaborationStore {
             },
             initialization_error: None,
             database: None,
-            requests: RwLock::new(HashMap::new()),
+            requests: RwLock::new(subject_check::RequestRows::default()),
             identities: RwLock::new(Vec::new()),
             purposes: RwLock::new(Vec::new()),
             worker_spawns: Mutex::new(Vec::new()),
@@ -4228,7 +4228,7 @@ impl CollaborationStore {
             opts: options,
             initialization_error: None,
             database,
-            requests: RwLock::new(requests),
+            requests: RwLock::new(requests.into()),
             identities: RwLock::new(identities),
             purposes: RwLock::new(purposes),
             worker_spawns: Mutex::new(worker_spawns),

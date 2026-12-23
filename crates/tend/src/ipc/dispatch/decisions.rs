@@ -74,6 +74,11 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
                 // Audit-only, caller-declared: never `via_fleet`.
                 context.decision_relay =
                     matches!(body, RequestBody::DecisionQueue { relay: true, .. });
+                // The console's filter is served as asked, so this is also
+                // the view the reply (and its validator) describes.
+                if let RequestBody::DecisionQueue { external, .. } = body {
+                    context.decision_filter = Some(*external);
+                }
                 context
             }),
         RequestBody::DecisionKeep {
@@ -1103,6 +1108,37 @@ mod relay_audit_tests {
         ] {
             assert!(!audit(body.clone()).decision_relay, "{body}");
         }
+    }
+
+    #[test]
+    fn only_a_console_queue_read_names_its_filter() {
+        use crate::collaboration::ExternalCards;
+        for (external, expected) in [
+            (None, ExternalCards::Include),
+            (Some("include"), ExternalCards::Include),
+            (Some("hide"), ExternalCards::Hide),
+            (Some("only"), ExternalCards::Only),
+            (Some("ordinary"), ExternalCards::Ordinary),
+        ] {
+            let mut body = serde_json::json!({ "kind": "decision_queue", "limit": 10 });
+            if let Some(external) = external {
+                body["external"] = external.into();
+            }
+            assert_eq!(audit(body.clone()).decision_filter, Some(expected));
+            // Without the console origin the read is not audited at all.
+            for origin in [
+                serde_json::Value::Null,
+                serde_json::json!({ "pane": "%1", "console": false }),
+            ] {
+                body["origin"] = origin;
+                let body: RequestBody = serde_json::from_value(body.clone()).unwrap();
+                assert!(decision_audit(&body).is_none(), "{body:?}");
+            }
+        }
+        let history = audit(serde_json::json!({
+            "kind": "decision_history", "limit": 10, "hide_external": true,
+        }));
+        assert_eq!(history.decision_filter, None);
     }
 }
 

@@ -68,6 +68,20 @@ fn operator_only(
         .then_some(crate::collaboration::CollaborationError::ScopeDenied)
 }
 
+/// The registry rows a queue read with `external` uses. `Only` holds no
+/// waiting agents, so it neither locks the registry nor clones its rows.
+/// `external` is the filter the read runs with, not the one asked for.
+async fn queue_agents(
+    store: &super::SharedStore,
+    external: crate::collaboration::ExternalCards,
+) -> Vec<crate::state::Agent> {
+    if external == crate::collaboration::ExternalCards::Only {
+        Vec::new()
+    } else {
+        store.decision_agents().await
+    }
+}
+
 /// `decision_queue` for `origin`. The whole queue is the operator
 /// console's alone; any other caller reads it as a paired device does
 /// (external cards out, their text and ids hidden) and without
@@ -86,7 +100,7 @@ async fn scoped_queue(
     } else {
         crate::collaboration::ExternalCards::Hide
     };
-    let agents = store.decision_agents().await;
+    let agents = queue_agents(store, external).await;
     let mut queue = crate::decision_queue::read_pending_for(
         reviews,
         collaboration,
@@ -307,5 +321,158 @@ async fn subject_response(
             .await,
         ),
         _ => ("decision", Response::err("not a decision request")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{queue_agents, scoped_queue};
+    use crate::collaboration::{
+        CollaborationOptions, CollaborationOrigin, CollaborationStore, ExternalCards, HumanAction,
+        NewRequest, Participant,
+    };
+    use crate::decision_queue::{operator_origin, PendingItem, PendingQueue};
+    use crate::event::{AgentEvent, AgentId, AgentKind, NotificationLevel};
+    use crate::review::ReviewStore;
+    use crate::state::{SharedStore, Store};
+
+    const WAITING: &str = "waiting";
+    const ORDINARY: &str = "sess-a";
+    const EXTERNAL: &str = "external:p1:e1";
+
+    /// A registry holding one agent that waits for the person.
+    async fn waiting_store() -> SharedStore {
+        let store = Store::shared();
+        let id = AgentId {
+            tmux_socket: None,
+            kind: AgentKind::ClaudeCode,
+            session_id: WAITING.into(),
+            surface: None,
+            pane: Some("%9".into()),
+            cwd: None,
+        };
+        let at = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
+        store
+            .apply(&AgentEvent::Started { id: id.clone(), at })
+            .await;
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id,
+                level: NotificationLevel::NeedsInput,
+                message: "Proceed?".into(),
+                at: at + time::Duration::seconds(1),
+            })
+            .await;
+        assert_eq!(store.decision_agents().await.len(), 1);
+        store
+    }
+
+    /// A mailbox holding an ordinary question and an external one.
+    async fn asked() -> std::sync::Arc<CollaborationStore> {
+        let collaboration = CollaborationStore::in_memory(CollaborationOptions::default());
+        for session in [ORDINARY, EXTERNAL] {
+            let from: Participant = serde_json::from_value(serde_json::json!({
+                "agent_kind": "codex", "agent_session_id": session, "pane": "%1",
+                "room": {"host": "tmux", "window_id": "@1"}, "state": "idle",
+            }))
+            .unwrap();
+            collaboration
+                .create(
+                    from,
+                    Participant::operator_console(),
+                    NewRequest {
+                        body: "Merge?".into(),
+                        human_action: Some(HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        collaboration
+    }
+
+    /// The session each item came from, sorted.
+    fn sessions(queue: &PendingQueue) -> Vec<&str> {
+        let mut sessions: Vec<_> = queue
+            .items
+            .iter()
+            .map(|item| match item {
+                PendingItem::HumanRequest(entry) => entry.from_session_id.as_str(),
+                PendingItem::AgentWaiting(entry) => entry.session_id.as_str(),
+                PendingItem::Review(_) => panic!("no review was filed"),
+            })
+            .collect();
+        sessions.sort_unstable();
+        sessions
+    }
+
+    #[tokio::test]
+    async fn only_the_external_read_skips_the_registry_snapshot() {
+        let store = waiting_store().await;
+        assert!(queue_agents(&store, ExternalCards::Only).await.is_empty());
+        for external in [
+            ExternalCards::Include,
+            ExternalCards::Hide,
+            ExternalCards::Ordinary,
+        ] {
+            let agents = queue_agents(&store, external).await;
+            assert_eq!(agents.len(), 1, "{external:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operators_filters_keep_their_cards() {
+        let store = waiting_store().await;
+        let collaboration = asked().await;
+        let reviews = ReviewStore::in_memory();
+        for (external, expected) in [
+            (ExternalCards::Only, vec![EXTERNAL]),
+            (ExternalCards::Include, vec![EXTERNAL, ORDINARY, WAITING]),
+            (ExternalCards::Hide, vec![ORDINARY, WAITING]),
+            (ExternalCards::Ordinary, vec![ORDINARY, WAITING]),
+        ] {
+            let origin = Some(operator_origin());
+            let queue = scoped_queue(&reviews, &collaboration, &store, 10, origin, external).await;
+            assert_eq!(sessions(&queue), expected, "{external:?}");
+            assert!(queue.unavailable.is_empty(), "{queue:?}");
+        }
+    }
+
+    /// Any other caller reads as `Hide` whatever it asks for, so asking for
+    /// `Only` must not drop the waiting agents that read holds.
+    #[tokio::test]
+    async fn a_forced_hide_keeps_waiting_agents_when_only_was_asked_for() {
+        let store = waiting_store().await;
+        let collaboration = asked().await;
+        let reviews = ReviewStore::in_memory();
+        let pane = CollaborationOrigin {
+            pane: "%1".into(),
+            console: false,
+            ..operator_origin()
+        };
+        for origin in [None, Some(pane)] {
+            let read = |external| {
+                scoped_queue(
+                    &reviews,
+                    &collaboration,
+                    &store,
+                    10,
+                    origin.clone(),
+                    external,
+                )
+            };
+            let hidden = read(ExternalCards::Hide).await;
+            assert_eq!(sessions(&hidden), [WAITING]);
+            // The questions stay out and are named as unavailable.
+            assert_eq!(hidden.unavailable.len(), 1, "{hidden:?}");
+            for external in [
+                ExternalCards::Only,
+                ExternalCards::Include,
+                ExternalCards::Ordinary,
+            ] {
+                assert_eq!(read(external).await, hidden, "{external:?}");
+            }
+        }
     }
 }

@@ -117,6 +117,15 @@ KNOWN_CLIENTS = ("cli", "watch", "mcp", "dashboard")
 SURFACE_LABEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 
+# The queue views a daemon records as `decision_filter`. Any other value is
+# folded into `unknown`, never echoed.
+DECISION_FILTERS = ("include", "hide", "ordinary", "only")
+# Inclusive upper bounds: `query_limit` is caller-chosen, so exact values would
+# let one caller create any number of groups.
+QUERY_LIMIT_BANDS = ((50, "0-50"), (100, "51-100"), (500, "101-500"))
+QUERY_LIMIT_BAND_ORDER = (*(name for _, name in QUERY_LIMIT_BANDS), "over-500", "unrecorded")
+
+
 def count(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
@@ -163,7 +172,62 @@ def decision_read_route(row):
     return "via_fleet", (surface, via.get("device") is True)
 
 
+def query_limit_band(limit):
+    if limit is None:
+        return "unrecorded"
+    return next((name for upper, name in QUERY_LIMIT_BANDS if limit <= upper), "over-500")
+
+
+def new_view_reads():
+    return {"logical_calls": 0, "physical_records": 0,
+            "conditional_logical_samples": 0, "conditional_logical_hits": 0,
+            "conditional_unknown_reads": 0, "conditional_no_outcome_reads": 0,
+            "response_bytes": 0, "response_bytes_records": 0}
+
+
+def add_queue_view(entry, row, reads, conditional):
+    """Split decision_queue reads by view, then by declared relay and limit band.
+
+    Every key comes from a fixed set, so a ledger yields at most 5 views of
+    2 x 5 shapes whatever its lines contain.
+    """
+    recorded = row.get("decision_filter")
+    view = recorded if isinstance(recorded, str) and recorded in DECISION_FILTERS else "unknown"
+    if view == "unknown":
+        reason = "missing" if recorded is None else "unexpected"
+        entry[f"decision_filter_{reason}_calls"] += reads
+    shape = (row.get("decision_relay") is True, query_limit_band(count(row.get("query_limit"))))
+    totals, shapes = entry["by_decision_filter"].setdefault(view, (new_view_reads(), {}))
+    samples, hits, unknown = conditional
+    wire = count(row.get("response_bytes"))
+    for stats in (totals, shapes.setdefault(shape, new_view_reads())):
+        stats["logical_calls"] += reads
+        stats["physical_records"] += 1
+        stats["conditional_logical_samples"] += samples
+        stats["conditional_logical_hits"] += hits
+        stats["conditional_unknown_reads"] += unknown
+        stats["conditional_no_outcome_reads"] += reads - samples - unknown
+        if wire is not None:
+            stats["response_bytes"] += wire
+            stats["response_bytes_records"] += 1
+
+
+def finish_queue_views(views):
+    rows = []
+    for view in (*DECISION_FILTERS, "unknown"):
+        if view not in views:
+            continue
+        totals, shapes = views[view]
+        ordered = sorted(shapes.items(), key=lambda item: (item[0][0], QUERY_LIMIT_BAND_ORDER.index(item[0][1])))
+        rows.append({"decision_filter": view, **totals,
+                     "shapes": [{"relay_declared": relay, "query_limit_band": band, **stats}
+                                for (relay, band), stats in ordered]})
+    return rows
+
+
 def new_decision_reads(operation):
+    views = {"by_decision_filter": {}, "decision_filter_missing_calls": 0,
+             "decision_filter_unexpected_calls": 0} if operation == "decision_queue" else {}
     return {"operation": operation, "logical_calls": 0, "physical_records": 0,
             "coalesced_records": 0, "max_coalesced_reads": 0,
             "failed_calls": 0, "error_records": 0,
@@ -175,7 +239,7 @@ def new_decision_reads(operation):
             "conditional_records": 0, "conditional_unchanged_records": 0,
             "conditional_logical_samples": 0, "conditional_logical_hits": 0,
             "conditional_unknown_reads": 0, "conditional_unknown_records": 0,
-            "conditional_no_outcome_reads": 0}
+            "conditional_no_outcome_reads": 0, **views}
 
 
 def add_decision_read(table, row, reads, since, at, client):
@@ -234,6 +298,8 @@ def add_decision_read(table, row, reads, since, at, client):
     entry["conditional_unknown_reads"] += unknown
     entry["conditional_unknown_records"] += int(unknown > 0)
     entry["conditional_no_outcome_reads"] += reads - samples - unknown
+    if operation == "decision_queue":
+        add_queue_view(entry, row, reads, (samples, hits, unknown))
 
 
 def finish_decision_reads(table):
@@ -244,6 +310,8 @@ def finish_decision_reads(table):
             continue
         for field in ("by_route", "via_fleet_surfaces", "by_client", "by_query_limit"):
             entry[field] = dict(sorted(entry[field].items()))
+        if "by_decision_filter" in entry:
+            entry["by_decision_filter"] = finish_queue_views(entry["by_decision_filter"])
         records = entry["physical_records"]
         entry["calls_per_record"] = entry["logical_calls"] / records if records else None
         rows.append(entry)
@@ -421,6 +489,7 @@ def summarize(audit, sessions, since, repeat_seconds):
             "conditional_records/conditional_unchanged_records count lines; on a coalesced line the flag describes only its last read.",
             "logical_calls = conditional_logical_samples + conditional_unknown_reads + conditional_no_outcome_reads. Unknown reads are on coalesced lines without valid per-read counts (legacy); no-outcome reads failed or recorded no conditional result, which is not proof of an unconditional request.",
             "by_route is via_fleet only when the line records it; relay_reported is the CLI's own unverified decision_relay claim, not daemon-observed routing; unrecorded is not proof of a local caller. by_client is the OS-observed client kind; caller pid and query_limit are never used as attribution.",
+            "by_decision_filter covers decision_queue only. Its unknown view holds reads whose filter was not recorded (decision_filter_missing_calls, e.g. older daemons) or not recognized (decision_filter_unexpected_calls); neither is assumed to be include. relay_declared is the same unverified claim as relay_reported, regardless of via_fleet.",
             "This section never reports error text, caller pids or Fleet controller/actor names."],
         "sessions_scanned": len(seen_files),
         "unmeasured_calls_without_timestamp": unknown_at,
@@ -488,6 +557,12 @@ def main():
                   f"{row['conditional_logical_samples']} exact; unknown coverage: "
                   f"{row['conditional_unknown_reads']} reads / {row['conditional_unknown_records']} lines; "
                   f"no outcome: {row['conditional_no_outcome_reads']} reads")
+        for view in row.get("by_decision_filter", []):
+            print(f"    filter {view['decision_filter']}: {view['logical_calls']} calls / "
+                  f"{view['physical_records']} lines; conditional {view['conditional_logical_hits']} unchanged / "
+                  f"{view['conditional_logical_samples']} exact, {view['conditional_unknown_reads']} unknown, "
+                  f"{view['conditional_no_outcome_reads']} no outcome; {view['response_bytes']} bytes / "
+                  f"{view['response_bytes_records']} measured lines")
     if report["decision_reads"]:
         for caveat in report["decision_read_caveats"]:
             print(f"  Note: {caveat}")
