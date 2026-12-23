@@ -307,7 +307,7 @@ private final class Marker {}
         store.send("Add a dark mode toggle")
         let whereID = store.messages.last!.id
         store.choose("mini", for: whereID)
-        guard case .chooseProject(_, let computer, let projects) = store.messages.last?.kind else { Issue.record("no project card"); return }
+        guard case .chooseProject(_, let computer, let projects, _) = store.messages.last?.kind else { Issue.record("no project card"); return }
         #expect(computer == "mini" && projects == ["billing-api", "tend"])
         let before = store.allHelpers.count
         store.chooseProject("tend", for: store.messages.last!.id)
