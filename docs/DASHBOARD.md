@@ -756,8 +756,11 @@ two scopes:
   - **New work only.** The dashboard mints the Work id (`phone-MMDD-…`) and
     launches with `new_only`, which tendd refuses for an id that exists.
     The device cannot name an existing Work.
-  - **Nothing else to choose.** The project must be one listed for that
-    host; the pipeline one it has; no workspace, skill, context, ticket or
+  - **Nothing else to choose.** The project must be one of that host's
+    folders (registered for work, or used by one of its agents now; one
+    answer lists 12 of them, says `projects_truncated` and
+    `projects_total` when there are more, and `&q=<name>` finds one among
+    all of them); the pipeline one it has; no workspace, skill, context, ticket or
     dry run. A `[[route]]` that would match the minted id and set its own
     `cwd`, worktree or `prepare` refuses the start. The host must be this
     one or an online control-mode Fleet host, and `[dashboard]
