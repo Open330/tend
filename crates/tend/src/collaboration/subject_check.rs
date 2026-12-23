@@ -1907,6 +1907,70 @@ mod open_rows_tests {
         );
     }
 
+    /// The store's own writes, not only direct row edits, refresh ids a
+    /// queue read already found.
+    #[tokio::test]
+    async fn a_question_asked_then_settled_after_a_queue_read_shows_and_leaves_every_view() {
+        let store = CollaborationStore::in_memory(CollaborationOptions::default());
+        let asker: Participant = serde_json::from_value(serde_json::json!({
+            "launch_purpose": "worker", "agent_kind": "claude_code",
+            "agent_session_id": "asker", "pane": "%1", "socket": "default",
+            "room": {"host": "tmux", "socket": "default", "window_id": "@1"}, "state": "idle"
+        }))
+        .unwrap();
+        let console = Participant::console(asker.room.clone());
+        let views = [
+            ExternalCards::Include,
+            ExternalCards::Hide,
+            ExternalCards::Ordinary,
+        ];
+        for view in views {
+            assert!(ids(&store, view).await.is_empty());
+        }
+
+        let mut asked = Vec::new();
+        for body in ["deploy?", "roll back?"] {
+            let question = store
+                .create(
+                    asker.clone(),
+                    console.clone(),
+                    NewRequest {
+                        kind: RequestKind::Question,
+                        human_action: Some(HumanAction::Choice),
+                        body: body.into(),
+                        ..NewRequest::default()
+                    },
+                )
+                .await
+                .unwrap();
+            asked.push(question.id);
+            let mut open = asked.clone();
+            open.sort();
+            for view in views {
+                assert_eq!(ids(&store, view).await, open, "{view:?} after {body}");
+            }
+        }
+
+        store
+            .reply(
+                &console,
+                &asked[0],
+                RequestStatus::Completed,
+                "yes".into(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        for view in views {
+            assert_eq!(ids(&store, view).await, asked[1..], "{view:?} after answer");
+        }
+
+        store.cancel_for(&asker, &asked[1]).await.unwrap();
+        for view in views {
+            assert!(ids(&store, view).await.is_empty(), "{view:?} after cancel");
+        }
+    }
+
     #[tokio::test]
     async fn an_expired_confirmation_unfolds_without_a_row_change() {
         let (store, question, _) = store_with_history().await;
