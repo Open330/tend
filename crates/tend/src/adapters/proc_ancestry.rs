@@ -212,7 +212,13 @@ pub fn agent_in_ancestry(start_pid: u32) -> Option<bool> {
         let lookup = |pid: u32| {
             seen.borrow_mut()
                 .entry(pid)
-                .or_insert_with(|| crate::process_snapshot::parent_and_cmdline(pid))
+                .or_insert_with(|| {
+                    // Another user's process answers with no parent.
+                    crate::process_snapshot::parent_and_cmdline(pid)
+                        .filter(|(parent, _)| parent.is_some())
+                        .or_else(|| terminal_root_parent_and_cmdline(pid))
+                        .filter(|(_, cmdline)| !is_sshd(cmdline) || has_terminal(start_pid))
+                })
                 .clone()
         };
         agent_in_ancestry_with(
@@ -221,6 +227,71 @@ pub fn agent_in_ancestry(start_pid: u32) -> Option<bool> {
             |pid| lookup(pid).map(|(_, cmdline)| cmdline),
         )
     }
+}
+
+/// [`crate::process_snapshot::parent_and_cmdline`] for the root process every
+/// SSH or Terminal session hangs from. macOS refuses that direct query across
+/// users, so a person there could never be told from an agent; `ps` is setuid
+/// root and may read it. Any other unreadable ancestor stays `None`, and the
+/// caller still refuses.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn terminal_root_parent_and_cmdline(pid: u32) -> Option<(Option<u32>, String)> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-o", "ppid=,args=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_terminal_root(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+fn terminal_root_parent_and_cmdline(_pid: u32) -> Option<(Option<u32>, String)> {
+    None
+}
+
+/// `ps -o ppid=,args=` for one process, when it is `sshd` or `login`.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parse_terminal_root(row: &str) -> Option<(Option<u32>, String)> {
+    let (parent, cmdline) = row.trim().split_once(char::is_whitespace)?;
+    let cmdline = cmdline.trim();
+    let program = cmdline.split_whitespace().next()?;
+    (is_sshd(cmdline) || crate::shell::program_name(program) == "login")
+        .then_some((Some(parent.parse().ok()?), cmdline.to_owned()))
+}
+
+/// Whether a process title is `sshd`'s. A command run over SSH with no
+/// terminal cannot be told: an agent on another host starts one as easily as
+/// a person's script does, and its own process is not in this host's chain.
+/// The title's own `@notty` is not the answer, since a shared connection
+/// names the terminals of its other sessions.
+#[cfg(not(target_os = "linux"))]
+fn is_sshd(cmdline: &str) -> bool {
+    let program = cmdline.split_whitespace().next().unwrap_or_default();
+    matches!(
+        crate::shell::program_name(program.trim_end_matches(':')),
+        "sshd" | "sshd-session"
+    )
+}
+
+/// Whether `pid` has a controlling terminal.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_terminal(pid: u32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "tty=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            let tty = String::from_utf8_lossy(&output.stdout);
+            output.status.success() && !tty.trim().is_empty() && !tty.contains('?')
+        })
+}
+
+#[cfg(not(unix))]
+fn has_terminal(_pid: u32) -> bool {
+    false
 }
 
 /// Whether a command line (NUL- or space-separated) runs an agent: any of
@@ -542,6 +613,46 @@ TracerPid:\t0
         );
         assert!(!shared(&entries, 40));
         assert!(!shared(&entries, 51));
+    }
+
+    /// The SSH and Terminal case: root owns `sshd-session` and `login`, and
+    /// macOS answers nothing about them to the direct query.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_terminals_root_ancestor_is_read_past_the_user_boundary() {
+        assert_eq!(
+            parse_terminal_root("    1 sshd-session: me [postauth]\n"),
+            Some((Some(1), "sshd-session: me [postauth]".to_owned()))
+        );
+        assert_eq!(
+            parse_terminal_root("  812 login -fp me"),
+            Some((Some(812), "login -fp me".to_owned()))
+        );
+        for row in [
+            "  9 sudo -u me claude --resume a",
+            "  9 /usr/sbin/cron",
+            "  9 (claude)",
+            "  9 (login)",
+            "  9 ",
+            "",
+        ] {
+            assert_eq!(parse_terminal_root(row), None, "{row}");
+        }
+        assert!(terminal_root_parent_and_cmdline(1).is_none(), "launchd");
+
+        assert!(is_sshd("sshd-session: me@notty  "));
+        assert!(is_sshd("/usr/sbin/sshd -D"));
+        assert!(!is_sshd("ssh me@host"));
+        assert!(!has_terminal(1), "launchd has none");
+    }
+
+    /// Prints this run's own answer, to compare over `ssh`, `ssh -tt` and a
+    /// Terminal tab: `cargo test … this_process -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "reports the environment it runs in"]
+    fn this_process_reports_whether_an_agent_runs_it() {
+        println!("agent above: {:?}", agent_in_ancestry(std::process::id()));
     }
 
     #[test]
