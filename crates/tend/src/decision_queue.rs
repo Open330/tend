@@ -137,6 +137,8 @@ fn bounded_by<T>(
     budget: usize,
     size: impl Fn(&T) -> usize,
 ) -> (Vec<T>, bool) {
+    #[cfg(test)]
+    tests::count_work(|work| work.widest_row = work.widest_row.max(std::mem::size_of::<T>()));
     let mut kept = Vec::new();
     let mut bytes = 0usize;
     for item in items {
@@ -861,17 +863,13 @@ pub async fn read_pending_for(
     operator: bool,
     external: ExternalCards,
 ) -> PendingQueue {
-    let views = read_pending_views(
-        reviews,
-        collaboration,
-        agents,
-        limit,
+    let read = PendingRead {
+        view: PendingView::One(external),
         operator,
-        external,
-        false,
-        MAX_QUEUE_BYTES,
-    )
-    .await;
+        limit,
+        budget: MAX_QUEUE_BYTES,
+    };
+    let views = read_pending_views(reviews, collaboration, agents, read).await;
     views.device.unwrap_or(views.owner)
 }
 
@@ -887,35 +885,56 @@ pub async fn read_pending_both(
     agents: &[Agent],
     limit: usize,
 ) -> QueueViews {
-    read_pending_views(
-        reviews,
-        collaboration,
-        agents,
+    let read = PendingRead {
+        view: PendingView::OwnerAndDevice,
+        operator: true,
         limit,
-        true,
-        ExternalCards::Hide,
-        true,
-        MAX_QUEUE_BYTES,
-    )
-    .await
+        budget: MAX_QUEUE_BYTES,
+    };
+    read_pending_views(reviews, collaboration, agents, read).await
 }
 
-/// The queue as the operator reads it or, for [`ExternalCards::Hide`], as a
-/// paired device does. With `both`, a device's read also builds the
-/// operator's page and each page's counterpart items ([`QueueViews`]);
-/// without it, only `device` is filled.
-#[allow(clippy::too_many_arguments)]
+/// Which pages one read builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingView {
+    /// One page: a paired device's for [`ExternalCards::Hide`] (only
+    /// `device` is filled), the operator's otherwise (only `owner`).
+    One(ExternalCards),
+    /// Without external cards, both pages and each one's counterpart items.
+    OwnerAndDevice,
+}
+
+/// What one read of the queue asks for.
+#[derive(Debug, Clone, Copy)]
+struct PendingRead {
+    view: PendingView,
+    /// Whether the reader may read human requests from every room.
+    operator: bool,
+    /// The most items on a page.
+    limit: usize,
+    /// The most serialized bytes on a page.
+    budget: usize,
+}
+
+/// Read the sources once and build the pages `read.view` names
+/// ([`QueueViews`]).
 #[allow(clippy::too_many_lines)] // three sources, then the device's view
 async fn read_pending_views(
     reviews: &crate::review::ReviewStore,
     collaboration: &crate::collaboration::CollaborationStore,
     agents: &[Agent],
-    limit: usize,
-    operator: bool,
-    external: ExternalCards,
-    both: bool,
-    budget: usize,
+    read: PendingRead,
 ) -> QueueViews {
+    let PendingRead {
+        view,
+        operator,
+        limit,
+        budget,
+    } = read;
+    let external = match view {
+        PendingView::One(external) => external,
+        PendingView::OwnerAndDevice => ExternalCards::Hide,
+    };
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
@@ -1023,19 +1042,32 @@ async fn read_pending_views(
         };
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
-    let (owner, owner_shown) = if both {
-        let owner = owner_page(reviews.clone());
-        let owner_shown = owner.items.iter().map(shown).collect();
-        (owner, owner_shown)
-    } else {
-        (PendingQueue::default(), Vec::new())
+    let device_candidates = |reviews: Vec<ReviewItem>| {
+        let mut items = candidates(reviews, true);
+        finish(&mut items);
+        items
     };
-    let mut device_items = candidates(reviews, true);
-    finish(&mut device_items);
-    let (pairs, device_cut) = bounded_by(
-        device_items.into_iter().map(|item| {
+    if view != PendingView::OwnerAndDevice {
+        // Only what the device reads is kept: no stored counterpart.
+        let (items, cut) = bounded_by(
+            device_candidates(reviews)
+                .into_iter()
+                .map(|item| shown(&item)),
+            limit,
+            budget,
+            device_len,
+        );
+        return QueueViews {
+            device: Some(page(items, cut)),
+            ..QueueViews::default()
+        };
+    }
+    let owner = owner_page(reviews.clone());
+    let owner_shown = owner.items.iter().map(shown).collect();
+    let (pairs, cut) = bounded_by(
+        device_candidates(reviews).into_iter().map(|item| {
             let seen = shown(&item);
-            (both.then_some(item), seen)
+            (item, seen)
         }),
         limit,
         budget,
@@ -1045,8 +1077,8 @@ async fn read_pending_views(
     QueueViews {
         owner,
         owner_shown,
-        device: Some(page(device_items, device_cut)),
-        device_stored: device_stored.into_iter().flatten().collect(),
+        device: Some(page(device_items, cut)),
+        device_stored,
     }
 }
 
@@ -1978,19 +2010,16 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                read_pending_views(
-                    &reviews,
-                    &collaboration,
-                    &[],
-                    10,
-                    true,
-                    ExternalCards::Hide,
-                    true,
+                let read = PendingRead {
+                    view: PendingView::OwnerAndDevice,
+                    operator: true,
+                    limit: 10,
                     budget,
-                )
-                .await
-                .device
-                .unwrap()
+                };
+                read_pending_views(&reviews, &collaboration, &[], read)
+                    .await
+                    .device
+                    .unwrap()
             }
         };
         let whole = read(0, MAX_QUEUE_BYTES).await;
@@ -2385,19 +2414,16 @@ mod tests {
         reviews: &crate::review::ReviewStore,
         collaboration: &crate::collaboration::CollaborationStore,
     ) -> Vec<PendingItem> {
-        read_pending_views(
-            reviews,
-            collaboration,
-            &[],
-            500,
-            true,
-            ExternalCards::Hide,
-            true,
-            usize::MAX,
-        )
-        .await
-        .owner
-        .items
+        let read = PendingRead {
+            view: PendingView::OwnerAndDevice,
+            operator: true,
+            limit: 500,
+            budget: usize::MAX,
+        };
+        read_pending_views(reviews, collaboration, &[], read)
+            .await
+            .owner
+            .items
     }
 
     /// Reviews whose verification and decision evidence carry a check's
@@ -2790,6 +2816,9 @@ mod tests {
         pub(super) projections: usize,
         /// Items given card keys.
         pub(super) keyed: usize,
+        /// Bytes of the widest row a page was collected in: a pair is
+        /// wider than an item.
+        pub(super) widest_row: usize,
     }
 
     thread_local! {
@@ -2888,24 +2917,41 @@ mod tests {
                 .unwrap()
             })
             .collect();
+        let open = collaboration
+            .open_human_requests_folded_for(10, ExternalCards::Hide)
+            .await
+            .unwrap();
         for operator in [true, false] {
             for limit in [1, 3, 10] {
                 for budget in [1, 1500, MAX_QUEUE_BYTES] {
-                    let read = |both: bool| {
-                        read_pending_views(
-                            &reviews,
-                            &collaboration,
-                            &agents,
-                            limit,
+                    let read = |view: PendingView| {
+                        let read = PendingRead {
+                            view,
                             operator,
-                            ExternalCards::Hide,
-                            both,
+                            limit,
                             budget,
-                        )
+                        };
+                        read_pending_views(&reviews, &collaboration, &agents, read)
                     };
                     let case = format!("{operator} {limit} {budget}");
-                    let single = read(false).await.device.unwrap();
-                    let both = read(true).await.device.unwrap();
+                    let alone = read(PendingView::One(ExternalCards::Hide)).await;
+                    assert!(alone.owner.items.is_empty(), "{case}");
+                    assert!(alone.owner_shown.is_empty(), "{case}");
+                    assert!(alone.device_stored.is_empty(), "{case}");
+                    let single = alone.device.unwrap();
+                    let views = read(PendingView::OwnerAndDevice).await;
+                    let both = views.device.unwrap();
+                    // Each stored item stays beside the one the device reads.
+                    let stored_as_shown: Vec<PendingItem> = views
+                        .device_stored
+                        .iter()
+                        .map(|item| device_item(item, &agents, &open.requests))
+                        .collect();
+                    assert_eq!(
+                        serde_json::to_string(&stored_as_shown).unwrap(),
+                        serde_json::to_string(&both.items).unwrap(),
+                        "{case}"
+                    );
                     assert_eq!(
                         serde_json::to_string(&single).unwrap(),
                         serde_json::to_string(&both).unwrap(),
@@ -2943,12 +2989,14 @@ mod tests {
 
     /// A device's read used to build both pages and drop the operator's: as
     /// much work as [`read_pending_both`]. Alone it orders the candidates
-    /// once, never sizes for the operator, and redacts and keys each item
-    /// once. An operator's read redacts nothing.
+    /// once, never sizes for the operator, redacts and keys each item
+    /// once, and collects bare items, never pairs with a stored
+    /// counterpart. An operator's read redacts nothing.
     #[cfg(feature = "dashboard")]
     #[tokio::test]
     async fn a_single_view_read_builds_only_that_view() {
         let (reviews, collaboration, agents) = mixed_sources().await;
+        let item = std::mem::size_of::<PendingItem>();
         READ_WORK.take();
         let both = read_pending_both(&reviews, &collaboration, &agents, 10).await;
         let both_work = READ_WORK.take();
@@ -2962,6 +3010,7 @@ mod tests {
                 operator_sizes: 6,
                 projections: 12,
                 keyed: 12,
+                widest_row: std::mem::size_of::<(PendingItem, PendingItem)>(),
             }
         );
         for (external, expected) in [
@@ -2972,6 +3021,7 @@ mod tests {
                     operator_sizes: 0,
                     projections: 6,
                     keyed: 6,
+                    widest_row: item,
                 },
             ),
             (
@@ -2981,6 +3031,7 @@ mod tests {
                     operator_sizes: 6,
                     projections: 0,
                     keyed: 6,
+                    widest_row: item,
                 },
             ),
         ] {

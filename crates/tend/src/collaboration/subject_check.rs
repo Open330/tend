@@ -1874,9 +1874,12 @@ mod open_rows_tests {
         for _ in 0..5 {
             assert_eq!(ids(&store, ExternalCards::Include).await, both);
             for hidden in [ExternalCards::Hide, ExternalCards::Ordinary] {
-                assert_eq!(ids(&store, hidden).await, [question.clone()]);
+                assert_eq!(ids(&store, hidden).await, std::slice::from_ref(&question));
             }
-            assert_eq!(ids(&store, ExternalCards::Only).await, [external.clone()]);
+            assert_eq!(
+                ids(&store, ExternalCards::Only).await,
+                std::slice::from_ref(&external)
+            );
             assert_eq!(store.open_external_questions().await.unwrap().len(), 1);
         }
         assert_eq!(examined(&store).await - start, HISTORY + 2);
@@ -1892,7 +1895,7 @@ mod open_rows_tests {
         set(RequestStatus::Completed).await;
         assert_eq!(
             ids(&store, ExternalCards::Include).await,
-            [external.clone()]
+            std::slice::from_ref(&external)
         );
         set(RequestStatus::Queued).await;
         assert_eq!(ids(&store, ExternalCards::Include).await, both);
