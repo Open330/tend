@@ -2572,9 +2572,22 @@ fn releasing_a_hold_previews_unless_executed_with_the_previews_revision() {
             .unwrap()
             .cmd,
         Some(Cmd::Msg {
-            action: MsgCmd::Hold { json: true, .. }
+            action: MsgCmd::Hold {
+                json: true,
+                request_id: Some(_),
+                ..
+            }
         })
     ));
+    assert!(matches!(
+        Args::try_parse_from(["tend", "msg", "hold"]).unwrap().cmd,
+        Some(Cmd::Msg {
+            action: MsgCmd::Hold { request_id: None, older_than, .. }
+        }) if older_than == "24h"
+    ));
+    assert!(
+        Args::try_parse_from(["tend", "msg", "hold", "req-exact", "--older-than", "1h"]).is_err()
+    );
 }
 
 #[test]

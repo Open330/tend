@@ -785,20 +785,76 @@ fn print_hold(review: &tend::collaboration::hold_review::HoldReview) {
         (_, Some(why)) => println!("release    not now: {why}"),
         (None, None) => println!("release    not now"),
     }
+    println!("next       {}", review.next_step());
     println!("revision   {}", review.revision);
 }
 
-/// `msg hold` and `msg release-hold`, as this host's operator console.
-async fn cmd_msg_hold(client: &Client, action: MsgCmd) -> Result<()> {
-    let operator = CollaborationOrigin {
+/// `msg hold` with no request.
+fn stale_holds_text(list: &tend::collaboration::hold_review::StaleHolds, age: &str) -> String {
+    use std::fmt::Write as _;
+    if list.total == 0 {
+        return format!("no execute request without activity for {age} holds files\n");
+    }
+    let mut out = format!(
+        "{} execute request(s) without activity for {age} still hold files: recipient gone {}, alive {}, unknown {}.\nOverlapping execute requests are refused until each ends. Tend releases none for its age.\n",
+        list.total, list.gone, list.alive, list.unknown
+    );
+    for hold in &list.holds {
+        let _ = write!(
+            out,
+            "\n{}\n  recipient  {}: {}\n  status     {:?}, open since {}, last activity {}\n  paths      {}\n  next       {}\n",
+            hold.request_id,
+            hold.recipient,
+            hold.liveness.describe(),
+            hold.status,
+            hold.created_at.date(),
+            hold.last_activity_at.date(),
+            hold.scope.join(", "),
+            hold.next_step()
+        );
+    }
+    if list.holds.len() < list.total {
+        let _ = writeln!(out, "\n({} more not listed)", list.total - list.holds.len());
+    }
+    out
+}
+
+/// This host's operator, not the agent whose pane the command runs in.
+pub(super) fn operator_console() -> CollaborationOrigin {
+    CollaborationOrigin {
         pane: String::new(),
         socket: None,
         console: true,
         agent_session_id: None,
         exact_session: false,
-    };
+    }
+}
+
+/// `msg hold` and `msg release-hold`, as this host's operator console.
+async fn cmd_msg_hold(client: &Client, action: MsgCmd) -> Result<()> {
+    let operator = operator_console();
     match action {
-        MsgCmd::Hold { request_id, json } => {
+        MsgCmd::Hold {
+            request_id: None,
+            older_than,
+            json,
+        } => {
+            let secs = parse_duration_secs(&older_than)?;
+            let list = client
+                .collaboration_stale_holds(&operator, secs)
+                .await?
+                .context("tendd cannot list holds; upgrade and restart it, or name one request")?;
+            if json {
+                println!("{}", serde_json::to_string(&list)?);
+            } else {
+                print!("{}", stale_holds_text(&list, &older_than));
+            }
+        }
+        MsgCmd::Hold {
+            request_id: Some(request_id),
+            json,
+            ..
+        } => {
             let review = client
                 .collaboration_hold_review(&operator, &request_id)
                 .await?;

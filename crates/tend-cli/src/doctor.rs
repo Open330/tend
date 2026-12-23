@@ -821,10 +821,29 @@ async fn check_collaboration(socket: &Path) -> Vec<CheckResult> {
             "collaboration diagnostics timed out; request health is unknown".into(),
         )],
     };
+    // A daemon without the list, or one that does not answer in time, adds
+    // no line: the checks above already report it.
+    let operator = crate::mailbox_handlers::operator_console();
+    let holds = client.collaboration_stale_holds(&operator, STALE_HOLD_SECS);
+    if let Ok(Ok(Some(holds))) = timeout(Duration::from_millis(1500), holds).await {
+        results.extend(stale_holds_line(&holds).map(CheckResult::Warn));
+    }
     if let Some(workers) = check_workers(socket).await {
         results.push(workers);
     }
     results
+}
+
+/// The age `tend msg hold` lists from by default.
+const STALE_HOLD_SECS: u64 = 86_400;
+
+fn stale_holds_line(holds: &tend::collaboration::hold_review::StaleHolds) -> Option<String> {
+    (holds.total > 0).then(|| {
+        format!(
+            "{} execute request(s) without activity for over 24h still hold files, so overlapping execute requests are refused (recipient gone {}, alive {}, unknown {}). List them, and how each can end, with `tend msg hold`. Tend releases none for its age.",
+            holds.total, holds.gone, holds.alive, holds.unknown
+        )
+    })
 }
 
 fn stale_claimed_line(health: &tend::collaboration::CollaborationHealth) -> String {
@@ -2450,6 +2469,19 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(interrupted_verdict(&healthy), CheckResult::Ok(_)));
+    }
+
+    #[test]
+    fn stale_holds_are_reported_with_whether_their_recipients_are_there() {
+        let mut holds = tend::collaboration::hold_review::StaleHolds::default();
+        assert!(stale_holds_line(&holds).is_none());
+        holds.total = 3;
+        holds.gone = 1;
+        holds.alive = 2;
+        let line = stale_holds_line(&holds).unwrap();
+        assert!(line.contains("3 execute request(s)"), "{line}");
+        assert!(line.contains("gone 1, alive 2, unknown 0"), "{line}");
+        assert!(line.contains("`tend msg hold`"), "{line}");
     }
 
     #[test]
