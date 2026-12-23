@@ -115,6 +115,8 @@ fn strip_added_nested(value: &mut serde_json::Value) {
 /// `truncated` from main's.
 /// (Provider approvals are attached after the bound, as on main.)
 fn main_len<T: Serialize>(item: &T) -> usize {
+    #[cfg(test)]
+    tests::count_work(|work| work.operator_sizes += 1);
     let Ok(mut value) = serde_json::to_value(item) else {
         return 0;
     };
@@ -383,6 +385,8 @@ pub fn keyed_digest(key: &[u8], message: &[u8]) -> String {
 /// none, from each one's serialized form as it stands now.
 fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
     use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    tests::count_work(|work| work.keyed += items.len());
     for item in items {
         let Ok(entry) = serde_json::to_value(&*item) else {
             continue;
@@ -864,6 +868,7 @@ pub async fn read_pending_for(
         limit,
         operator,
         external,
+        false,
         MAX_QUEUE_BYTES,
     )
     .await;
@@ -889,13 +894,17 @@ pub async fn read_pending_both(
         limit,
         true,
         ExternalCards::Hide,
+        true,
         MAX_QUEUE_BYTES,
     )
     .await
 }
 
-/// The queue as the operator reads it and, for [`ExternalCards::Hide`],
-/// as a paired device does ([`QueueViews`]).
+/// The queue as the operator reads it or, for [`ExternalCards::Hide`], as a
+/// paired device does. With `both`, a device's read also builds the
+/// operator's page and each page's counterpart items ([`QueueViews`]);
+/// without it, only `device` is filled.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)] // three sources, then the device's view
 async fn read_pending_views(
     reviews: &crate::review::ReviewStore,
@@ -904,6 +913,7 @@ async fn read_pending_views(
     limit: usize,
     operator: bool,
     external: ExternalCards,
+    both: bool,
     budget: usize,
 ) -> QueueViews {
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
@@ -973,11 +983,11 @@ async fn read_pending_views(
     // card keys attached to what was kept (neither enters its size). A
     // device's items are finished as it gets them (approvals, keys), then
     // bounded on what the device reads.
-    let candidates = |device_order: bool| {
+    let candidates = |reviews: Vec<ReviewItem>, device_order: bool| {
         queue_candidates(
             &human.requests,
             agents,
-            reviews.clone(),
+            reviews,
             &human.folded,
             device_order,
         )
@@ -996,22 +1006,36 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    let (mut owner, owner_cut) = bounded_by(candidates(false).into_iter(), limit, budget, main_len);
-    finish(&mut owner);
+    let owner_page = |reviews: Vec<ReviewItem>| {
+        let (mut items, cut) = bounded_by(
+            candidates(reviews, false).into_iter(),
+            limit,
+            budget,
+            main_len,
+        );
+        finish(&mut items);
+        page(items, cut)
+    };
     if !device {
         return QueueViews {
-            owner: page(owner, owner_cut),
+            owner: owner_page(reviews),
             ..QueueViews::default()
         };
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
-    let owner_shown = owner.iter().map(shown).collect();
-    let mut device_items = candidates(true);
+    let (owner, owner_shown) = if both {
+        let owner = owner_page(reviews.clone());
+        let owner_shown = owner.items.iter().map(shown).collect();
+        (owner, owner_shown)
+    } else {
+        (PendingQueue::default(), Vec::new())
+    };
+    let mut device_items = candidates(reviews, true);
     finish(&mut device_items);
     let (pairs, device_cut) = bounded_by(
         device_items.into_iter().map(|item| {
             let seen = shown(&item);
-            (item, seen)
+            (both.then_some(item), seen)
         }),
         limit,
         budget,
@@ -1019,10 +1043,10 @@ async fn read_pending_views(
     );
     let (device_stored, device_items): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     QueueViews {
-        owner: page(owner, owner_cut),
+        owner,
         owner_shown,
         device: Some(page(device_items, device_cut)),
-        device_stored,
+        device_stored: device_stored.into_iter().flatten().collect(),
     }
 }
 
@@ -1146,6 +1170,8 @@ fn device_item(
     agents: &[Agent],
     requests: &[CollaborationRequest],
 ) -> PendingItem {
+    #[cfg(test)]
+    tests::count_work(|work| work.projections += 1);
     let mut queue = PendingQueue {
         items: vec![item.clone()],
         ..PendingQueue::default()
@@ -1471,6 +1497,8 @@ fn queue_candidates(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     device: bool,
 ) -> Vec<PendingItem> {
+    #[cfg(test)]
+    tests::count_work(|work| work.candidate_lists += 1);
     // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
@@ -1957,6 +1985,7 @@ mod tests {
                     10,
                     true,
                     ExternalCards::Hide,
+                    true,
                     budget,
                 )
                 .await
@@ -2363,6 +2392,7 @@ mod tests {
             500,
             true,
             ExternalCards::Hide,
+            true,
             usize::MAX,
         )
         .await
@@ -2747,6 +2777,218 @@ mod tests {
         assert_eq!(views.owner.items.len(), count + 3);
         assert!(!views.owner.truncated);
         assert!(main_bytes(&views.owner.items) <= MAX_QUEUE_BYTES);
+    }
+
+    /// What building a read's pages did on this thread.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct ReadWork {
+        /// Orderings of every candidate.
+        pub(super) candidate_lists: usize,
+        /// Items sized as the operator's page is.
+        pub(super) operator_sizes: usize,
+        /// Items rewritten for a device.
+        pub(super) projections: usize,
+        /// Items given card keys.
+        pub(super) keyed: usize,
+    }
+
+    thread_local! {
+        static READ_WORK: std::cell::Cell<ReadWork> = std::cell::Cell::default();
+    }
+
+    pub(super) fn count_work(add: impl FnOnce(&mut ReadWork)) {
+        READ_WORK.with(|cell| {
+            let mut work = cell.get();
+            add(&mut work);
+            cell.set(work);
+        });
+    }
+
+    /// Two ordinary questions (one naming an external row) and an external
+    /// participant's, two waits (one naming an external row, its hidden
+    /// moment the later), two reviews (one naming an external row).
+    #[cfg(feature = "dashboard")]
+    async fn mixed_sources() -> (
+        crate::review::ReviewStore,
+        std::sync::Arc<crate::collaboration::CollaborationStore>,
+        Vec<Agent>,
+    ) {
+        use crate::review::NewReview;
+        let collaboration = crate::collaboration::CollaborationStore::in_memory(
+            crate::collaboration::CollaborationOptions::default(),
+        );
+        for (session, body) in [
+            ("external:p1:e1", "Outside?"),
+            ("sess-a", "Merge xreq_0123456789abcdef?"),
+            ("sess-b", "Merge?"),
+        ] {
+            collaboration
+                .create(
+                    crate::collaboration::test_support::participant("%1", session),
+                    crate::collaboration::Participant::operator_console(),
+                    crate::collaboration::NewRequest {
+                        body: body.to_owned(),
+                        human_action: Some(crate::collaboration::HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let reviews = crate::review::ReviewStore::in_memory();
+        filed_reviews(&reviews, 1).await;
+        reviews
+            .create(NewReview {
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: "named".into(),
+                },
+                summary: "after xreq_0123456789abcdef".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let mut woken = agent("single-woken", "waiting_input", "2026-12-14T00:00:00Z");
+        woken.state_entered_at = datetime!(2026-12-14 02:00 UTC);
+        woken.last_notification = Some("Can I proceed with xreq_0123456789abcdef?".into());
+        let mut plain = agent("single-plain", "waiting_input", "2026-12-14T00:00:00Z");
+        plain.state_entered_at = datetime!(2026-12-14 01:00 UTC);
+        (reviews, collaboration, vec![woken, plain])
+    }
+
+    /// A device's page read alone is, byte for byte and by its token, the
+    /// one read beside the operator's: at every limit and budget cut, with
+    /// provider approvals, and without the operator's scope (questions named
+    /// unavailable).
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn a_device_page_read_alone_equals_the_one_read_with_the_operators() {
+        let (reviews, collaboration, agents) = mixed_sources().await;
+        let _leases: Vec<_> = ["cat xreq_0123456789abcdef", "cargo test"]
+            .into_iter()
+            .map(|detail| {
+                crate::provider_approval::register(
+                    crate::event::AgentId {
+                        kind: crate::AgentKind::Codex,
+                        session_id: "single-plain".into(),
+                        surface: None,
+                        pane: Some("%single-plain".into()),
+                        tmux_socket: None,
+                        cwd: None,
+                    },
+                    "Bash".into(),
+                    detail.into(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for operator in [true, false] {
+            for limit in [1, 3, 10] {
+                for budget in [1, 1500, MAX_QUEUE_BYTES] {
+                    let read = |both: bool| {
+                        read_pending_views(
+                            &reviews,
+                            &collaboration,
+                            &agents,
+                            limit,
+                            operator,
+                            ExternalCards::Hide,
+                            both,
+                            budget,
+                        )
+                    };
+                    let case = format!("{operator} {limit} {budget}");
+                    let single = read(false).await.device.unwrap();
+                    let both = read(true).await.device.unwrap();
+                    assert_eq!(
+                        serde_json::to_string(&single).unwrap(),
+                        serde_json::to_string(&both).unwrap(),
+                        "{case}"
+                    );
+                    assert_eq!(queue_token(&single), queue_token(&both), "{case}");
+                    assert_eq!(single.unavailable.is_empty(), operator, "{case}");
+                    if budget == 1 {
+                        assert_eq!((single.items.len(), single.truncated), (1, true), "{case}");
+                    }
+                }
+            }
+        }
+        // The public reads, whole.
+        let single = read_pending_for(
+            &reviews,
+            &collaboration,
+            &agents,
+            10,
+            true,
+            ExternalCards::Hide,
+        )
+        .await;
+        let both = read_pending_both(&reviews, &collaboration, &agents, 10).await;
+        let text = serde_json::to_string(&single).unwrap();
+        assert_eq!(text, serde_json::to_string(&both.device.unwrap()).unwrap());
+        assert_eq!((single.items.len(), single.truncated), (6, false), "{text}");
+        assert!(text.contains("cargo test"), "{text}");
+        assert!(!text.contains("xreq_"), "{text}");
+        assert!(!text.contains("Outside?"), "{text}");
+        assert!(serde_json::to_string(&both.owner)
+            .unwrap()
+            .contains("xreq_0123456789abcdef"));
+    }
+
+    /// A device's read used to build both pages and drop the operator's: as
+    /// much work as [`read_pending_both`]. Alone it orders the candidates
+    /// once, never sizes for the operator, and redacts and keys each item
+    /// once. An operator's read redacts nothing.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn a_single_view_read_builds_only_that_view() {
+        let (reviews, collaboration, agents) = mixed_sources().await;
+        READ_WORK.take();
+        let both = read_pending_both(&reviews, &collaboration, &agents, 10).await;
+        let both_work = READ_WORK.take();
+        assert_eq!(both.owner.items.len(), 6);
+        assert_eq!(both.owner_shown.len(), 6);
+        assert_eq!(both.device_stored.len(), 6);
+        assert_eq!(
+            both_work,
+            ReadWork {
+                candidate_lists: 2,
+                operator_sizes: 6,
+                projections: 12,
+                keyed: 12,
+            }
+        );
+        for (external, expected) in [
+            (
+                ExternalCards::Hide,
+                ReadWork {
+                    candidate_lists: 1,
+                    operator_sizes: 0,
+                    projections: 6,
+                    keyed: 6,
+                },
+            ),
+            (
+                ExternalCards::Ordinary,
+                ReadWork {
+                    candidate_lists: 1,
+                    operator_sizes: 6,
+                    projections: 0,
+                    keyed: 6,
+                },
+            ),
+        ] {
+            let read =
+                read_pending_for(&reviews, &collaboration, &agents, 10, true, external).await;
+            assert_eq!(read.items.len(), 6, "{external:?}");
+            assert_eq!(READ_WORK.take(), expected, "{external:?}");
+        }
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {

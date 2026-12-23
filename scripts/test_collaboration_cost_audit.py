@@ -210,6 +210,92 @@ class CostAuditTests(unittest.TestCase):
             with self.subTest(counts=counts):
                 self.assertEqual(self.conditional(self.replay([dict(line, **counts)])), (0, 0, 4, 1))
 
+    VIEW_FIELDS = ("logical_calls", "physical_records", "conditional_logical_samples",
+                   "conditional_logical_hits", "conditional_unknown_reads",
+                   "conditional_no_outcome_reads", "response_bytes", "response_bytes_records")
+
+    def views(self, row):
+        """Return stats by view and by shape, after checking that each level adds up."""
+        views = row["by_decision_filter"]
+        for field in self.VIEW_FIELDS:
+            self.assertEqual(sum(view[field] for view in views), row[field], field)
+            for view in views:
+                self.assertEqual(sum(shape[field] for shape in view["shapes"]), view[field], field)
+        return ({view["decision_filter"]: tuple(view[field] for field in self.VIEW_FIELDS) for view in views},
+                {(view["decision_filter"], shape["relay_declared"], shape["query_limit_band"]):
+                 shape["logical_calls"] for view in views for shape in view["shapes"]})
+
+    def test_queue_views_replay_mixes_filters_coalescing_and_legacy_lines(self):
+        window = self.replay_window
+        row = self.replay([
+            dict(window(0, [False] + [True] * 59), decision_filter="include", query_limit=500,
+                 response_bytes=6000),
+            dict(window(5, [True]), decision_filter="include", query_limit=500, decision_relay=True,
+                 response_bytes=100),
+            dict(window(5, [None]), decision_filter="include", query_limit=100, ok=False, error="down"),
+            dict(window(10, [True] * 20, counted=False), decision_filter="hide", query_limit=100,
+                 response_bytes=2000),
+            dict(window(15, [False, True, None]), decision_filter="ordinary", decision_relay=True,
+                 query_limit=501, response_bytes=300),
+            dict(window(20, [None]), decision_filter="only", query_limit=50),
+            # Legacy lines without the field: unknown, never assumed to be `include`.
+            dict(window(25, [True] * 10), query_limit=500, response_bytes=1000),
+            window(30, [True] * 4, counted=False),
+        ])
+        views, shapes = self.views(row)
+        self.assertEqual(views, {
+            "include": (62, 3, 61, 60, 0, 1, 6100, 2),
+            "hide": (20, 1, 0, 0, 20, 0, 2000, 1),
+            "ordinary": (3, 1, 2, 1, 0, 1, 300, 1),
+            "only": (1, 1, 0, 0, 0, 1, 0, 0),
+            "unknown": (14, 2, 10, 10, 4, 0, 1000, 1)})
+        self.assertEqual(list(views), ["include", "hide", "ordinary", "only", "unknown"])
+        self.assertEqual(shapes, {
+            ("include", False, "51-100"): 1, ("include", False, "101-500"): 60,
+            ("include", True, "101-500"): 1, ("hide", False, "51-100"): 20,
+            ("ordinary", True, "over-500"): 3, ("only", False, "0-50"): 1,
+            ("unknown", False, "101-500"): 10, ("unknown", False, "unrecorded"): 4})
+        self.assertEqual((row["decision_filter_missing_calls"], row["decision_filter_unexpected_calls"]), (14, 0))
+
+    def test_queue_views_never_echo_unexpected_values_and_stay_bounded(self):
+        unexpected = ["secret-filter", "Include", "include ", "unknown", "", 7, True, ["include"], {"only": 1}]
+        rows = [dict(self.replay_window(0, [True] * 2), decision_filter=value) for value in unexpected]
+        rows.append(dict(self.replay_window(0, [True]), decision_filter=None))
+        # Many distinct limits and non-boolean relay claims must not add groups.
+        rows += [dict(self.replay_window(0, [True]), decision_filter=f"secret-{limit}", query_limit=limit,
+                      decision_relay="secret-relay") for limit in range(1000)]
+        row = self.replay(rows)
+        views, shapes = self.views(row)
+        self.assertEqual(list(views), ["unknown"])
+        self.assertEqual(shapes, {
+            ("unknown", False, "0-50"): 51, ("unknown", False, "51-100"): 50,
+            ("unknown", False, "101-500"): 400, ("unknown", False, "over-500"): 499,
+            ("unknown", False, "unrecorded"): 19})
+        self.assertEqual((row["decision_filter_missing_calls"], row["decision_filter_unexpected_calls"]), (1, 1018))
+        self.assertNotIn("secret", json.dumps(row))
+
+    def test_decision_history_has_no_queue_views(self):
+        row = self.replay([dict(self.replay_window(0, [None]), operation="decision_history",
+                                decision_filter="only")])
+        self.assertFalse([key for key in row if "decision_filter" in key])
+
+    def test_text_report_lists_queue_views(self):
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        rows = [dict(self.replay_window(0, [False, True, True]), at=now, first_at=now,
+                     decision_filter="hide", response_bytes=30),
+                dict(self.replay_window(0, [True]), at=now, decision_filter="secret-filter")]
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.ndjson"
+            ledger.write_text("\n".join(json.dumps(row) for row in rows))
+            with patch.object(audit.sys, "argv", ["audit", "--audit", str(ledger)]), \
+                    contextlib.redirect_stdout(out):
+                audit.main()
+        self.assertIn("filter hide: 3 calls / 1 lines; conditional 2 unchanged / 3 exact, 0 unknown, "
+                      "0 no outcome; 30 bytes / 1 measured lines", out.getvalue())
+        self.assertIn("filter unknown: 1 calls / 1 lines", out.getvalue())
+        self.assertNotIn("secret-filter", out.getvalue())
+
     def test_text_report_separates_exact_and_unknown_conditional_reads(self):
         now = dt.datetime.now(dt.timezone.utc).isoformat()
         rows = [dict(self.replay_window(0, [False, True, True]), at=now, first_at=now),

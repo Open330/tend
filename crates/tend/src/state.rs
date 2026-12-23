@@ -530,6 +530,20 @@ impl Agent {
             None
         }
     }
+
+    /// `(session, pane, tmux socket)` of a row that is not stopped, when it
+    /// has both a pane and a socket.
+    #[cfg(feature = "dashboard")]
+    pub(crate) fn live_pane_binding(&self) -> Option<(&str, &str, &str)> {
+        if self.state == AgentState::Stopped {
+            return None;
+        }
+        Some((
+            &self.session_id,
+            self.pane.as_deref()?,
+            self.tmux_socket.as_deref()?,
+        ))
+    }
 }
 
 /// The marker a response-bearing stop leaves: what the response asks, unless
@@ -2831,6 +2845,20 @@ impl Store {
             .values()
             .filter(|agent| crate::decision_queue::agent_needs_person(agent))
             .cloned()
+            .collect()
+    }
+
+    /// `(session, pane, tmux socket)` of every row that is not stopped and has
+    /// both a pane and a socket. Only these strings are cloned, never prompts,
+    /// responses or process lists.
+    #[cfg(feature = "dashboard")]
+    pub(crate) async fn live_pane_bindings(&self) -> Vec<(String, String, String)> {
+        self.agents
+            .read()
+            .await
+            .values()
+            .filter_map(Agent::live_pane_binding)
+            .map(|(session, pane, socket)| (session.to_owned(), pane.to_owned(), socket.to_owned()))
             .collect()
     }
 

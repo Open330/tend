@@ -782,6 +782,100 @@ async fn conditional_decision_queue_reads_audit_their_real_outcome() {
     serving.await.unwrap();
 }
 
+/// Interleaved console reads of different views leave one ledger line per
+/// filter, each with its own conditional counts; an omitted filter is the
+/// explicit `include`, and a pane's read leaves no line. The filter is the
+/// only thing the line learns about the view: no card text.
+#[tokio::test]
+async fn console_queue_reads_audit_each_filter_apart() {
+    use crate::collaboration::ExternalCards;
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-filter.sock");
+    let audit = CollaborationAuditLog::in_memory();
+    let server = Server::new(socket.clone(), Store::shared())
+        .with_collaboration(CollaborationStore::in_memory(
+            CollaborationOptions::default(),
+        ))
+        .with_collaboration_audit(audit.clone());
+    let (shutdown, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(&socket).await;
+    let summary = "Review the filter change";
+    let created = raw_call(
+        &socket,
+        &serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "review_create", "review": {
+                "target": {"kind": "session", "session_id": "s1"},
+                "summary": summary,
+                "requested_by": {"kind": "agent"},
+            },
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let read = |console: bool, external: Option<&'static str>, held: String| {
+        let socket = socket.clone();
+        async move {
+            let origin = if console {
+                serde_json::json!(crate::decision_queue::operator_origin())
+            } else {
+                serde_json::json!({"pane": "%1", "console": false})
+            };
+            let mut request = serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queue", "limit": 10,
+                "origin": origin, "if_unchanged": held,
+            });
+            if let Some(external) = external {
+                request["external"] = external.into();
+            }
+            let reply = raw_call(&socket, &request).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply
+        }
+    };
+    let stale = || "dq1:stale".to_owned();
+
+    let first = read(true, None, stale()).await;
+    let token = first["decision_queue_token"].as_str().unwrap().to_owned();
+    for external in ["hide", "only", "ordinary"] {
+        read(true, Some(external), stale()).await;
+        read(false, Some(external), stale()).await;
+    }
+    let hit = read(true, Some("include"), token).await;
+    assert_eq!(hit["decision_queue_unchanged"], true, "{hit}");
+    read(false, None, stale()).await;
+
+    audit.flush().await;
+    let entries = audit.entries().await;
+    assert_eq!(entries.len(), 4, "{entries:?}");
+    let line = |filter| {
+        entries
+            .iter()
+            .find(|entry| entry.decision_filter == Some(filter))
+            .unwrap()
+    };
+    let include = line(ExternalCards::Include);
+    assert_eq!(include.coalesced_reads, Some(2));
+    assert_eq!(include.conditional_samples, Some(2));
+    assert_eq!(include.conditional_hits, Some(1));
+    for filter in [
+        ExternalCards::Hide,
+        ExternalCards::Only,
+        ExternalCards::Ordinary,
+    ] {
+        let single = line(filter);
+        assert_eq!(single.coalesced_reads, None, "{filter:?}");
+        assert_eq!(single.conditional_unchanged, Some(false), "{filter:?}");
+    }
+    for entry in &entries {
+        assert_eq!(entry.operation, CollaborationAuditOperation::DecisionQueue);
+        assert!(entry.represented_origin.console);
+        assert!(!serde_json::to_string(entry).unwrap().contains(summary));
+    }
+    shutdown.send(()).unwrap();
+    serving.await.unwrap();
+}
+
 #[tokio::test]
 async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
     let dir = tempdir().unwrap();
