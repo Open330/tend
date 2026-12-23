@@ -315,6 +315,31 @@ private final class Marker {}
         #expect(store.allHelpers.contains { $0.project == "tend" && $0.lastPrompt == "Add a dark mode toggle" })
     }
 
+    @Test func aFolderFoundByNameJoinsTheCard() async throws {
+        let store = ChatStore(prefs: .ephemeral(), archive: nil)
+        store.startDemo()
+        let found = try await store.findProjects("TEN", on: "mini")
+        #expect(found.projects == ["tend"] && !found.more)
+        store.send("Add a dark mode toggle")
+        store.choose("mini", for: store.messages.last!.id)
+        let pick = store.messages.last!.id
+        store.chooseProject("site", for: pick)
+        let card = store.messages.first { $0.id == pick }
+        #expect(card?.answered == "site")
+        #expect(card?.kind == .chooseProject(request: "Add a dark mode toggle", computer: "mini", projects: ["site", "billing-api", "tend"]))
+    }
+
+    @Test func aProjectCardKeptFromBeforeTheSearchStillReads() throws {
+        let old = Data(#"{"chooseProject":{"request":"r","computer":"mini","projects":["a"]}}"#.utf8)
+        #expect(try JSONDecoder().decode(ChatMessage.Kind.self, from: old) == .chooseProject(request: "r", computer: "mini", projects: ["a"], more: nil))
+    }
+
+    @Test func workOptionsSayWhenThereAreMoreFolders() throws {
+        func read(_ json: String) throws -> ChatClient.WorkOptions { try JSONDecoder().decode(ChatClient.WorkOptions.self, from: Data(json.utf8)) }
+        #expect(try read(#"{"allow_work_start":true,"projects":["/w/a"],"projects_truncated":true}"#).projectsTruncated)
+        #expect(try !read(#"{"allow_work_start":true,"projects":["/w/a"]}"#).projectsTruncated)
+    }
+
     @Test func koreanHandlesCanBeMentioned() {
         let store = ChatStore(prefs: .ephemeral(), archive: nil)
         store.startDemo()

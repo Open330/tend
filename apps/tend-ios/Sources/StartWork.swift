@@ -10,6 +10,13 @@ struct StartWorkView: View {
     @State private var task = ""
     @State private var host = ""
     @State private var folder = ""
+    /// The folders the picker lists: the first ones, or a search's matches.
+    @State private var folders: [String] = []
+    @State private var folderSearch = ""
+    @State private var folderSearchProblem: String?
+    /// The search the folder list answers; while another is typed, `folder`
+    /// is not the one meant and the task cannot start.
+    @State private var answeredSearch = ""
     @State private var pipeline = ""
     @State private var agent = ""
     @State private var useWorktree = false
@@ -43,10 +50,13 @@ struct StartWorkView: View {
     private var selectedHost: FleetHost? { hosts.first { $0.alias == host } }
     private var prompt: String { task.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var searchedFolder: String { folderSearch.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var canStart: Bool {
         guard model.canStartWork, !starting, !prompt.isEmpty, prompt.utf8.count <= 8192,
               !host.isEmpty, loadedHost == host, selectedHost != nil,
-              let options, options.allowed, options.projects.contains(folder)
+              let options, options.allowed, folders.contains(folder),
+              answeredSearch == searchedFolder
         else { return false }
         if usesPipeline { return options.pipelines.contains { $0.name == pipeline } }
         guard let preview, previewFor == previewRequest, preview.blocked == nil,
@@ -97,11 +107,23 @@ struct StartWorkView: View {
                                 Button("Refresh projects") { projectReload += 1 }
                             } else {
                                 Picker(String(localized: "Project"), selection: $folder) {
-                                    ForEach(options.projects, id: \.self) { path in
+                                    if folder.isEmpty { Text("Choose a folder").tag("") }
+                                    ForEach(folders, id: \.self) { path in
                                         Text(verbatim: path).tag(path)
                                     }
                                 }
                                 .accessibilityIdentifier("workProject")
+                                if options.projectsTruncated {
+                                    TextField("Find another folder", text: $folderSearch)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .submitLabel(.search)
+                                        .accessibilityIdentifier("workFolderSearch")
+                                    if let folderSearchProblem {
+                                        Text(verbatim: folderSearchProblem)
+                                            .font(TendType.meta).foregroundStyle(TendInk.secondary)
+                                    }
+                                }
                             }
                             if let quick = options.task, !usesPipeline {
                                 if quick.agents.isEmpty {
@@ -242,8 +264,13 @@ struct StartWorkView: View {
                 if !aliases.contains(host) { host = aliases.first ?? "" }
             }
             .task(id: OptionsLoad(host: host, reload: projectReload)) { await loadOptions(for: host) }
+            .task(id: folderSearch) { await findFolders() }
             .task(id: previewRequest) { await loadPreview() }
-            .onChange(of: folder) { _, _ in restoreCheckoutChoice() }
+            .onChange(of: folder) { _, _ in
+                // Their own pick settles a search still unanswered.
+                answeredSearch = searchedFolder
+                restoreCheckoutChoice()
+            }
             // The device lost the launch capability (narrowed, or the dashboard stopped
             // offering it) while the sheet was open.
             .onChange(of: model.canStartWork) { _, allowed in
@@ -289,10 +316,14 @@ struct StartWorkView: View {
         guard model.operates, !requestedHost.isEmpty else { return }
         options = nil
         optionsProblem = nil
+        folderSearch = ""
+        answeredSearch = ""
+        folderSearchProblem = nil
         do {
             let loaded = try await model.workOptions(host: requestedHost)
             guard !Task.isCancelled, host == requestedHost else { return }
             if !loaded.projects.contains(folder) { folder = loaded.projects.first ?? "" }
+            folders = loaded.projects
             if !loaded.pipelines.contains(where: { $0.name == pipeline }) {
                 pipeline = loaded.pipelines.first?.name ?? ""
             }
@@ -307,6 +338,37 @@ struct StartWorkView: View {
         } catch {
             guard !Task.isCancelled, host == requestedHost else { return }
             optionsProblem = error.localizedDescription
+        }
+    }
+
+    /// Lists the folders on this host whose name matches what was typed.
+    private func findFolders() async {
+        guard let options, options.projectsTruncated, loadedHost == host else { return }
+        let requestedHost = host
+        let name = searchedFolder
+        folderSearchProblem = nil
+        guard !name.isEmpty else {
+            folders = options.listed(keeping: folder)
+            answeredSearch = ""
+            return
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let found = try await model.workOptions(host: requestedHost, find: name)
+            // Already settled: the person picked a folder meanwhile.
+            guard !Task.isCancelled, answeredSearch != name,
+                  host == requestedHost, loadedHost == requestedHost else { return }
+            folders = found.projects
+            answeredSearch = name
+            folder = WorkOptions.chosen(among: found.projects, keeping: folder)
+            if found.projects.isEmpty {
+                folderSearchProblem = String(localized: "No folder on \(requestedHost) matches.")
+            } else if found.projectsTruncated {
+                folderSearchProblem = String(localized: "More folders match. Type more of the name.")
+            }
+        } catch {
+            guard !Task.isCancelled, host == requestedHost else { return }
+            folderSearchProblem = error.localizedDescription
         }
     }
 

@@ -779,6 +779,8 @@ fn target(
     })
 }
 
+/// This host and every folder a task may start in on it: what a start is
+/// checked against. An answer lists them with [`list_projects`].
 pub(in crate::dashboard) async fn local_projects(
     state: &AppState,
 ) -> Option<(String, Vec<String>)> {
@@ -786,7 +788,6 @@ pub(in crate::dashboard) async fn local_projects(
     let host = snapshot.hosts.iter().find(|host| host.local)?;
     let mut resolved = target(&snapshot, &host.alias, false).ok()?;
     include_approved_projects(state, &mut resolved, Vec::new());
-    resolved.projects.truncate(MAX_PROJECTS);
     Some((resolved.alias, resolved.projects))
 }
 
@@ -856,15 +857,9 @@ pub(super) async fn work_options(
             "fleet manager is not enabled",
         );
     };
-    let search = match query.q.as_deref().map(str::trim) {
-        Some(q) if q.len() > MAX_QUERY_BYTES || q.chars().any(char::is_control) => {
-            return refuse(
-                StatusCode::BAD_REQUEST,
-                &format!("q must be at most {MAX_QUERY_BYTES} bytes of plain text"),
-            )
-        }
-        Some(q) if !q.is_empty() => Some(q.to_owned()),
-        _ => None,
+    let search = match folder_search(query.q.as_deref()) {
+        Ok(search) => search,
+        Err(message) => return refuse(StatusCode::BAD_REQUEST, &message),
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
     let mut target = match target(&snapshot, &query.host, true) {
@@ -886,26 +881,48 @@ pub(super) async fn work_options(
         &mut target,
         std::mem::take(&mut options.work_projects),
     );
-    let total = target.projects.len();
-    let matched = match &search {
-        Some(q) => find_projects(&target.projects, q),
-        None => target.projects,
-    };
     let mut answer = json!({
         "allow_work_start": state.config.allow_work_start,
         "pipelines": options.pipelines.iter().map(|p| json!({
             "name": p.name, "description": p.description, "agents": p.agents.len(),
         })).collect::<Vec<_>>(),
-        "projects": matched.iter().take(MAX_PROJECTS).collect::<Vec<_>>(),
-        "projects_total": total,
-        "projects_truncated": matched.len() > MAX_PROJECTS,
         "task": quick,
     });
+    list_projects(&mut answer, target.projects, search);
+    Json(answer).into_response()
+}
+
+/// The folder search a request asked for: none when blank.
+pub(in crate::dashboard) fn folder_search(q: Option<&str>) -> Result<Option<&str>, String> {
+    match q.map(str::trim) {
+        Some(q) if q.len() > MAX_QUERY_BYTES || q.chars().any(char::is_control) => Err(format!(
+            "q must be at most {MAX_QUERY_BYTES} bytes of plain text"
+        )),
+        q => Ok(q.filter(|q| !q.is_empty())),
+    }
+}
+
+/// Put one page of `projects` into `answer`: the first [`MAX_PROJECTS`], or
+/// of those `search` finds among all of them, and how many there are.
+pub(in crate::dashboard) fn list_projects(
+    answer: &mut Value,
+    projects: Vec<String>,
+    search: Option<&str>,
+) {
+    let total = projects.len();
+    let mut listed = match search {
+        Some(q) => find_projects(&projects, q),
+        None => projects,
+    };
+    let matched = listed.len();
+    listed.truncate(MAX_PROJECTS);
+    answer["projects"] = json!(listed);
+    answer["projects_total"] = json!(total);
+    answer["projects_truncated"] = json!(matched > MAX_PROJECTS);
     if let Some(q) = search {
         answer["projects_query"] = json!(q);
-        answer["projects_matched"] = json!(matched.len());
+        answer["projects_matched"] = json!(matched);
     }
-    Json(answer).into_response()
 }
 
 /// The folders whose name matches `query` (case ignored), best first: the

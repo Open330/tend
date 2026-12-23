@@ -120,6 +120,10 @@ const ECHO = "<the submission sent>";
 let seenReply = null;
 let workStartAvailable = false;
 let taskStarts = 0;
+/// What GET task-options answers for a search, by query; null: the one
+/// folder of an older daemon, which cannot search.
+let folderAnswers = null;
+const folderReads = [];
 globalThis.fetch = async (path, init = {}) => {
   if (init.method === "POST") {
     posts.push({ path, init });
@@ -157,6 +161,13 @@ globalThis.fetch = async (path, init = {}) => {
   if (path.includes("/evidence")) {
     evidenceReads.push(path);
     return { ok: true, status: 200, json: async () => evidenceBody };
+  }
+  if (path.startsWith("/api/work-control/task-options") && folderAnswers) {
+    const query = new URLSearchParams(path.split("?")[1]).get("q") || "";
+    folderReads.push(query);
+    return { ok: true, status: 200, json: async () => ({
+      host: "mba", default_agent: "claude", agents: [{ id: "claude", label: "Claude" }], ...await folderAnswers[query],
+    }) };
   }
   if (path === "/api/work-control/task-options") {
     return { ok: true, json: async () => ({
@@ -1513,6 +1524,99 @@ test("the task form confirms a busy checkout and retries a saved task with its o
   workStartAvailable = false;
 });
 
+
+test("a folder past the first ones is found by name, and several matches choose none", async () => {
+  workStartAvailable = true;
+  await home.refresh();
+  const get = (id) => document.getElementById(id);
+  const listed = () => get("start-project").children.map((item) => item.value);
+  const type = async (text) => {
+    get("start-project-search").value = text;
+    get("start-project-search").fire("input");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  };
+  const previews = () => posts.filter((p) => p.path === "/api/work-control/task-preview").map((p) => JSON.parse(p.init.body).project);
+
+  // An older daemon has no search to offer.
+  get("start-work").click();
+  await settle();
+  assert.equal(get("start-find").hidden, true);
+  get("start-dialog").close();
+
+  let late;
+  folderAnswers = {
+    "": { projects: ["/w/a", "/w/b"], projects_total: 40, projects_truncated: true },
+    site: { projects: ["/w/site-1", "/w/site-2"], projects_matched: 9, projects_truncated: true },
+    kestrel: { projects: ["/w/kestrel"], projects_matched: 1, projects_truncated: false },
+    absent: { projects: [], projects_matched: 0, projects_truncated: false },
+    slow: new Promise((resolve) => { late = resolve; }),
+  };
+  try {
+    get("start-work").click();
+    await settle();
+    assert.equal(get("start-find").hidden, false);
+    assert.equal(get("start-project").value, "/w/a");
+    get("start-body").value = "Check the greeting";
+    get("start-body").fire("input");
+    await settle();
+    posts.length = 0;
+
+    await type("site");
+    assert.deepEqual(listed(), ["", "/w/site-1", "/w/site-2"]);
+    assert.equal(get("start-project").value, "", "the person chooses");
+    assert.match(get("start-find-status").textContent, /9 folders match; the first 2/);
+    assert.equal(get("start-submit").disabled, true);
+    assert.deepEqual(previews(), []);
+
+    await type("kestrel");
+    assert.equal(get("start-project").value, "/w/kestrel", "the only match");
+    assert.deepEqual(previews(), ["/w/kestrel"]);
+
+    // Cleared: the first folders again, the found one still chosen.
+    await type("");
+    assert.deepEqual(listed(), ["/w/kestrel", "/w/a", "/w/b"]);
+    assert.equal(get("start-project").value, "/w/kestrel");
+    assert.deepEqual(previews(), ["/w/kestrel"], "nothing changed, nothing checked again");
+
+    // Until a typed name is answered, the task cannot start in the folder
+    // chosen before it; picking one by hand ends the wait.
+    // (The preview says the checkout is busy, so both starts share it.)
+    const share = () => { get("start-share").checked = true; get("start-share").fire("change"); };
+    share();
+    assert.equal(get("start-submit").disabled, false);
+    await type("slow");
+    assert.equal(get("start-project").value, "/w/kestrel");
+    assert.equal(get("start-submit").disabled, true);
+    get("start-project").fire("change");
+    await settle();
+    share();
+    assert.equal(get("start-submit").disabled, false);
+    // Clearing a search that chose none chooses none.
+    await type("site");
+    await type("");
+    assert.deepEqual(listed(), ["", "/w/a", "/w/b"]);
+    assert.equal(get("start-project").value, "");
+
+    // An answer that comes after the next search is dropped.
+    await type("slow");
+    await type("absent");
+    late({ projects: ["/w/slow"], projects_truncated: false });
+    await settle();
+    assert.deepEqual(listed(), []);
+    assert.match(get("start-find-status").textContent, /No folder/);
+    assert.equal(get("start-submit").disabled, true);
+    assert.deepEqual(folderReads, ["", "site", "kestrel", "slow", "site", "slow", "absent"]);
+
+    let kept = true;
+    get("start-project-search").fire("keydown", { key: "Enter", preventDefault() { kept = false; } });
+    assert.equal(kept, false, "Enter does not start the task");
+  } finally {
+    folderAnswers = null;
+    get("start-dialog").close();
+    workStartAvailable = false;
+    posts.length = 0;
+  }
+});
 
 test("provider decisions keep the request and session together, and decide-only can deny", async () => {
   const waiting = {

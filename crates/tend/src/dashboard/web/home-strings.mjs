@@ -172,6 +172,12 @@ const EN = {
   noWorkBody: "Start a task in Tend for Mac, or with the tend command in a terminal. It shows up here, and in Your turn when the agent needs you.",
   startWork: "Start task",
   startProject: "Project",
+  startFindProject: "Find another folder",
+  startFoundProjects: (count, shown) => count > shown
+    ? `${count} folders match; the first ${shown} are listed. Type more of the name.`
+    : `${count} folders match. Choose one.`,
+  startFoundNone: "No folder on this host matches.",
+  startChooseProject: "Choose a folder",
   startAgent: "Agent",
   startCheckout: "Where to edit",
   startThisCheckout: "Use this checkout",
@@ -898,6 +904,12 @@ const KO = {
   noWorkBody: "Mac용 Tend나 터미널의 tend 명령으로 작업을 시작하세요. 작업이 여기에 나타나고, 에이전트가 나를 필요로 하면 내 차례에 표시됩니다.",
   startWork: "작업 시작",
   startProject: "프로젝트",
+  startFindProject: "다른 폴더 찾기",
+  startFoundProjects: (count, shown) => count > shown
+    ? `폴더 ${count}개가 일치하며 처음 ${shown}개만 표시합니다. 이름을 더 입력하세요.`
+    : `폴더 ${count}개가 일치합니다. 하나를 선택하세요.`,
+  startFoundNone: "이 호스트에 일치하는 폴더가 없습니다.",
+  startChooseProject: "폴더 선택",
   startAgent: "에이전트",
   startCheckout: "수정할 위치",
   startThisCheckout: "현재 체크아웃 사용",

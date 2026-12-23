@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
@@ -153,10 +153,25 @@ fn launcher(state: &AppState) -> Result<&TaskLauncher, (StatusCode, &'static str
     ))
 }
 
-pub(super) async fn options(State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OptionsQuery {
+    /// Find folders by name among all of this host's folders.
+    #[serde(default)]
+    q: Option<String>,
+}
+
+pub(super) async fn options(
+    State(state): State<AppState>,
+    Query(query): Query<OptionsQuery>,
+) -> Response {
     let launcher = match launcher(&state) {
         Ok(launcher) => launcher,
         Err((status, message)) => return error(status, message),
+    };
+    let search = match devices::folder_search(query.q.as_deref()) {
+        Ok(search) => search,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
     let Some((host, projects)) = devices::local_projects(&state).await else {
         return error(
@@ -165,10 +180,11 @@ pub(super) async fn options(State(state): State<AppState>) -> Response {
         );
     };
     let agents = (launcher.agents)();
-    Json(json!({
-        "host": host, "projects": projects, "agents": agents.agents, "default_agent": agents.default_agent,
-    }))
-    .into_response()
+    let mut answer = json!({
+        "host": host, "agents": agents.agents, "default_agent": agents.default_agent,
+    });
+    devices::list_projects(&mut answer, projects, search);
+    Json(answer).into_response()
 }
 
 async fn allowed<'a>(
