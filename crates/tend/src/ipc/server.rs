@@ -42,6 +42,7 @@ pub struct Server {
     pub(super) swap: Option<Arc<dyn crate::swap_api::SwapJobs>>,
     /// Owner attestations ([`Self::with_owner_trust`]); `None` refuses them.
     pub(super) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
+    pub(super) spent_attestations: Arc<crate::owner_attestation::person::SpentIds>,
     pub(super) handler_limit: usize,
     pub(super) endpoint_check: Duration,
 }
@@ -77,6 +78,7 @@ impl Server {
             dashboard_url: self.dashboard_url.clone(),
             swap: self.swap.clone(),
             owner_trust: self.owner_trust.clone(),
+            spent_attestations: self.spent_attestations.clone(),
         }
     }
 
@@ -119,6 +121,9 @@ impl Server {
             dashboard_url: crate::dashboard_link::DashboardLink::default(),
             swap: None,
             owner_trust: None,
+            spent_attestations: Arc::new(crate::owner_attestation::person::SpentIds::new(
+                time::OffsetDateTime::now_utc(),
+            )),
             handler_limit: MAX_INFLIGHT_HANDLERS,
             endpoint_check: ENDPOINT_CHECK_INTERVAL,
         }

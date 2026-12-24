@@ -76,6 +76,8 @@ pub enum CollaborationAuditOperation {
     DecisionKeep,
     /// `decision_seen`: a person saw an FYI.
     DecisionSeen,
+    /// `person_cleanup_attested` for a question waiting outside Tend.
+    DecisionOutside,
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
@@ -143,6 +145,10 @@ pub struct CollaborationAuditEntry {
     /// there, from which surface, through which controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_fleet: Option<FleetVia>,
+    /// This daemon verified the hub's signature for `via_fleet`; without it,
+    /// `via_fleet` is only what the relay's caller said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<FleetAttested>,
     /// Audit-only route hint on a console decision read: the caller said it
     /// is `tend relay` answering a Fleet controller. Caller-declared and
     /// unverified (any local client can send it); it grants nothing, names
@@ -230,6 +236,8 @@ pub struct CollaborationAuditContext {
     pub purpose: Option<crate::collaboration::LaunchPurpose>,
     pub release_reason: Option<String>,
     pub via_fleet: Option<FleetVia>,
+    /// See [`CollaborationAuditEntry::attested`].
+    pub attested: Option<FleetAttested>,
     /// See [`CollaborationAuditEntry::decision_relay`].
     pub decision_relay: bool,
     /// See [`CollaborationAuditEntry::decision_filter`].
@@ -250,6 +258,17 @@ pub struct FleetVia {
     /// label, which an operator may also use).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device: bool,
+}
+
+/// The hub signature a Fleet decision was verified under
+/// (`docs/design/fleet-person-cleanup.md`). Set only by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAttested {
+    pub hub_node: crate::fleet::NodeId,
+    pub attestation_id: String,
+    pub credential: crate::collaboration::ApprovalCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 /// The surface a paired device's decisions carry (`ios`), on this host and
@@ -287,6 +306,7 @@ impl CollaborationAuditContext {
             purpose: None,
             release_reason: None,
             via_fleet: None,
+            attested: None,
             decision_relay: false,
             decision_filter: None,
         }
@@ -323,6 +343,7 @@ impl CollaborationAuditContext {
             purpose: self.purpose,
             release_reason: self.release_reason,
             via_fleet: self.via_fleet,
+            attested: self.attested,
             decision_relay: self.decision_relay,
             decision_filter: self.decision_filter,
             response_bytes: None,

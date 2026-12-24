@@ -305,6 +305,15 @@ pub async fn seen_remote(
         .execute(alias.to_owned(), operation, FLEET_WRITE_TIMEOUT)
         .await
         .map_err(|error| Refusal::BadGateway(format!("{alias}: {error}")))?;
+    seen_result(result, alias, id)
+}
+
+/// The Seen mark `alias` answered with, checked to be the one asked for.
+pub fn seen_result(
+    result: crate::fleet::FleetCommandResult,
+    alias: &str,
+    id: &str,
+) -> Result<crate::collaboration::fyi::SeenOutcome, Refusal> {
     let seen = result
         .decision_seen
         .filter(|_| result.accepted)

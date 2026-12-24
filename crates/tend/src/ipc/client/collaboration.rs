@@ -446,6 +446,30 @@ impl Client {
         serde_json::from_value(resp["collaboration_request"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// `person_cleanup_attested_v1`: hand a hub-signed Seen or "waiting
+    /// outside" to this daemon. The Seen mark comes back for a Seen.
+    pub async fn person_cleanup_attested(
+        &self,
+        origin: &CollaborationOrigin,
+        action: &str,
+        attestation: &crate::owner_attestation::Attestation,
+    ) -> Result<Option<crate::collaboration::fyi::SeenOutcome>, RuntimeError> {
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "person_cleanup_attested",
+            "origin": origin,
+            "action": action,
+            "attestation": attestation,
+        });
+        let resp = self.call_checked(&req).await?;
+        match resp.get("decision_seen") {
+            Some(seen) if !seen.is_null() => serde_json::from_value(seen.clone())
+                .map(Some)
+                .map_err(RuntimeError::Json),
+            _ => Ok(None),
+        }
+    }
+
     /// Ask for turn-boundary offers of user-authorized work for `origin`.
     /// Nothing is claimed; the recipient model claims each offer by id.
     pub async fn collaboration_turn_boundary_offer(

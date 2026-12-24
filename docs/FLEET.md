@@ -517,6 +517,13 @@ trust the hub keep the refusal, with what to do instead. See
 [design/paired-device-provenance.md](design/paired-device-provenance.md) for
 the protocol and its residual same-user risk.
 
+It also lets the dashboard mark an FYI **seen**, or set one question to **wait
+outside Tend**, on a Mac host. Such a host cannot tell a person from an agent
+behind a Fleet connection and refuses the unsigned request; a trusted hub signs
+who it authenticated, for that one card. Older cleanup, setting several cards
+aside at once, and the same actions from the Mac app or the CLI are not signed.
+See [design/fleet-person-cleanup.md](design/fleet-person-cleanup.md).
+
 ### Event-driven replies and progress
 
 Fleet reply waits share a controller-side subscription per exact host/pane/request.

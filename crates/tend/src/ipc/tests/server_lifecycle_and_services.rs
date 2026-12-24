@@ -442,6 +442,9 @@ async fn client_disconnect_before_response_is_clean_handler_exit() {
         dashboard_url: crate::dashboard_link::DashboardLink::default(),
         swap: None,
         owner_trust: None,
+        spent_attestations: Arc::new(crate::owner_attestation::person::SpentIds::new(
+            time::OffsetDateTime::now_utc(),
+        )),
     };
     let handle = tokio::spawn(handle(server_stream, ctx, stopping_rx));
 

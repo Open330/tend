@@ -780,6 +780,18 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_request)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::PersonCleanupAttested {
+                action,
+                attestation,
+            } => {
+                audit_operation(LOCAL_HOST_ALIAS, "person_cleanup_attested", action.len());
+                let origin = tend::decision_queue::operator_origin();
+                self.client
+                    .person_cleanup_attested(&origin, &action, &attestation)
+                    .await
+                    .map(FleetCommandResult::person_cleanup)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::CollaborationMailbox {
                 pane,
                 operator_only,
@@ -2641,7 +2653,7 @@ impl HostTask {
                         )));
                         continue;
                     }
-                    // An attested follow-up or approval goes only to a relay
+                    // An attested operation goes only to a relay
                     // that hands it to a daemon that verifies it.
                     let attested = match command.operation {
                         FleetOperation::CollaborationFollowupAttested { .. } => {
@@ -2649,6 +2661,9 @@ impl HostTask {
                         }
                         FleetOperation::DecisionApprovalAttested { .. } => {
                             Some(tend::owner_attestation::FLEET_APPROVAL_CAPABILITY)
+                        }
+                        FleetOperation::PersonCleanupAttested { .. } => {
+                            Some(tend::owner_attestation::person::FLEET_CAPABILITY)
                         }
                         _ => None,
                     };
@@ -3018,6 +3033,14 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::DecisionApprovalAttested { request_id: id, input, attestation }
+                        }
+                        FleetOperation::PersonCleanupAttested { action, attestation } => {
+                            audit_operation(&self.alias, "person_cleanup_attested", action.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::PersonCleanupAttested { request_id: id, action, attestation }
                         }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);
@@ -5461,6 +5484,55 @@ mod tests {
         ));
         assert!(!relay_supports_work_command(&["capture".to_string()]));
         assert!(relay_supports_work_command(&capabilities));
+    }
+
+    /// A signed action never reaches a relay that would not have it verified,
+    /// whatever this dashboard last heard about the host.
+    #[tokio::test]
+    async fn a_persons_signed_action_needs_a_relay_that_has_it_verified() {
+        use tend::owner_attestation::{person, Attestation, FLEET_APPROVAL_CAPABILITY};
+        let mut task = host_task(HostAccessMode::Control);
+        let (commands, receiver) = mpsc::channel(1);
+        let (_stop, shutdown) = broadcast::channel(1);
+        task.commands = receiver;
+        task.shutdown = shutdown;
+        task.store
+            .upsert_host(base_host("dev", &task.config, true))
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let mut connected = recorded_connection(&requests);
+        // An older relay: it verifies approvals only.
+        connected.hello = decision_hello(&[FLEET_APPROVAL_CAPABILITY]);
+        let served = tokio::spawn(async move {
+            let mut desired = true;
+            task.serve_connection(connected, &mut desired).await
+        });
+        let (reply, answer) = oneshot::channel();
+        let command = HostCommand {
+            expected_node: None,
+            operation: FleetOperation::PersonCleanupAttested {
+                action: "{}".into(),
+                attestation: Attestation {
+                    v: 1,
+                    payload: "p".into(),
+                    sig: "s".into(),
+                },
+            },
+            reply,
+        };
+        assert!(commands.send(command).await.is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("answered without the relay")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains(person::FLEET_CAPABILITY), "{error}");
+        assert!(error.contains("nothing was sent"), "{error}");
+        served.abort();
+        let _ = served.await;
+        let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+        assert!(!sent.contains("person_cleanup_attested"), "{sent}");
     }
 
     #[test]

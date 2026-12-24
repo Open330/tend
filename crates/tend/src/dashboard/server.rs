@@ -2074,6 +2074,7 @@ async fn fleet_command_handler(
     if matches!(
         request.operation,
         FleetOperation::DecisionOutside { .. }
+            | FleetOperation::PersonCleanupAttested { .. }
             | FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
             | FleetOperation::DecisionSeen { .. }
@@ -9712,6 +9713,8 @@ mod tests {
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
             json!({ "kind": "decision_close_unanswerable", "close": { "items": [],
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
+            json!({ "kind": "person_cleanup_attested", "action": "{}",
+                "attestation": { "v": 1, "payload": "p", "sig": "s" } }),
         ] {
             let raw = call(
                 "/api/fleet/ctl/command".into(),
@@ -12623,6 +12626,7 @@ mod tests {
                 generation: 0,
                 waiting: None,
             },
+            None,
         )
         .await;
         assert!(

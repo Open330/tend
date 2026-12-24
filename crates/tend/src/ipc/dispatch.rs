@@ -13,6 +13,7 @@ mod daemon;
 mod decisions;
 mod fleet_ops;
 mod mailbox;
+mod person_attested;
 mod pipelines;
 mod sessions;
 mod streams;
@@ -49,6 +50,9 @@ pub(super) struct ServerCtx {
     /// Where this daemon reads its node id and the Fleet hubs it trusts for
     /// owner attestations; `None` refuses every attested request.
     pub(super) owner_trust: Option<Arc<crate::owner_attestation::TrustPaths>>,
+    /// Person attestations this daemon already acted on.
+    #[cfg_attr(not(feature = "dashboard"), allow(dead_code))]
+    pub(super) spent_attestations: Arc<crate::owner_attestation::person::SpentIds>,
 }
 
 /// Per-connection state that outlives one request.
@@ -479,6 +483,15 @@ fn route<'a>(
         | RequestBody::TrustedHubRemove { .. }) => {
             Box::pin(trusted_hubs::handle(ctx, conn, turn, body))
         }
+        RequestBody::PersonCleanupAttested {
+            origin,
+            action,
+            attestation,
+        } => Box::pin(async move {
+            Ok(Flow::Respond(
+                person_attested::apply(ctx, conn, turn, origin, &action, &attestation).await,
+            ))
+        }),
         body @ (RequestBody::FleetSnapshot { .. }
         | RequestBody::FleetCommand { .. }
         | RequestBody::FleetWaitReply { .. }) => Box::pin(fleet_ops::handle(ctx, conn, turn, body)),
