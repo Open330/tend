@@ -263,6 +263,7 @@ pub async fn poll(store: &crate::state::SharedStore, home: &Path) {
                 // on a waiting row waiting, as it must for Codex's early
                 // `Stop`.
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             },
@@ -710,6 +711,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at: OffsetDateTime::now_utc(),
             };

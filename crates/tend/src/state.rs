@@ -361,6 +361,13 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub last_input_after: Option<OffsetDateTime>,
+    /// What was still running or scheduled in the agent when its latest turn
+    /// ended (Claude only today): it goes on by itself when that finishes.
+    /// All zero means the agent said nothing was; None means it did not say.
+    /// Cleared with `last_input`; read through [`Agent::background`].
+    /// Additive on the wire (`background_work_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundWork>,
     /// The latest turn ended by asking the person something, inferred from
     /// `last_response` (`crate::awaiting_reply`). Meaningful only while the
     /// row is `Idle`; read it through [`Agent::awaiting_reply`]. A persisted
@@ -395,10 +402,41 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// The background work an idle agent waits on; None when it is not idle,
+    /// has none, did not say, or asked the person something (its question
+    /// comes first).
+    #[must_use]
+    pub fn background(&self) -> Option<BackgroundWork> {
+        self.background.filter(|work| {
+            self.state == AgentState::Idle && self.awaiting_reply.is_none() && !work.is_empty()
+        })
+    }
+
+    /// Keep what a turn that ended at `at` left running, unless a later
+    /// prompt, session start or report is already known. Its own time, not
+    /// `last_response_at`: a turn can end without a response.
+    fn record_background(&mut self, work: BackgroundWork, at: OffsetDateTime) {
+        if self.last_input_after.is_none_or(|after| at >= after)
+            && self.background_at().is_none_or(|last| at >= last)
+        {
+            self.background = Some(BackgroundWork {
+                at: Some(at),
+                ..work
+            });
+        }
+    }
+
+    fn background_at(&self) -> Option<OffsetDateTime> {
+        self.background.and_then(|work| work.at)
+    }
+
     /// A prompt or session start at `at`: a request up to then no longer
     /// describes the conversation. One made after it (the start arrived
     /// late) still does.
     fn end_last_input(&mut self, at: OffsetDateTime) {
+        if self.background_at().is_none_or(|last| at >= last) {
+            self.background = None;
+        }
         self.last_input_after = self.last_input_after.max(Some(at));
         if self.last_input.is_some_and(|input| input.at <= at) {
             self.last_input = None;
@@ -414,6 +452,54 @@ impl Agent {
         if !over && !older {
             self.last_input = Some(input);
         }
+    }
+}
+
+/// How much an agent left running or scheduled when its turn ended. Counts
+/// only: a task's command and description are free text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundWork {
+    pub shells: u32,
+    /// Subagents, teammates, workflows and cloud sessions.
+    pub agents: u32,
+    /// Monitors, MCP tasks and kinds this build does not know.
+    pub others: u32,
+    /// Scheduled prompts of the session itself.
+    pub scheduled: u32,
+    /// When the turn that left it ended, set as tendd records it: hooks can
+    /// arrive out of order.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub at: Option<OffsetDateTime>,
+}
+
+impl BackgroundWork {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        [self.shells, self.agents, self.others, self.scheduled] == [0; 4]
+    }
+
+    /// `1 shell, 2 agents, 1 scheduled`; empty when there is none.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let plural = |count: u32, one: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            _ => Some(format!("{count} {one}s")),
+        };
+        [
+            plural(self.shells, "shell"),
+            plural(self.agents, "agent"),
+            plural(self.others, "task"),
+            (self.scheduled > 0).then(|| format!("{} scheduled", self.scheduled)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
     }
 }
 
@@ -456,6 +542,12 @@ impl LastInput {
 
 /// [`LastInput`]'s fields: all a reader without text access gets of it.
 pub const LAST_INPUT_FIELDS: &[&str] = &["tokens", "at", "cache_ttl_secs"];
+
+/// [`BackgroundWork`]'s fields, likewise.
+pub const BACKGROUND_FIELDS: &[&str] = &["shells", "agents", "others", "scheduled"];
+
+/// Capability a daemon advertises once its rows carry `background`.
+pub const BACKGROUND_CAPABILITY: &str = "background_work_v1";
 
 /// Capability a daemon advertises once its rows carry `last_input`.
 pub const LAST_INPUT_CAPABILITY: &str = "last_input_v1";
@@ -743,6 +835,7 @@ impl Agent {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
@@ -1468,6 +1561,7 @@ fn mutate_for_event(
             recap,
             ai_title,
             last_input,
+            background,
             idle_confirmed,
             ..
         } => {
@@ -1475,6 +1569,10 @@ fn mutate_for_event(
             // An observer's stop carries none and must not erase the hook's.
             if let Some(input) = last_input {
                 agent.record_last_input(*input);
+            }
+            // Likewise.
+            if let Some(work) = background {
+                agent.record_background(*work, at);
             }
             // Every response-bearing stop decides the marker afresh: an
             // answer that no longer asks clears an earlier question. A
@@ -4522,6 +4620,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
@@ -5928,6 +6027,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6046,6 +6146,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6381,6 +6482,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6406,6 +6508,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6838,6 +6941,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: t1,
             })
@@ -6882,6 +6986,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: t0,
             })
@@ -6913,6 +7018,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -6933,6 +7039,7 @@ mod tests {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: false,
             at,
         }
@@ -7150,6 +7257,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7164,6 +7272,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7252,6 +7361,7 @@ mod tests {
                 // A bare (markerless) response-less stop — exactly the Codex
                 // permission-gap quirk.
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -7291,6 +7401,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at: now,
             })
@@ -7330,6 +7441,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: now,
             })
@@ -9189,6 +9301,7 @@ mod tests {
                     last_event_at: None,
                     last_response_at: None,
                     last_input: None,
+                    background: None,
                     last_input_after: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
@@ -9235,6 +9348,7 @@ mod tests {
                     last_event_at: None,
                     last_response_at: None,
                     last_input: None,
+                    background: None,
                     last_input_after: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
@@ -9310,6 +9424,7 @@ mod tests {
                         last_event_at: None,
                         last_response_at: None,
                         last_input: None,
+                        background: None,
                         last_input_after: None,
                         awaiting_reply: None,
                         working_unverified_since: None,
@@ -9390,6 +9505,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
@@ -9582,6 +9698,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: OffsetDateTime::now_utc(),
             })
@@ -9739,6 +9856,7 @@ mod tests {
                     recap: None,
                     ai_title: None,
                     last_input: None,
+                    background: None,
                     idle_confirmed: true,
                     at: at + time::Duration::seconds(1),
                 },
@@ -9897,6 +10015,7 @@ mod tests {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: true,
             at,
         };
@@ -10190,6 +10309,7 @@ mod tests {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: false,
             at: read.last_activity_at,
         };
@@ -10297,6 +10417,7 @@ mod tests {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: false,
             at,
         };
@@ -10322,6 +10443,7 @@ mod tests {
             recap: None,
             ai_title: None,
             last_input,
+            background: None,
             idle_confirmed: false,
             at: at(seconds),
         };
@@ -10384,6 +10506,7 @@ mod tests {
                 at: at + time::Duration::seconds(sent),
                 cache_ttl_secs: Some(3_600),
             }),
+            background: None,
             idle_confirmed: false,
             at: at + time::Duration::seconds(stopped),
         };
@@ -10408,6 +10531,154 @@ mod tests {
         assert_eq!(last().await, None);
         restored.apply(&stop(20, 21)).await;
         assert!(last().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn background_work_shows_only_on_an_idle_agent_whose_last_turn_left_it() {
+        let store = Store::shared();
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let shell = BackgroundWork {
+            shells: 1,
+            ..BackgroundWork::default()
+        };
+        let stop = |background, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some("started".into()),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background,
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let prompt = |seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: format!("prompt {seconds}"),
+            at: at(seconds),
+        };
+        let row = || async { store.by_session("s").await.unwrap() };
+
+        store.apply(&prompt(0)).await;
+        store.apply(&stop(Some(shell), 10)).await;
+        // An observer's stop does not know.
+        store.apply(&stop(None, 11)).await;
+        assert_eq!(row().await.background().unwrap().label(), "1 shell");
+
+        // The shell finished and woke the agent: working, then nothing left.
+        store.apply(&prompt(20)).await;
+        assert_eq!(row().await.background, None);
+        store.apply(&stop(Some(shell), 10)).await;
+        assert_eq!(row().await.background, None, "the old turn's late stop");
+        store
+            .apply(&stop(Some(BackgroundWork::default()), 30))
+            .await;
+        assert_eq!(row().await.background(), None);
+        assert!(
+            row().await.background.is_some_and(|work| work.is_empty()),
+            "nothing left is not the same as unknown"
+        );
+
+        store.apply(&stop(Some(shell), 40)).await;
+        store
+            .apply(&AgentEvent::ToolStarted {
+                id: id("s"),
+                tool: "Bash".into(),
+                subagent: None,
+                command: None,
+                at: at(41),
+            })
+            .await;
+        assert_eq!(row().await.background(), None, "working, not waiting");
+    }
+
+    /// Hooks out of order around a turn that ended without a response, and
+    /// across a daemon restart.
+    #[tokio::test]
+    async fn late_events_neither_bring_old_background_work_back_nor_drop_the_latest() {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let stop = |shells, response: Option<&str>, seconds| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: response.map(Into::into),
+            recap: None,
+            ai_title: None,
+            last_input: None,
+            background: Some(BackgroundWork {
+                shells,
+                ..BackgroundWork::default()
+            }),
+            idle_confirmed: false,
+            at: at(seconds),
+        };
+        let prompt = |seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: "go".into(),
+            at: at(seconds),
+        };
+        let shells = |agent: &Agent| agent.background.map(|work| work.shells);
+
+        let store = Store::shared();
+        store.apply(&prompt(0)).await;
+        store.apply(&stop(1, Some("started"), 10)).await;
+        store.apply(&stop(0, None, 20)).await;
+        // The first stop again, before and after a restart.
+        store.apply(&stop(1, Some("started"), 10)).await;
+        let row = store.by_session("s").await.unwrap();
+        assert_eq!(shells(&row), Some(0));
+        let saved = serde_json::to_value(&row).unwrap();
+        let store = Store::shared();
+        store
+            .hydrate(vec![serde_json::from_value(saved).unwrap()])
+            .await;
+        store.apply(&stop(1, Some("started"), 10)).await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(0));
+
+        // A prompt and a session start from before the latest report arrive
+        // after it.
+        store.apply(&stop(2, None, 40)).await;
+        store.apply(&prompt(35)).await;
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(36),
+            })
+            .await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(2));
+        store.apply(&prompt(50)).await;
+        assert_eq!(shells(&store.by_session("s").await.unwrap()), None);
+    }
+
+    #[test]
+    fn a_question_comes_before_background_work() {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "kind": "claude_code", "agent_session_id": "s", "cwd": "/repo", "state": "idle",
+            "started_at": "2026-12-25T01:00:00Z", "last_activity_at": "2026-12-25T01:00:00Z",
+            "background": {"shells": 1},
+        }))
+        .unwrap();
+        assert!(agent.background().is_some());
+        let asked = Agent {
+            awaiting_reply: Some(AwaitingReply {
+                question: "Ship it?".into(),
+                since: agent.started_at,
+            }),
+            ..agent
+        };
+        assert_eq!(asked.background(), None);
+    }
+
+    #[test]
+    fn background_work_names_its_kinds() {
+        let work = BackgroundWork {
+            shells: 1,
+            agents: 2,
+            others: 1,
+            scheduled: 1,
+            at: None,
+        };
+        assert_eq!(work.label(), "1 shell, 2 agents, 1 task, 1 scheduled");
+        assert_eq!(BackgroundWork::default().label(), "");
     }
 
     #[test]

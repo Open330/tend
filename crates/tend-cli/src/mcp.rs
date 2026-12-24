@@ -2663,6 +2663,11 @@ fn agent_status_summary(
     if let Some(context_used_pct) = agent.context_used_pct {
         value["context_used_pct"] = json!(context_used_pct);
     }
+    // An idle agent that goes on by itself when this finishes. All zero:
+    // it has nothing left to wait for; absent: it did not say.
+    if let Some(background) = agent.background.filter(|_| agent.state == AgentState::Idle) {
+        value["background"] = json!(background);
+    }
     value
 }
 

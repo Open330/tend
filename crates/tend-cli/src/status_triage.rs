@@ -12,7 +12,7 @@ use tend::decision_queue::HumanRequestEntry;
 
 use crate::review_cmd::TurnFilter;
 use crate::status_handlers::{
-    pane_display, relative_time, status_state_cell, status_state_label, status_text,
+    agent_state_label, pane_display, relative_time, status_state_cell, status_text,
     status_tree_table, truncate_cell,
 };
 use crate::{Agent, AgentKind, AgentState, Cell, CliTheme, OffsetDateTime, TableTone};
@@ -28,6 +28,9 @@ pub(crate) struct Triage<'a> {
     /// (`working_unverified_since`): silent for hours on a hookless pane.
     /// Never counted as Working.
     pub(crate) unknown: Vec<&'a Agent>,
+    /// Idle within the last day, but with background work of its own that
+    /// wakes it when done: latest activity first. Never counted as idle.
+    pub(crate) background: Vec<&'a Agent>,
     /// Idle or stopped within the last day.
     pub(crate) idle_today: usize,
     /// Idle or stopped for longer: Home's "Earlier".
@@ -63,6 +66,8 @@ pub(crate) fn triage(agents: &[Agent], now: OffsetDateTime) -> Triage<'_> {
             AgentState::Idle | AgentState::Stopped => {
                 if is_earlier(agent, now) {
                     out.earlier += 1;
+                } else if agent.background().is_some() {
+                    out.background.push(agent);
                 } else {
                     out.idle_today += 1;
                 }
@@ -74,11 +79,13 @@ pub(crate) fn triage(agents: &[Agent], now: OffsetDateTime) -> Triage<'_> {
             .cmp(&waiting_since(b))
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
-    out.working.sort_by(|a, b| {
-        b.last_activity_at
-            .cmp(&a.last_activity_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
+    for rows in [&mut out.working, &mut out.background] {
+        rows.sort_by(|a, b| {
+            b.last_activity_at
+                .cmp(&a.last_activity_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+    }
     out
 }
 
@@ -209,7 +216,7 @@ pub(crate) fn render_triage(
         let state = if agent.awaiting_reply().is_some() {
             "asked"
         } else {
-            status_state_label(agent.state, layout)
+            agent_state_label(agent, layout)
         }
         .to_string();
         let since = if matches!(agent.state, AgentState::Working | AgentState::Starting) {
@@ -349,6 +356,19 @@ pub(crate) fn render_triage(
         table.add_row(header(format!("Working ({})", triage.working.len())));
         for agent in &triage.working {
             table.add_row(agent_row(agent));
+        }
+        rows += 1;
+    }
+    if !triage.background.is_empty() {
+        table.add_row(header(format!("Background ({})", triage.background.len())));
+        for agent in &triage.background {
+            let mut row = agent_row(agent);
+            let work = agent.background().unwrap_or_default().label();
+            row[3] = Cell::new(truncate_cell(
+                &format!("{work} · {}", row_text(agent, raw)),
+                prompt_width,
+            ));
+            table.add_row(row);
         }
         rows += 1;
     }
@@ -670,6 +690,40 @@ mod tests {
             back.contains("`tend status --dismiss-seen` folds them"),
             "{back}"
         );
+    }
+
+    #[test]
+    fn an_idle_agent_with_background_work_is_told_from_one_with_nothing_left() {
+        let now = OffsetDateTime::now_utc();
+        let mut waits = agent("waits", AgentState::Idle, Duration::minutes(4), "build it");
+        waits.background = Some(tend::state::BackgroundWork {
+            shells: 1,
+            agents: 2,
+            ..Default::default()
+        });
+        let mut done = agent("done", AgentState::Idle, Duration::minutes(4), "ok");
+        done.background = Some(tend::state::BackgroundWork::default());
+        let unknown = agent("unknown", AgentState::Idle, Duration::minutes(4), "ok");
+        // A dev server left on for days is not something in progress.
+        let mut old = waits.clone();
+        old.session_id = "old".into();
+        old.last_activity_at = now - Duration::days(3);
+        let agents = [waits, done, unknown, old];
+        let sorted = triage(&agents, now);
+        assert_eq!(sorted.background.len(), 1);
+        assert_eq!((sorted.idle_today, sorted.earlier), (2, 1));
+        let output = render_triage(
+            &agents,
+            &[crate::tests::pane("%1", "project")],
+            &Decisions::default(),
+            now,
+            CliTheme::plain(),
+            120,
+            false,
+        );
+        assert!(output.contains("Background (1)"), "{output}");
+        assert!(output.contains("1 shell, 2 agents · build it"), "{output}");
+        assert!(output.contains("Idle (3): 2 today"), "{output}");
     }
 
     #[test]

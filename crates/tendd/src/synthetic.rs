@@ -194,6 +194,7 @@ pub fn attention_refinement_events(
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             }]
@@ -303,6 +304,7 @@ pub fn state_events(
             // stop, without reopening the Codex response-less-stop quirk (which
             // is markerless). See `state::mutate_for_event`'s `TurnStopped` arm.
             last_input: None,
+            background: None,
             idle_confirmed: true,
             at,
         },
@@ -447,6 +449,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
@@ -845,6 +848,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,

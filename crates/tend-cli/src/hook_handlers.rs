@@ -502,6 +502,7 @@ async fn opencode_turn_delivery(client: &Client, ev: &tend::event::AgentEvent) -
         ev,
         tend::event::AgentEvent::TurnStopped {
             last_input: None,
+            background: None,
             idle_confirmed: true,
             ..
         }

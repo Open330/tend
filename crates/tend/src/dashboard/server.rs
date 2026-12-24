@@ -11453,6 +11453,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             })
@@ -13697,6 +13698,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             })
@@ -13837,6 +13839,7 @@ mod tests {
                     recap: None,
                     ai_title: None,
                     last_input: None,
+                    background: None,
                     idle_confirmed: true,
                     at,
                 })
@@ -13942,6 +13945,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             })
@@ -14129,6 +14133,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: true,
                 at,
             },
@@ -15372,6 +15377,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
@@ -15494,6 +15500,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            background: None,
             last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,

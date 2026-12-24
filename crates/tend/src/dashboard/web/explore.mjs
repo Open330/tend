@@ -183,18 +183,24 @@ export function mountExplore(root, deps) {
   list.setAttribute("role", "tree");
   sidebar.append(head, controls, list);
 
+  /// An idle agent with work of its own still running is in the background,
+  /// not done: it goes on by itself.
+  const inBackground = (item) => Boolean(item.background?.length);
+  const stateClass = (item) => (inBackground(item) ? "active" : item.group);
+  const stateWord = (item, state) => (inBackground(item) ? S.inBackground : S.stateLabels[state] || state);
+
   function row(item) {
     const node = el("button", `ex-row ${item.group}${view.open?.id === item.id ? " selected" : ""}`);
     node.type = "button";
     node.setAttribute("role", "treeitem");
     node.dataset.id = item.id;
-    node.append(el("span", `ex-dot ${item.group}`));
+    node.append(el("span", `ex-dot ${stateClass(item)}`));
     const mark = item.agent ? logo(item.agent.product) : null;
     if (mark) node.append(mark);
     else node.append(icon(item.agent ? "people" : "terminal"));
     node.append(el("span", "ex-name", item.title || item.pane));
     node.classList.add("pane");
-    node.append(el("span", "ex-sub", item.agent ? S.stateLabels[item.agent.state] || item.agent.state : item.command));
+    node.append(el("span", "ex-sub", item.agent ? stateWord(item, item.agent.state) : item.command));
     node.addEventListener("click", () => openPane(item));
     return node;
   }
@@ -367,17 +373,23 @@ export function mountExplore(root, deps) {
     const box = el("article", `ex-card ${item.group}`);
     const head = el("button", "ex-card-head");
     head.type = "button";
-    head.append(el("span", `ex-dot ${item.group}`));
+    head.append(el("span", `ex-dot ${stateClass(item)}`));
     const mark = item.product ? logo(item.product) : null;
     head.append(mark || icon(item.state ? "people" : "terminal"));
     head.append(el("span", "ex-card-title", item.title));
-    if (item.state) head.append(el("span", `ex-state ${item.group}`, S.stateLabels[item.state] || item.state));
+    if (item.state) head.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item, item.state)));
     head.append(el("span", "ex-card-pane", item.pane), icon("chevron", "ex-card-go"));
     head.addEventListener("click", () => openPane(item.row));
     box.append(head);
     const text = item.latest || (item.state ? S.noSummary : item.command);
     if (text) box.append(el("p", `ex-card-text${item.latest ? "" : " none"}`, text));
     if (item.activityAt) box.append(el("div", "ex-card-meta", `${S.exploreSorts.recent} · ${when(item.activityAt)}`));
+    if (item.background) {
+      const kinds = item.background.map(([kind, count]) => `${S.backgroundKinds[kind]} ${count}`);
+      const line = el("div", "ex-card-meta", [S.backgroundWork, ...(kinds.length ? kinds : [S.backgroundNone])].join(" · "));
+      line.title = S.backgroundHelp;
+      box.append(line);
+    }
     if (item.lastInput) {
       const { size, at, expired } = item.lastInput;
       const line = el("div", "ex-card-meta", [S.lastInput(size), when(at), expired ? S.cacheMayHaveExpired : null].filter(Boolean).join(" · "));
@@ -501,7 +513,7 @@ export function mountExplore(root, deps) {
     meta.append(hostBadge(item.host, item.local), el("span", null, [item.session, item.window, item.repo].filter(Boolean).join(" · ")));
     titles.append(meta);
     top.append(titles);
-    if (item.agent) top.append(el("span", `ex-state ${item.group}`, S.stateLabels[item.agent.state] || item.agent.state));
+    if (item.agent) top.append(el("span", `ex-state ${stateClass(item)}`, stateWord(item, item.agent.state)));
     if (item.local) top.append(button(S.paneMessages, () => go(messagesLink(paneMessagesState(item))), "btn small", "people"));
     // Invite someone to this pane or its window (they land on share.html);
     // the dialog is sharing-admin.mjs's.

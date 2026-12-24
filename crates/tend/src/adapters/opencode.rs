@@ -176,6 +176,7 @@ fn normalize(envelope: &Envelope, pane: Option<String>, at: OffsetDateTime) -> O
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: true,
             at,
         }),

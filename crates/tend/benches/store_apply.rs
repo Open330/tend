@@ -86,6 +86,7 @@ fn make_realistic_agent() -> Agent {
         last_event_at: None,
         last_response_at: None,
         last_input: None,
+        background: None,
         last_input_after: None,
         awaiting_reply: None,
         working_unverified_since: None,
@@ -207,6 +208,7 @@ async fn bench_one(n_subscribers: usize, iters: u64) -> (Duration, Duration, u64
         recap: None,
         ai_title: None,
         last_input: None,
+        background: None,
         idle_confirmed: false,
         at: now,
     };

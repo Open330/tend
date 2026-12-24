@@ -119,6 +119,7 @@ export function paneRows(fleet, attention = null) {
               activityAt: agent.last_activity_at || null,
               lastResponse: agent.last_response || "",
               lastInput: agent.last_input || null,
+              background: agent.background || null,
               recap: agent.recap || "",
               lastNotification: agent.last_notification || "",
               lastPrompt: agent.last_prompt || "",
@@ -130,6 +131,7 @@ export function paneRows(fleet, attention = null) {
         hasSessionAgent: Boolean(sessionAgent),
         idleSince,
         group: groupOf(status),
+        background: status === "idle" ? backgroundWork(agent.background) : null,
         attention: agent ? needsAttention(status, attention, `${host.alias}\u0000${agent.agent_session_id || ""}`, agent) : false,
         since: agent?.state_entered_at || agent?.last_activity_at || null,
       });
@@ -456,6 +458,18 @@ function present(text) {
   return value || null;
 }
 
+const BACKGROUND_KINDS = ["shells", "agents", "others", "scheduled"];
+
+/// What an idle agent left running when its turn ended (`background`): the
+/// kinds and their counts, `[]` when it said nothing was left, null when it
+/// did not say, or not in numbers.
+export function backgroundWork(work) {
+  if (!work || typeof work !== "object") return null;
+  const counts = BACKGROUND_KINDS.map((kind) => [kind, work[kind] === undefined ? 0 : work[kind]]);
+  if (!counts.every(([, count]) => Number.isInteger(count) && count >= 0)) return null;
+  return counts.filter(([, count]) => count > 0);
+}
+
 /// What the agent last sent the model (`last_input`): how much a prompt now
 /// may send again, when that was, and whether the provider's cache time has
 /// passed. Null while it runs (its cache is in use) or when unknown.
@@ -491,6 +505,7 @@ export function paneCard(row) {
     latest,
     activityAt: agent?.activityAt || agent?.promptAt || null,
     lastInput: lastInput(agent),
+    background: row.background || null,
     attention: row.attention,
   };
 }

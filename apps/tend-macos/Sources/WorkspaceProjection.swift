@@ -199,7 +199,8 @@ extension TendAgent {
             stateEnteredAt: stateEnteredAt, workload: nil, subagents: subagents, awaitingReply: awaitingReply,
             // What Home reads of these is whether the mark holds; every
             // event moves `lastEventAt`, which alone must not redraw.
-            workingUnverifiedSince: isWorkingUnverified ? workingUnverifiedSince : nil, lastEventAt: nil, lastInput: nil
+            workingUnverifiedSince: isWorkingUnverified ? workingUnverifiedSince : nil, lastEventAt: nil, lastInput: nil,
+            background: background
         )
     }
 }

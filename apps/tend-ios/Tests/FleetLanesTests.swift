@@ -29,6 +29,21 @@ final class FleetLanesTests: XCTestCase {
         XCTAssertTrue(cache.lastResponse?.contains("41 s to 17 s") ?? false)
     }
 
+    func testAnIdleAgentWithBackgroundWorkIsToldFromOneWithNothingLeft() throws {
+        func agent(_ rest: String) throws -> FleetAgent {
+            let json = #"{"kind":"claude_code","agent_session_id":"a","pane":"%1","state":"idle""# + rest + "}"
+            return try JSONDecoder().decode(FleetAgent.self, from: Data(json.utf8))
+        }
+        let waits = try agent(#","background":{"shells":1,"agents":2}"#)
+        XCTAssertEqual(waits.status, .background)
+        XCTAssertFalse(waits.status.needsAttention)
+        XCTAssertEqual(waits.background, TendBackgroundWork(shells: 1, agents: 2))
+        XCTAssertEqual(try agent(#","background":{"shells":0}"#).status, .idle)
+        XCTAssertEqual(try agent("").status, .idle)
+        XCTAssertNil(try agent(#","background":"bad""#).background)
+        XCTAssertEqual(try agent(#","background":{"shells":1},"awaiting_reply":{"question":"?"}"#).status, .asked)
+    }
+
     func testInProgressIsWhatIsWorkingAndFinishedIsWhatWentIdle() throws {
         let fleet = try fixture()
         let at = now(fleet)

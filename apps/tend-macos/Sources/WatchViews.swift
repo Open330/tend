@@ -534,7 +534,7 @@ private struct WatchPaneRow: View {
 
 /// The trailing edge of a pane row: an agent's status, said once. A status
 /// that asks something of the reader (an error, a question, a rate limit)
-/// gets its word; working and idle agents, the common case, keep only the
+/// gets its word, as does background work; working and idle agents, the common case, keep only the
 /// dot so the column stays quiet. A plain shell shows its command.
 private struct WatchPaneRowTrailing: View {
     let pane: TendWatchPane
@@ -547,7 +547,7 @@ private struct WatchPaneRowTrailing: View {
             // In a narrow sidebar the status keeps its dot and gives up its
             // word before the pane's name does (the row's help says it).
             ViewThatFits(in: .horizontal) {
-                AgentStatusTag(status: status, showsLabel: status.priority <= 3, onTint: onTint)
+                AgentStatusTag(status: status, showsLabel: status.priority <= 3 || status.isBackground, onTint: onTint)
                 AgentStatusTag(status: status, showsLabel: false)
             }
         } else if let command = pane.pane.currentCommand.nonEmpty {

@@ -1057,6 +1057,10 @@ private struct WindowAgentReportCard: View {
                     HStack(spacing: 10) { factChips(agent) }
                     VStack(alignment: .leading, spacing: 5) { factChips(agent) }
                 }
+                if agent.state == "idle", let work = agent.background {
+                    detailChip("Background work", work.text, systemImage: "clock.arrow.circlepath")
+                        .help("What the agent left running when its turn ended. It goes on by itself when that finishes.")
+                }
                 if let input = agent.lastInput?.text(state: agent.state) {
                     detailChip("Last input", input, systemImage: "arrow.up.circle")
                         .help("What the agent last sent the model. Once the provider's cache expires, resuming the conversation sends its context again without the cache.")

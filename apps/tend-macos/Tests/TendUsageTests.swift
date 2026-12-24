@@ -427,3 +427,19 @@ func usageTimestampCacheIsSafeAcrossConcurrentProjections() async {
     #expect(agents.map(\.agentSessionID) == ["bad", "good", "null"])
     #expect(agents.map { $0.lastInput?.tokens } == [nil, 5, nil])
 }
+
+@Test func backgroundWorkIsToldFromIdleWithNothingLeft() throws {
+    let waits = try usageAgent(["state": "idle", "background": ["shells": 1, "scheduled": 2]])
+    #expect(waits.status == .background(TendBackgroundWork(shells: 1, scheduled: 2)))
+    #expect(!waits.status.needsAttention)
+    #expect(waits.shownOnHome.status == waits.status)
+    #expect(waits.background?.text.contains("2") == true)
+    let done = try usageAgent(["state": "idle", "background": ["shells": 0]])
+    #expect(done.status == .idle)
+    #expect(done.background?.isEmpty == true)
+    #expect(try usageAgent(["state": "idle"]).background == nil)
+    #expect(try usageAgent(["state": "idle", "background": "bad"]).background == nil)
+    #expect(try usageAgent(["state": "working", "background": ["shells": 1]]).status == .working)
+    let asked: [String: Any] = ["state": "idle", "background": ["shells": 1], "awaiting_reply": ["question": "Ship it?"]]
+    #expect(try usageAgent(asked).status == .asked("Ship it?"))
+}

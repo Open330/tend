@@ -206,9 +206,10 @@ struct HostDetailView: View {
             case .asked: 2
             case .limited: 3
             case .working: 4
-            case .idle: 5
-            case .done: 6
-            case .other: 7
+            case .background: 5
+            case .idle: 6
+            case .done: 7
+            case .other: 8
             }
         }
         if rank(left) != rank(right) { return rank(left) < rank(right) }
@@ -267,6 +268,7 @@ struct AgentDetailView: View {
                         if let pane = a.pane { row(String(localized: "Pane"), pane) }
                         if let cwd = a.cwd { row(String(localized: "Folder"), cwd) }
                         if let model = a.model { row(String(localized: "Model"), model) }
+                        if a.state == "idle", let work = a.background { row(String(localized: "Background work"), work.text) }
                         if let input = a.lastInput?.text(state: a.state) { row(String(localized: "Last input"), input) }
                     }
                 }

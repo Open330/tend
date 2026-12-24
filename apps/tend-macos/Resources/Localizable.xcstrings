@@ -28467,6 +28467,86 @@
         }
       }
     },
+    "Background work" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "백그라운드 작업"
+          }
+        }
+      }
+    },
+    "In background" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "백그라운드 작업 중"
+          }
+        }
+      }
+    },
+    "None left" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "남은 작업 없음"
+          }
+        }
+      }
+    },
+    "Shells %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 %lld"
+          }
+        }
+      }
+    },
+    "Agents %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 %lld"
+          }
+        }
+      }
+    },
+    "Tasks %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 %lld"
+          }
+        }
+      }
+    },
+    "Scheduled %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "예약 %lld"
+          }
+        }
+      }
+    },
+    "What the agent left running when its turn ended. It goes on by itself when that finishes." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 턴을 끝낼 때 남겨 둔 작업입니다. 그 작업이 끝나면 스스로 이어 갑니다."
+          }
+        }
+      }
+    },
     "Last input" : {
       "localizations" : {
         "ko" : {

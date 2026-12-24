@@ -8,7 +8,10 @@ import {
   exploreHash,
   exploreSections,
   inWorkspace,
+  backgroundWork,
   lastInput,
+  paneCard,
+  paneRows,
   sameSocket,
   selectionFromHash,
   sessionSelection,
@@ -227,4 +230,18 @@ test("a card shows the last input at rest, and when its cache time has passed", 
   assert.equal(lastInput(agent("working", input), now), null);
   assert.equal(lastInput(agent("idle", null), now), null);
   assert.equal(lastInput(null, now), null);
+});
+
+test("an idle agent's background work is told from none left and from unknown", () => {
+  assert.deepEqual(backgroundWork({ shells: 1, agents: 0, others: 0, scheduled: 2 }), [["shells", 1], ["scheduled", 2]]);
+  assert.deepEqual(backgroundWork({ shells: 0, agents: 0, others: 0, scheduled: 0 }), []);
+  assert.equal(backgroundWork(undefined), null, "an older tendd, or an agent that did not say");
+  for (const shells of ["bad", null, -1]) assert.equal(backgroundWork({ shells }), null);
+  const rows = (state, extra = {}) => paneRows({ hosts: [{ alias: "h", local: true, remote: {
+    panes: [{ pane_id: "%1" }],
+    agents: [{ kind: "claude_code", agent_session_id: "a", pane: "%1", state, background: { shells: 1 }, ...extra }],
+  } }] });
+  assert.deepEqual(paneCard(rows("idle")[0]).background, [["shells", 1]]);
+  assert.equal(rows("working")[0].background, null, "only at rest");
+  assert.equal(rows("idle", { awaiting_reply: { question: "?" } })[0].background, null, "a question comes first");
 });

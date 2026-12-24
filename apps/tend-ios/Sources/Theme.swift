@@ -175,16 +175,16 @@ enum Lane: String, CaseIterable, Identifiable, Hashable, Sendable {
 
 /// An agent's status as Tend for Mac shows it (`AgentStatus.swift`).
 enum AgentStatus: Hashable, Sendable {
-    case error, needsInput, asked, limited, working, idle, done, other
+    case error, needsInput, asked, limited, working, background, idle, done, other
 
-    init(state: String, awaitingReply: Bool = false) {
+    init(state: String, awaitingReply: Bool = false, inBackground: Bool = false) {
         switch state {
         case "error": self = .error
         case "waiting_input": self = .needsInput
         case "waiting_choice": self = .asked
         case "rate_limited", "limited": self = .limited
         case "working", "starting": self = .working
-        case "idle": self = awaitingReply ? .asked : .idle
+        case "idle": self = awaitingReply ? .asked : inBackground ? .background : .idle
         case "stopped": self = .done
         default: self = .other
         }
@@ -195,7 +195,7 @@ enum AgentStatus: Hashable, Sendable {
         case .error: TendPalette.red
         case .needsInput, .asked: TendPalette.orange
         case .limited: TendPalette.purple
-        case .working: TendPalette.blue
+        case .working, .background: TendPalette.blue
         case .idle: TendPalette.mint
         case .done: TendPalette.green
         case .other: TendInk.secondary
@@ -209,6 +209,7 @@ enum AgentStatus: Hashable, Sendable {
         case .asked: "questionmark.bubble.fill"
         case .limited: "hourglass"
         case .working: "circle.dotted"
+        case .background: "clock.arrow.circlepath"
         case .idle: "pause.circle"
         case .done: "checkmark.circle.fill"
         case .other: "circle"
@@ -222,6 +223,7 @@ enum AgentStatus: Hashable, Sendable {
         case .asked: String(localized: "Asking")
         case .limited: String(localized: "Limited")
         case .working: String(localized: "Working")
+        case .background: String(localized: "In background")
         case .idle: String(localized: "Idle")
         case .done: String(localized: "Done")
         case .other: String(localized: "Unknown")

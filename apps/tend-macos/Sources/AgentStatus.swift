@@ -21,6 +21,9 @@ enum TendAgentStatus: Hashable, Sendable {
     /// Under a provider rate limit; `cap.until` is when it lifts.
     case limited(TendRateLimitCap)
     case working
+    /// Idle, but its turn left work running that wakes it when done: nothing
+    /// for the person to do yet.
+    case background(TendBackgroundWork)
     case idle
     case done
     /// `pending`, `stopped`, or a state this build does not know.
@@ -48,6 +51,10 @@ enum TendAgentStatus: Hashable, Sendable {
             self = .asked(question)
             return
         }
+        if state == "idle", let work = agent.background, !work.isEmpty {
+            self = .background(work)
+            return
+        }
         self.init(state: state)
     }
 
@@ -72,6 +79,11 @@ enum TendAgentStatus: Hashable, Sendable {
         return false
     }
 
+    var isBackground: Bool {
+        if case .background = self { return true }
+        return false
+    }
+
     /// Something the person should act on now. A rate limit is only when no
     /// limit policy will act on it (`TendLimitCoverage`): otherwise the
     /// agent switches account or resumes at the reset on its own.
@@ -92,9 +104,10 @@ enum TendAgentStatus: Hashable, Sendable {
         case .asked: 2
         case .limited: 3
         case .working: 4
-        case .idle: 5
-        case .done: 6
-        case .other: 7
+        case .background: 5
+        case .idle: 6
+        case .done: 7
+        case .other: 8
         }
     }
 
@@ -108,6 +121,7 @@ enum TendAgentStatus: Hashable, Sendable {
             // when the source reported one.
             cap.until == nil ? String(localized: "Limited") : TendUsageFormat.capText(cap, now: now)
         case .working: String(localized: "Working")
+        case .background(let work): String(localized: "In background") + " · " + work.text
         case .idle: String(localized: "Idle")
         case .done: String(localized: "Done")
         case .other(let state): agentStateLabel(state)
@@ -121,6 +135,7 @@ enum TendAgentStatus: Hashable, Sendable {
         case .needsInput: String(localized: "Needs input")
         case .asked: String(localized: "Asking")
         case .limited: String(localized: "Limited")
+        case .background: String(localized: "In background")
         default: label()
         }
     }
@@ -130,7 +145,7 @@ enum TendAgentStatus: Hashable, Sendable {
         case .error: .red
         case .needsInput, .asked: .orange
         case .limited: .purple
-        case .working: .blue
+        case .working, .background: .blue
         case .idle: .mint
         case .done: .green
         case .other(let state): agentStateColor(state)
@@ -145,7 +160,7 @@ enum TendAgentStatus: Hashable, Sendable {
         case .error: .red
         case .needsInput, .asked: .orange
         case .limited: .purple
-        case .working: .blue
+        case .working, .background: .blue
         case .done: .green
         case .idle, .other: nil
         }
@@ -158,6 +173,7 @@ enum TendAgentStatus: Hashable, Sendable {
         case .asked: "questionmark.bubble.fill"
         case .limited: "hourglass"
         case .working: "circle.dotted"
+        case .background: "clock.arrow.circlepath"
         case .idle: "pause.circle"
         case .done: "checkmark.circle.fill"
         case .other: "circle"
@@ -176,7 +192,7 @@ extension TendWatchPane {
     var needsAttention: Bool { agentStatus?.needsAttention ?? false }
 
     /// For sorting panes: agents by status, plain shells last.
-    var statusPriority: Int { agentStatus?.priority ?? 8 }
+    var statusPriority: Int { agentStatus?.priority ?? 9 }
 }
 
 /// The dot and short label every agent row uses, so a status reads the same

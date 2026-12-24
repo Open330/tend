@@ -66,6 +66,7 @@ const AGENT_FIELDS: &[&str] = &[
     "ai_title",
     "model",
     "last_input",
+    "background",
     "started_at",
     "state_entered_at",
     "last_activity_at",
@@ -95,6 +96,9 @@ fn bounded(field: &str, value: &Value) -> Option<Value> {
         }
         Value::Object(inner) if field == "awaiting_reply" => {
             Some(Value::Object(pick(inner, AWAITING_FIELDS)))
+        }
+        Value::Object(inner) if field == "background" => {
+            Some(Value::Object(pick(inner, crate::state::BACKGROUND_FIELDS)))
         }
         Value::Object(inner) if field == "last_input" => {
             Some(Value::Object(pick(inner, crate::state::LAST_INPUT_FIELDS)))
