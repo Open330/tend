@@ -1659,7 +1659,15 @@ async fn local_send_prompt(
     let guard = tend::prompt_delivery::lock_pane(collaboration, &pane.pane_id).await;
     let agents = store.by_pane(&pane.pane_id).await;
     if force == Some(false) {
-        tend::prompt_delivery::idle_gate(&pane.pane_id, &agents, Some(&socket), None)?;
+        tend::prompt_delivery::prompt_gate(
+            store,
+            &backend,
+            &pane.pane_id,
+            &agents,
+            Some(&socket),
+            None,
+        )
+        .await?;
     }
     let delivered = tend::prompt_delivery::deliver_prompt_holding(
         guard,

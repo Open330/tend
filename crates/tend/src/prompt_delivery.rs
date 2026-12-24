@@ -97,20 +97,7 @@ pub fn idle_gate(
     socket: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<(), String> {
-    let live: Vec<_> = agents
-        .iter()
-        .filter(|agent| agent.state != crate::AgentState::Stopped)
-        // The same endpoint matching as the send's authority resolver, so
-        // `default` and its full `-S` path name one server.
-        .filter(|agent| {
-            socket.is_none_or(|socket| {
-                agent.tmux_socket.as_deref().is_some_and(|recorded| {
-                    crate::backend::pane_endpoints_match(Some(pane), recorded, socket)
-                })
-            })
-        })
-        .filter(|agent| session_id.is_none_or(|session| agent.session_id == session))
-        .collect();
+    let live = live_rows(pane, agents, socket, session_id);
     if live.is_empty() {
         return Err(format!(
             "{TARGET_NOT_IDLE}: no tracked agent on pane {pane}, so its state is unknown; \
@@ -129,6 +116,109 @@ pub fn idle_gate(
         ));
     }
     Ok(())
+}
+
+/// The live rows a gate judges: those on `pane`, narrowed to `socket` and
+/// `session_id` when given.
+fn live_rows<'a>(
+    pane: &str,
+    agents: &'a [Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+) -> Vec<&'a Agent> {
+    agents
+        .iter()
+        .filter(|agent| agent.state != crate::AgentState::Stopped)
+        // The same endpoint matching as the send's authority resolver, so
+        // `default` and its full `-S` path name one server.
+        .filter(|agent| {
+            socket.is_none_or(|socket| {
+                agent.tmux_socket.as_deref().is_some_and(|recorded| {
+                    crate::backend::pane_endpoints_match(Some(pane), recorded, socket)
+                })
+            })
+        })
+        .filter(|agent| session_id.is_none_or(|session| agent.session_id == session))
+        .collect()
+}
+
+/// How far apart the two screen reads of [`prompt_gate`] are: a prompt queued
+/// during the failed turn starts the next one by itself right after it.
+const ERROR_SETTLE: Duration = Duration::from_millis(400);
+
+/// [`idle_gate`], which also lets a prompt through to a Claude whose turn
+/// ended on an API error (a dropped network) and that waits for a message.
+///
+/// Its row is `Error`, not Idle, and stays so until someone types. Two facts
+/// have to agree: Claude's own hook reported the failed turn, which it does
+/// only after its last retry, and the screen, read twice, shows that error
+/// last in the transcript above an empty composer. A usage limit is not such
+/// an error: a prompt would only fail again.
+///
+/// Call it under the pane's input guard, right before typing.
+pub async fn prompt_gate(
+    store: &Store,
+    backend: &SharedBackend,
+    pane: &str,
+    agents: &[Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    use crate::agent_tui::stopped_on_error::{stopped_on_error, StoppedOnError};
+    let Err(refused) = idle_gate(pane, agents, socket, session_id) else {
+        return Ok(());
+    };
+    if !failed_turn(&live_rows(pane, agents, socket, session_id)) {
+        return Err(refused);
+    }
+    for read in 0..2 {
+        if read > 0 {
+            tokio::time::sleep(ERROR_SETTLE).await;
+        }
+        let (backend, on, at) = (
+            Arc::clone(backend),
+            socket.map(str::to_owned),
+            pane.to_owned(),
+        );
+        let screen =
+            tokio::task::spawn_blocking(move || backend.capture_pane_on(on.as_deref(), &at))
+                .await
+                .ok()
+                .flatten();
+        let why = match screen.as_deref().map(stopped_on_error) {
+            Some(StoppedOnError::Empty) => continue,
+            Some(StoppedOnError::Draft) => "there is unsent text in its prompt",
+            Some(StoppedOnError::No) => {
+                "its screen does not show it waiting at an empty prompt below that error"
+            }
+            None => "its screen could not be read",
+        };
+        return Err(format!(
+            "{TARGET_NOT_IDLE}: the agent on pane {pane} stopped on an error, but {why}; nothing \
+             was sent. Look at the pane, or pass force=true to type into it anyway."
+        ));
+    }
+    // A turn may have started while the screen was read.
+    let agents = store.by_pane(pane).await;
+    if failed_turn(&live_rows(pane, &agents, socket, session_id)) {
+        Ok(())
+    } else {
+        idle_gate(pane, &agents, socket, session_id)
+    }
+}
+
+/// Whether the pane's one live row is a Claude whose own hook reported that
+/// its turn ended on an error other than a usage limit.
+fn failed_turn(live: &[&Agent]) -> bool {
+    let [agent] = live else {
+        return false;
+    };
+    agent.kind == crate::AgentKind::ClaudeCode
+        && agent.state == crate::AgentState::Error
+        && agent.rate_limit_scope.is_none()
+        && agent
+            .state_source
+            .is_some_and(|state| state.source == crate::provenance::StateSource::Hook)
 }
 
 pub const WORKER_DRAINING: &str = "worker_draining: managed terminal input is paused";

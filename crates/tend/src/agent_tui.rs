@@ -8,6 +8,8 @@
 //! check here reads the screen, so none of it alone may trigger a
 //! destructive act (see `docs/DIRECTION.md`, "Deterministic first").
 
+pub(crate) mod stopped_on_error;
+
 use crate::event::AgentKind;
 use std::time::{Duration, Instant};
 

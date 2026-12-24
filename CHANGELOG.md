@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `tend_send_prompt` reaches a Claude that stopped on an API error, such as `ENOTFOUND` after the network dropped, without `force`. Such a pane was refused as `target_not_idle` although it only waited for a message. The prompt goes through only when Claude's own hook reported the failed turn and the screen shows that error above an empty prompt; a retry, a running turn, unsent text, a dialog and a usage limit are still refused, now with the reason.
+
 ## [0.10.87] - 2026-12-24
 
 ### Changed

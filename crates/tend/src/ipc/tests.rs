@@ -717,9 +717,16 @@ struct RecordingBackend {
     fail_on_cr: bool,
     sends: SendLog,
     sockets: SocketLog,
+    /// What captures return, one after the other; the last one stays. Empty:
+    /// `captured:<pane>`.
+    screens: Mutex<Vec<String>>,
 }
 
 impl RecordingBackend {
+    fn show(&self, screens: &[String]) {
+        *self.screens.lock().unwrap() = screens.to_vec();
+    }
+
     /// The common case: a backend whose `send_text` capability and runtime
     /// result are the same bool (`true` = injects fine; `false` = no cap,
     /// so it's refused before any injection is attempted).
@@ -745,6 +752,7 @@ impl RecordingBackend {
             fail_on_cr,
             sends: sends.clone(),
             sockets: sockets.clone(),
+            screens: Mutex::default(),
         });
         (backend, sends, sockets)
     }
@@ -761,7 +769,12 @@ impl PaneBackend for RecordingBackend {
         None
     }
     fn capture_pane(&self, pane_id: &str) -> Option<String> {
-        Some(format!("captured:{pane_id}"))
+        let mut screens = self.screens.lock().unwrap();
+        if screens.len() > 1 {
+            return Some(screens.remove(0));
+        }
+        let shown = screens.first().cloned();
+        Some(shown.unwrap_or_else(|| format!("captured:{pane_id}")))
     }
     fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
         std::collections::HashMap::new()
