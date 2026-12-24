@@ -478,7 +478,7 @@ own verified command once that host trusts this dashboard as its **hub**:
 
 ```sh
 tend fleet hub-key                 # on the hub: prints the line below
-# on each host, yourself, in a terminal no agent watches (`ssh -t` is fine):
+# on each host, yourself, in a terminal no agent watches (on a Mac, not over SSH):
 cat "$HOME/Library/Application Support/tend/trust-hub-code"   # macOS; Linux: ~/.local/share/tend/
 tend fleet trust-hub add <node-id> <public-key> --label <hub>  # type that code
 tend fleet trust-hub list | remove <node-id>
@@ -489,7 +489,9 @@ dashboard. A change needs the host's **one-time enrolment code**, which tendd
 keeps in an owner-only file and never returns through any Tend surface; the
 CLI asks for it on the terminal without echoing it, and tendd replaces it after
 every change. tendd also refuses the request from a
-process under an agent. Changing a trusted hub's key needs `--replace`.
+process under an agent and, on macOS, from an SSH session: an agent on another
+host looks the same there as you do. Use a terminal on that Mac, or
+`--dashboard`. Changing a trusted hub's key needs `--replace`.
 `--dashboard` keeps the older route through the host's dashboard, authorized
 by the dashboard token typed on the terminal (the CLI checks for a key change
 first, because a dashboard older than this change replaces a key without

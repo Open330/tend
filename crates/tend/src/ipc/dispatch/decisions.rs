@@ -199,7 +199,7 @@ pub(super) async fn older(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeOutside { request } => {
             turn.kind = "home_outside";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+            if let Some(error) = refuse_agent_ssh_ok(ctx, conn, "Waiting outside Tend").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -216,7 +216,7 @@ pub(super) async fn older(
         }
         RequestBody::DecisionOutside { action } => {
             turn.kind = "decision_outside";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Waiting outside Tend").await {
+            if let Some(error) = refuse_agent_ssh_ok(ctx, conn, "Waiting outside Tend").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             if let Err(error) = action.verify_node(crate::worktree_change::local_node().as_deref())
@@ -283,7 +283,7 @@ pub(super) async fn handle(
     // Decline: only the person, as on the dashboard. An agent that could
     // decline would answer every other agent's question for them.
     if matches!(body, RequestBody::DecisionDecline { .. }) {
-        if let Some(refused) = Box::pin(refuse_agent_caller(
+        if let Some(refused) = Box::pin(refuse_agent_ssh_ok(
             ctx,
             conn,
             "only the person declines a question",
@@ -363,7 +363,7 @@ pub(super) async fn handle(
         RequestBody::HomeTurn { details } => {
             *kind = "home_turn";
             if details {
-                if let Some(error) = refuse_agent_caller(ctx, conn, "Home card details").await {
+                if let Some(error) = refuse_agent_ssh_ok(ctx, conn, "Home card details").await {
                     return Ok(Flow::Respond(Response::err(error)));
                 }
             }
@@ -382,7 +382,7 @@ pub(super) async fn handle(
         #[cfg(feature = "dashboard")]
         RequestBody::HomeLater { request } => {
             *kind = "home_later";
-            if let Some(error) = refuse_agent_caller(ctx, conn, "Later").await {
+            if let Some(error) = refuse_agent_ssh_ok(ctx, conn, "Later").await {
                 return Ok(Flow::Respond(Response::err(error)));
             }
             match &ctx.home_state {
@@ -753,7 +753,7 @@ async fn review_evidence_diff(
     // ancestry. A caller-supplied console declaration could not establish
     // that the caller is an operator.
     if host.is_some() {
-        if let Some(refusal) = Box::pin(refuse_agent_caller(
+        if let Some(refusal) = Box::pin(refuse_agent_ssh_ok(
             ctx,
             conn,
             "only the person opens a review diff on another host",
@@ -830,7 +830,7 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
     let Some(origin) = origin.filter(|origin| origin.console) else {
         return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
     };
-    if let Some(refused) = Box::pin(refuse_agent_caller(
+    if let Some(refused) = Box::pin(refuse_agent_ssh_ok(
         ctx,
         conn,
         "only the person keeps or closes questions on another host",
@@ -853,36 +853,73 @@ async fn on_host(ctx: &ServerCtx, conn: &mut Conn, turn: &mut Turn, body: Reques
 
 /// Seen is the person's: refused when an agent asks.
 async fn seen_refused(ctx: &ServerCtx, conn: &mut Conn) -> bool {
-    Box::pin(refuse_agent_caller(ctx, conn, "seen"))
+    Box::pin(refuse_agent_ssh_ok(ctx, conn, "seen"))
         .await
         .is_some()
 }
 
-/// Why this caller may not decide for the person over Fleet, if it may not.
+/// Why this caller may not act for the person, if it may not. The default
+/// for a new action: on macOS a caller over SSH is refused, since an agent
+/// on another host looks the same as a person there.
 pub(super) async fn refuse_agent_caller(
     ctx: &ServerCtx,
     conn: &mut Conn,
     action: &str,
 ) -> Option<String> {
-    let refused = || {
-        format!(
-            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
-        )
-    };
+    Box::pin(refuse_caller(ctx, conn, action, OverSsh::Refused)).await
+}
+
+/// [`refuse_agent_caller`], but a person at an SSH terminal may do it. Only
+/// for an action on one item that starts nothing, allows no tool call and
+/// changes no trust.
+async fn refuse_agent_ssh_ok(ctx: &ServerCtx, conn: &mut Conn, action: &str) -> Option<String> {
+    Box::pin(refuse_caller(ctx, conn, action, OverSsh::Terminal)).await
+}
+
+/// Whether an action may come from an SSH terminal on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverSsh {
+    Refused,
+    Terminal,
+}
+
+async fn refuse_caller(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    action: &str,
+    over_ssh: OverSsh,
+) -> Option<String> {
+    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
     if caller_is_agent(ctx, conn).await {
-        return Some(refused());
+        return refusal(action, Some(Caller::Agent), over_ssh);
     }
     let Some(pid) = conn.collaboration_actor.caller_pid else {
         return Some("could not tell who is asking; use the dashboard".into());
     };
-    match tokio::task::spawn_blocking(move || {
-        crate::adapters::proc_ancestry::agent_in_ancestry(pid)
-    })
-    .await
-    {
-        Ok(Some(false)) => None,
-        Ok(Some(true)) => Some(refused()),
-        _ => Some("could not tell whether an agent runs this; use the dashboard".into()),
+    let caller = tokio::task::spawn_blocking(move || caller_in_ancestry(pid))
+        .await
+        .ok()
+        .flatten();
+    refusal(action, caller, over_ssh)
+}
+
+fn refusal(
+    action: &str,
+    caller: Option<crate::adapters::proc_ancestry::Caller>,
+    over_ssh: OverSsh,
+) -> Option<String> {
+    use crate::adapters::proc_ancestry::Caller;
+    match caller {
+        Some(Caller::Person) => None,
+        Some(Caller::PersonOverSsh) if over_ssh == OverSsh::Terminal => None,
+        Some(Caller::PersonOverSsh) => Some(format!(
+            "{action}: not over SSH, where an agent on another host looks the same as you; \
+             use the dashboard, or a terminal on this Mac itself"
+        )),
+        Some(Caller::Agent) => Some(format!(
+            "{action}: run this from your own terminal, not from an agent, or use the dashboard"
+        )),
+        None => Some("could not tell whether an agent runs this; use the dashboard".into()),
     }
 }
 
@@ -1057,6 +1094,30 @@ async fn caller_is_agent(ctx: &ServerCtx, conn: &mut Conn) -> bool {
         Box::pin(super::work_ops::declarer(ctx, conn)).await,
         crate::work_verify::Declarer::Agent { .. }
     )
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::{refusal, OverSsh};
+    use crate::adapters::proc_ancestry::Caller;
+
+    #[test]
+    fn an_ssh_terminal_passes_only_where_the_action_allows_it() {
+        for over_ssh in [OverSsh::Refused, OverSsh::Terminal] {
+            assert_eq!(refusal("X", Some(Caller::Person), over_ssh), None);
+            assert!(refusal("X", Some(Caller::Agent), over_ssh)
+                .unwrap()
+                .contains("not from an agent"));
+            assert!(refusal("X", None, over_ssh)
+                .unwrap()
+                .contains("could not tell"));
+        }
+        let ssh = Some(Caller::PersonOverSsh);
+        assert_eq!(refusal("X", ssh, OverSsh::Terminal), None);
+        assert!(refusal("X", ssh, OverSsh::Refused)
+            .unwrap()
+            .contains("not over SSH"));
+    }
 }
 
 #[cfg(test)]

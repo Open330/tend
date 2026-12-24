@@ -52,6 +52,7 @@ async fn ask(mailbox: &CollaborationStore, pane: &str, body: &str) -> Collaborat
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one daemon fixture: refusal, stale generation, note, default reply, audit
 async fn a_person_declines_a_live_askers_question_at_the_generation_read() {
+    use crate::adapters::proc_ancestry::{caller_in_ancestry, Caller};
     let dir = tempdir().unwrap();
     let sock = dir.path().join("tend-decline.sock");
     let store = Store::shared();
@@ -90,7 +91,11 @@ async fn a_person_declines_a_live_askers_question_at_the_generation_read() {
         .await
         .unwrap()
         .needs_human_response());
-    if crate::adapters::proc_ancestry::agent_in_ancestry(std::process::id()) != Some(false) {
+    // An SSH terminal may decline too.
+    if matches!(
+        caller_in_ancestry(std::process::id()),
+        None | Some(Caller::Agent)
+    ) {
         // tendd refuses a caller under an agent, which this run is: the
         // rest needs a person's terminal (CI is one).
         eprintln!("skipped the person's decline: this test runs under an agent");
