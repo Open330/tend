@@ -465,8 +465,8 @@ const BACKGROUND_KINDS = ["shells", "agents", "others", "scheduled"];
 /// did not say, or not in numbers.
 export function backgroundWork(work) {
   if (!work || typeof work !== "object") return null;
-  const counts = BACKGROUND_KINDS.map((kind) => [kind, work[kind] ?? 0]);
-  if (!counts.every(([, count]) => Number.isInteger(count))) return null;
+  const counts = BACKGROUND_KINDS.map((kind) => [kind, work[kind] === undefined ? 0 : work[kind]]);
+  if (!counts.every(([, count]) => Number.isInteger(count) && count >= 0)) return null;
   return counts.filter(([, count]) => count > 0);
 }
 

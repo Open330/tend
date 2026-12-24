@@ -236,7 +236,7 @@ test("an idle agent's background work is told from none left and from unknown", 
   assert.deepEqual(backgroundWork({ shells: 1, agents: 0, others: 0, scheduled: 2 }), [["shells", 1], ["scheduled", 2]]);
   assert.deepEqual(backgroundWork({ shells: 0, agents: 0, others: 0, scheduled: 0 }), []);
   assert.equal(backgroundWork(undefined), null, "an older tendd, or an agent that did not say");
-  assert.deepEqual(backgroundWork({ shells: "bad" }), null);
+  for (const shells of ["bad", null, -1]) assert.equal(backgroundWork({ shells }), null);
   const rows = (state, extra = {}) => paneRows({ hosts: [{ alias: "h", local: true, remote: {
     panes: [{ pane_id: "%1" }],
     agents: [{ kind: "claude_code", agent_session_id: "a", pane: "%1", state, background: { shells: 1 }, ...extra }],

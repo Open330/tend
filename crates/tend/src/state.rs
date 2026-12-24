@@ -10634,9 +10634,16 @@ mod tests {
         store.apply(&stop(1, Some("started"), 10)).await;
         assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(0));
 
-        // A prompt from before the latest report arrives after it.
+        // A prompt and a session start from before the latest report arrive
+        // after it.
         store.apply(&stop(2, None, 40)).await;
         store.apply(&prompt(35)).await;
+        store
+            .apply(&AgentEvent::Started {
+                id: id("s"),
+                at: at(36),
+            })
+            .await;
         assert_eq!(shells(&store.by_session("s").await.unwrap()), Some(2));
         store.apply(&prompt(50)).await;
         assert_eq!(shells(&store.by_session("s").await.unwrap()), None);
