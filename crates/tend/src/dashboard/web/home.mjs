@@ -4178,6 +4178,8 @@ function wireStartWork() {
   let findRevision = 0;
   // A typed name not answered yet: the folder still shown is not the one meant.
   let finding = false;
+  // The folder the person chose by hand; "": the form chose, or none is.
+  let picked = "";
 
   function openTask(started) {
     if (!started?.task?.workspace_id || !started.work || !canWrite()) return;
@@ -4269,8 +4271,8 @@ function wireStartWork() {
   }
 
   // The answer lists the first folders only; the rest are found by name.
-  // Several matches choose none: a task never starts in a folder the person
-  // did not pick.
+  // Several matches choose none, the form's own first choice included: a
+  // task never starts in a folder the person did not pick.
   function findProjects() {
     const ticket = ++findRevision;
     clearTimeout(findTimer);
@@ -4292,7 +4294,8 @@ function wireStartWork() {
         finding = false;
         const paths = found.projects;
         const current = project.value;
-        const chosen = paths.includes(current) ? current : paths.length === 1 ? paths[0] : "";
+        const chosen = paths.includes(picked) ? picked : paths.length === 1 ? paths[0] : "";
+        if (chosen !== picked) picked = "";
         listProjects(paths, chosen);
         if (!paths.length) findStatus.textContent = S.startFoundNone;
         else if (paths.length > 1) findStatus.textContent = S.startFoundProjects(found.projects_matched ?? paths.length, paths.length);
@@ -4374,6 +4377,7 @@ function wireStartWork() {
     findRevision++;
     clearTimeout(findTimer);
     finding = false;
+    picked = "";
     find.value = "";
     findStatus.textContent = "";
     $("start-find").hidden = true;
@@ -4441,6 +4445,7 @@ function wireStartWork() {
         findRevision++;
         clearTimeout(findTimer);
         finding = false;
+        picked = project.value;
         return projectChanged();
       }
       if (element === checkout) restorePreference = false;

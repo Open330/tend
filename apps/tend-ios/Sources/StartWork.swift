@@ -10,6 +10,8 @@ struct StartWorkView: View {
     @State private var task = ""
     @State private var host = ""
     @State private var folder = ""
+    /// The folder the person chose by hand; "": the form chose, or none is.
+    @State private var pickedFolder = ""
     /// The folders the picker lists: the first ones, or a search's matches.
     @State private var folders: [String] = []
     @State private var folderSearch = ""
@@ -106,7 +108,7 @@ struct StartWorkView: View {
                                     .foregroundStyle(TendInk.secondary)
                                 Button("Refresh projects") { projectReload += 1 }
                             } else {
-                                Picker(String(localized: "Project"), selection: $folder) {
+                                Picker(String(localized: "Project"), selection: folderPick) {
                                     if folder.isEmpty { Text("Choose a folder").tag("") }
                                     ForEach(folders, id: \.self) { path in
                                         Text(verbatim: path).tag(path)
@@ -307,6 +309,11 @@ struct StartWorkView: View {
         )
     }
 
+    /// The picker's choice, told apart from one the form makes itself.
+    private var folderPick: Binding<String> {
+        Binding(get: { folder }, set: { folder = $0; pickedFolder = $0 })
+    }
+
     private func restoreCheckoutChoice() {
         useWorktree = UserDefaults.standard.bool(forKey: checkoutPreference(source: nil))
         restoreSourcePreference = true
@@ -317,6 +324,7 @@ struct StartWorkView: View {
         options = nil
         optionsProblem = nil
         folderSearch = ""
+        pickedFolder = ""
         answeredSearch = ""
         folderSearchProblem = nil
         do {
@@ -360,7 +368,8 @@ struct StartWorkView: View {
                   host == requestedHost, loadedHost == requestedHost else { return }
             folders = found.projects
             answeredSearch = name
-            folder = WorkOptions.chosen(among: found.projects, keeping: folder)
+            folder = WorkOptions.chosen(among: found.projects, picked: pickedFolder)
+            if folder != pickedFolder { pickedFolder = "" }
             if found.projects.isEmpty {
                 folderSearchProblem = String(localized: "No folder on \(requestedHost) matches.")
             } else if found.projectsTruncated {

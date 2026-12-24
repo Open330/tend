@@ -1550,6 +1550,9 @@ test("a folder past the first ones is found by name, and several matches choose 
     kestrel: { projects: ["/w/kestrel"], projects_matched: 1, projects_truncated: false },
     absent: { projects: [], projects_matched: 0, projects_truncated: false },
     slow: new Promise((resolve) => { late = resolve; }),
+    // Matches that hold the folder the form chose itself.
+    a: { projects: ["/w/a2", "/w/a"], projects_matched: 2, projects_truncated: false },
+    kes: { projects: ["/w/kestrel", "/w/kestrel-2"], projects_matched: 2, projects_truncated: false },
   };
   try {
     get("start-work").click();
@@ -1561,6 +1564,12 @@ test("a folder past the first ones is found by name, and several matches choose 
     await settle();
     posts.length = 0;
     assert.match(get("start-placement").textContent, /main/, "/w/a is busy");
+
+    // The form's own default among several matches is no pick.
+    await type("a");
+    assert.deepEqual(listed(), ["", "/w/a2", "/w/a"]);
+    assert.equal(get("start-project").value, "");
+    assert.equal(get("start-submit").disabled, true);
 
     await type("site");
     assert.deepEqual(listed(), ["", "/w/site-1", "/w/site-2"]);
@@ -1574,11 +1583,24 @@ test("a folder past the first ones is found by name, and several matches choose 
     assert.equal(get("start-project").value, "/w/kestrel", "the only match");
     assert.deepEqual(previews(), ["/w/kestrel"]);
 
+    // Broadened to several: the only match before was not picked either.
+    await type("kes");
+    assert.equal(get("start-project").value, "");
+    // One picked by hand stays while a search still lists it.
+    get("start-project").value = "/w/kestrel";
+    get("start-project").fire("change");
+    await type("kestrel");
+    await type("kes");
+    assert.equal(get("start-project").value, "/w/kestrel");
+    await settle();
+    posts.length = 0;
+    await type("kestrel");
+
     // Cleared: the first folders again, the found one still chosen.
     await type("");
     assert.deepEqual(listed(), ["/w/kestrel", "/w/a", "/w/b"]);
     assert.equal(get("start-project").value, "/w/kestrel");
-    assert.deepEqual(previews(), ["/w/kestrel"], "nothing changed, nothing checked again");
+    assert.deepEqual(previews(), [], "nothing changed, nothing checked again");
 
     // Until a typed name is answered, the task cannot start in the folder
     // chosen before it; picking one by hand ends the wait.
@@ -1607,7 +1629,7 @@ test("a folder past the first ones is found by name, and several matches choose 
     assert.deepEqual(listed(), []);
     assert.match(get("start-find-status").textContent, /No folder/);
     assert.equal(get("start-submit").disabled, true);
-    assert.deepEqual(folderReads, ["", "site", "kestrel", "slow", "site", "slow", "absent"]);
+    assert.deepEqual(folderReads, ["", "a", "site", "kestrel", "kes", "kestrel", "kes", "kestrel", "slow", "site", "slow", "absent"]);
 
     let kept = true;
     get("start-project-search").fire("keydown", { key: "Enter", preventDefault() { kept = false; } });

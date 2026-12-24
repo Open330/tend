@@ -341,11 +341,12 @@ struct WorkOptions: Decodable, Sendable, Equatable {
         allowed = ((try? values.decodeIfPresent(Bool.self, forKey: .allowed)) ?? nil) ?? false
     }
 
-    /// The folder chosen once a search listed `found`: the one already
-    /// chosen, else the only match. Several choose none ("") so a task never
-    /// starts in a folder the person did not pick.
-    static func chosen(among found: [String], keeping folder: String) -> String {
-        if found.contains(folder) { return folder }
+    /// The folder chosen once a search listed `found`: the one the person
+    /// `picked` by hand, else the only match. Several choose none (""), the
+    /// form's own choice before the search included, so a task never starts
+    /// in a folder the person did not pick.
+    static func chosen(among found: [String], picked: String) -> String {
+        if found.contains(picked) { return picked }
         return found.count == 1 ? found[0] : ""
     }
 

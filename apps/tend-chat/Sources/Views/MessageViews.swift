@@ -333,6 +333,8 @@ struct ProjectChoice: View {
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
         note = nil
         guard !wanted.isEmpty else { found = nil; return }
+        // The last name's matches are not this one's.
+        found = []
         do {
             try await Task.sleep(for: .milliseconds(300))
             let answer = try await store.findProjects(wanted, on: computer)

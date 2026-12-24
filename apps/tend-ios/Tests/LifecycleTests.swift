@@ -266,10 +266,11 @@ final class LifecycleTests: XCTestCase {
     }
 
     func testAFolderSearchNeverPicksOneOfSeveral() throws {
-        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], keeping: "/w/z"), "")
-        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], keeping: "/w/b"), "/w/b")
-        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a"], keeping: "/w/z"), "/w/a")
-        XCTAssertEqual(WorkOptions.chosen(among: [], keeping: "/w/z"), "")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: "/w/z"), "")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: "/w/b"), "/w/b")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a"], picked: "/w/z"), "/w/a")
+        XCTAssertEqual(WorkOptions.chosen(among: [], picked: "/w/z"), "")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: ""), "", "a default among them is not a pick")
         func read(_ json: String) throws -> WorkOptions { try JSONDecoder().decode(WorkOptions.self, from: Data(json.utf8)) }
         let more = try read(#"{"allow_work_start":true,"projects":["/w/a","/w/b"],"projects_truncated":true}"#)
         XCTAssertTrue(more.projectsTruncated)
