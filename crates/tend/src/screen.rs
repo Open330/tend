@@ -104,6 +104,10 @@ struct RawRules {
     working: Vec<String>,
     #[serde(default)]
     idle: Vec<String>,
+    /// Also read the turn indicator beside the composer, whole or cut by a
+    /// narrow pane, as `working`. For Claude and Codex, whose layout it knows.
+    #[serde(default)]
+    composer_turn_line: bool,
 }
 
 /// One agent's screen-detection manifest: its identity, the process names that
@@ -120,6 +124,7 @@ pub struct AgentManifest {
     blocked: RegexSet,
     working: RegexSet,
     idle: RegexSet,
+    composer_turn_line: bool,
 }
 
 impl AgentManifest {
@@ -139,7 +144,9 @@ impl AgentManifest {
     pub fn classify(&self, text: &str) -> Option<ScreenState> {
         if self.blocked.is_match(text) {
             Some(ScreenState::Blocked)
-        } else if self.working.is_match(text) {
+        } else if self.working.is_match(text)
+            || (self.composer_turn_line && crate::agent_tui::live_turn(text))
+        {
             Some(ScreenState::Working)
         } else if self.idle.is_match(text) {
             Some(ScreenState::Idle)
@@ -223,6 +230,7 @@ pub fn parse_manifest(toml_str: &str) -> Result<AgentManifest, ManifestError> {
         blocked: compile(&raw.rules.blocked, "blocked")?,
         working: compile(&raw.rules.working, "working")?,
         idle: compile(&raw.rules.idle, "idle")?,
+        composer_turn_line: raw.rules.composer_turn_line,
     })
 }
 

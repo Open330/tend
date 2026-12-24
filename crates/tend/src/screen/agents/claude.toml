@@ -17,6 +17,9 @@ name = "claude"
 command = ["claude"]
 
 [rules]
+# A narrow pane cuts the hint below (`· esc to…`) or drops it; the spinner
+# line above the composer is read too (`agent_tui::live_turn`).
+composer_turn_line = true
 blocked = [
   '(?m)^[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[Ee]nter to confirm\s*·\s*[Ee]sc to cancel\s*\z',
   '(?m)^[ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[❯›>][ \t]*(?:[12]\.[ \t]*)?(?:No, exit(?: Claude Code)?|Yes, I\s+trust\s+(?:this\s+folder|these\s+settings))\s*\n[ \t]*[Ee]nter to confirm\s*·\s*[Ee]sc to cancel\s*\z',

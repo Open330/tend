@@ -66,6 +66,7 @@ pub fn idle_composer_from_capture(raw: &str) -> bool {
     ]
     .iter()
     .any(|s| lower.contains(s))
+        || crate::agent_tui::live_turn(&text)
     {
         return false;
     }
@@ -1151,6 +1152,8 @@ mod idle_composer_tests {
             idle.replace("❯ \n", "❯ continue\n"),
             idle.replace("auto mode on", "Enter to confirm · Esc to cancel"),
             format!("✻ Thinking (esc to interrupt)\n{idle}"),
+            // A narrow pane cuts the hint in the footer.
+            idle.replace("(shift+tab to cycle)", "· 1 shell · esc to…"),
             "Permission request\n❯ 1. Yes\n  2. No\nEnter to select".into(),
             "❯\n auto mode on".into(),
             "ordinary shell prompt".into(),
