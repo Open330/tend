@@ -4306,6 +4306,11 @@ function wireStartWork() {
     }, 250);
   }
 
+  // What this host must set up before a task can start, once options load.
+  function missingSetup() {
+    return !options.projects.length ? S.startNoProjects : !options.agents.length ? S.startNoAgents : "";
+  }
+
   function preview(debounce = false) {
     const ticket = ++previewRevision;
     clearTimeout(previewTimer);
@@ -4313,8 +4318,10 @@ function wireStartWork() {
     shared.checked = false;
     showFirstRun([]);
     update();
+    // A notice about the folder checked before never outlives that check;
+    // what the loaded options lack stays said.
+    if (options) placement.textContent = missingSetup();
     if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
-    placement.textContent = "";
     const load = async () => {
       try {
         const info = await write("/api/work-control/task-preview", {
@@ -4389,7 +4396,6 @@ function wireStartWork() {
       if (options.default_agent) agent.value = options.default_agent;
       checkout.value = readPreference(storageKey());
       restoreUnattended();
-      placement.textContent = !options.projects.length ? S.startNoProjects : !agents.length ? S.startNoAgents : "";
       update();
       preview();
     } catch (error) {

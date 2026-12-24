@@ -1560,10 +1560,12 @@ test("a folder past the first ones is found by name, and several matches choose 
     get("start-body").fire("input");
     await settle();
     posts.length = 0;
+    assert.match(get("start-placement").textContent, /main/, "/w/a is busy");
 
     await type("site");
     assert.deepEqual(listed(), ["", "/w/site-1", "/w/site-2"]);
     assert.equal(get("start-project").value, "", "the person chooses");
+    assert.equal(get("start-placement").textContent, "", "nothing is said of a folder no longer chosen");
     assert.match(get("start-find-status").textContent, /9 folders match; the first 2/);
     assert.equal(get("start-submit").disabled, true);
     assert.deepEqual(previews(), []);
