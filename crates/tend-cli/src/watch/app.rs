@@ -109,7 +109,7 @@ pub(super) fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     }
     s.char_indices()
         .nth(char_idx)
-        .map_or_else(|| s.len(), |(idx, _)| idx)
+        .map_or(s.len(), |(idx, _)| idx)
 }
 
 /// "2 panes unobserved · 1 Working unknown — tend doctor --observe", or
@@ -1292,10 +1292,9 @@ impl App {
                 depth: 0,
                 is_last_sibling: session_index + 1 == session_count,
                 parent_is_last_sibling: true,
-                has_children: compacted_window.map_or_else(
-                    || !session.windows.is_empty(),
-                    |window| !window.panes.is_empty(),
-                ),
+                has_children: compacted_window.map_or(!session.windows.is_empty(), |window| {
+                    !window.panes.is_empty()
+                }),
                 expanded: session_expanded,
             });
             if !session_expanded {
