@@ -343,6 +343,7 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         process_start: Some("start".into()),
         busy,
         force: busy,
+        stopped_background: RefCell::new(None),
         conversation_verified: true,
         evidence: super::ContinueEvidence::Binding,
         restore_draft: true,
@@ -3037,4 +3038,224 @@ fn a_cursor_moved_before_the_enter_gets_no_key() {
     assert!(io.sent().is_empty(), "{:?}", io.sent());
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].1, Transport::Refused);
+}
+
+const BACKGROUND: &str = "   Background work is running\n   The following will stop when you exit:\n   \
+    shell · Run the long check\n   ❯ 1. Exit and stop tasks\n     2. Move to background and exit\n     \
+    3. Stay\n   Enter to confirm · Esc to cancel\n";
+
+/// A Claude with background work: `/exit` asks about it, Enter on the first
+/// row stops both, and any prompt after the relaunch starts a turn.
+fn claude_with_background_work() -> React {
+    Box::new(|io: &FakeIo, line: &str| {
+        if line == "text \"\\u{1b}\"" {
+            io.show(CLAUDE_RESTING);
+        }
+        if line != "text \"\\r\"" {
+            return;
+        }
+        if io.screen.borrow().as_str() == BACKGROUND {
+            io.kill(AGENT);
+            io.kill(WRAPPER);
+            io.show("$ ");
+            return;
+        }
+        match io.previous().as_deref() {
+            Some(EXIT) => io.show(BACKGROUND),
+            Some("text \"RELAUNCH\"") => {
+                io.agent_appears_in(Duration::from_secs(1));
+                io.show(CLAUDE_RESTING);
+            }
+            Some(prompt) if prompt.starts_with("prompt ") => io.show(CLAUDE_BUSY),
+            _ => {}
+        }
+    })
+}
+
+/// Background work is stopped only when the swap may stop it. Otherwise the
+/// exit is cancelled and the agent kept, with the work named.
+#[test]
+fn background_work_keeps_an_agent_the_swap_may_not_stop() {
+    let io = FakeIo::new(CLAUDE_RESTING, claude_with_background_work());
+    let mut target = target(AgentKind::ClaudeCode, false, false);
+    target.continue_limited = Some("continue".into());
+    let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+    let Err(Refusal::Kept(note)) = result else {
+        panic!("an agent with background work must be kept");
+    };
+    assert!(note.contains("shell · Run the long check"), "{note}");
+    assert!(note.contains("--force"), "{note}");
+    assert!(target.stopped_background.borrow().is_none());
+    let last = log.last().map(|(effect, _)| effect.purpose);
+    assert_eq!(last, Some(Purpose::CancelExit));
+    assert!(io.alive(AGENT));
+}
+
+/// Stopped with the agent, the work is named to it in a prompt that starts a
+/// turn, though no follow-up was due; and never where none is ever sent.
+#[test]
+fn a_moved_agent_is_told_which_background_work_was_stopped() {
+    for (due, continues) in [(None, true), (Some("continue"), true), (None, false)] {
+        let io = FakeIo::new(CLAUDE_RESTING, claude_with_background_work());
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        target.continue_limited = continues.then(|| "continue".to_owned());
+        let (result, _, _) = run(&io, &target, &claude_launch(), due, &mut NoObserver);
+        assert!(result.is_ok(), "{result:?}\n{:?}", io.sent());
+        assert_eq!(
+            target.stopped_background.borrow().as_deref(),
+            Some(&["shell · Run the long check".to_owned()][..])
+        );
+        let sent = io.sent();
+        assert!(
+            !sent.iter().any(|op| op.contains("\\u{1b}[B")),
+            "never moved to the background: {sent:?}"
+        );
+        let prompts: Vec<&String> = sent
+            .iter()
+            .filter(|op| op.starts_with("prompt ") && op.as_str() != EXIT)
+            .collect();
+        if !continues {
+            assert!(prompts.is_empty(), "{prompts:?}");
+            continue;
+        }
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("shell · Run the long check"));
+        assert_eq!(prompts[0].starts_with("prompt \"continue"), due.is_some());
+    }
+}
+
+/// The cursor on "Move to background and exit" is taken up first, and Enter
+/// goes only where the screen shows it on the stop. A cursor that never moves
+/// gets no Enter and no signal.
+#[test]
+fn the_move_to_background_is_never_confirmed() {
+    let on_move = BACKGROUND
+        .replace("❯ 1. Exit", "  1. Exit")
+        .replace("  2. Move", "❯ 2. Move");
+    assert_ne!(on_move, BACKGROUND);
+    for moves in [true, false] {
+        let plain = claude_with_background_work();
+        let shown = on_move.clone();
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(move |io: &FakeIo, line: &str| {
+                assert!(
+                    line != "text \"\\r\"" || io.screen.borrow().as_str() != shown,
+                    "confirmed the move to the background"
+                );
+                if line == "text \"\\u{1b}[A\"" {
+                    if moves {
+                        io.show(BACKGROUND);
+                    }
+                    return;
+                }
+                let asked = io.previous().as_deref() == Some(EXIT);
+                plain(io, line);
+                if line == "text \"\\r\"" && asked {
+                    io.show(&shown);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let sent = io.sent();
+        assert_eq!(result.is_ok(), moves, "{result:?} {sent:?}");
+        assert_eq!(target.stopped_background.borrow().is_some(), moves);
+        assert!(!sent.iter().any(|op| op.starts_with("signal")), "{sent:?}");
+    }
+}
+
+/// Scheduled work, or a list that cannot be read whole, keeps even a forced
+/// swap's agent.
+#[test]
+fn a_forced_swap_keeps_scheduled_and_unreadable_background_work() {
+    for (from, to, why) in [
+        ("shell · Run", "scheduled task · Run", "scheduled tasks"),
+        ("shell · Run the long check", "… 3 more", "read whole"),
+    ] {
+        let shown = BACKGROUND.replace(from, to);
+        assert_ne!(shown, BACKGROUND);
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(move |io: &FakeIo, line: &str| {
+                if line == "text \"\\r\"" && io.previous().as_deref() == Some(EXIT) {
+                    io.show(&shown);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let Err(Refusal::Kept(note)) = result else {
+            panic!("{why}: the agent must be kept");
+        };
+        assert!(note.contains(why), "{note}");
+        let last = log.last().map(|(effect, _)| effect.purpose);
+        assert_eq!(last, Some(Purpose::CancelExit));
+    }
+}
+
+/// The list may change behind the same shown names: a ninth entry that is
+/// another shell or a scheduled task by the last look gets no Enter.
+#[test]
+fn a_list_that_changed_past_its_shown_names_gets_no_enter() {
+    let nine = |last: &str| {
+        let shells: Vec<String> = (1..=8).map(|n| format!("   shell · {n}\n")).collect();
+        let shells = shells.concat();
+        BACKGROUND
+            .replace(
+                "   shell · Run the long check\n",
+                &format!("{shells}   {last}\n"),
+            )
+            .replace("❯ 1. Exit", "  1. Exit")
+            .replace("  2. Move", "❯ 2. Move")
+    };
+    for changed in ["scheduled task · mail check", "shell · another"] {
+        let first = nine("shell · 9");
+        // The cursor's move up lands on a list with another ninth entry.
+        let then = nine(changed)
+            .replace("  1. Exit", "❯ 1. Exit")
+            .replace("❯ 2. Move", "  2. Move");
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(move |io: &FakeIo, line: &str| match line {
+                "text \"\\r\"" if io.previous().as_deref() == Some(EXIT) => io.show(&first),
+                "text \"\\u{1b}[A\"" => io.show(&then),
+                "text \"\\r\"" => panic!("confirmed a changed list"),
+                _ => {}
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        assert!(matches!(result, Err(Refusal::Kept(_))), "{result:?}");
+        assert!(target.stopped_background.borrow().is_none());
+    }
+}
+
+/// A screen that cannot be read after `/exit` may hold the question about
+/// background work: the agent is kept, never signalled.
+#[test]
+fn a_screen_unreadable_after_exit_keeps_the_agent() {
+    for force in [false, true] {
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(|io: &FakeIo, line: &str| {
+                if line == "text \"\\r\"" && io.previous().as_deref() == Some(EXIT) {
+                    io.blind.set(usize::MAX);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = force;
+        let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let Err(Refusal::Kept(note)) = result else {
+            panic!("an unreadable screen must keep the agent");
+        };
+        assert!(note.contains("could not be read"), "{note}");
+        let sent = io.sent();
+        assert!(!sent.iter().any(|op| op.starts_with("signal")), "{sent:?}");
+    }
 }

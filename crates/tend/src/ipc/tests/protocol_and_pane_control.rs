@@ -778,7 +778,7 @@ async fn a_failed_turn_opens_only_its_own_pane_and_session() {
     let sock = dir.path().join("tend-send-namesake.sock");
     let store = Store::shared();
     let claude = failed_rows(&store).await;
-    let (backend, sends) = RecordingBackend::new(HostKind::Tmux, true);
+    let (backend, sends, sockets) = RecordingBackend::new_full(HostKind::Tmux, true, true, false);
     let (tx, handle) = serve(&sock, store.clone(), vec![backend.clone()]).await;
     let client = Client::new(sock);
     let send = |socket: String, session: Option<&'static str>| {
@@ -802,13 +802,22 @@ async fn a_failed_turn_opens_only_its_own_pane_and_session() {
 
     assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
 
-    // This server's own path is as good as its name.
+    // This server's own path is as good as its name, and the text and the
+    // Enter go to the path the name was resolved to.
     let path = crate::tmux::socket_path_or_default(FAILED_SOCKET);
-    send(path.display().to_string(), Some("stopped"))
-        .await
-        .expect("the same server, spelled as a path");
-    assert_eq!(sends.lock().unwrap().len(), 2);
-    sends.lock().unwrap().clear();
+    let server = crate::tmux::one_socket(FAILED_SOCKET, FAILED_SOCKET).unwrap();
+    for (socket, typed_on) in [
+        (path.display().to_string(), path.display().to_string()),
+        (FAILED_SOCKET.to_owned(), server.display().to_string()),
+    ] {
+        send(socket, Some("stopped"))
+            .await
+            .expect("the same server");
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let on = std::mem::take(&mut *sockets.lock().unwrap());
+        assert_eq!(on, [Some(typed_on.clone()), Some(typed_on)]);
+        sends.lock().unwrap().clear();
+    }
 
     // Replaced between the two reads by a session that is idle.
     let (outcome, ()) = tokio::join!(send(FAILED_SOCKET.into(), None), async {

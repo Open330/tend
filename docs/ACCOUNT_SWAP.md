@@ -137,11 +137,12 @@ For each agent, tend:
    counts as being on the account `aas` marks active, so `auto` never
    "moves" it onto the account it is already spending;
 3. stops the agent and waits for the pane's shell. Claude gets `/exit` (after
-   an Escape when it is mid-turn), the way a person quits it, and its exit
-   dialogs are answered so nothing is lost: background work is moved out of
-   the way and a worktree is kept. A session that owns scheduled tasks is
-   left on its account (exiting would cancel them) and reported as skipped.
-   Codex, and a Claude that does not exit, get `SIGTERM`, then `SIGKILL`;
+   an Escape when it is mid-turn), the way a person quits it, and a worktree
+   is kept. A session that owns scheduled tasks is left on its account
+   (exiting would cancel them) and reported as skipped. Background work
+   (shells, subagents) cannot move along: see
+   [Background work](#background-work). Codex, and a Claude that does not
+   exit, get `SIGTERM`, then `SIGKILL`;
 4. types the same launch line back, on the new account, with `--resume <id>`
    (Claude) or `resume <id>` (Codex). Flags and their values are kept; the
    initial prompt is dropped so the task is not restarted. A Claude that was
@@ -175,6 +176,37 @@ For each agent, tend:
    trusting a folder's settings, the auto-mode tour, and any other dialog are
    left to you: the swap stops there, names it, and types nothing;
 6. sends the follow-up prompt when one applies.
+
+### Background work
+
+Claude's background shells and subagents end with its process, so an account
+move cannot carry them. When `/exit` says some are running, tend reads their
+names off that dialog and:
+
+- **keeps the agent** on its account, cancelling the exit, and reports it as
+  skipped with the work named. Swap it again once the work ends, or pass
+  `--force` to stop the work. This holds for an agent at its usage limit too:
+  the limit says nothing about whether its shells may be interrupted;
+- with `--force`, **stops the work with the agent** and, once the conversation is resumed, tells the agent
+  what was stopped, so it can check how far each got and start again what is
+  still needed. This prompt is sent under `continue_when = "limited"` too,
+  because a resumed Claude starts no turn on its own. With `--no-continue`
+  nothing is typed and only the report names the work
+  (`background_work_stopped`).
+
+Even with `--force` the agent is kept when the list names a scheduled task or
+cannot be read whole, or when the dialog changes while it is answered, or
+when the screen cannot be read once `/exit` has not ended the agent.
+
+tend never picks the dialog's "Move to background and exit". That forks the
+whole conversation into a second session on the old account, which wakes when
+the work ends and carries the same task on alongside the moved one.
+
+The names are typed to the agent and shown in the live report; the job journal
+does not store them. If the daemon stops between the exit and that prompt, the
+agent gets only Claude's own notice. A dry run cannot list the work, because
+only the exit dialog names it. A Claude that does not react to `/exit`, and
+Codex, are ended by signal and their background work is not named.
 
 ## Restarting after an upgrade
 
@@ -242,7 +274,7 @@ Crash recovery permits at most three fresh attempts per target lineage; ordinary
 graceful shutdown deferrals do not consume that limit. Fleet jobs resume only
 on the same node; continue using `--host <alias> --status <key>` to inspect them.
 
-Startup dialogs, background-shell preservation, scheduled-task-owner
+Startup dialogs, background work, scheduled-task-owner
 exclusions and follow-up policy are the same as other swaps. With the
 default `continue_when=limited`, an agent that finished while waiting does
 not receive a follow-up. MCP accepts `to="same"`, `when_idle=true`, and an
@@ -504,7 +536,9 @@ the pane.
 Each planned follow-up names why the agent is due one — `rate_limited`, then
 `cut_off`, then `always`, the first that applies — in the dry-run note and as
 `continue_reason` in `--json`. It records eligibility when the plan is made,
-not that the prompt was delivered or acted on.
+not that the prompt was delivered or acted on. An agent told only that its
+[background work](#background-work) was stopped reports `cut_off`, set once
+the stop ended that work.
 
 ## Daemon jobs
 

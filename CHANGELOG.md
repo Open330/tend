@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- An account swap no longer drops a Claude agent's background shells without a word, or leaves a second copy of the agent on the old account. It used to answer the exit dialog with "Move to background and exit", which forks the conversation into a session that carries the same task on. Now an agent with background work is kept and the work named, and with `--force` the work is stopped and the resumed agent is told what was. See "Background work" in `docs/ACCOUNT_SWAP.md`.
 - `tend_send_prompt` reaches a Claude that stopped on an API error, such as `ENOTFOUND` after the network dropped, without `force`. Such a pane was refused as `target_not_idle` although it only waited for a message. The prompt goes through only when Claude's own hook reported the failed turn and the screen shows that error above an empty prompt; a retry, a running turn, unsent text, a dialog and a usage limit are still refused, now with the reason.
 
 ## [0.10.87] - 2026-12-24
