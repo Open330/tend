@@ -1,6 +1,46 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Find another folder": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 폴더 찾기"
+          }
+        }
+      }
+    },
+    "Choose a folder": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "폴더 선택"
+          }
+        }
+      }
+    },
+    "No folder on %@ matches.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에 일치하는 폴더가 없습니다."
+          }
+        }
+      }
+    },
+    "More folders match. Type more of the name.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일치하는 폴더가 더 있습니다. 이름을 더 입력하세요."
+          }
+        }
+      }
+    },
     "Stale": {
       "localizations": {
         "ko": {

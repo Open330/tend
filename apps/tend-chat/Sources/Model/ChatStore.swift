@@ -1638,7 +1638,7 @@ final class ChatStore {
                 let options = try await client.workOptions(host: computer)
                 guard options.allowed else { throw ChatError.off(String(localized: "Starting work is off on this dashboard (allow_work_start).")) }
                 guard !options.projects.isEmpty else { throw ChatError.off(String(localized: "\(computer) has no approved project folder.")) }
-                self.askProject(request: request, computer: computer, projects: options.projects, now: now)
+                self.askProject(request: request, computer: computer, projects: options.projects, more: options.projectsTruncated, now: now)
             } catch {
                 self.messages.append(ChatMessage(id: "fail-\(now.timeIntervalSince1970)", line: .couldNotStart(computer: computer, reason: error.localizedDescription), at: Date()))
             }
@@ -1646,21 +1646,36 @@ final class ChatStore {
     }
 
     /// One project: start there. Several: Tend asks which.
-    private func askProject(request: String, computer: String, projects: [String], now: Date) {
-        if projects.count == 1 {
+    private func askProject(request: String, computer: String, projects: [String], more: Bool = false, now: Date) {
+        if projects.count == 1, !more {
             start(request: request, computer: computer, project: projects[0])
             return
         }
         messages.append(ChatMessage(
             id: "project-\(UUID().uuidString)", line: .whichProject(computer: computer), at: now,
-            kind: .chooseProject(request: request, computer: computer, projects: projects)
+            kind: .chooseProject(request: request, computer: computer, projects: projects, more: more ? true : nil)
         ))
+    }
+
+    /// The folders on that computer whose name matches, and whether there
+    /// are more than those.
+    func findProjects(_ name: String, on computer: String) async throws -> (projects: [String], more: Bool) {
+        if let demo {
+            return (demo.projects(on: computer).filter { $0.localizedCaseInsensitiveContains(name) }, false)
+        }
+        guard let client else { return ([], false) }
+        let options = try await client.workOptions(host: computer, find: name)
+        return (options.projects, options.projectsTruncated)
     }
 
     /// The person picked a project for a new task.
     func chooseProject(_ project: String, for messageID: String) {
         guard let index = messages.firstIndex(where: { $0.id == messageID }),
-              case .chooseProject(let request, let computer, _) = messages[index].kind, messages[index].answered == nil else { return }
+              case .chooseProject(let request, let computer, let projects, let more) = messages[index].kind, messages[index].answered == nil else { return }
+        // One found by name joins the card, so it still shows what was picked.
+        if !projects.contains(project) {
+            messages[index].kind = .chooseProject(request: request, computer: computer, projects: [project] + projects, more: more)
+        }
         messages[index].answered = project
         start(request: request, computer: computer, project: project)
     }

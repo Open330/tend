@@ -258,8 +258,8 @@ struct MessageRow: View, Equatable {
                 .disabled(readOnly)
         case .chooseWhere(_, let computers):
             ChoiceChips(options: computers, chosen: message.answered, symbol: "desktopcomputer") { store.choose($0, for: message.id) }
-        case .chooseProject(_, _, let projects):
-            ChoiceChips(options: projects, chosen: message.answered, symbol: "folder") { store.chooseProject($0, for: message.id) }
+        case .chooseProject(_, let computer, let projects, let more):
+            ProjectChoice(computer: computer, projects: projects, searchable: more == true, chosen: message.answered) { store.chooseProject($0, for: message.id) }
         default:
             EmptyView()
         }
@@ -292,6 +292,63 @@ struct MessageRow: View, Equatable {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         #endif
+    }
+}
+
+/// The folders a new task may start in: the first ones as chips, and a
+/// search for the rest when that computer has more.
+struct ProjectChoice: View {
+    let computer: String
+    let projects: [String]
+    let searchable: Bool
+    let chosen: String?
+    let pick: (String) -> Void
+    @Environment(ChatStore.self) private var store
+    @State private var name = ""
+    /// What the search found; nil: not searching.
+    @State private var found: [String]?
+    @State private var note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ChoiceChips(options: chosen == nil ? found ?? projects : projects, chosen: chosen, symbol: "folder", pick: pick)
+            if searchable, chosen == nil {
+                TextField("Find another folder", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .frame(maxWidth: 320)
+                    .accessibilityIdentifier("projectSearch")
+                if let note {
+                    Text(note).font(.rounded(.caption)).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: name) { await search() }
+    }
+
+    private func search() async {
+        let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        note = nil
+        guard !wanted.isEmpty else { found = nil; return }
+        // The last name's matches are not this one's.
+        found = []
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let answer = try await store.findProjects(wanted, on: computer)
+            guard !Task.isCancelled else { return }
+            found = answer.projects
+            if answer.projects.isEmpty {
+                note = String(localized: "No folder on \(computer) matches.")
+            } else if answer.more {
+                note = String(localized: "More folders match. Type more of the name.")
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            note = error.localizedDescription
+        }
     }
 }
 

@@ -310,18 +310,23 @@ struct WorkOptions: Decodable, Sendable, Equatable {
     let pipelines: [Pipeline]
     /// The folders new work may start in there: folders its agents use.
     let projects: [String]
+    /// There are more than the answer lists: find them by name. False from
+    /// a dashboard that cannot search.
+    let projectsTruncated: Bool
     let task: TaskLaunchOptions?
     /// Whether the dashboard allows starting work at all.
     let allowed: Bool
 
     enum CodingKeys: String, CodingKey {
         case pipelines, projects, task
+        case projectsTruncated = "projects_truncated"
         case allowed = "allow_work_start"
     }
 
-    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true, task: TaskLaunchOptions? = nil) {
+    init(pipelines: [Pipeline], projects: [String], allowed: Bool = true, task: TaskLaunchOptions? = nil, projectsTruncated: Bool = false) {
         self.pipelines = pipelines
         self.projects = projects
+        self.projectsTruncated = projectsTruncated
         self.task = task
         self.allowed = allowed
     }
@@ -331,8 +336,24 @@ struct WorkOptions: Decodable, Sendable, Equatable {
         let listed = ((try? values.decodeIfPresent([TendLenient<Pipeline>].self, forKey: .pipelines)) ?? nil) ?? []
         pipelines = listed.compactMap(\.value)
         projects = ((try? values.decodeIfPresent([String].self, forKey: .projects)) ?? nil) ?? []
+        projectsTruncated = ((try? values.decodeIfPresent(Bool.self, forKey: .projectsTruncated)) ?? nil) ?? false
         task = try values.decodeIfPresent(TaskLaunchOptions.self, forKey: .task)
         allowed = ((try? values.decodeIfPresent(Bool.self, forKey: .allowed)) ?? nil) ?? false
+    }
+
+    /// The folder chosen once a search listed `found`: the one the person
+    /// `picked` by hand, else the only match. Several choose none (""), the
+    /// form's own choice before the search included, so a task never starts
+    /// in a folder the person did not pick.
+    static func chosen(among found: [String], picked: String) -> String {
+        if found.contains(picked) { return picked }
+        return found.count == 1 ? found[0] : ""
+    }
+
+    /// The first folders again once the search is cleared, with the one
+    /// found by it still listed.
+    func listed(keeping folder: String) -> [String] {
+        folder.isEmpty || projects.contains(folder) ? projects : [folder] + projects
     }
 }
 
@@ -953,10 +974,11 @@ struct DashboardClient: Sendable {
     }
 
     /// `GET /api/device/work-options`: the projects and pipelines new work
-    /// can start with on that host.
-    func workOptions(host: String) async throws -> WorkOptions {
-        let query = host.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? host
-        let (status, data) = try await send("GET", "/api/device/work-options?host=\(query)", authorized: true)
+    /// can start with on that host. `find` lists the folders matching a name.
+    func workOptions(host: String, find: String = "") async throws -> WorkOptions {
+        func escaped(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text }
+        let search = find.isEmpty ? "" : "&q=\(escaped(find))"
+        let (status, data) = try await send("GET", "/api/device/work-options?host=\(escaped(host))\(search)", authorized: true)
         if status == 403 { throw DashboardError.notAllowed }
         try check(status, data)
         return try decode(WorkOptions.self, data)

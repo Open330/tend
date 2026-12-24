@@ -4151,6 +4151,8 @@ function currentBoard({ filtered = true } = {}) {
 function wireStartWork() {
   const dialog = $("start-dialog");
   const project = $("start-project");
+  const find = $("start-project-search");
+  const findStatus = $("start-find-status");
   const agent = $("start-agent");
   const checkout = $("start-checkout");
   const team = $("start-team");
@@ -4172,6 +4174,12 @@ function wireStartWork() {
   let restorePreference;
   let choiceKey;
   let savedTask;
+  let findTimer;
+  let findRevision = 0;
+  // A typed name not answered yet: the folder still shown is not the one meant.
+  let finding = false;
+  // The folder the person chose by hand; "": the form chose, or none is.
+  let picked = "";
 
   function openTask(started) {
     if (!started?.task?.workspace_id || !started.work || !canWrite()) return;
@@ -4218,7 +4226,7 @@ function wireStartWork() {
     prompt.required = !team.checked;
     const shareRequired = !team.checked && checkout.value === "checkout" && checkoutInfo?.busy;
     $("start-share-checkout").hidden = !shareRequired;
-    const quickReady = project.value && agent.value && prompt.value.trim() && checkoutInfo && !checkoutInfo.blocked
+    const quickReady = !finding && project.value && agent.value && prompt.value.trim() && checkoutInfo && !checkoutInfo.blocked
       && !(checkout.value === "worktree" && checkoutInfo.worktree_blocked) && (!shareRequired || shared.checked);
     submit.textContent = !team.checked && retry?.saved && retry.fingerprint === JSON.stringify(quickRequest())
       ? S.retryTask : S.start;
@@ -4247,6 +4255,65 @@ function wireStartWork() {
     }));
   }
 
+  // List these folders and choose one; "" leaves the choice to the person.
+  function listProjects(paths, chosen) {
+    const entries = paths.map((path) => [path, path]);
+    if (!chosen && paths.length) entries.unshift(["", S.startChooseProject]);
+    fillSelect(project, entries);
+    project.value = chosen;
+  }
+
+  function projectChanged() {
+    restorePreference = true;
+    checkout.value = readPreference(storageKey());
+    restoreUnattended();
+    preview();
+  }
+
+  // The answer lists the first folders only; the rest are found by name.
+  // Several matches choose none, the form's own first choice included: a
+  // task never starts in a folder the person did not pick.
+  function findProjects() {
+    const ticket = ++findRevision;
+    clearTimeout(findTimer);
+    const query = find.value.trim();
+    const before = project.value;
+    findStatus.textContent = "";
+    finding = Boolean(query);
+    if (!query) {
+      const first = options?.projects || [];
+      listProjects(first.includes(before) || !before ? first : [before, ...first], before);
+      update();
+      return;
+    }
+    update();
+    findTimer = setTimeout(async () => {
+      try {
+        const found = await read(`/api/work-control/task-options?q=${encodeURIComponent(query)}`);
+        if (ticket !== findRevision || !dialog.open) return;
+        finding = false;
+        const paths = found.projects;
+        const current = project.value;
+        const chosen = paths.includes(picked) ? picked : paths.length === 1 ? paths[0] : "";
+        if (chosen !== picked) picked = "";
+        listProjects(paths, chosen);
+        if (!paths.length) findStatus.textContent = S.startFoundNone;
+        else if (paths.length > 1) findStatus.textContent = S.startFoundProjects(found.projects_matched ?? paths.length, paths.length);
+        if (chosen !== current) projectChanged();
+        else update();
+      } catch (error) {
+        if (ticket !== findRevision || !dialog.open) return;
+        if (error.auth) return lostAccess(error);
+        findStatus.textContent = error.message;
+      }
+    }, 250);
+  }
+
+  // What this host must set up before a task can start, once options load.
+  function missingSetup() {
+    return !options.projects.length ? S.startNoProjects : !options.agents.length ? S.startNoAgents : "";
+  }
+
   function preview(debounce = false) {
     const ticket = ++previewRevision;
     clearTimeout(previewTimer);
@@ -4254,8 +4321,10 @@ function wireStartWork() {
     shared.checked = false;
     showFirstRun([]);
     update();
+    // A notice about the folder checked before never outlives that check;
+    // what the loaded options lack stays said.
+    if (options) placement.textContent = missingSetup();
     if (!project.value || !agent.value || !prompt.value.trim() || team.checked) return;
-    placement.textContent = "";
     const load = async () => {
       try {
         const info = await write("/api/work-control/task-preview", {
@@ -4305,6 +4374,13 @@ function wireStartWork() {
     $("start-advanced").open = false;
     fillSelect(project, []);
     fillSelect(agent, []);
+    findRevision++;
+    clearTimeout(findTimer);
+    finding = false;
+    picked = "";
+    find.value = "";
+    findStatus.textContent = "";
+    $("start-find").hidden = true;
     checkout.value = "checkout";
     placement.textContent = allowed ? S.startLoading : "";
     errorLine.textContent = allowed ? "" : S.startNotAllowed;
@@ -4315,14 +4391,15 @@ function wireStartWork() {
       const result = await read("/api/work-control/task-options");
       if (generation !== opened || !dialog.open || !canWrite()) return;
       options = result;
-      fillSelect(project, options.projects.map((path) => [path, path]));
+      listProjects(options.projects, options.projects[0] || "");
+      // An older tendd neither says there are more nor finds them.
+      $("start-find").hidden = options.projects_truncated !== true;
       const agents = options.agents.map((item) => [item.id, item.label]);
       if (!options.default_agent && agents.length > 1) agents.unshift(["", S.startChooseAgent]);
       fillSelect(agent, agents);
       if (options.default_agent) agent.value = options.default_agent;
       checkout.value = readPreference(storageKey());
       restoreUnattended();
-      placement.textContent = !options.projects.length ? S.startNoProjects : !agents.length ? S.startNoAgents : "";
       update();
       preview();
     } catch (error) {
@@ -4334,7 +4411,9 @@ function wireStartWork() {
   dialog.addEventListener("close", () => {
     opened++;
     previewRevision++;
+    findRevision++;
     clearTimeout(previewTimer);
+    clearTimeout(findTimer);
     if (!canWrite()) {
       options = null;
       checkoutInfo = null;
@@ -4349,6 +4428,9 @@ function wireStartWork() {
   });
   $("start-cancel").addEventListener("click", () => dialog.close?.());
   workId.addEventListener("input", update);
+  find.addEventListener("input", findProjects);
+  // Enter searches; it does not start the task.
+  find.addEventListener("keydown", (event) => { if (event.key === "Enter") event.preventDefault(); });
   shared.addEventListener("change", update);
   unattended.addEventListener("change", () => {
     if (!project.value) return;
@@ -4359,9 +4441,12 @@ function wireStartWork() {
   for (const element of [team, checkout, project, agent, prompt]) {
     element.addEventListener(element === prompt ? "input" : "change", () => {
       if (element === project) {
-        restorePreference = true;
-        checkout.value = readPreference(storageKey());
-        restoreUnattended();
+        // Their own pick ends a search still under way.
+        findRevision++;
+        clearTimeout(findTimer);
+        finding = false;
+        picked = project.value;
+        return projectChanged();
       }
       if (element === checkout) restorePreference = false;
       preview(element === prompt);

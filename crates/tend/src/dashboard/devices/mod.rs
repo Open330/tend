@@ -100,7 +100,9 @@ pub(in crate::dashboard) use followup::{
     availability as followup_availability, spawn as spawn_followups,
     MAX_TEXT_BYTES as FOLLOWUP_MAX_TEXT_BYTES,
 };
-pub(in crate::dashboard) use operate::{local_projects, start_answer};
+pub(in crate::dashboard) use operate::{
+    folder_search, list_projects, local_projects, start_answer,
+};
 pub(in crate::dashboard) use push::{PushRegistered, PushRow};
 pub(in crate::dashboard) use refresh::{Refresh, RefreshKey};
 pub(in crate::dashboard) use routes::{
