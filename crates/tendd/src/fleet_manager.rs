@@ -5486,6 +5486,55 @@ mod tests {
         assert!(relay_supports_work_command(&capabilities));
     }
 
+    /// A signed action never reaches a relay that would not have it verified,
+    /// whatever this dashboard last heard about the host.
+    #[tokio::test]
+    async fn a_persons_signed_action_needs_a_relay_that_has_it_verified() {
+        use tend::owner_attestation::{person, Attestation, FLEET_APPROVAL_CAPABILITY};
+        let mut task = host_task(HostAccessMode::Control);
+        let (commands, receiver) = mpsc::channel(1);
+        let (_stop, shutdown) = broadcast::channel(1);
+        task.commands = receiver;
+        task.shutdown = shutdown;
+        task.store
+            .upsert_host(base_host("dev", &task.config, true))
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let requests = dir.path().join("requests");
+        let mut connected = recorded_connection(&requests);
+        // An older relay: it verifies approvals only.
+        connected.hello = decision_hello(&[FLEET_APPROVAL_CAPABILITY]);
+        let served = tokio::spawn(async move {
+            let mut desired = true;
+            task.serve_connection(connected, &mut desired).await
+        });
+        let (reply, answer) = oneshot::channel();
+        let command = HostCommand {
+            expected_node: None,
+            operation: FleetOperation::PersonCleanupAttested {
+                action: "{}".into(),
+                attestation: Attestation {
+                    v: 1,
+                    payload: "p".into(),
+                    sig: "s".into(),
+                },
+            },
+            reply,
+        };
+        assert!(commands.send(command).await.is_ok());
+        let error = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("answered without the relay")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains(person::FLEET_CAPABILITY), "{error}");
+        assert!(error.contains("nothing was sent"), "{error}");
+        served.abort();
+        let _ = served.await;
+        let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+        assert!(!sent.contains("person_cleanup_attested"), "{sent}");
+    }
+
     #[test]
     fn command_streams_are_sanitized_but_not_truncated_or_reflowed() {
         let output = tend::work_control::WorkCommandOutput {
