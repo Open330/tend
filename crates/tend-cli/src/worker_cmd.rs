@@ -359,6 +359,447 @@ fn render(inventory: &WorkerInventory) -> String {
     out
 }
 
+/// One worker's result in `prune --execute`.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct Pruned {
+    pane: String,
+    agent: String,
+    outcome: String,
+    detail: String,
+}
+
+impl Pruned {
+    /// Left in a state someone should look at.
+    fn unfinished(&self) -> bool {
+        matches!(
+            self.outcome.as_str(),
+            "left_running" | "uncertain" | "failed"
+        )
+    }
+}
+
+/// Resolve every selection before acquiring the first worker. A reused pane
+/// must never substitute for a session that vanished since the dry run.
+fn restrict_plan(
+    plan: &mut tend::collaboration::WorkerDrainPlan,
+    session_ids: &[String],
+) -> Result<()> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let selected: std::collections::HashSet<_> = session_ids.iter().map(String::as_str).collect();
+    let mut seen = std::collections::HashSet::new();
+    for candidate in &plan.candidates {
+        let id = candidate.target.session_id.as_str();
+        if selected.contains(id) && !seen.insert(id) {
+            anyhow::bail!("ambiguous session ID {id:?}; refresh the worker plan");
+        }
+    }
+    for id in session_ids {
+        if id.trim().is_empty() || !seen.contains(id.as_str()) {
+            anyhow::bail!(
+                "session ID {id:?} missing from the current plan; run `tend workers prune` again"
+            );
+        }
+    }
+    plan.candidates
+        .retain(|c| selected.contains(c.target.session_id.as_str()));
+    Ok(())
+}
+
+/// The reason a candidate tendd found eligible carries when `--limit` left it
+/// for a later run.
+const DEFERRED_BY_LIMIT: &str = "deferred_by_limit";
+
+/// Keep at most `limit` eligible candidates, longest observed idle first
+/// (errored ones, which have no idle age, after them; ties in daemon order).
+/// The rest stay in the plan, marked not eligible with
+/// [`DEFERRED_BY_LIMIT`]. Only narrows: never makes a candidate eligible.
+fn limit_plan(plan: &mut tend::collaboration::WorkerDrainPlan, limit: Option<usize>) {
+    let Some(limit) = limit else {
+        return;
+    };
+    let mut eligible: Vec<usize> = plan
+        .candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.eligible)
+        .map(|(i, _)| i)
+        .collect();
+    // Stable sort: `None` (no idle age) after every `Some`, oldest first.
+    eligible.sort_by_key(|&i| {
+        let since = plan.candidates[i].observed_idle_since;
+        (since.is_none(), since)
+    });
+    for &i in eligible.iter().skip(limit) {
+        let candidate = &mut plan.candidates[i];
+        candidate.eligible = false;
+        candidate.reason = DEFERRED_BY_LIMIT.into();
+    }
+}
+
+/// What `tend workers prune --json` prints without `--execute`: the daemon's
+/// plan, unchanged, plus an additive `selection` an automation can act on
+/// without re-deriving the counts. Nothing here runs anything.
+#[derive(Serialize)]
+struct PlanOutput<'a> {
+    #[serde(flatten)]
+    plan: &'a tend::collaboration::WorkerDrainPlan,
+    selection: PruneSelection,
+}
+
+/// The exact, bounded selection a dry run would retire. `session_ids` is in
+/// retirement order (longest idle first). `execute_argv` re-runs the same
+/// policy fenced to exactly those IDs: tendd re-plans and rechecks each one,
+/// a missing ID stops the whole run, and nothing outside the list is touched.
+/// It is `null` when nothing is eligible, or when any selected ID could not
+/// be replayed safely (blank, leading `-`, or a control character).
+#[derive(Debug, Serialize)]
+struct PruneSelection {
+    dry_run: bool,
+    idle_hours: u64,
+    allow_error: bool,
+    limit: Option<usize>,
+    candidates: usize,
+    eligible: usize,
+    deferred_by_limit: usize,
+    kept: usize,
+    primary: usize,
+    session_ids: Vec<String>,
+    deferred_session_ids: Vec<String>,
+    execute_argv: Option<Vec<String>>,
+    execute_command: Option<String>,
+}
+
+/// Candidate indices in retirement order: longest observed idle first, then
+/// the errored ones (no idle age), ties in daemon order.
+fn retirement_order(
+    plan: &tend::collaboration::WorkerDrainPlan,
+    keep: impl Fn(&tend::collaboration::WorkerDrainCandidate) -> bool,
+) -> Vec<&tend::collaboration::WorkerDrainCandidate> {
+    let mut picked: Vec<_> = plan.candidates.iter().filter(|c| keep(c)).collect();
+    picked.sort_by_key(|c| (c.observed_idle_since.is_none(), c.observed_idle_since));
+    picked
+}
+
+/// One shell word: plain when it has only safe characters, else POSIX
+/// single-quoted, so a printed command never splits or expands an ID.
+pub(crate) fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '%' | '@')
+        });
+    if plain {
+        word.to_owned()
+    } else {
+        tend::work_control::shell_quote(word)
+    }
+}
+
+/// Whether `--session-id ID` replays as exactly this ID: clap reads a leading
+/// `-` as a flag, `restrict_plan` refuses a blank ID, and a control character
+/// would garble the printed command. Any such ID withholds the whole command
+/// rather than offer one that fails or selects something else.
+fn replayable_id(id: &str) -> bool {
+    !id.trim().is_empty() && !id.starts_with('-') && !id.chars().any(char::is_control)
+}
+
+fn prune_selection(
+    plan: &tend::collaboration::WorkerDrainPlan,
+    idle_hours: u64,
+    allow_error: bool,
+    limit: Option<usize>,
+) -> PruneSelection {
+    let session_ids: Vec<String> = retirement_order(plan, |c| c.eligible)
+        .into_iter()
+        .map(|c| c.target.session_id.clone())
+        .collect();
+    let deferred_session_ids: Vec<String> =
+        retirement_order(plan, |c| !c.eligible && c.reason == DEFERRED_BY_LIMIT)
+            .into_iter()
+            .map(|c| c.target.session_id.clone())
+            .collect();
+    let primary = plan
+        .candidates
+        .iter()
+        .filter(|c| !c.eligible && c.reason == "primary")
+        .count();
+    let kept = plan.candidates.len() - session_ids.len() - deferred_session_ids.len() - primary;
+    let replayable = !session_ids.is_empty() && session_ids.iter().all(|id| replayable_id(id));
+    let execute_argv = replayable.then(|| {
+        let mut argv: Vec<String> = ["tend", "workers", "prune", "--idle-hours"]
+            .map(String::from)
+            .into();
+        argv.push(idle_hours.to_string());
+        if allow_error {
+            argv.push("--error".into());
+        }
+        for id in &session_ids {
+            argv.push("--session-id".into());
+            argv.push(id.clone());
+        }
+        argv.push("--execute".into());
+        argv
+    });
+    let execute_command = execute_argv.as_ref().map(|argv| {
+        argv.iter()
+            .map(|w| shell_word(w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    PruneSelection {
+        dry_run: true,
+        idle_hours,
+        allow_error,
+        limit,
+        candidates: plan.candidates.len(),
+        eligible: session_ids.len(),
+        deferred_by_limit: deferred_session_ids.len(),
+        kept,
+        primary,
+        session_ids,
+        deferred_session_ids,
+        execute_argv,
+        execute_command,
+    }
+}
+
+async fn prune(
+    client: &Client,
+    idle_hours: u64,
+    allow_error: bool,
+    session_ids: &[String],
+    limit: Option<usize>,
+    execute: bool,
+    json: bool,
+) -> Result<()> {
+    use tend::collaboration::{WorkerDrainAcquire, WorkerDrainPolicy, WorkerDrainTarget};
+    let origin = crate::watch::watch_collaboration_origin(crate::mcp::own_tmux_pane());
+    let policy = WorkerDrainPolicy {
+        min_observed_idle_secs: idle_hours.saturating_mul(3600),
+        allow_error,
+    };
+    // Only the daemon judges eligibility. Selection can narrow its plan.
+    let mut plan = client
+        .worker_drain_plan(&origin, &policy)
+        .await
+        .context("asking tendd which workers can be retired (an older daemon lacks it)")?;
+    restrict_plan(&mut plan, session_ids)?;
+    limit_plan(&mut plan, limit);
+    let deferred = plan
+        .candidates
+        .iter()
+        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
+        .count();
+    if !execute {
+        if json {
+            let output = PlanOutput {
+                plan: &plan,
+                selection: prune_selection(&plan, idle_hours, allow_error, limit),
+            };
+            println!("{}", serde_json::to_string(&output)?);
+        } else {
+            print!("{}", render_plan(&plan, time::OffsetDateTime::now_utc()));
+        }
+        return Ok(());
+    }
+    let mut results = Vec::new();
+    for candidate in plan.candidates.iter().filter(|c| c.eligible) {
+        let target: &WorkerDrainTarget = &candidate.target;
+        let agent = wire_name(target.agent_kind);
+        let result = match client.worker_drain_acquire(&origin, target, &policy).await {
+            Ok(WorkerDrainAcquire::Skipped { reason }) => Pruned {
+                pane: target.pane.clone(),
+                agent,
+                outcome: "skipped".into(),
+                detail: reason,
+            },
+            Ok(WorkerDrainAcquire::Acquired { token }) => {
+                let operation = uuid::Uuid::new_v4().to_string();
+                match client.worker_drain_stop(&origin, &token, &operation).await {
+                    Ok(stop) => Pruned {
+                        pane: target.pane.clone(),
+                        agent,
+                        outcome: wire_name(stop.outcome),
+                        detail: stop.drain.detail,
+                    },
+                    // The stop may still be running in tendd: never call it
+                    // done or abort it from here.
+                    Err(error) => Pruned {
+                        pane: target.pane.clone(),
+                        agent,
+                        outcome: "uncertain".into(),
+                        detail: format!(
+                            "lost contact during the stop ({error}); check `tend workers`"
+                        ),
+                    },
+                }
+            }
+            Err(error) => Pruned {
+                pane: target.pane.clone(),
+                agent,
+                // Not the daemon's decision to skip: the reservation failed.
+                outcome: "failed".into(),
+                detail: format!("could not reserve: {error}"),
+            },
+        };
+        results.push(result);
+    }
+    if json {
+        println!("{}", serde_json::to_string(&results)?);
+    } else {
+        print!("{}", render_pruned(&results));
+        if deferred > 0 {
+            println!(
+                "{deferred} more eligible worker(s) left for a later run by --limit; \
+                 run `tend workers prune` again to see them."
+            );
+        }
+    }
+    if results.iter().any(Pruned::unfinished) {
+        // Unfinished, not failed: the same exit as other partial results.
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// Rows per section of the human-readable plan; `--json` lists all.
+const MAX_PLAN_ROWS: usize = 20;
+
+fn more_rows(out: &mut String, total: usize) {
+    if total > MAX_PLAN_ROWS {
+        let _ = writeln!(
+            out,
+            "  … and {} more (`--json` lists every one)",
+            total - MAX_PLAN_ROWS
+        );
+    }
+}
+
+fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDateTime) -> String {
+    let mut out = String::new();
+    let eligible: Vec<_> = plan.candidates.iter().filter(|c| c.eligible).collect();
+    // Primaries are never retired; listing each one only buries the rest.
+    let primaries = plan
+        .candidates
+        .iter()
+        .filter(|c| !c.eligible && c.reason == "primary")
+        .count();
+    let kept: Vec<_> = plan
+        .candidates
+        .iter()
+        .filter(|c| !c.eligible && c.reason != "primary")
+        .collect();
+    let deferred = kept
+        .iter()
+        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
+        .count();
+    // Candidates are every worker tendd looked at, not what it would retire:
+    // name both numbers so a large candidate count is not read as backlog.
+    let _ = writeln!(
+        out,
+        "{} candidate(s) checked: {} eligible, {} kept{}, {} primary.",
+        plan.candidates.len(),
+        eligible.len(),
+        kept.len() - deferred,
+        if deferred > 0 {
+            format!(", {deferred} deferred by --limit")
+        } else {
+            String::new()
+        },
+        primaries,
+    );
+    if eligible.is_empty() {
+        out.push_str("No worker can be retired now.\n");
+    } else {
+        out.push_str("Would retire (dry run):\n");
+        for c in eligible.iter().take(MAX_PLAN_ROWS) {
+            // Only an idle worker has an idle age; an errored one says so.
+            let idle = c.observed_idle_since.map_or_else(
+                || wire_name(c.state),
+                |since| {
+                    let secs = u64::try_from((now - since).whole_seconds()).unwrap_or(0);
+                    format!("idle {}", duration(secs))
+                },
+            );
+            let _ = writeln!(
+                out,
+                "  {}  {}  {}",
+                c.target.pane,
+                wire_name(c.target.agent_kind),
+                idle
+            );
+            let _ = writeln!(
+                out,
+                "    session ID: {}",
+                c.target.session_id.escape_default()
+            );
+        }
+        more_rows(&mut out, eligible.len());
+    }
+    if !kept.is_empty() {
+        out.push_str("Kept:\n");
+        for c in kept.iter().take(MAX_PLAN_ROWS) {
+            let _ = writeln!(
+                out,
+                "  {}  {}  {}",
+                c.target.pane,
+                wire_name(c.target.agent_kind),
+                c.reason
+            );
+        }
+        more_rows(&mut out, kept.len());
+        // Per reason, so a long list still says why at a glance.
+        let mut reasons: Vec<(&str, usize)> = Vec::new();
+        for c in &kept {
+            match reasons.iter_mut().find(|(r, _)| *r == c.reason) {
+                Some((_, n)) => *n += 1,
+                None => reasons.push((c.reason.as_str(), 1)),
+            }
+        }
+        if kept.len() > MAX_PLAN_ROWS || reasons.len() > 1 {
+            reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let summary: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} {n}")).collect();
+            let _ = writeln!(out, "Kept by reason: {}", summary.join(", "));
+        }
+    }
+    if primaries > 0 {
+        let _ = writeln!(out, "({primaries} primary session(s) are never retired.)");
+    }
+    if !eligible.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{} worker(s) eligible. Re-run with --execute to quit eligible workers. \
+             Add --session-id ID for each worker to limit the run. Each gets \
+             its own quit command once, only at an empty prompt, and its pane is kept.",
+            eligible.len()
+        );
+    }
+    out
+}
+
+fn render_pruned(results: &[Pruned]) -> String {
+    if results.is_empty() {
+        return "No worker was eligible.\n".into();
+    }
+    let mut out = String::new();
+    for r in results {
+        let _ = writeln!(out, "{}  {}  {}  {}", r.pane, r.agent, r.outcome, r.detail);
+    }
+    let count = |o: &str| results.iter().filter(|r| r.outcome == o).count();
+    let _ = writeln!(
+        out,
+        "\n{} exited, {} refused or skipped (nothing typed), {} failed to reserve, \
+         {} left running, {} uncertain.",
+        count("exited"),
+        count("refused") + count("skipped"),
+        count("failed"),
+        count("left_running"),
+        count("uncertain"),
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,445 +1515,4 @@ mod tests {
         assert_eq!(duration(5 * 3600 + 59), "5h");
         assert_eq!(duration(600), "10m");
     }
-}
-
-/// One worker's result in `prune --execute`.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-struct Pruned {
-    pane: String,
-    agent: String,
-    outcome: String,
-    detail: String,
-}
-
-impl Pruned {
-    /// Left in a state someone should look at.
-    fn unfinished(&self) -> bool {
-        matches!(
-            self.outcome.as_str(),
-            "left_running" | "uncertain" | "failed"
-        )
-    }
-}
-
-/// Resolve every selection before acquiring the first worker. A reused pane
-/// must never substitute for a session that vanished since the dry run.
-fn restrict_plan(
-    plan: &mut tend::collaboration::WorkerDrainPlan,
-    session_ids: &[String],
-) -> Result<()> {
-    if session_ids.is_empty() {
-        return Ok(());
-    }
-    let selected: std::collections::HashSet<_> = session_ids.iter().map(String::as_str).collect();
-    let mut seen = std::collections::HashSet::new();
-    for candidate in &plan.candidates {
-        let id = candidate.target.session_id.as_str();
-        if selected.contains(id) && !seen.insert(id) {
-            anyhow::bail!("ambiguous session ID {id:?}; refresh the worker plan");
-        }
-    }
-    for id in session_ids {
-        if id.trim().is_empty() || !seen.contains(id.as_str()) {
-            anyhow::bail!(
-                "session ID {id:?} missing from the current plan; run `tend workers prune` again"
-            );
-        }
-    }
-    plan.candidates
-        .retain(|c| selected.contains(c.target.session_id.as_str()));
-    Ok(())
-}
-
-/// The reason a candidate tendd found eligible carries when `--limit` left it
-/// for a later run.
-const DEFERRED_BY_LIMIT: &str = "deferred_by_limit";
-
-/// Keep at most `limit` eligible candidates, longest observed idle first
-/// (errored ones, which have no idle age, after them; ties in daemon order).
-/// The rest stay in the plan, marked not eligible with
-/// [`DEFERRED_BY_LIMIT`]. Only narrows: never makes a candidate eligible.
-fn limit_plan(plan: &mut tend::collaboration::WorkerDrainPlan, limit: Option<usize>) {
-    let Some(limit) = limit else {
-        return;
-    };
-    let mut eligible: Vec<usize> = plan
-        .candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.eligible)
-        .map(|(i, _)| i)
-        .collect();
-    // Stable sort: `None` (no idle age) after every `Some`, oldest first.
-    eligible.sort_by_key(|&i| {
-        let since = plan.candidates[i].observed_idle_since;
-        (since.is_none(), since)
-    });
-    for &i in eligible.iter().skip(limit) {
-        let candidate = &mut plan.candidates[i];
-        candidate.eligible = false;
-        candidate.reason = DEFERRED_BY_LIMIT.into();
-    }
-}
-
-/// What `tend workers prune --json` prints without `--execute`: the daemon's
-/// plan, unchanged, plus an additive `selection` an automation can act on
-/// without re-deriving the counts. Nothing here runs anything.
-#[derive(Serialize)]
-struct PlanOutput<'a> {
-    #[serde(flatten)]
-    plan: &'a tend::collaboration::WorkerDrainPlan,
-    selection: PruneSelection,
-}
-
-/// The exact, bounded selection a dry run would retire. `session_ids` is in
-/// retirement order (longest idle first). `execute_argv` re-runs the same
-/// policy fenced to exactly those IDs: tendd re-plans and rechecks each one,
-/// a missing ID stops the whole run, and nothing outside the list is touched.
-/// It is `null` when nothing is eligible, or when any selected ID could not
-/// be replayed safely (blank, leading `-`, or a control character).
-#[derive(Debug, Serialize)]
-struct PruneSelection {
-    dry_run: bool,
-    idle_hours: u64,
-    allow_error: bool,
-    limit: Option<usize>,
-    candidates: usize,
-    eligible: usize,
-    deferred_by_limit: usize,
-    kept: usize,
-    primary: usize,
-    session_ids: Vec<String>,
-    deferred_session_ids: Vec<String>,
-    execute_argv: Option<Vec<String>>,
-    execute_command: Option<String>,
-}
-
-/// Candidate indices in retirement order: longest observed idle first, then
-/// the errored ones (no idle age), ties in daemon order.
-fn retirement_order(
-    plan: &tend::collaboration::WorkerDrainPlan,
-    keep: impl Fn(&tend::collaboration::WorkerDrainCandidate) -> bool,
-) -> Vec<&tend::collaboration::WorkerDrainCandidate> {
-    let mut picked: Vec<_> = plan.candidates.iter().filter(|c| keep(c)).collect();
-    picked.sort_by_key(|c| (c.observed_idle_since.is_none(), c.observed_idle_since));
-    picked
-}
-
-/// One shell word: plain when it has only safe characters, else POSIX
-/// single-quoted, so a printed command never splits or expands an ID.
-pub(crate) fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '%' | '@')
-        });
-    if plain {
-        word.to_owned()
-    } else {
-        tend::work_control::shell_quote(word)
-    }
-}
-
-/// Whether `--session-id ID` replays as exactly this ID: clap reads a leading
-/// `-` as a flag, `restrict_plan` refuses a blank ID, and a control character
-/// would garble the printed command. Any such ID withholds the whole command
-/// rather than offer one that fails or selects something else.
-fn replayable_id(id: &str) -> bool {
-    !id.trim().is_empty() && !id.starts_with('-') && !id.chars().any(char::is_control)
-}
-
-fn prune_selection(
-    plan: &tend::collaboration::WorkerDrainPlan,
-    idle_hours: u64,
-    allow_error: bool,
-    limit: Option<usize>,
-) -> PruneSelection {
-    let session_ids: Vec<String> = retirement_order(plan, |c| c.eligible)
-        .into_iter()
-        .map(|c| c.target.session_id.clone())
-        .collect();
-    let deferred_session_ids: Vec<String> =
-        retirement_order(plan, |c| !c.eligible && c.reason == DEFERRED_BY_LIMIT)
-            .into_iter()
-            .map(|c| c.target.session_id.clone())
-            .collect();
-    let primary = plan
-        .candidates
-        .iter()
-        .filter(|c| !c.eligible && c.reason == "primary")
-        .count();
-    let kept = plan.candidates.len() - session_ids.len() - deferred_session_ids.len() - primary;
-    let replayable = !session_ids.is_empty() && session_ids.iter().all(|id| replayable_id(id));
-    let execute_argv = replayable.then(|| {
-        let mut argv: Vec<String> = ["tend", "workers", "prune", "--idle-hours"]
-            .map(String::from)
-            .into();
-        argv.push(idle_hours.to_string());
-        if allow_error {
-            argv.push("--error".into());
-        }
-        for id in &session_ids {
-            argv.push("--session-id".into());
-            argv.push(id.clone());
-        }
-        argv.push("--execute".into());
-        argv
-    });
-    let execute_command = execute_argv.as_ref().map(|argv| {
-        argv.iter()
-            .map(|w| shell_word(w))
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
-    PruneSelection {
-        dry_run: true,
-        idle_hours,
-        allow_error,
-        limit,
-        candidates: plan.candidates.len(),
-        eligible: session_ids.len(),
-        deferred_by_limit: deferred_session_ids.len(),
-        kept,
-        primary,
-        session_ids,
-        deferred_session_ids,
-        execute_argv,
-        execute_command,
-    }
-}
-
-async fn prune(
-    client: &Client,
-    idle_hours: u64,
-    allow_error: bool,
-    session_ids: &[String],
-    limit: Option<usize>,
-    execute: bool,
-    json: bool,
-) -> Result<()> {
-    use tend::collaboration::{WorkerDrainAcquire, WorkerDrainPolicy, WorkerDrainTarget};
-    let origin = crate::watch::watch_collaboration_origin(crate::mcp::own_tmux_pane());
-    let policy = WorkerDrainPolicy {
-        min_observed_idle_secs: idle_hours.saturating_mul(3600),
-        allow_error,
-    };
-    // Only the daemon judges eligibility. Selection can narrow its plan.
-    let mut plan = client
-        .worker_drain_plan(&origin, &policy)
-        .await
-        .context("asking tendd which workers can be retired (an older daemon lacks it)")?;
-    restrict_plan(&mut plan, session_ids)?;
-    limit_plan(&mut plan, limit);
-    let deferred = plan
-        .candidates
-        .iter()
-        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
-        .count();
-    if !execute {
-        if json {
-            let output = PlanOutput {
-                plan: &plan,
-                selection: prune_selection(&plan, idle_hours, allow_error, limit),
-            };
-            println!("{}", serde_json::to_string(&output)?);
-        } else {
-            print!("{}", render_plan(&plan, time::OffsetDateTime::now_utc()));
-        }
-        return Ok(());
-    }
-    let mut results = Vec::new();
-    for candidate in plan.candidates.iter().filter(|c| c.eligible) {
-        let target: &WorkerDrainTarget = &candidate.target;
-        let agent = wire_name(target.agent_kind);
-        let result = match client.worker_drain_acquire(&origin, target, &policy).await {
-            Ok(WorkerDrainAcquire::Skipped { reason }) => Pruned {
-                pane: target.pane.clone(),
-                agent,
-                outcome: "skipped".into(),
-                detail: reason,
-            },
-            Ok(WorkerDrainAcquire::Acquired { token }) => {
-                let operation = uuid::Uuid::new_v4().to_string();
-                match client.worker_drain_stop(&origin, &token, &operation).await {
-                    Ok(stop) => Pruned {
-                        pane: target.pane.clone(),
-                        agent,
-                        outcome: wire_name(stop.outcome),
-                        detail: stop.drain.detail,
-                    },
-                    // The stop may still be running in tendd: never call it
-                    // done or abort it from here.
-                    Err(error) => Pruned {
-                        pane: target.pane.clone(),
-                        agent,
-                        outcome: "uncertain".into(),
-                        detail: format!(
-                            "lost contact during the stop ({error}); check `tend workers`"
-                        ),
-                    },
-                }
-            }
-            Err(error) => Pruned {
-                pane: target.pane.clone(),
-                agent,
-                // Not the daemon's decision to skip: the reservation failed.
-                outcome: "failed".into(),
-                detail: format!("could not reserve: {error}"),
-            },
-        };
-        results.push(result);
-    }
-    if json {
-        println!("{}", serde_json::to_string(&results)?);
-    } else {
-        print!("{}", render_pruned(&results));
-        if deferred > 0 {
-            println!(
-                "{deferred} more eligible worker(s) left for a later run by --limit; \
-                 run `tend workers prune` again to see them."
-            );
-        }
-    }
-    if results.iter().any(Pruned::unfinished) {
-        // Unfinished, not failed: the same exit as other partial results.
-        std::process::exit(2);
-    }
-    Ok(())
-}
-
-/// Rows per section of the human-readable plan; `--json` lists all.
-const MAX_PLAN_ROWS: usize = 20;
-
-fn more_rows(out: &mut String, total: usize) {
-    if total > MAX_PLAN_ROWS {
-        let _ = writeln!(
-            out,
-            "  … and {} more (`--json` lists every one)",
-            total - MAX_PLAN_ROWS
-        );
-    }
-}
-
-fn render_plan(plan: &tend::collaboration::WorkerDrainPlan, now: time::OffsetDateTime) -> String {
-    let mut out = String::new();
-    let eligible: Vec<_> = plan.candidates.iter().filter(|c| c.eligible).collect();
-    // Primaries are never retired; listing each one only buries the rest.
-    let primaries = plan
-        .candidates
-        .iter()
-        .filter(|c| !c.eligible && c.reason == "primary")
-        .count();
-    let kept: Vec<_> = plan
-        .candidates
-        .iter()
-        .filter(|c| !c.eligible && c.reason != "primary")
-        .collect();
-    let deferred = kept
-        .iter()
-        .filter(|c| c.reason == DEFERRED_BY_LIMIT)
-        .count();
-    // Candidates are every worker tendd looked at, not what it would retire:
-    // name both numbers so a large candidate count is not read as backlog.
-    let _ = writeln!(
-        out,
-        "{} candidate(s) checked: {} eligible, {} kept{}, {} primary.",
-        plan.candidates.len(),
-        eligible.len(),
-        kept.len() - deferred,
-        if deferred > 0 {
-            format!(", {deferred} deferred by --limit")
-        } else {
-            String::new()
-        },
-        primaries,
-    );
-    if eligible.is_empty() {
-        out.push_str("No worker can be retired now.\n");
-    } else {
-        out.push_str("Would retire (dry run):\n");
-        for c in eligible.iter().take(MAX_PLAN_ROWS) {
-            // Only an idle worker has an idle age; an errored one says so.
-            let idle = c.observed_idle_since.map_or_else(
-                || wire_name(c.state),
-                |since| {
-                    let secs = u64::try_from((now - since).whole_seconds()).unwrap_or(0);
-                    format!("idle {}", duration(secs))
-                },
-            );
-            let _ = writeln!(
-                out,
-                "  {}  {}  {}",
-                c.target.pane,
-                wire_name(c.target.agent_kind),
-                idle
-            );
-            let _ = writeln!(
-                out,
-                "    session ID: {}",
-                c.target.session_id.escape_default()
-            );
-        }
-        more_rows(&mut out, eligible.len());
-    }
-    if !kept.is_empty() {
-        out.push_str("Kept:\n");
-        for c in kept.iter().take(MAX_PLAN_ROWS) {
-            let _ = writeln!(
-                out,
-                "  {}  {}  {}",
-                c.target.pane,
-                wire_name(c.target.agent_kind),
-                c.reason
-            );
-        }
-        more_rows(&mut out, kept.len());
-        // Per reason, so a long list still says why at a glance.
-        let mut reasons: Vec<(&str, usize)> = Vec::new();
-        for c in &kept {
-            match reasons.iter_mut().find(|(r, _)| *r == c.reason) {
-                Some((_, n)) => *n += 1,
-                None => reasons.push((c.reason.as_str(), 1)),
-            }
-        }
-        if kept.len() > MAX_PLAN_ROWS || reasons.len() > 1 {
-            reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-            let summary: Vec<String> = reasons.iter().map(|(r, n)| format!("{r} {n}")).collect();
-            let _ = writeln!(out, "Kept by reason: {}", summary.join(", "));
-        }
-    }
-    if primaries > 0 {
-        let _ = writeln!(out, "({primaries} primary session(s) are never retired.)");
-    }
-    if !eligible.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n{} worker(s) eligible. Re-run with --execute to quit eligible workers. \
-             Add --session-id ID for each worker to limit the run. Each gets \
-             its own quit command once, only at an empty prompt, and its pane is kept.",
-            eligible.len()
-        );
-    }
-    out
-}
-
-fn render_pruned(results: &[Pruned]) -> String {
-    if results.is_empty() {
-        return "No worker was eligible.\n".into();
-    }
-    let mut out = String::new();
-    for r in results {
-        let _ = writeln!(out, "{}  {}  {}  {}", r.pane, r.agent, r.outcome, r.detail);
-    }
-    let count = |o: &str| results.iter().filter(|r| r.outcome == o).count();
-    let _ = writeln!(
-        out,
-        "\n{} exited, {} refused or skipped (nothing typed), {} failed to reserve, \
-         {} left running, {} uncertain.",
-        count("exited"),
-        count("refused") + count("skipped"),
-        count("failed"),
-        count("left_running"),
-        count("uncertain"),
-    );
-    out
 }

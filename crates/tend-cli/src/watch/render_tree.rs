@@ -333,10 +333,8 @@ pub(super) fn tree_state_is_redundant(target: &TreeTarget, node: TopologyNodeRef
         return false;
     }
     match node {
-        TopologyNodeRef::Session(session) => target_window(target, node).map_or_else(
-            || session.windows.len() == 1,
-            |window| window.panes.len() == 1,
-        ),
+        TopologyNodeRef::Session(session) => target_window(target, node)
+            .map_or(session.windows.len() == 1, |window| window.panes.len() == 1),
         TopologyNodeRef::Window(window) => window.panes.len() == 1,
         TopologyNodeRef::Pane(_) => false,
     }
