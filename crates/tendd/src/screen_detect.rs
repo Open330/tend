@@ -100,15 +100,38 @@ fn selecting_kind(registry: Option<AgentKind>, discovered: Option<AgentKind>) ->
         .or(discovered)
 }
 
+/// A Claude row waiting on a dialog whose closing no hook reports, so the
+/// screen may release it (see [`claude_dialog_resolved`]).
 fn claude_dialog_recovery_candidate(agent: &tend::Agent) -> bool {
     agent.kind == AgentKind::ClaudeCode
         && matches!(
             agent.state,
             AgentState::WaitingInput | AgentState::WaitingChoice
         )
-        && agent.last_notification.as_deref()
-            == Some("Auto-mode setup proposal is ready for review")
+        && (agent.last_notification.as_deref() == Some(AUTO_MODE_PROPOSAL)
+            || interruptible_choice(agent))
 }
+
+const AUTO_MODE_PROPOSAL: &str = "Auto-mode setup proposal is ready for review";
+
+fn interruptible_choice(agent: &tend::Agent) -> bool {
+    agent.state == AgentState::WaitingChoice
+        && agent
+            .last_notification
+            .as_deref()
+            .is_some_and(tend::adapters::claude::interruptible_choice)
+}
+
+/// Whether `raw` proves the dialog `owner` waits on is gone. A permission
+/// prompt needs the interruption line that "No" leaves above the composer.
+fn claude_dialog_resolved(owner: &tend::Agent, raw: &str) -> bool {
+    if interruptible_choice(owner) {
+        tend::adapters::claude::interrupted_composer_from_capture(raw)
+    } else {
+        tend::adapters::claude::idle_composer_from_capture(raw)
+    }
+}
+
 fn observable_hook_owners(occupants: &[tend::Agent]) -> (Option<tend::Agent>, Option<tend::Agent>) {
     let owner = |kind| {
         occupants
@@ -578,7 +601,7 @@ impl ScreenDetector {
         raw: &str,
     ) -> bool {
         let at = OffsetDateTime::now_utc();
-        if tend::adapters::claude::idle_composer_from_capture(raw)
+        if claude_dialog_resolved(&owner, raw)
             && at - owner.last_activity_at >= time::Duration::seconds(2)
         {
             let identity = (owner.session_id.clone(), owner.last_activity_at);
