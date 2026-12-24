@@ -16,6 +16,7 @@
 mod chat_cursor;
 
 use super::DeviceAuth;
+use crate::config::MAX_KNOWN_PROJECTS;
 use crate::dashboard::server::AppState;
 use crate::fleet::FleetOperation;
 use crate::work_control::{WorkUpError, WorkUpRequest};
@@ -632,13 +633,11 @@ async fn capture_for(
 /// Longest request text a device may send, in bytes.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Most project folders one work-options answer lists; `projects_truncated`
-/// says when the host has more, and `q` finds one among all of them.
+/// says when the host has more, and `q` finds one among all of them. A
+/// start is checked against all [`MAX_KNOWN_PROJECTS`], not only the ones
+/// one answer listed, so a folder past the first page is never refused for
+/// being listed late.
 const MAX_PROJECTS: usize = 12;
-/// Most folders a start may choose from on one host: every folder registered
-/// for work there or used by one of its agents now, up to this many. A start
-/// is checked against all of them, not only the ones one answer listed, so a
-/// folder past the first page is never refused for being listed late.
-const MAX_KNOWN_PROJECTS: usize = 512;
 /// Longest folder search a device may send, in bytes.
 const MAX_QUERY_BYTES: usize = 200;
 const OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
@@ -925,19 +924,28 @@ pub(in crate::dashboard) fn list_projects(
     }
 }
 
-/// The folders whose name matches `query` (case ignored), best first: the
+/// `text` as folder names are compared: case ignored, and in one Unicode
+/// form, so a name macOS keeps decomposed (NFD) matches the same name typed
+/// composed (NFC). Only for comparing; an answer keeps the path as it is.
+fn folded(text: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&text.to_lowercase())
+        .into_owned()
+}
+
+/// The folders whose name matches `query` ([`folded`]), best first: the
 /// folder itself (a full path), then a last component equal to it, starting
 /// with it, containing it, then any path containing it. Within one rank
 /// the host's order (registered, then newest) stays.
 pub(in crate::dashboard) fn find_projects(projects: &[String], query: &str) -> Vec<String> {
-    let wanted = query.trim().trim_end_matches(['/', '\\']).to_lowercase();
+    let wanted = folded(query.trim().trim_end_matches(['/', '\\']));
     if wanted.is_empty() {
         return Vec::new();
     }
     let mut ranked: Vec<(u8, &String)> = projects
         .iter()
         .filter_map(|path| {
-            let lower = path.trim_end_matches(['/', '\\']).to_lowercase();
+            let lower = folded(path.trim_end_matches(['/', '\\']));
             let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
             let rank = if lower == wanted {
                 0
@@ -964,18 +972,19 @@ pub(in crate::dashboard) fn find_projects(projects: &[String], query: &str) -> V
 /// [`MAX_PROJECTS`]: only by folder name, never by a path that merely
 /// contains the word.
 fn similar_projects(projects: &[String], asked: &str) -> Vec<String> {
+    // Folded first: a decomposed name's letters would be counted twice over.
+    let asked = folded(asked);
     let trimmed = asked.trim_end_matches(['/', '\\']);
     let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let named_like = |query: &str| -> Vec<String> {
-        let wanted = query.to_lowercase();
         find_projects(projects, query)
             .into_iter()
             .filter(|path| {
-                let lower = path.trim_end_matches(['/', '\\']).to_lowercase();
+                let lower = folded(path.trim_end_matches(['/', '\\']));
                 lower
                     .rsplit(['/', '\\'])
                     .next()
-                    .is_some_and(|last| last.contains(&wanted))
+                    .is_some_and(|last| last.contains(query))
             })
             .take(MAX_PROJECTS)
             .collect()
@@ -1970,5 +1979,51 @@ mod chat_route_tests {
         let agent = shown(remote_event(true, false), &mini(true, false));
         assert_eq!(agent["last_prompt"], "private prompt");
         assert_eq!(agent["last_response"], "public answer");
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::{find_projects, similar_projects};
+
+    /// A name macOS keeps decomposed (NFD) is found by the name a keyboard
+    /// types (NFC) and the other way round, and listed as the host has it.
+    #[test]
+    fn a_decomposed_folder_name_is_found_by_its_composed_form() {
+        // "한글-앱", composed and decomposed; "CAFÉ" and "café" likewise.
+        let composed = "/w/\u{d55c}\u{ae00}-\u{c571}".to_owned();
+        let decomposed =
+            "/w/\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}-\u{110b}\u{1162}\u{11b8}"
+                .to_owned();
+        let accented = "/w/CAFE\u{301}".to_owned();
+        assert_ne!(composed, decomposed);
+        let name = |path: &str| path["/w/".len()..].to_owned();
+
+        for stored in [&composed, &decomposed] {
+            let folders = ["/w/other".to_owned(), stored.clone(), accented.clone()];
+            for typed in [&composed, &decomposed] {
+                // The whole path, the whole name, and the name's first word.
+                let word = name(typed).split('-').next().unwrap().to_owned();
+                for query in [typed.clone(), name(typed), word] {
+                    assert_eq!(find_projects(&folders, &query), [stored.clone()], "{query}");
+                }
+                let asked = format!("/elsewhere/{}", name(typed));
+                assert_eq!(similar_projects(&folders, &asked), [stored.clone()]);
+            }
+            assert_eq!(find_projects(&folders, "caf\u{e9}"), [accented.clone()]);
+        }
+    }
+
+    /// The first word counts letters as a person does: two syllables are too
+    /// short to guess from in either form.
+    #[test]
+    fn a_short_first_word_is_short_in_either_form() {
+        let folders = ["/w/\u{d55c}\u{ae00}-\u{c571}".to_owned()];
+        for word in [
+            "\u{d55c}\u{ae00}",
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+        ] {
+            assert!(similar_projects(&folders, &format!("/w/{word}-other")).is_empty());
+        }
     }
 }

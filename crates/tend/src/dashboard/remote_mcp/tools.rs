@@ -1293,9 +1293,13 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
             "state": agent.state,
             "followup": followup,
         });
-        if let Some(title) = agent
-            .ai_title
-            .as_deref()
+        // The title as a device's Fleet answer shows it, classified whole:
+        // cut first, one naming an external participant's part past the cut
+        // would keep its beginning.
+        let mut shown = serde_json::to_value(agent).unwrap_or_default();
+        crate::home_board::device_row(&mut shown);
+        if let Some(title) = shown["ai_title"]
+            .as_str()
             .map(compact::line)
             .filter(|t| !t.is_empty())
         {
