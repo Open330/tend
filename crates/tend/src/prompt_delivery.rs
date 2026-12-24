@@ -1,7 +1,7 @@
 //! Prompt delivery into agent panes, and evidence of submission, which is
 //! distinct from successful keystroke injection.
 use crate::collaboration::CollaborationStore;
-use crate::{Agent, PromptOrigin, PromptRecord, SharedBackend, Store};
+use crate::{Agent, AgentKind, PromptOrigin, PromptRecord, SharedBackend, Store};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, OwnedMutexGuard};
@@ -10,7 +10,9 @@ pub struct SubmissionObserver {
     receiver: broadcast::Receiver<PromptRecord>,
     session: Option<String>,
     pane: Option<String>,
-    socket: Option<String>,
+    /// The endpoint the target's row records, already matched to the server
+    /// typed into.
+    endpoint: Option<String>,
     text: String,
     since: time::OffsetDateTime,
 }
@@ -28,7 +30,7 @@ impl SubmissionObserver {
             session: (candidates.len() == 1 && !text.is_empty())
                 .then(|| candidates[0].session_id.clone()),
             pane: candidates.first().and_then(|a| a.pane.clone()),
-            socket: socket.map(str::to_owned),
+            endpoint: candidates.first().and_then(|a| a.tmux_socket.clone()),
             text: text.to_owned(),
             since: time::OffsetDateTime::now_utc(),
         }
@@ -36,12 +38,13 @@ impl SubmissionObserver {
 
     fn matches(&self, record: &PromptRecord) -> bool {
         self.session.as_deref() == Some(record.id.session_id.as_str())
-            && same_endpoint(
-                self.pane.as_deref(),
-                record.id.tmux_socket.as_deref(),
-                self.socket.as_deref(),
-            )
-            && reports_prompt(&record.prompt, &self.text)
+            && (record.id.tmux_socket == self.endpoint
+                || same_endpoint(
+                    self.pane.as_deref(),
+                    record.id.tmux_socket.as_deref(),
+                    self.endpoint.as_deref(),
+                ))
+            && reports_prompt(record.id.kind, &record.prompt, &self.text)
             && record.at >= self.since
     }
 
@@ -78,11 +81,13 @@ impl SubmissionObserver {
 
 /// Whether a recorded endpoint and the one typed into name the same server.
 /// tmux rows hold a short name (`default`) while a caller may pass the full
-/// `-S` path, so spellings are never compared directly.
+/// `-S` path: those match only when that name is this very path here, since
+/// another directory can hold a socket of the same name.
 fn same_endpoint(pane: Option<&str>, recorded: Option<&str>, socket: Option<&str>) -> bool {
     match (recorded, socket) {
         (Some(recorded), Some(socket)) => {
             crate::backend::pane_endpoints_match(pane, recorded, socket)
+                && crate::tmux::same_socket(recorded, socket)
         }
         (None, None) => true,
         _ => false,
@@ -92,8 +97,8 @@ fn same_endpoint(pane: Option<&str>, recorded: Option<&str>, socket: Option<&str
 /// Whether the prompt a provider's hook reported is exactly the text Tend
 /// typed. Claude Code reports some multi-line pastes inside its own markers;
 /// anything else around the text (a person's draft) is a different prompt.
-pub(crate) fn reports_prompt(reported: &str, sent: &str) -> bool {
-    reported == sent || sole_claude_paste(reported) == Some(sent)
+pub(crate) fn reports_prompt(kind: AgentKind, reported: &str, sent: &str) -> bool {
+    reported == sent || (kind == AgentKind::ClaudeCode && sole_claude_paste(reported) == Some(sent))
 }
 
 /// The body of `<pasted_content id="3f9a">\nBODY\n</pasted_content id="3f9a">`
@@ -312,7 +317,7 @@ pub async fn deliver_prompt_holding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AgentEvent, AgentId, AgentKind};
+    use crate::{AgentEvent, AgentId};
     use time::OffsetDateTime;
 
     fn id(session: &str, socket: &str) -> AgentId {
@@ -434,13 +439,18 @@ mod tests {
     async fn a_tmux_socket_path_and_its_short_name_confirm_as_one_server() {
         let store = Store::shared();
         let agents = tmux_event(&store, None).await;
-        let path = Some("/private/tmp/tmux-1000/default");
-        let observer = SubmissionObserver::new(&store, &agents, path, "continue");
-        let elsewhere = Some("/private/tmp/tmux-1000/other");
-        let other = SubmissionObserver::new(&store, &agents, elsewhere, "continue");
+        let path = crate::tmux::socket_path_or_default("default");
+        let observer = SubmissionObserver::new(&store, &agents, path.to_str(), "continue");
+        let other = path.with_file_name("other");
+        let other = SubmissionObserver::new(&store, &agents, other.to_str(), "continue");
+        // Another server's socket of the same name: this row's hook says
+        // nothing of a prompt typed there.
+        let namesake =
+            SubmissionObserver::new(&store, &agents, Some("/elsewhere/default"), "continue");
         tmux_event(&store, Some("continue")).await;
-        assert_eq!(observer.confirm().await, Some(true));
-        assert_eq!(other.confirm().await, None);
+        let (observer, other, namesake) =
+            tokio::join!(observer.confirm(), other.confirm(), namesake.confirm());
+        assert_eq!((observer, other, namesake), (Some(true), None, None));
     }
 
     /// rmux endpoints are full paths: one basename in two directories is two
@@ -480,8 +490,18 @@ mod tests {
             format!("<pasted_content id=\"{open}\">\n{body}\n</pasted_content id=\"{close}\">")
         };
         let sent = "line one\nline two\nline three";
-        assert!(reports_prompt(sent, sent));
-        assert!(reports_prompt(&paste("3f9a", sent, "3f9a"), sent));
+        assert!(reports_prompt(AgentKind::Codex, sent, sent));
+        assert!(reports_prompt(
+            AgentKind::ClaudeCode,
+            &paste("3f9a", sent, "3f9a"),
+            sent
+        ));
+        // Only Claude Code writes those markers; elsewhere they were typed.
+        assert!(!reports_prompt(
+            AgentKind::Codex,
+            &paste("3f9a", sent, "3f9a"),
+            sent
+        ));
         let whole = paste("3f9a", sent, "3f9a");
         for other in [
             // The person's own draft was submitted along with it.
@@ -493,7 +513,10 @@ mod tests {
             paste("", sent, ""),
             format!("{sent}\n"),
         ] {
-            assert!(!reports_prompt(&other, sent), "{other:?}");
+            assert!(
+                !reports_prompt(AgentKind::ClaudeCode, &other, sent),
+                "{other:?}"
+            );
         }
     }
 

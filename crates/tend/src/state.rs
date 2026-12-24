@@ -2087,7 +2087,7 @@ impl Store {
                     entry.socket.as_deref().unwrap_or(""),
                     agent.tmux_socket.as_deref().unwrap_or(""),
                 )
-                && crate::prompt_delivery::reports_prompt(prompt, &entry.text)
+                && crate::prompt_delivery::reports_prompt(agent.kind, prompt, &entry.text)
                 && at >= entry.registered_at
         });
         found.map_or(PromptOrigin::Unknown, |index| {
