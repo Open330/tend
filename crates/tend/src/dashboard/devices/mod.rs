@@ -61,6 +61,15 @@ mod followup_outcome_tests;
 pub(in crate::dashboard) mod followup_tests;
 mod operate;
 
+/// Pair a device with `scope`, for the dashboard's tests: its token and id.
+#[cfg(test)]
+pub(in crate::dashboard) async fn pair_for_test(
+    app: &axum::Router,
+    scope: &str,
+) -> (String, String) {
+    tests::pair_with(app, "phone", Some(scope), Some(scope)).await
+}
+
 /// The device fleet cut, for the dashboard's tests.
 #[cfg(test)]
 pub(crate) fn operate_cut_for_test(snapshot: &serde_json::Value) -> serde_json::Value {
@@ -538,12 +547,24 @@ impl Devices {
         device_id: &str,
         sign: impl FnOnce(&Device) -> Option<T>,
     ) -> Option<T> {
+        self.attest(device_id, |device| {
+            (device.scope == Scope::Operate).then(|| sign(device))?
+        })
+    }
+
+    /// As [`Self::attest_operate`], for a device of any scope it holds now:
+    /// `sign` decides whether that scope is enough.
+    pub(in crate::dashboard) fn attest<T>(
+        &self,
+        device_id: &str,
+        sign: impl FnOnce(&Device) -> Option<T>,
+    ) -> Option<T> {
         let _transition = self.transition();
         let registry = self.registry();
         let device = registry
             .devices
             .iter()
-            .find(|device| device.id == device_id && device.scope == Scope::Operate)?;
+            .find(|device| device.id == device_id)?;
         sign(device)
     }
 

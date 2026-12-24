@@ -1952,6 +1952,14 @@ mod tests {
             "TICKET-42",
         )?;
         set_option(&control, "-w", &source.target(), "@tend_managed_work", "1")?;
+        // `mark_work` puts the workspace on the window too.
+        set_option(
+            &control,
+            "-w",
+            &source.target(),
+            "@tend_workspace_id",
+            "source",
+        )?;
         for row in inventory(&control)?
             .iter()
             .filter(|row| row.session_id == source.session_id && row.window_id == source.window_id)
@@ -1999,6 +2007,7 @@ mod tests {
             row.session_id == detached.pane.window.session.session_id
                 && row.window_id == source.window_id
         }) {
+            assert_eq!(row.workspace, "detached", "the window's own mark moved");
             assert_eq!(row.pane_workspace, "detached");
             assert_eq!(row.pane_work, "TICKET-42");
             assert!(row.generation.is_empty());
@@ -2021,6 +2030,7 @@ mod tests {
         let restored = execute(request)?;
         assert_eq!(restored.pane, key);
         assert_eq!(server.row(&key).generation, "7");
+        assert_eq!(server.row(&key).workspace, "source");
         let destination = new_session(&control, "destination", &source.cwd)?;
         control.run(&["rename-window", "-t", &destination.target(), "main"])?;
         set_option(
@@ -2044,6 +2054,7 @@ mod tests {
             .contains("Work"));
         assert_eq!(window_members(&inventory(&control)?, &key), members);
         assert_eq!(server.row(&key).generation, "7");
+        assert_eq!(server.row(&key).workspace, "source");
         set_option(&control, "-w", &destination.target(), "@tend_work_id", "")?;
         let before = inventory(&control)?
             .into_iter()
@@ -2061,6 +2072,7 @@ mod tests {
         let moved = execute(request)?;
         assert_eq!(moved.pane.window.window_id, source.window_id);
         assert_eq!(server.row(&moved.pane).window_name, "main-2");
+        assert_eq!(server.row(&moved.pane).workspace, "destination");
         assert_eq!(window_members(&inventory(&control)?, &moved.pane), members);
         for (window, pane, pid) in before {
             assert!(inventory(&control)?.iter().any(|row| row.session_id
@@ -2074,6 +2086,7 @@ mod tests {
         let restored = execute(request)?;
         assert_eq!(restored.pane, key);
         assert_eq!(server.row(&key).window_name, "main");
+        assert_eq!(server.row(&key).workspace, "source");
         let menu = MoveMenu::open_scope(key.clone(), MoveScope::Window)?;
         assert!(menu.title.contains("whole WINDOW"));
         assert!(!menu

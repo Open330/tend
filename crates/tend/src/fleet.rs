@@ -147,6 +147,10 @@ pub const FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY: &str = "fleet_decision_exte
 /// sends `ordinary` only to a relay that advertises this, and reads any
 /// other host as before.
 pub const FLEET_DECISION_ORDINARY_CAPABILITY: &str = "fleet_decision_ordinary_v1";
+/// Relay capability: the relay answers [`RelayRequest::DecisionQueues`]. It
+/// says nothing about the filters: each read in a batch still needs the
+/// capabilities its own [`RelayRequest::DecisionQueue`] would.
+pub const FLEET_DECISION_BATCH_CAPABILITY: &str = "fleet_decision_batch_v1";
 /// Relay capability: its daemon redacts the device reads it answers and
 /// classifies their text at the source
 /// ([`crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY`]).
@@ -228,6 +232,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     FLEET_DECISION_HISTORY_CLOSURES_CAPABILITY,
     FLEET_DECISION_EXTERNAL_FILTER_CAPABILITY,
     FLEET_DECISION_ORDINARY_CAPABILITY,
+    FLEET_DECISION_BATCH_CAPABILITY,
     FLEET_DEVICE_REDACTION_CAPABILITY,
     FLEET_DEVICE_DECISIONS_CAPABILITY,
     FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
@@ -239,6 +244,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     crate::collaboration::outside::CAPABILITY,
     crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
     crate::owner_attestation::FLEET_APPROVAL_CAPABILITY,
+    crate::owner_attestation::person::FLEET_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -834,6 +840,70 @@ pub struct RelayHello {
     pub trusted_hubs: Vec<NodeId>,
 }
 
+/// One queue read of a [`RelayRequest::DecisionQueues`]: a
+/// [`RelayRequest::DecisionQueue`] with its own id and token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionQueueBatchRead {
+    pub request_id: String,
+    pub limit: usize,
+    /// Always written, and never `include` ([`validate_decision_batch`]).
+    pub external: crate::collaboration::ExternalCards,
+    /// As for [`RelayRequest::DecisionQueue`], for this read's filter only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unchanged: Option<String>,
+}
+
+/// The answer to one [`DecisionQueueBatchRead`], named by its `request_id`.
+/// One read's error leaves the others' results standing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionQueueBatchResult {
+    pub request_id: String,
+    pub external: crate::collaboration::ExternalCards,
+    /// `{"Ok": result}` or `{"Err": message}` on the wire.
+    pub result: Result<Box<FleetCommandResult>, String>,
+}
+
+/// Check a [`RelayRequest::DecisionQueues`]: two or three reads with unique,
+/// nonempty ids, one shared limit and distinct filters other than `Include`,
+/// under the first read's id.
+///
+/// # Errors
+///
+/// Says which rule the batch breaks.
+pub fn validate_decision_batch(
+    request_id: &str,
+    reads: &[DecisionQueueBatchRead],
+) -> Result<(), String> {
+    if !(2..=3).contains(&reads.len()) {
+        return Err(format!(
+            "a decision batch takes 2 or 3 reads, not {}",
+            reads.len()
+        ));
+    }
+    if reads[0].request_id != request_id {
+        return Err("a decision batch must carry its first read's request id".into());
+    }
+    for (index, read) in reads.iter().enumerate() {
+        let earlier = &reads[..index];
+        if read.request_id.is_empty() {
+            return Err("a decision batch read has an empty request id".into());
+        }
+        if read.external.is_include() {
+            return Err("a decision batch read cannot use the include filter".into());
+        }
+        if read.limit != reads[0].limit {
+            return Err("decision batch reads must share one limit".into());
+        }
+        if earlier.iter().any(|e| e.request_id == read.request_id) {
+            return Err("decision batch reads must have unique request ids".into());
+        }
+        if earlier.iter().any(|e| e.external == read.external) {
+            return Err("decision batch reads must have distinct filters".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RelayRequest {
@@ -914,6 +984,13 @@ pub enum RelayRequest {
             skip_serializing_if = "crate::collaboration::ExternalCards::is_include"
         )]
         external: crate::collaboration::ExternalCards,
+    },
+    /// Several filters' reads of the relay host's decision queue at once
+    /// ([`FLEET_DECISION_BATCH_CAPABILITY`]); read-only. `request_id` is the
+    /// first read's; both ends check [`validate_decision_batch`].
+    DecisionQueues {
+        request_id: String,
+        reads: Vec<DecisionQueueBatchRead>,
     },
     /// Read the diff bound to one of the relay host's review items.
     ReviewEvidenceDiff {
@@ -1014,6 +1091,14 @@ pub enum RelayRequest {
     DecisionApprovalAttested {
         request_id: String,
         input: crate::owner_attestation::ApprovalInput,
+        attestation: crate::owner_attestation::Attestation,
+    },
+    /// [`crate::owner_attestation::person::FLEET_CAPABILITY`]: a person's
+    /// Seen or "waiting outside" as the hub signed it. `action` is the exact
+    /// text signed; the host's daemon verifies and parses it.
+    PersonCleanupAttested {
+        request_id: String,
+        action: String,
         attestation: crate::owner_attestation::Attestation,
     },
     CollaborationMailbox {
@@ -1121,6 +1206,7 @@ impl RelayRequest {
             | Self::WorktreeChange { request_id, .. }
             | Self::ServerInventory { request_id }
             | Self::DecisionQueue { request_id, .. }
+            | Self::DecisionQueues { request_id, .. }
             | Self::ReviewEvidenceDiff { request_id, .. }
             | Self::ReviewSubmissionCheck { request_id, .. }
             | Self::StartRecovery { request_id, .. }
@@ -1141,6 +1227,7 @@ impl RelayRequest {
             | Self::CollaborationSendContract { request_id, .. }
             | Self::CollaborationFollowupAttested { request_id, .. }
             | Self::DecisionApprovalAttested { request_id, .. }
+            | Self::PersonCleanupAttested { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
             | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
@@ -1193,6 +1280,12 @@ pub enum RelayFrame {
     Result {
         request_id: String,
         result: Box<FleetCommandResult>,
+    },
+    /// The answers to a [`RelayRequest::DecisionQueues`], each settling its
+    /// own read's id. A reply over [`FLEET_MAX_FRAME_BYTES`] is sent as one
+    /// `Result` or `Error` frame per read instead.
+    DecisionQueues {
+        results: Vec<DecisionQueueBatchResult>,
     },
     Error {
         request_id: String,
@@ -1402,6 +1495,13 @@ pub enum FleetOperation {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// [`crate::owner_attestation::person::FLEET_CAPABILITY`]: a person's
+    /// Seen or "waiting outside" on that host's card, signed by this
+    /// dashboard. Sent only to a host that lists the capability.
+    PersonCleanupAttested {
+        action: String,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         pane: PaneKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1603,6 +1703,7 @@ impl FleetOperation {
                 | Self::CollaborationSend { .. }
                 | Self::CollaborationFollowupAttested { .. }
                 | Self::DecisionApprovalAttested { .. }
+                | Self::PersonCleanupAttested { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
@@ -1721,6 +1822,16 @@ impl FleetCommandResult {
             task_finish: Some(answer),
             ..Self::accepted("task finish")
         }
+    }
+
+    /// How a [`FleetOperation::PersonCleanupAttested`] ended: the Seen mark,
+    /// or the waiting status recorded.
+    #[must_use]
+    pub fn person_cleanup(seen: Option<crate::collaboration::fyi::SeenOutcome>) -> Self {
+        seen.map_or_else(
+            || Self::accepted("waiting status recorded"),
+            Self::decision_seen,
+        )
     }
 
     #[must_use]
@@ -3752,5 +3863,113 @@ mod decision_queue_validator_tests {
         .unwrap();
         assert_eq!(ordinary["external"], "ordinary");
         assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_ORDINARY_CAPABILITY));
+    }
+}
+
+#[cfg(test)]
+mod decision_batch_tests {
+    use super::*;
+    use crate::collaboration::ExternalCards::{self, Hide, Include, Only, Ordinary};
+    use serde_json::json;
+
+    fn read(request_id: &str, external: ExternalCards) -> DecisionQueueBatchRead {
+        DecisionQueueBatchRead {
+            request_id: request_id.into(),
+            limit: 100,
+            external,
+            if_unchanged: None,
+        }
+    }
+
+    #[test]
+    fn a_batch_request_round_trips_with_its_optional_tokens() {
+        assert!(FLEET_CAPABILITIES.contains(&FLEET_DECISION_BATCH_CAPABILITY));
+        let wire = json!({
+            "kind": "decision_queues",
+            "request_id": "r1",
+            "reads": [
+                {"request_id": "r1", "limit": 100, "external": "ordinary"},
+                {"request_id": "r2", "limit": 100, "external": "only", "if_unchanged": "dq1:abc"},
+            ],
+        });
+        let request: RelayRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.request_id(), "r1");
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let RelayRequest::DecisionQueues { request_id, reads } = request else {
+            panic!("a batch request");
+        };
+        assert_eq!(reads[0].if_unchanged, None);
+        assert_eq!(reads[1].if_unchanged.as_deref(), Some("dq1:abc"));
+        validate_decision_batch(&request_id, &reads).unwrap();
+
+        // A read that names no filter is refused, not read as `include`.
+        serde_json::from_value::<DecisionQueueBatchRead>(json!({"request_id": "r1", "limit": 100}))
+            .unwrap_err();
+    }
+
+    #[test]
+    fn a_batch_reply_keeps_each_reads_own_outcome() {
+        let frame = RelayFrame::DecisionQueues {
+            results: vec![
+                DecisionQueueBatchResult {
+                    request_id: "r1".into(),
+                    external: Hide,
+                    result: Ok(Box::new(FleetCommandResult::decision_queue_unchanged(
+                        "dq1:abc".into(),
+                    ))),
+                },
+                DecisionQueueBatchResult {
+                    request_id: "r2".into(),
+                    external: Only,
+                    result: Err("store busy".into()),
+                },
+            ],
+        };
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["kind"], "decision_queues");
+        assert_eq!(
+            wire["results"][0]["result"]["Ok"]["decision_queue_token"],
+            "dq1:abc"
+        );
+        assert_eq!(
+            wire["results"][1],
+            json!({"request_id": "r2", "external": "only", "result": {"Err": "store busy"}})
+        );
+        let RelayFrame::DecisionQueues { results } = serde_json::from_value(wire).unwrap() else {
+            panic!("a batch reply");
+        };
+        assert_eq!(results[0].request_id, "r1");
+        assert_eq!(results[0].external, Hide);
+        assert!(results[0].result.as_ref().unwrap().decision_queue_unchanged);
+        assert_eq!(results[1].request_id, "r2");
+        assert_eq!(results[1].external, Only);
+        assert_eq!(results[1].result.as_ref().unwrap_err(), "store busy");
+    }
+
+    #[test]
+    fn a_batch_is_two_or_three_distinct_filtered_reads_under_the_first_id() {
+        let three = [read("r1", Hide), read("r2", Ordinary), read("r3", Only)];
+        validate_decision_batch("r1", &three[..2]).unwrap();
+        validate_decision_batch("r1", &three).unwrap();
+
+        let mut other_limit = three.clone();
+        other_limit[2].limit = 50;
+        let four = [three.as_slice(), &[read("r4", Hide)]].concat();
+        for (request_id, reads, why) in [
+            ("r1", vec![], "2 or 3 reads"),
+            ("r1", three[..1].to_vec(), "2 or 3 reads"),
+            ("r1", four, "2 or 3 reads"),
+            ("r2", three.to_vec(), "first read's request id"),
+            ("", vec![read("", Hide), read("r2", Only)], "empty"),
+            ("r1", vec![read("r1", Hide), read("", Only)], "empty"),
+            ("r1", vec![read("r1", Hide), read("r1", Only)], "unique"),
+            ("r1", vec![read("r1", Hide), read("r2", Hide)], "distinct"),
+            ("a", vec![read("a", Include), read("b", Hide)], "include"),
+            ("a", vec![read("a", Hide), read("b", Include)], "include"),
+            ("r1", other_limit.to_vec(), "one limit"),
+        ] {
+            let error = validate_decision_batch(request_id, &reads).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
 }

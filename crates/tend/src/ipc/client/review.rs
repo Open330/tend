@@ -1,4 +1,5 @@
-use super::{Client, RuntimeError, PROTOCOL_VERSION};
+use super::{Client, RuntimeError, DECISION_QUEUE_BATCH_CAPABILITY, PROTOCOL_VERSION};
+use crate::fleet::{DecisionQueueBatchRead, DecisionQueueBatchResult};
 use crate::review::{
     DispositionKind, NewReview, ReviewActor, ReviewItem, ReviewPage, ReviewQuery, ReviewSummary,
 };
@@ -56,6 +57,410 @@ fn decision_queue_request(
         req["relay"] = serde_json::json!(true);
     }
     req
+}
+
+/// Deadline of one `decision_queues` call, connection and `hello` included.
+/// The daemon runs the batch's reads one after another, so it gets longer
+/// than a single read's [`super::CLIENT_CALL_TIMEOUT`]. A split found at the
+/// very end still leaves the relay time for its concurrent single reads
+/// within the Fleet's default 10 s command timeout.
+const DECISION_QUEUE_BATCH_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// What a daemon must list to serve `reads` filtered, and a paired device's
+/// (`Hide`) redacted: one without them would answer with more than was asked.
+fn batch_filter_capabilities(reads: &[DecisionQueueBatchRead]) -> Vec<&'static str> {
+    use crate::collaboration::ExternalCards;
+    use crate::decision_queue::{
+        DECISION_EXTERNAL_FILTER_CAPABILITY, DECISION_ORDINARY_CAPABILITY,
+    };
+    reads
+        .iter()
+        .flat_map(|read| -> &'static [&'static str] {
+            match read.external {
+                ExternalCards::Include => &[],
+                ExternalCards::Hide => &[
+                    DECISION_EXTERNAL_FILTER_CAPABILITY,
+                    crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY,
+                ],
+                ExternalCards::Only => &[DECISION_EXTERNAL_FILTER_CAPABILITY],
+                ExternalCards::Ordinary => &[DECISION_ORDINARY_CAPABILITY],
+            }
+        })
+        .copied()
+        .collect()
+}
+
+/// Read a `decision_queues` reply: one result per read, in the order of
+/// `reads`, or `None` when the daemon split the batch because its reply line
+/// would be too long. Anything that does not settle each read exactly once
+/// is refused whole.
+fn batch_results(
+    mut response: serde_json::Value,
+    reads: &[DecisionQueueBatchRead],
+) -> Result<Option<Vec<DecisionQueueBatchResult>>, RuntimeError> {
+    let invalid =
+        |why: &str| RuntimeError::Daemon(format!("invalid decision queue batch response: {why}"));
+    if response["ok"].as_bool() != Some(true) {
+        return Err(super::response_error(&response));
+    }
+    let split = match response.get("decision_queues_split") {
+        None => false,
+        Some(split) => split
+            .as_bool()
+            .ok_or_else(|| invalid("the split flag is not a boolean"))?,
+    };
+    let results = response
+        .get_mut("decision_queues")
+        .map(serde_json::Value::take)
+        .filter(|results| !results.is_null());
+    let results = match (split, results) {
+        (true, None) => return Ok(None),
+        (true, Some(_)) => return Err(invalid("both split and answered")),
+        (false, None) => return Err(invalid("neither split nor answered")),
+        (false, Some(results)) => results,
+    };
+    let mut results: Vec<DecisionQueueBatchResult> = serde_json::from_value(results)?;
+    // The reads' ids are unique, so equal counts and a match for every read
+    // leave no room for a missing, repeated or unknown id.
+    if results.len() != reads.len() {
+        return Err(invalid("not one result per read"));
+    }
+    let mut matched = Vec::with_capacity(reads.len());
+    for read in reads {
+        let index = results
+            .iter()
+            .position(|result| result.request_id == read.request_id)
+            .ok_or_else(|| invalid("a read has no result"))?;
+        let result = results.swap_remove(index);
+        if result.external != read.external {
+            return Err(invalid("a result is for another filter"));
+        }
+        if let Ok(answer) = &result.result {
+            check_batch_answer(answer, read.if_unchanged.as_deref()).map_err(invalid)?;
+        }
+        matched.push(result);
+    }
+    Ok(Some(matched))
+}
+
+/// Whether `answer` is one of the two a queue read has: the token that was
+/// sent, alone, or a whole queue under another token. The token is not
+/// recomputed from the queue: a newer daemon's covers fields this build drops.
+fn check_batch_answer(
+    answer: &crate::fleet::FleetCommandResult,
+    if_unchanged: Option<&str>,
+) -> Result<(), &'static str> {
+    if !answer.accepted {
+        return Err("a result was not accepted");
+    }
+    let token = answer
+        .decision_queue_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .ok_or("a result has no token")?;
+    let held = if_unchanged == Some(token);
+    match (answer.decision_queue_unchanged, &answer.decision_queue) {
+        (true, None) if held => Ok(()),
+        (true, None) => Err("unchanged for a token that was not sent"),
+        (true, Some(_)) => Err("unchanged beside a queue"),
+        (false, Some(_)) if held => Err("a whole queue under the token that was sent"),
+        (false, Some(_)) => Ok(()),
+        (false, None) => Err("a result has no queue"),
+    }
+}
+
+#[cfg(test)]
+mod decision_queue_batch_tests {
+    use super::*;
+    use crate::collaboration::redact::DEVICE_REDACTION_CAPABILITY;
+    use crate::collaboration::ExternalCards;
+    use crate::decision_queue::{
+        PendingQueue, DECISION_EXTERNAL_FILTER_CAPABILITY, DECISION_ORDINARY_CAPABILITY,
+    };
+    use crate::fleet::FleetCommandResult;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const ALL: [&str; 4] = [
+        DECISION_QUEUE_BATCH_CAPABILITY,
+        DECISION_EXTERNAL_FILTER_CAPABILITY,
+        DECISION_ORDINARY_CAPABILITY,
+        DEVICE_REDACTION_CAPABILITY,
+    ];
+
+    fn read(id: &str, external: ExternalCards, held: Option<&str>) -> DecisionQueueBatchRead {
+        DecisionQueueBatchRead {
+            request_id: id.into(),
+            limit: 100,
+            external,
+            if_unchanged: held.map(str::to_owned),
+        }
+    }
+
+    fn reads() -> Vec<DecisionQueueBatchRead> {
+        vec![
+            read("r1", ExternalCards::Hide, Some("dq1:held")),
+            read("r2", ExternalCards::Only, None),
+        ]
+    }
+
+    fn unchanged(id: &str, external: &str, token: &str) -> Value {
+        let result = FleetCommandResult::decision_queue_unchanged(token.into());
+        json!({"request_id": id, "external": external, "result": {"Ok": result}})
+    }
+
+    fn whole(id: &str, external: &str) -> Value {
+        let result = FleetCommandResult::decision_queue_since(PendingQueue::default(), None);
+        json!({"request_id": id, "external": external, "result": {"Ok": result}})
+    }
+
+    fn hello(capabilities: &[&str]) -> Value {
+        json!({"ok": true, "capabilities": capabilities})
+    }
+
+    /// Let `total` pass on the runtime's clock, a third per read, without
+    /// waiting for it. The clock is paused only here, where nothing waits on
+    /// the socket: a paused runtime idling on I/O would skip to the deadline.
+    async fn work_for(total: Duration) {
+        tokio::time::pause();
+        for _ in 0..3 {
+            tokio::time::advance(total / 3).await;
+        }
+        tokio::time::resume();
+    }
+
+    /// Serve one connection, answering its first line with `hello` and the
+    /// next, after `work`, with `reply` (`None`: never), and return the lines
+    /// it carried. Fails if the client opens a second connection.
+    async fn serve(
+        listener: crate::transport::Listener,
+        hello: Value,
+        work: Duration,
+        reply: Option<Value>,
+    ) -> Vec<Value> {
+        let mut stream = BufReader::new(listener.accept().await.unwrap());
+        let mut answers = [Some(hello), reply].into_iter().flatten();
+        let mut seen = Vec::new();
+        let mut line = String::new();
+        while stream.read_line(&mut line).await.unwrap() > 0 {
+            seen.push(serde_json::from_str(&line).unwrap());
+            line.clear();
+            if seen.len() == 2 && !work.is_zero() {
+                work_for(work).await;
+            }
+            if let Some(answer) = answers.next() {
+                let answer = format!("{answer}\n");
+                stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
+            }
+        }
+        let again = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(again.is_err(), "the client must not retry");
+        seen
+    }
+
+    type Outcome = Result<Option<Vec<DecisionQueueBatchResult>>, RuntimeError>;
+
+    async fn ask(
+        reads: &[DecisionQueueBatchRead],
+        hello: Value,
+        reply: Option<Value>,
+    ) -> (Outcome, Vec<Value>) {
+        ask_slow(reads, hello, Duration::ZERO, reply).await
+    }
+
+    /// [`ask`] of a daemon that spends `work` on the batch.
+    async fn ask_slow(
+        reads: &[DecisionQueueBatchRead],
+        hello: Value,
+        work: Duration,
+        reply: Option<Value>,
+    ) -> (Outcome, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("batch.sock");
+        let listener = crate::transport::Listener::bind(&socket).unwrap();
+        let server = tokio::spawn(serve(listener, hello, work, reply));
+        let outcome = Client::new(socket).decision_queues_for_relay(reads).await;
+        (outcome, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn results_are_matched_to_their_reads_on_one_connection() {
+        let mut reads = reads();
+        reads.push(read("r3", ExternalCards::Ordinary, None));
+        let reply = json!({"ok": true, "decision_queues": [
+            {"request_id": "r3", "external": "ordinary", "result": {"Err": "store busy"}},
+            whole("r2", "only"),
+            unchanged("r1", "hide", "dq1:held"),
+        ]});
+        let (outcome, seen) = ask(&reads, hello(&ALL), Some(reply)).await;
+        let results = outcome.unwrap().unwrap();
+        let ids: Vec<_> = results.iter().map(|r| r.request_id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2", "r3"]);
+        assert!(results[0].result.as_ref().unwrap().decision_queue_unchanged);
+        assert!(results[1].result.as_ref().unwrap().decision_queue.is_some());
+        assert_eq!(results[2].result.as_ref().unwrap_err(), "store busy");
+
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["kind"], "hello");
+        assert_eq!(
+            seen[1],
+            json!({
+                "protocol": PROTOCOL_VERSION,
+                "kind": "decision_queues",
+                "origin": crate::decision_queue::operator_origin(),
+                "reads": reads,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_the_batch_is_sent_nothing() {
+        for hello in [
+            hello(&ALL[1..]),
+            hello(&[]),
+            json!({"ok": true}),
+            json!({"ok": false, "error": "unknown variant `hello`"}),
+            json!({"ok": false, "capabilities": ALL}),
+        ] {
+            let (outcome, seen) = ask(&reads(), hello, None).await;
+            assert!(outcome.unwrap().is_none());
+            assert_eq!(seen.len(), 1, "{seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_daemon_must_also_list_each_reads_filter_and_redaction() {
+        let mut reads = reads();
+        reads.push(read("r3", ExternalCards::Ordinary, None));
+        for missing in &ALL[1..] {
+            let listed: Vec<_> = ALL.iter().copied().filter(|c| c != missing).collect();
+            let (outcome, seen) = ask(&reads, hello(&listed), None).await;
+            assert!(matches!(outcome, Err(RuntimeError::Daemon(_))), "{missing}");
+            assert_eq!(seen.len(), 1, "{seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_split_flag_asks_for_single_reads() {
+        let split = json!({"ok": true, "decision_queues_split": true});
+        let (outcome, seen) = ask(&reads(), hello(&ALL), Some(split)).await;
+        assert!(outcome.unwrap().is_none());
+        assert_eq!(seen.len(), 2);
+
+        for refused in [
+            json!({"ok": false, "error": "ipc message too large"}),
+            json!({"ok": false, "error": "unknown variant `decision_queues`"}),
+            json!({"ok": false, "decision_queues_split": true}),
+        ] {
+            let (outcome, seen) = ask(&reads(), hello(&ALL), Some(refused)).await;
+            assert!(matches!(outcome, Err(RuntimeError::Daemon(_))));
+            assert_eq!(seen.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_slower_than_a_single_read_may_take_is_awaited() {
+        let work = Duration::from_millis(4_800);
+        assert!(work > crate::ipc::CLIENT_CALL_TIMEOUT);
+        let reply = json!({"ok": true, "decision_queues": [
+            unchanged("r1", "hide", "dq1:held"),
+            whole("r2", "only"),
+        ]});
+        let (outcome, seen) = ask_slow(&reads(), hello(&ALL), work, Some(reply)).await;
+        assert_eq!(outcome.unwrap().unwrap().len(), 2);
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_final() {
+        let deadline = Duration::from_secs(6);
+        let (outcome, seen) = ask_slow(&reads(), hello(&ALL), deadline, None).await;
+        assert!(
+            matches!(outcome, Err(RuntimeError::Timeout(after)) if after == deadline),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_batch_never_reaches_the_socket() {
+        let client = Client::new("/nonexistent/tend-batch.sock".into());
+        for reads in [
+            Vec::new(),
+            reads()[..1].to_vec(),
+            vec![reads()[0].clone(), reads()[0].clone()],
+            vec![reads()[0].clone(), read("r2", ExternalCards::Include, None)],
+        ] {
+            let outcome = client.decision_queues_for_relay(&reads).await;
+            assert!(matches!(outcome, Err(RuntimeError::Daemon(_))), "{reads:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_does_not_settle_each_read_once_is_refused() {
+        let first = || unchanged("r1", "hide", "dq1:held");
+        let second = || whole("r2", "only");
+        let with = |mut result: Value, key: &str, value: Value| {
+            result["result"]["Ok"][key] = value;
+            result
+        };
+        let answered = |results: Value| json!({"ok": true, "decision_queues": results});
+        assert!(batch_results(answered(json!([first(), second()])), &reads()).is_ok());
+
+        let queue = json!(PendingQueue::default());
+        for reply in [
+            json!([]),
+            json!({"ok": true}),
+            json!({"ok": true, "decision_queues": null}),
+            json!({"ok": true, "decision_queues_split": false}),
+            json!({"ok": true, "decision_queues_split": "true"}),
+            json!({"ok": true, "decision_queues_split": true,
+                "decision_queues": [first(), second()]}),
+            answered(json!({})),
+            // Coverage: missing, repeated, unknown and extra ids.
+            answered(json!([first()])),
+            answered(json!([first(), first()])),
+            answered(json!([first(), whole("r9", "only")])),
+            answered(json!([first(), second(), whole("r9", "ordinary")])),
+            answered(json!([first(), second(), second()])),
+            // Another read's filter.
+            answered(json!([first(), whole("r2", "hide")])),
+            // Tokens: not the one sent, or none was.
+            answered(json!([unchanged("r1", "hide", "dq1:other"), second()])),
+            answered(json!([first(), unchanged("r2", "only", "dq1:held")])),
+            answered(json!([
+                first(),
+                with(second(), "decision_queue_token", json!(null))
+            ])),
+            answered(json!([
+                first(),
+                with(second(), "decision_queue_token", json!(""))
+            ])),
+            // Both or neither of unchanged and a queue.
+            answered(json!([with(first(), "decision_queue", queue), second()])),
+            answered(json!([
+                with(first(), "decision_queue_unchanged", json!(false)),
+                second()
+            ])),
+            answered(json!([
+                first(),
+                with(second(), "decision_queue", json!(null))
+            ])),
+            answered(json!([
+                with(
+                    whole("r1", "hide"),
+                    "decision_queue_token",
+                    json!("dq1:held")
+                ),
+                second(),
+            ])),
+            answered(json!([first(), with(second(), "accepted", json!(false))])),
+            answered(json!([first(), {"request_id": "r2", "external": "only"}])),
+        ] {
+            let shown = reply.to_string();
+            assert!(batch_results(reply, &reads()).is_err(), "{shown}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +859,35 @@ impl Client {
     ) -> Result<Option<crate::decision_queue::PendingQueue>, RuntimeError> {
         let req = decision_queue_request(origin, limit, external, Some(if_unchanged), true);
         conditional_queue(&self.call_checked(&req).await?, if_unchanged)
+    }
+
+    /// Several filters' [`Self::decision_queue_if_changed_for_relay`] in one
+    /// request, as the operator console: one result per read, in their
+    /// order, each its own success or error. `None` asks the caller to read
+    /// one at a time: the daemon on this connection has no
+    /// `decision_queue_batch_v1` (nothing was sent), or it said the reply
+    /// would not fit one line. Every other failure is an error, never
+    /// retried here.
+    pub async fn decision_queues_for_relay(
+        &self,
+        reads: &[DecisionQueueBatchRead],
+    ) -> Result<Option<Vec<DecisionQueueBatchResult>>, RuntimeError> {
+        let first = reads.first().map_or("", |read| read.request_id.as_str());
+        crate::fleet::validate_decision_batch(first, reads).map_err(RuntimeError::Daemon)?;
+        let req = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "kind": "decision_queues",
+            "origin": crate::decision_queue::operator_origin(),
+            "reads": reads,
+        });
+        self.call_if_listed(
+            DECISION_QUEUE_BATCH_CAPABILITY,
+            &batch_filter_capabilities(reads),
+            &req,
+            DECISION_QUEUE_BATCH_TIMEOUT,
+        )
+        .await?
+        .map_or(Ok(None), |response| batch_results(response, reads))
     }
 
     /// A conditional [`Self::decision_queue`]: `None` when the daemon's fresh

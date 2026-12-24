@@ -7,8 +7,8 @@
 //! store.
 
 use crate::collaboration::{
-    CollaborationOrigin, CollaborationProvenance, MailboxScope, Participant, RequestMailbox,
-    RequestStatus,
+    CollaborationOrigin, CollaborationProvenance, ExternalCards, MailboxScope, Participant,
+    RequestMailbox, RequestStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,8 @@ pub enum CollaborationAuditOperation {
     DecisionKeep,
     /// `decision_seen`: a person saw an FYI.
     DecisionSeen,
+    /// `person_cleanup_attested` for a question waiting outside Tend.
+    DecisionOutside,
     /// `decision_close_unanswerable`: a person closed unanswerable
     /// questions.
     DecisionCloseUnanswerable,
@@ -143,6 +145,10 @@ pub struct CollaborationAuditEntry {
     /// there, from which surface, through which controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via_fleet: Option<FleetVia>,
+    /// This daemon verified the hub's signature for `via_fleet`; without it,
+    /// `via_fleet` is only what the relay's caller said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested: Option<FleetAttested>,
     /// Audit-only route hint on a console decision read: the caller said it
     /// is `tend relay` answering a Fleet controller. Caller-declared and
     /// unverified (any local client can send it); it grants nothing, names
@@ -150,6 +156,12 @@ pub struct CollaborationAuditEntry {
     /// untagged, not proof of a local caller.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub decision_relay: bool,
+    /// Which external cards a console `decision_queue` read asked for,
+    /// `include` (the wire default) written out. Absent on every other
+    /// operation; on a `decision_queue` line, absent means unknown (written
+    /// before the field existed), never `include`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_filter: Option<ExternalCards>,
     /// Encoded daemon IPC response size, including its newline; not model tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<usize>,
@@ -224,8 +236,12 @@ pub struct CollaborationAuditContext {
     pub purpose: Option<crate::collaboration::LaunchPurpose>,
     pub release_reason: Option<String>,
     pub via_fleet: Option<FleetVia>,
+    /// See [`CollaborationAuditEntry::attested`].
+    pub attested: Option<FleetAttested>,
     /// See [`CollaborationAuditEntry::decision_relay`].
     pub decision_relay: bool,
+    /// See [`CollaborationAuditEntry::decision_filter`].
+    pub decision_filter: Option<ExternalCards>,
 }
 
 /// Where a Fleet decision came from (`docs/proposals/FLEET_UNANSWERABLE.md`).
@@ -242,6 +258,17 @@ pub struct FleetVia {
     /// label, which an operator may also use).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device: bool,
+}
+
+/// The hub signature a Fleet decision was verified under
+/// (`docs/design/fleet-person-cleanup.md`). Set only by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetAttested {
+    pub hub_node: crate::fleet::NodeId,
+    pub attestation_id: String,
+    pub credential: crate::collaboration::ApprovalCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 /// The surface a paired device's decisions carry (`ios`), on this host and
@@ -279,7 +306,9 @@ impl CollaborationAuditContext {
             purpose: None,
             release_reason: None,
             via_fleet: None,
+            attested: None,
             decision_relay: false,
+            decision_filter: None,
         }
     }
 
@@ -314,7 +343,9 @@ impl CollaborationAuditContext {
             purpose: self.purpose,
             release_reason: self.release_reason,
             via_fleet: self.via_fleet,
+            attested: self.attested,
             decision_relay: self.decision_relay,
+            decision_filter: self.decision_filter,
             response_bytes: None,
             request_bytes: None,
             response_body_bytes: None,
@@ -525,6 +556,7 @@ fn same_read(open: &CollaborationAuditEntry, entry: &CollaborationAuditEntry) ->
         && open.query_limit == entry.query_limit
         && open.via_fleet == entry.via_fleet
         && open.decision_relay == entry.decision_relay
+        && open.decision_filter == entry.decision_filter
         && open.ok == entry.ok
 }
 
@@ -917,6 +949,92 @@ mod tests {
         // Lines written before the hint existed read as untagged.
         let old: CollaborationAuditEntry = serde_json::from_value(plain).unwrap();
         assert!(!old.decision_relay);
+    }
+
+    /// Every filter a read can carry, and the unknown one of an old line.
+    const FILTERS: [Option<ExternalCards>; 5] = [
+        None,
+        Some(ExternalCards::Include),
+        Some(ExternalCards::Hide),
+        Some(ExternalCards::Only),
+        Some(ExternalCards::Ordinary),
+    ];
+
+    #[tokio::test]
+    async fn each_decision_filter_coalesces_and_counts_apart() {
+        let log = CollaborationAuditLog::in_memory();
+        // Interleaved polls; the filter at `index` is unchanged `index` times.
+        for second in 0..5_usize {
+            for (index, filter) in FILTERS.into_iter().enumerate() {
+                let at = t0() + time::Duration::seconds(i64::try_from(second).unwrap());
+                let mut read = console_read(at, 100, 10);
+                read.decision_filter = filter;
+                read.conditional_unchanged = Some(second < index);
+                log.append(read).await;
+            }
+        }
+        log.flush().await;
+        let entries = log.entries().await;
+        assert_eq!(entries.len(), FILTERS.len(), "{entries:?}");
+        for (index, filter) in FILTERS.into_iter().enumerate() {
+            let line = entries
+                .iter()
+                .find(|e| e.decision_filter == filter)
+                .unwrap();
+            assert_eq!(line.coalesced_reads, Some(5), "{filter:?}");
+            assert_eq!(line.conditional_samples, Some(5), "{filter:?}");
+            assert_eq!(line.conditional_hits, Some(index as u64), "{filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_read_shapes_stay_within_the_pending_bound() {
+        let log = CollaborationAuditLog::in_memory();
+        let mut appended = 0;
+        for limit in 1..=MAX_PENDING_CONSOLE_READS {
+            for filter in FILTERS {
+                let mut read = console_read(t0(), limit, 10);
+                read.decision_filter = filter;
+                log.append(read).await;
+                appended += 1;
+                assert!(log.pending_reads.lock().await.len() <= MAX_PENDING_CONSOLE_READS);
+            }
+        }
+        log.flush().await;
+        assert_eq!(log.entries().await.len(), appended, "no read is lost");
+    }
+
+    #[test]
+    fn decision_filter_is_additive_and_absent_stays_unknown() {
+        /// A reader built before the field: it must ignore the new key.
+        #[derive(Deserialize)]
+        struct OldReader {
+            operation: CollaborationAuditOperation,
+            ok: bool,
+        }
+        for (filter, wire) in [
+            (ExternalCards::Include, "include"),
+            (ExternalCards::Hide, "hide"),
+            (ExternalCards::Only, "only"),
+            (ExternalCards::Ordinary, "ordinary"),
+        ] {
+            let mut read = console_read(t0(), 100, 10);
+            read.decision_filter = Some(filter);
+            let encoded = serde_json::to_value(&read).unwrap();
+            assert_eq!(encoded["decision_filter"], serde_json::json!(wire));
+            let decoded: CollaborationAuditEntry = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded, read);
+            let old: OldReader = serde_json::from_value(encoded).unwrap();
+            assert_eq!(old.operation, CollaborationAuditOperation::DecisionQueue);
+            assert!(old.ok);
+        }
+        // A line without the key is unknown, not `include`, and is written
+        // back without it.
+        let old = serde_json::to_value(console_read(t0(), 100, 10)).unwrap();
+        assert!(old.get("decision_filter").is_none(), "{old}");
+        let decoded: CollaborationAuditEntry = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(decoded.decision_filter, None);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), old);
     }
 
     #[test]

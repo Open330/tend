@@ -2074,6 +2074,7 @@ async fn fleet_command_handler(
     if matches!(
         request.operation,
         FleetOperation::DecisionOutside { .. }
+            | FleetOperation::PersonCleanupAttested { .. }
             | FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
             | FleetOperation::DecisionSeen { .. }
@@ -4142,8 +4143,10 @@ mod tests {
             .id;
         let app = router(public_read_state("tok").with_collaboration(mailbox));
         let fragment = external[..12].to_owned();
-        // A made-up piece of the same shape.
-        let random = format!("{}{}", &external[..10], "0".repeat(2));
+        // A made-up piece of the same shape, whatever digits the real one has:
+        // they come from the clock, so a fixed ending matched now and then.
+        let other = if fragment.ends_with('0') { '1' } else { '0' };
+        let random = format!("{}{other}", &fragment[..11]);
         assert_ne!(fragment, random);
         let mut answers = Vec::new();
         for id in [&fragment, &random] {
@@ -9710,6 +9713,8 @@ mod tests {
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
             json!({ "kind": "decision_close_unanswerable", "close": { "items": [],
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
+            json!({ "kind": "person_cleanup_attested", "action": "{}",
+                "attestation": { "v": 1, "payload": "p", "sig": "s" } }),
         ] {
             let raw = call(
                 "/api/fleet/ctl/command".into(),
@@ -12621,6 +12626,7 @@ mod tests {
                 generation: 0,
                 waiting: None,
             },
+            None,
         )
         .await;
         assert!(

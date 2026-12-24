@@ -115,6 +115,8 @@ fn strip_added_nested(value: &mut serde_json::Value) {
 /// `truncated` from main's.
 /// (Provider approvals are attached after the bound, as on main.)
 fn main_len<T: Serialize>(item: &T) -> usize {
+    #[cfg(test)]
+    tests::count_work(|work| work.operator_sizes += 1);
     let Ok(mut value) = serde_json::to_value(item) else {
         return 0;
     };
@@ -135,6 +137,8 @@ fn bounded_by<T>(
     budget: usize,
     size: impl Fn(&T) -> usize,
 ) -> (Vec<T>, bool) {
+    #[cfg(test)]
+    tests::count_work(|work| work.widest_row = work.widest_row.max(std::mem::size_of::<T>()));
     let mut kept = Vec::new();
     let mut bytes = 0usize;
     for item in items {
@@ -383,6 +387,8 @@ pub fn keyed_digest(key: &[u8], message: &[u8]) -> String {
 /// none, from each one's serialized form as it stands now.
 fn attach_card_keys(items: &mut [PendingItem], key: &[u8; 32]) {
     use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    tests::count_work(|work| work.keyed += items.len());
     for item in items {
         let Ok(entry) = serde_json::to_value(&*item) else {
             continue;
@@ -857,16 +863,13 @@ pub async fn read_pending_for(
     operator: bool,
     external: ExternalCards,
 ) -> PendingQueue {
-    let views = read_pending_views(
-        reviews,
-        collaboration,
-        agents,
-        limit,
+    let read = PendingRead {
+        view: PendingView::One(external),
         operator,
-        external,
-        MAX_QUEUE_BYTES,
-    )
-    .await;
+        limit,
+        budget: MAX_QUEUE_BYTES,
+    };
+    let views = read_pending_views(reviews, collaboration, agents, read).await;
     views.device.unwrap_or(views.owner)
 }
 
@@ -882,30 +885,56 @@ pub async fn read_pending_both(
     agents: &[Agent],
     limit: usize,
 ) -> QueueViews {
-    read_pending_views(
-        reviews,
-        collaboration,
-        agents,
+    let read = PendingRead {
+        view: PendingView::OwnerAndDevice,
+        operator: true,
         limit,
-        true,
-        ExternalCards::Hide,
-        MAX_QUEUE_BYTES,
-    )
-    .await
+        budget: MAX_QUEUE_BYTES,
+    };
+    read_pending_views(reviews, collaboration, agents, read).await
 }
 
-/// The queue as the operator reads it and, for [`ExternalCards::Hide`],
-/// as a paired device does ([`QueueViews`]).
+/// Which pages one read builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingView {
+    /// One page: a paired device's for [`ExternalCards::Hide`] (only
+    /// `device` is filled), the operator's otherwise (only `owner`).
+    One(ExternalCards),
+    /// Without external cards, both pages and each one's counterpart items.
+    OwnerAndDevice,
+}
+
+/// What one read of the queue asks for.
+#[derive(Debug, Clone, Copy)]
+struct PendingRead {
+    view: PendingView,
+    /// Whether the reader may read human requests from every room.
+    operator: bool,
+    /// The most items on a page.
+    limit: usize,
+    /// The most serialized bytes on a page.
+    budget: usize,
+}
+
+/// Read the sources once and build the pages `read.view` names
+/// ([`QueueViews`]).
 #[allow(clippy::too_many_lines)] // three sources, then the device's view
 async fn read_pending_views(
     reviews: &crate::review::ReviewStore,
     collaboration: &crate::collaboration::CollaborationStore,
     agents: &[Agent],
-    limit: usize,
-    operator: bool,
-    external: ExternalCards,
-    budget: usize,
+    read: PendingRead,
 ) -> QueueViews {
+    let PendingRead {
+        view,
+        operator,
+        limit,
+        budget,
+    } = read;
+    let external = match view {
+        PendingView::One(external) => external,
+        PendingView::OwnerAndDevice => ExternalCards::Hide,
+    };
     let limit = limit.clamp(1, MAX_QUEUE_LIMIT);
     let mut unavailable = Vec::new();
     let mut truncated = false;
@@ -973,11 +1002,11 @@ async fn read_pending_views(
     // card keys attached to what was kept (neither enters its size). A
     // device's items are finished as it gets them (approvals, keys), then
     // bounded on what the device reads.
-    let candidates = |device_order: bool| {
+    let candidates = |reviews: Vec<ReviewItem>, device_order: bool| {
         queue_candidates(
             &human.requests,
             agents,
-            reviews.clone(),
+            reviews,
             &human.folded,
             device_order,
         )
@@ -996,20 +1025,47 @@ async fn read_pending_views(
         unavailable: unavailable.clone(),
         unanswerable_count: human.unanswerable_count,
     };
-    let (mut owner, owner_cut) = bounded_by(candidates(false).into_iter(), limit, budget, main_len);
-    finish(&mut owner);
+    let owner_page = |reviews: Vec<ReviewItem>| {
+        let (mut items, cut) = bounded_by(
+            candidates(reviews, false).into_iter(),
+            limit,
+            budget,
+            main_len,
+        );
+        finish(&mut items);
+        page(items, cut)
+    };
     if !device {
         return QueueViews {
-            owner: page(owner, owner_cut),
+            owner: owner_page(reviews),
             ..QueueViews::default()
         };
     }
     let shown = |item: &PendingItem| device_item(item, agents, &human.requests);
-    let owner_shown = owner.iter().map(shown).collect();
-    let mut device_items = candidates(true);
-    finish(&mut device_items);
-    let (pairs, device_cut) = bounded_by(
-        device_items.into_iter().map(|item| {
+    let device_candidates = |reviews: Vec<ReviewItem>| {
+        let mut items = candidates(reviews, true);
+        finish(&mut items);
+        items
+    };
+    if view != PendingView::OwnerAndDevice {
+        // Only what the device reads is kept: no stored counterpart.
+        let (items, cut) = bounded_by(
+            device_candidates(reviews)
+                .into_iter()
+                .map(|item| shown(&item)),
+            limit,
+            budget,
+            device_len,
+        );
+        return QueueViews {
+            device: Some(page(items, cut)),
+            ..QueueViews::default()
+        };
+    }
+    let owner = owner_page(reviews.clone());
+    let owner_shown = owner.items.iter().map(shown).collect();
+    let (pairs, cut) = bounded_by(
+        device_candidates(reviews).into_iter().map(|item| {
             let seen = shown(&item);
             (item, seen)
         }),
@@ -1019,9 +1075,9 @@ async fn read_pending_views(
     );
     let (device_stored, device_items): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     QueueViews {
-        owner: page(owner, owner_cut),
+        owner,
         owner_shown,
-        device: Some(page(device_items, device_cut)),
+        device: Some(page(device_items, cut)),
         device_stored,
     }
 }
@@ -1146,6 +1202,8 @@ fn device_item(
     agents: &[Agent],
     requests: &[CollaborationRequest],
 ) -> PendingItem {
+    #[cfg(test)]
+    tests::count_work(|work| work.projections += 1);
     let mut queue = PendingQueue {
         items: vec![item.clone()],
         ..PendingQueue::default()
@@ -1471,6 +1529,8 @@ fn queue_candidates(
     folded: &std::collections::HashMap<String, crate::collaboration::subject_check::Unanswerable>,
     device: bool,
 ) -> Vec<PendingItem> {
+    #[cfg(test)]
+    tests::count_work(|work| work.candidate_lists += 1);
     // A seen FYI is done with: it is listed in history, not here.
     let human: Vec<&CollaborationRequest> = human
         .iter()
@@ -1950,18 +2010,16 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                read_pending_views(
-                    &reviews,
-                    &collaboration,
-                    &[],
-                    10,
-                    true,
-                    ExternalCards::Hide,
+                let read = PendingRead {
+                    view: PendingView::OwnerAndDevice,
+                    operator: true,
+                    limit: 10,
                     budget,
-                )
-                .await
-                .device
-                .unwrap()
+                };
+                read_pending_views(&reviews, &collaboration, &[], read)
+                    .await
+                    .device
+                    .unwrap()
             }
         };
         let whole = read(0, MAX_QUEUE_BYTES).await;
@@ -2356,18 +2414,16 @@ mod tests {
         reviews: &crate::review::ReviewStore,
         collaboration: &crate::collaboration::CollaborationStore,
     ) -> Vec<PendingItem> {
-        read_pending_views(
-            reviews,
-            collaboration,
-            &[],
-            500,
-            true,
-            ExternalCards::Hide,
-            usize::MAX,
-        )
-        .await
-        .owner
-        .items
+        let read = PendingRead {
+            view: PendingView::OwnerAndDevice,
+            operator: true,
+            limit: 500,
+            budget: usize::MAX,
+        };
+        read_pending_views(reviews, collaboration, &[], read)
+            .await
+            .owner
+            .items
     }
 
     /// Reviews whose verification and decision evidence carry a check's
@@ -2747,6 +2803,243 @@ mod tests {
         assert_eq!(views.owner.items.len(), count + 3);
         assert!(!views.owner.truncated);
         assert!(main_bytes(&views.owner.items) <= MAX_QUEUE_BYTES);
+    }
+
+    /// What building a read's pages did on this thread.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct ReadWork {
+        /// Orderings of every candidate.
+        pub(super) candidate_lists: usize,
+        /// Items sized as the operator's page is.
+        pub(super) operator_sizes: usize,
+        /// Items rewritten for a device.
+        pub(super) projections: usize,
+        /// Items given card keys.
+        pub(super) keyed: usize,
+        /// Bytes of the widest row a page was collected in: a pair is
+        /// wider than an item.
+        pub(super) widest_row: usize,
+    }
+
+    thread_local! {
+        static READ_WORK: std::cell::Cell<ReadWork> = std::cell::Cell::default();
+    }
+
+    pub(super) fn count_work(add: impl FnOnce(&mut ReadWork)) {
+        READ_WORK.with(|cell| {
+            let mut work = cell.get();
+            add(&mut work);
+            cell.set(work);
+        });
+    }
+
+    /// Two ordinary questions (one naming an external row) and an external
+    /// participant's, two waits (one naming an external row, its hidden
+    /// moment the later), two reviews (one naming an external row).
+    #[cfg(feature = "dashboard")]
+    async fn mixed_sources() -> (
+        crate::review::ReviewStore,
+        std::sync::Arc<crate::collaboration::CollaborationStore>,
+        Vec<Agent>,
+    ) {
+        use crate::review::NewReview;
+        let collaboration = crate::collaboration::CollaborationStore::in_memory(
+            crate::collaboration::CollaborationOptions::default(),
+        );
+        for (session, body) in [
+            ("external:p1:e1", "Outside?"),
+            ("sess-a", "Merge xreq_0123456789abcdef?"),
+            ("sess-b", "Merge?"),
+        ] {
+            collaboration
+                .create(
+                    crate::collaboration::test_support::participant("%1", session),
+                    crate::collaboration::Participant::operator_console(),
+                    crate::collaboration::NewRequest {
+                        body: body.to_owned(),
+                        human_action: Some(crate::collaboration::HumanAction::Choice),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let reviews = crate::review::ReviewStore::in_memory();
+        filed_reviews(&reviews, 1).await;
+        reviews
+            .create(NewReview {
+                target: ReviewTarget::Session {
+                    provider: None,
+                    session_id: "named".into(),
+                },
+                summary: "after xreq_0123456789abcdef".into(),
+                anchor: None,
+                idempotency_key: None,
+                requested_by: ReviewActor {
+                    kind: ActorKind::Agent,
+                    label: None,
+                },
+                decision: None,
+            })
+            .await
+            .unwrap();
+        let mut woken = agent("single-woken", "waiting_input", "2026-12-14T00:00:00Z");
+        woken.state_entered_at = datetime!(2026-12-14 02:00 UTC);
+        woken.last_notification = Some("Can I proceed with xreq_0123456789abcdef?".into());
+        let mut plain = agent("single-plain", "waiting_input", "2026-12-14T00:00:00Z");
+        plain.state_entered_at = datetime!(2026-12-14 01:00 UTC);
+        (reviews, collaboration, vec![woken, plain])
+    }
+
+    /// A device's page read alone is, byte for byte and by its token, the
+    /// one read beside the operator's: at every limit and budget cut, with
+    /// provider approvals, and without the operator's scope (questions named
+    /// unavailable).
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn a_device_page_read_alone_equals_the_one_read_with_the_operators() {
+        let (reviews, collaboration, agents) = mixed_sources().await;
+        let _leases: Vec<_> = ["cat xreq_0123456789abcdef", "cargo test"]
+            .into_iter()
+            .map(|detail| {
+                crate::provider_approval::register(
+                    crate::event::AgentId {
+                        kind: crate::AgentKind::Codex,
+                        session_id: "single-plain".into(),
+                        surface: None,
+                        pane: Some("%single-plain".into()),
+                        tmux_socket: None,
+                        cwd: None,
+                    },
+                    "Bash".into(),
+                    detail.into(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let open = collaboration
+            .open_human_requests_folded_for(10, ExternalCards::Hide)
+            .await
+            .unwrap();
+        for operator in [true, false] {
+            for limit in [1, 3, 10] {
+                for budget in [1, 1500, MAX_QUEUE_BYTES] {
+                    let read = |view: PendingView| {
+                        let read = PendingRead {
+                            view,
+                            operator,
+                            limit,
+                            budget,
+                        };
+                        read_pending_views(&reviews, &collaboration, &agents, read)
+                    };
+                    let case = format!("{operator} {limit} {budget}");
+                    let alone = read(PendingView::One(ExternalCards::Hide)).await;
+                    assert!(alone.owner.items.is_empty(), "{case}");
+                    assert!(alone.owner_shown.is_empty(), "{case}");
+                    assert!(alone.device_stored.is_empty(), "{case}");
+                    let single = alone.device.unwrap();
+                    let views = read(PendingView::OwnerAndDevice).await;
+                    let both = views.device.unwrap();
+                    // Each stored item stays beside the one the device reads.
+                    let stored_as_shown: Vec<PendingItem> = views
+                        .device_stored
+                        .iter()
+                        .map(|item| device_item(item, &agents, &open.requests))
+                        .collect();
+                    assert_eq!(
+                        serde_json::to_string(&stored_as_shown).unwrap(),
+                        serde_json::to_string(&both.items).unwrap(),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        serde_json::to_string(&single).unwrap(),
+                        serde_json::to_string(&both).unwrap(),
+                        "{case}"
+                    );
+                    assert_eq!(queue_token(&single), queue_token(&both), "{case}");
+                    assert_eq!(single.unavailable.is_empty(), operator, "{case}");
+                    if budget == 1 {
+                        assert_eq!((single.items.len(), single.truncated), (1, true), "{case}");
+                    }
+                }
+            }
+        }
+        // The public reads, whole.
+        let single = read_pending_for(
+            &reviews,
+            &collaboration,
+            &agents,
+            10,
+            true,
+            ExternalCards::Hide,
+        )
+        .await;
+        let both = read_pending_both(&reviews, &collaboration, &agents, 10).await;
+        let text = serde_json::to_string(&single).unwrap();
+        assert_eq!(text, serde_json::to_string(&both.device.unwrap()).unwrap());
+        assert_eq!((single.items.len(), single.truncated), (6, false), "{text}");
+        assert!(text.contains("cargo test"), "{text}");
+        assert!(!text.contains("xreq_"), "{text}");
+        assert!(!text.contains("Outside?"), "{text}");
+        assert!(serde_json::to_string(&both.owner)
+            .unwrap()
+            .contains("xreq_0123456789abcdef"));
+    }
+
+    /// A device's read used to build both pages and drop the operator's: as
+    /// much work as [`read_pending_both`]. Alone it orders the candidates
+    /// once, never sizes for the operator, redacts and keys each item
+    /// once, and collects bare items, never pairs with a stored
+    /// counterpart. An operator's read redacts nothing.
+    #[cfg(feature = "dashboard")]
+    #[tokio::test]
+    async fn a_single_view_read_builds_only_that_view() {
+        let (reviews, collaboration, agents) = mixed_sources().await;
+        let item = std::mem::size_of::<PendingItem>();
+        READ_WORK.take();
+        let both = read_pending_both(&reviews, &collaboration, &agents, 10).await;
+        let both_work = READ_WORK.take();
+        assert_eq!(both.owner.items.len(), 6);
+        assert_eq!(both.owner_shown.len(), 6);
+        assert_eq!(both.device_stored.len(), 6);
+        assert_eq!(
+            both_work,
+            ReadWork {
+                candidate_lists: 2,
+                operator_sizes: 6,
+                projections: 12,
+                keyed: 12,
+                widest_row: std::mem::size_of::<(PendingItem, PendingItem)>(),
+            }
+        );
+        for (external, expected) in [
+            (
+                ExternalCards::Hide,
+                ReadWork {
+                    candidate_lists: 1,
+                    operator_sizes: 0,
+                    projections: 6,
+                    keyed: 6,
+                    widest_row: item,
+                },
+            ),
+            (
+                ExternalCards::Ordinary,
+                ReadWork {
+                    candidate_lists: 1,
+                    operator_sizes: 6,
+                    projections: 0,
+                    keyed: 6,
+                    widest_row: item,
+                },
+            ),
+        ] {
+            let read =
+                read_pending_for(&reviews, &collaboration, &agents, 10, true, external).await;
+            assert_eq!(read.items.len(), 6, "{external:?}");
+            assert_eq!(READ_WORK.take(), expected, "{external:?}");
+        }
     }
 
     fn review(id: &str, at: OffsetDateTime, decided: Option<OffsetDateTime>) -> ReviewItem {

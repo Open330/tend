@@ -2359,13 +2359,29 @@ async fn work_start_app_with(
     Router,
     Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
 ) {
+    let capabilities = [
+        crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY,
+        crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
+    ];
+    work_start_app_on(&capabilities, agents, followups).await
+}
+
+/// [`work_start_app_with`], the host advertising exactly `capabilities`.
+async fn work_start_app_on(
+    capabilities: &[&str],
+    agents: Value,
+    followups: bool,
+) -> (
+    Router,
+    Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
+) {
     use crate::fleet::{FleetCommandResult, FleetOperation};
     let store = Arc::new(crate::fleet::FleetStore::new());
     let now = "2026-11-16T00:00:00Z";
     let host: crate::fleet::FleetHostSnapshot = serde_json::from_value(json!({
         "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {}, "annotations": {},
         "mode": "control", "state": "online",
-        "capabilities": [crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY],
+        "capabilities": capabilities,
         "remote": {
             "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
             "agents": agents,
@@ -2389,7 +2405,10 @@ async fn work_start_app_with(
                                 {"name": "리뷰 \"two\" \\ é", "agents": []}
                             ],
                             "routes": [],
-                            "work_projects": ["/w/approved", "/w/프로젝트 \"q\""],
+                            "work_projects": [
+                                "/w/approved", "/w/프로젝트 \"q\"",
+                                "/r/kestrel-xreq_0123456789abcdef_8_x",
+                            ],
                         })
                         .to_string(),
                     );
@@ -2747,13 +2766,22 @@ async fn an_offered_sessions_title_is_classified_before_it_is_cut() {
     let now = "2026-12-21T11:00:00Z";
     let mut plain = agent_in("plain", "%3", "/w/tend", now);
     plain["ai_title"] = json!("Fix the login timeout");
+    plain["public_omit"] = json!([]);
+    // Private by its own host's word, and one that host never classified.
+    let mut private = agent_in("private", "%5", "/w/tend", now);
+    private["ai_title"] = json!("PRIVATE-START of a quarterly plan");
+    private["public_omit"] = json!(["ai_title"]);
+    let mut unlisted = agent_in("unlisted", "%6", "/w/tend", now);
+    unlisted["ai_title"] = json!("PRIVATE-START without a list");
     let mut woken = agent_in("woken", "%4", "/w/tend", now);
     woken["ai_title"] = json!(format!(
         "{}[tend:d1] @muse{}an update on your assignment.",
         "PRIVATE-START ".repeat(10),
         crate::collaboration::EXTERNAL_NOTICE_MARK
     ));
-    let (app, launched) = work_start_app_with(json!([plain, woken]), true).await;
+    woken["public_omit"] = json!([]);
+    let agents = json!([plain, woken, private, unlisted]);
+    let (app, launched) = work_start_app_with(agents, true).await;
     let operate = connect(&app, "", "operate").await;
     let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
     let content = content(&offered);
@@ -2765,8 +2793,72 @@ async fn an_offered_sessions_title_is_classified_before_it_is_cut() {
             .cloned()
     };
     assert_eq!(title("plain"), Some(json!("Fix the login timeout")));
-    assert_eq!(title("woken"), None);
+    for id in ["woken", "private", "unlisted"] {
+        assert_eq!(title(id), None, "{id}");
+    }
     assert!(!offered.to_string().contains("PRIVATE-START"), "{offered}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+}
+
+/// A host too old to classify its agents: the session is still offered, its
+/// title is not, whatever list its record carries.
+#[tokio::test]
+async fn an_older_hosts_session_is_offered_without_its_title() {
+    let mut agent = agent_in("s1", "%3", "/w/tend", "2026-12-21T11:00:00Z");
+    agent["ai_title"] = json!("Fix the login timeout");
+    agent["public_omit"] = json!([]);
+    let session = [crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY];
+    let (app, launched) = work_start_app_on(&session, json!([agent]), true).await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    let offered = content(&offered);
+    let sessions = offered["existing_sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{offered}");
+    assert_eq!(sessions[0]["session_id"], "s1");
+    assert!(sessions[0].get("title").is_none(), "{offered}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+}
+
+/// A folder named after an external participant's request, an agent's or a
+/// registered one, is never listed, found, suggested or started in.
+#[tokio::test]
+async fn a_folder_naming_an_external_request_stays_hidden() {
+    let now = "2026-12-21T11:00:00Z";
+    let hidden = "/w/kestrel-xreq_0123456789abcdef_9_x";
+    let (app, launched) = work_start_app_with(
+        json!([
+            agent_in("s1", "%3", hidden, now),
+            agent_in("s2", "%4", "/w/kestrel-app", now),
+        ]),
+        true,
+    )
+    .await;
+    let operate = connect(&app, "", "operate").await;
+    let found = tool(
+        &app,
+        &operate,
+        "list_work_options",
+        json!({"host": "mini", "query": "kestrel"}),
+    )
+    .await;
+    let options = content(&found);
+    assert_eq!(options["projects"], json!(["/w/kestrel-app"]), "{found}");
+    assert_eq!(options["projects_matched"], 1, "{found}");
+    // The two registered folders it may see and the ordinary agent's.
+    assert_eq!(options["projects_total"], 3, "{found}");
+    let refused = tool(&app, &operate, "start_work", start_args("/other/kestrel")).await;
+    assert_eq!(
+        content(&refused)["similar_projects"],
+        json!(["/w/kestrel-app"])
+    );
+    for answer in [&found, &refused] {
+        assert!(!answer.to_string().contains("xreq_"), "{answer}");
+    }
+    // Naming it starts nothing and confirms no session there.
+    let named = tool(&app, &operate, "start_work", start_args(hidden)).await;
+    let named = content(&named);
+    assert_eq!(named["status"], 400, "{named}");
+    assert!(named.get("existing_sessions").is_none(), "{named}");
     assert!(launched.lock().unwrap().is_empty(), "nothing started");
 }
 

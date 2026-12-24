@@ -468,7 +468,12 @@ preview it again. A bare id is declined at the generation read in the same
 run. `--older-than` leaves out FYIs (`tend review seen`) and tend's own items
 (`tend review cleanup`). It declines on this host only. A caller in an
 agent's pane or under an agent process is refused, and every decline goes
-in the collaboration audit.
+in the collaboration audit. That check looks only at the processes above the
+caller: over SSH an agent looks the same as you. On macOS a decline from an SSH
+session therefore needs a terminal (`ssh -t`), which an agent can open too; the
+actions that start work, allow a tool call or change trust are refused over SSH
+there. A command detached from its parent (`nohup … &`, a new `tmux` window)
+reads as yours.
 
 **Stale** offers a triage pass for Your turn cards after seven days without
 asker activity. Set `[review] stale_after_days` to a different positive

@@ -760,10 +760,15 @@ fn target(
     } else {
         agents.sort_by_key(|agent| std::cmp::Reverse(agent.last_activity_at));
     }
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for cwd in agents.iter().filter_map(|agent| agent.cwd.as_deref()) {
         let absolute = cwd.starts_with('/') || cwd.get(1..3) == Some(":\\");
-        if absolute && !cwd.contains("..") && !projects.iter().any(|p: &String| p == cwd) {
+        if absolute
+            && !cwd.contains("..")
+            && !hidden(cwd)
+            && !projects.iter().any(|p: &String| p == cwd)
+        {
             projects.push(cwd.to_owned());
         }
         if projects.len() == MAX_KNOWN_PROJECTS {
@@ -786,13 +791,27 @@ pub(in crate::dashboard) async fn local_projects(
     let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
     let host = snapshot.hosts.iter().find(|host| host.local)?;
     let mut resolved = target(&snapshot, &host.alias, false).ok()?;
-    include_approved_projects(state, &mut resolved, Vec::new());
+    include_approved_projects(state, &mut resolved, Vec::new(), false);
     Some((resolved.alias, resolved.projects))
+}
+
+/// Whether a folder's path names an external participant's request, which a
+/// device's Fleet answer leaves out ([`device_fleet`]): a device can neither
+/// find, be offered nor start work in it.
+fn hidden_folder(path: &str) -> bool {
+    crate::collaboration::redact::redact_text(path).is_some()
+        || crate::collaboration::holds_external_wake(path)
 }
 
 /// Put explicitly registered folders first while preserving discovered
 /// folders for existing installs. Remote registration comes from that host.
-fn include_approved_projects(state: &AppState, target: &mut Target, remote: Vec<String>) {
+/// For a paired device (`device`), none it may not see ([`hidden_folder`]).
+fn include_approved_projects(
+    state: &AppState,
+    target: &mut Target,
+    remote: Vec<String>,
+    device: bool,
+) {
     let approved: Vec<_> = if target.local {
         crate::config::DashboardTomlConfig::approved_work_projects(&state.config.work_projects)
             .take(MAX_KNOWN_PROJECTS)
@@ -800,12 +819,13 @@ fn include_approved_projects(state: &AppState, target: &mut Target, remote: Vec<
     } else {
         remote
     };
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for path in approved
         .into_iter()
         .chain(std::mem::take(&mut target.projects))
     {
-        if !projects.contains(&path) {
+        if !projects.contains(&path) && !hidden(&path) {
             projects.push(path);
         }
         if projects.len() == MAX_KNOWN_PROJECTS {
@@ -879,6 +899,7 @@ pub(super) async fn work_options(
         &state,
         &mut target,
         std::mem::take(&mut options.work_projects),
+        true,
     );
     let mut answer = json!({
         "allow_work_start": state.config.allow_work_start,
@@ -1171,6 +1192,7 @@ async fn prepare(
         state,
         &mut target,
         std::mem::take(&mut options.work_projects),
+        true,
     );
     if !target.projects.contains(&body.project) {
         *similar = similar_projects(&target.projects, &body.project);

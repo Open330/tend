@@ -291,7 +291,13 @@ async fn work_sessions(
                         ))
                     })
                     .collect();
-                session_works(&snapshot.agents, &panes)
+                session_works(
+                    snapshot
+                        .agents
+                        .iter()
+                        .filter_map(crate::state::Agent::live_pane_binding),
+                    &panes,
+                )
             })
             .unwrap_or_default()
     } else {
@@ -306,29 +312,31 @@ async fn work_sessions(
                 ))
             })
             .collect();
-        session_works(&state.store.snapshot().await, &panes)
+        // Read the registry after the scan, so its rows are never the older side.
+        let bindings = state.store.live_pane_bindings().await;
+        session_works(
+            bindings
+                .iter()
+                .map(|(session, pane, socket)| (session.as_str(), pane.as_str(), socket.as_str())),
+            &panes,
+        )
     }
 }
 
-fn session_works(
-    agents: &[crate::state::Agent],
+/// The Work of each live `(session, pane, tmux socket)` binding. A session
+/// bound to panes of different Works names none.
+fn session_works<'a>(
+    bindings: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
     panes: &HashMap<(String, String), WorkIdentity>,
 ) -> HashMap<String, WorkIdentity> {
     let mut sessions = HashMap::new();
-    for agent in agents
-        .iter()
-        .filter(|agent| agent.state != crate::event::AgentState::Stopped)
-    {
-        let (Some(pane), Some(socket)) = (agent.pane.as_deref(), agent.tmux_socket.as_deref())
-        else {
-            continue;
-        };
+    for (session, pane, socket) in bindings {
         let endpoint = crate::backend::pane_endpoint_identity(Some(pane), socket);
         let Some(work) = panes.get(&(endpoint, pane.to_owned())) else {
             continue;
         };
         sessions
-            .entry(agent.session_id.clone())
+            .entry(session.to_owned())
             .and_modify(|known| {
                 if *known != Some(work) {
                     *known = None;
@@ -401,7 +409,151 @@ pub(super) async fn assign_self(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{event::AgentState, state::Agent};
     use serde_json::json;
+
+    type Panes = HashMap<(String, String), WorkIdentity>;
+
+    fn row(session: &str, pane: &str, socket: &str, state: AgentState) -> Agent {
+        let mut agent = crate::work::tests::agent(pane, state);
+        agent.session_id = session.into();
+        agent.tmux_socket = Some(socket.into());
+        agent
+    }
+
+    fn panes(entries: &[(&str, &str, &str)]) -> Panes {
+        entries
+            .iter()
+            .map(|(socket, pane, work)| {
+                (
+                    ((*socket).to_owned(), (*pane).to_owned()),
+                    WorkIdentity::new("ws", *work),
+                )
+            })
+            .collect()
+    }
+
+    fn works(entries: &[(&str, &str)]) -> HashMap<String, WorkIdentity> {
+        entries
+            .iter()
+            .map(|(session, work)| ((*session).to_owned(), WorkIdentity::new("ws", *work)))
+            .collect()
+    }
+
+    /// The matching over full rows that the slim bindings replaced.
+    fn full_row_works(agents: &[Agent], panes: &Panes) -> HashMap<String, WorkIdentity> {
+        let mut sessions: HashMap<String, Option<WorkIdentity>> = HashMap::new();
+        for agent in agents {
+            if agent.state == AgentState::Stopped {
+                continue;
+            }
+            let (Some(pane), Some(socket)) = (&agent.pane, &agent.tmux_socket) else {
+                continue;
+            };
+            let endpoint = crate::backend::pane_endpoint_identity(Some(pane), socket);
+            let Some(work) = panes.get(&(endpoint, pane.clone())) else {
+                continue;
+            };
+            sessions
+                .entry(agent.session_id.clone())
+                .and_modify(|known| {
+                    if known.as_ref() != Some(work) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(work.clone()));
+        }
+        sessions
+            .into_iter()
+            .filter_map(|(session, work)| Some((session, work?)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn slim_local_bindings_match_the_full_snapshot() {
+        let panes = panes(&[
+            ("default", "%1", "one"),
+            ("other", "%1", "two"),
+            ("/run/a/rmux", "rmux:%1", "three"),
+        ]);
+        let mut rows = vec![
+            row("starting", "%1", "default", AgentState::Starting),
+            row("working", "%1", "default", AgentState::Working),
+            row("idle", "%1", "default", AgentState::Idle),
+            row("input", "%1", "default", AgentState::WaitingInput),
+            row("choice", "%1", "default", AgentState::WaitingChoice),
+            row("error", "%1", "default", AgentState::Error),
+            row("stopped", "%1", "default", AgentState::Stopped),
+            // tmux matches by socket name, rmux only by its exact path.
+            row("full-path", "%1", "/tmp/tmux-1/other", AgentState::Working),
+            row("rmux", "rmux:%1", "/run/a/rmux", AgentState::Idle),
+            row("rmux-elsewhere", "rmux:%1", "/run/b/rmux", AgentState::Idle),
+            row("wrong-socket", "%1", "third", AgentState::Working),
+            row("wrong-pane", "%9", "default", AgentState::Working),
+            row("no-pane", "%1", "default", AgentState::Working),
+            row("no-socket", "%1", "default", AgentState::Working),
+        ];
+        for agent in &mut rows {
+            match agent.session_id.as_str() {
+                "no-pane" => agent.pane = None,
+                "no-socket" => agent.tmux_socket = None,
+                _ => {}
+            }
+        }
+        let store = crate::state::Store::default();
+        store.hydrate(rows).await;
+
+        let bindings = store.live_pane_bindings().await;
+        for left_out in ["stopped", "no-pane", "no-socket"] {
+            assert!(bindings.iter().all(|(session, ..)| session != left_out));
+        }
+        let slim = session_works(
+            bindings
+                .iter()
+                .map(|(session, pane, socket)| (session.as_str(), pane.as_str(), socket.as_str())),
+            &panes,
+        );
+        assert_eq!(
+            slim,
+            works(&[
+                ("starting", "one"),
+                ("working", "one"),
+                ("idle", "one"),
+                ("input", "one"),
+                ("choice", "one"),
+                ("error", "one"),
+                ("full-path", "two"),
+                ("rmux", "three"),
+            ])
+        );
+        assert_eq!(slim, full_row_works(&store.snapshot().await, &panes));
+    }
+
+    #[test]
+    fn conflicting_bindings_name_no_work_in_any_order() {
+        let panes = panes(&[
+            ("default", "%1", "one"),
+            ("default", "%2", "one"),
+            ("default", "%3", "two"),
+        ]);
+        let mut rows = vec![
+            row("agreeing", "%1", "default", AgentState::Working),
+            row("agreeing", "%2", "default", AgentState::Idle),
+            row("conflict", "%1", "default", AgentState::Working),
+            row("conflict", "%3", "default", AgentState::Working),
+            row("conflict", "%1", "default", AgentState::Idle),
+            // Neither a stopped row nor an unmanaged pane is a conflict.
+            row("moved", "%1", "default", AgentState::Stopped),
+            row("moved", "%3", "default", AgentState::Working),
+            row("moved", "%9", "default", AgentState::Working),
+        ];
+        for _ in 0..2 {
+            let slim = session_works(rows.iter().filter_map(Agent::live_pane_binding), &panes);
+            assert_eq!(slim, works(&[("agreeing", "one"), ("moved", "two")]));
+            assert_eq!(slim, full_row_works(&rows, &panes));
+            rows.reverse();
+        }
+    }
 
     #[test]
     fn pairing_uses_exact_issuer_and_subject_even_when_display_names_overlap() {
