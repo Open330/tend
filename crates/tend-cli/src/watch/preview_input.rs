@@ -168,7 +168,7 @@ pub(super) fn handle_preview_event(code: KeyCode, app: &mut App) -> Action {
     }
 
     match code {
-        KeyCode::Char('q' | 'p' | 'o') | KeyCode::Esc => Action::ClosePreview,
+        KeyCode::Char('o'..='q') | KeyCode::Esc => Action::ClosePreview,
         KeyCode::Char('f') => Action::TogglePreviewMode,
         KeyCode::Char('c') => Action::TogglePreviewContent,
         KeyCode::Char('r') => Action::Refresh,
