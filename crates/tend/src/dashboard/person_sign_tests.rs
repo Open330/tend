@@ -25,6 +25,8 @@ struct Rig {
     remote: Arc<CollaborationStore>,
     /// What the host was asked to do, reads left out.
     sent: Arc<Mutex<Vec<&'static str>>>,
+    /// Ids of the signatures the host verified.
+    ids: Arc<Mutex<Vec<String>>>,
     dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
@@ -35,6 +37,7 @@ async fn answer(
     paths: &TrustPaths,
     used: &person::SpentIds,
     sent: &Mutex<Vec<&'static str>>,
+    ids: &Mutex<Vec<String>>,
 ) -> Result<FleetCommandResult, String> {
     let note = |what| sent.lock().unwrap().push(what);
     match operation {
@@ -68,6 +71,7 @@ async fn answer(
             note("signed");
             let now = time::OffsetDateTime::now_utc();
             let claims = oa::verify_person(&attestation, paths, now)?;
+            ids.lock().unwrap().push(claims.jti.clone());
             let action = person::check(&claims, &action)?;
             used.spend(&claims, now)?;
             let by = Some(claims.actor.clone());
@@ -134,19 +138,25 @@ async fn rig(capable: bool, trusted: bool) -> Rig {
     let remote = CollaborationStore::in_memory(CollaborationOptions::default());
     let sent: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let (host_store, log) = (Arc::clone(&remote), Arc::clone(&sent));
+    let ids: Arc<Mutex<Vec<String>>> = Arc::default();
+    let verified = Arc::clone(&ids);
     let used = person::SpentIds::new(time::OffsetDateTime::now_utc());
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
-            let result = answer(command.operation, &host_store, &paths, &used, &log).await;
+            let operation = command.operation;
+            let result = answer(operation, &host_store, &paths, &used, &log, &verified).await;
             let _ = command.reply.send(result);
         }
     });
-    let mut state = super::devices::followup_tests::app_state(config(true), runtime, None, None);
+    let audit = hub_dir.path().join("decisions.jsonl");
+    let mut state =
+        super::devices::followup_tests::app_state(config(true), runtime, Some(audit), None);
     state.owner_trust = Some(Arc::new(hub));
     Rig {
         state,
         remote,
         sent,
+        ids,
         dirs: (hub_dir, host_dir),
     }
 }
@@ -186,6 +196,44 @@ impl Rig {
         self.post(bearer, "/api/decisions/seen", &body).await
     }
 
+    /// Set the question `id` aside for a day, as the page does.
+    async fn wait_outside(&self, bearer: &str, id: &str) -> (StatusCode, String) {
+        let board = super::home::scoped_board(&self.state, 100, "owner", false, None).await;
+        let card = crate::home_board::cards(&board, "needs_you")
+            .find(|card| card["entry"]["request_id"] == id)
+            .unwrap_or_else(|| panic!("no card for {id}: {board}"));
+        let recheck = (time::OffsetDateTime::now_utc() + Duration::from_secs(86_400))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let change = json!({"authority": card["authority"],
+            "generation": card["entry"]["generation"],
+            "waiting": {"note": "asked the vendor", "recheck_at": recheck}});
+        self.post(bearer, "/api/decisions/outside", &change).await
+    }
+
+    async fn waits_outside(&self, id: &str) -> bool {
+        let console = Participant::operator_console();
+        let row = self.remote.peek_for(&console, id).await.unwrap();
+        row.waiting_outside(time::OffsetDateTime::now_utc())
+    }
+
+    /// This dashboard's own audit entries for `action`.
+    fn audited(&self, action: &str) -> Vec<Value> {
+        let path = self.dirs.0.path().join("decisions.jsonl");
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["action"] == action)
+            .collect()
+    }
+
+    async fn node(&self) -> NodeId {
+        let fleet = self.state.fleet.as_ref().unwrap();
+        let host = fleet.store.host_snapshot("mac").await.unwrap();
+        host.node_id.unwrap()
+    }
+
     async fn status(&self, id: &str) -> RequestStatus {
         let console = Participant::operator_console();
         self.remote.peek_for(&console, id).await.unwrap().status
@@ -208,6 +256,12 @@ async fn seen_is_signed_for_a_host_that_trusts_this_dashboard() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(rig.sent(), ["signed"]);
     assert_eq!(rig.status(&id).await, RequestStatus::Completed);
+    // Both ends name the same signature.
+    let entry = rig.audited("seen").pop().unwrap();
+    assert_eq!(entry["id"], id.as_str());
+    let verified = rig.ids.lock().unwrap().last().cloned();
+    assert_eq!(entry["attestation_id"].as_str(), verified.as_deref());
+    assert!(verified.is_some());
 
     // A phone that may only decide clears an FYI too, as on its own host.
     let app = router(rig.state.clone());
@@ -223,23 +277,21 @@ async fn seen_is_signed_for_a_host_that_trusts_this_dashboard() {
 async fn waiting_outside_is_signed_for_a_host_that_trusts_this_dashboard() {
     let rig = rig(true, true).await;
     let id = rig.card(false).await;
-    let board = super::home::scoped_board(&rig.state, 100, "owner", false, None).await;
-    let card = crate::home_board::cards(&board, "needs_you")
-        .find(|card| card["entry"]["request_id"] == id.as_str())
-        .unwrap_or_else(|| panic!("no card for {id}: {board}"));
-    let recheck = (time::OffsetDateTime::now_utc() + Duration::from_secs(86_400))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    let change = json!({"authority": card["authority"], "generation": card["entry"]["generation"],
-        "waiting": {"note": "asked the vendor", "recheck_at": recheck}});
-    let (status, body) = rig
-        .post(&rig.operator(), "/api/decisions/outside", &change)
-        .await;
+    let (status, body) = rig.wait_outside(&rig.operator(), &id).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(rig.sent(), ["signed"]);
-    let console = Participant::operator_console();
-    let row = rig.remote.peek_for(&console, &id).await.unwrap();
-    assert!(row.waiting_outside(time::OffsetDateTime::now_utc()));
+    assert!(rig.waits_outside(&id).await);
+
+    let entries = rig.audited("outside");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let entry = &entries[0];
+    assert_eq!(entry["id"], id.as_str());
+    assert_eq!(entry["by"], "web:token");
+    assert_eq!(entry["host"], "mac");
+    assert_eq!(entry["status"], 204);
+    let verified = rig.ids.lock().unwrap().clone();
+    assert_eq!(entry["attestation_id"], verified[0].as_str());
+    assert!(!entry.to_string().contains("vendor"), "{entry}");
 }
 
 #[tokio::test]
@@ -251,6 +303,8 @@ async fn an_untrusting_or_older_host_gets_the_plain_request() {
     assert!(body.contains("tend fleet trust-hub add"), "{body}");
     // It looked once more before giving up on a signature.
     assert_eq!(untrusting.sent(), ["refresh", "plain"]);
+    let entry = untrusting.audited("seen").pop().unwrap();
+    assert!(entry.get("attestation_id").is_none(), "{entry}");
     assert_eq!(untrusting.status(&id).await, RequestStatus::Queued);
 
     let older = rig(false, true).await;
@@ -274,6 +328,62 @@ async fn a_refused_signature_is_not_retried_unsigned() {
     assert!(body.contains("does not trust hub"), "{body}");
     assert_eq!(rig.sent(), ["signed"]);
     assert_eq!(rig.status(&id).await, RequestStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_refused_waiting_outside_is_not_retried_unsigned() {
+    let rig = rig(true, true).await;
+    let id = rig.card(false).await;
+    let trusted = rig.dirs.1.path().join("trusted-hubs.json");
+    oa::TrustedHubs::default().save(&trusted).unwrap();
+    let (status, body) = rig.wait_outside(&rig.operator(), &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("does not trust hub"), "{body}");
+    assert_eq!(rig.sent(), ["signed"]);
+    assert!(!rig.waits_outside(&id).await);
+    // The attempt is in this dashboard's audit with its signature's id.
+    let entry = rig.audited("outside").pop().unwrap();
+    assert_eq!(entry["status"], 409);
+    assert!(entry["attestation_id"].is_string(), "{entry}");
+}
+
+/// The signature is for the machine the card was found on, and never for this
+/// dashboard's own.
+#[tokio::test]
+async fn an_alias_that_moved_is_never_signed_for() {
+    use super::person_sign::{send, Attempt};
+    let rig = rig(true, true).await;
+    let mut headers = HeaderMap::new();
+    let bearer = format!("Bearer {}", rig.operator());
+    headers.insert(header::AUTHORIZATION, bearer.parse().unwrap());
+    let signer = Signer::of(&rig.state, &headers, None);
+    assert!(signer.is_some());
+    let action = person::PersonAction::Seen {
+        request_id: rig.card(true).await,
+        surface: "web".into(),
+    };
+    let before = NodeId::generate();
+    let attempt = send(&rig.state, "mac", Some(&before), &action, signer.as_ref()).await;
+    let Attempt::Signed {
+        attestation_id: None,
+        sent: Err(error),
+    } = attempt
+    else {
+        panic!("a moved alias was signed for");
+    };
+    assert!(error.contains("another machine"), "{error}");
+
+    let paths = rig.state.owner_trust.as_deref().unwrap();
+    let own = crate::fleet::load_or_create_node_id(&paths.node_id).unwrap();
+    let fleet = rig.state.fleet.as_ref().unwrap();
+    let node = own.clone();
+    fleet
+        .store
+        .mutate_host("mac", move |host| host.node_id = Some(node))
+        .await;
+    let attempt = send(&rig.state, "mac", Some(&own), &action, signer.as_ref()).await;
+    assert!(matches!(attempt, Attempt::Plain { untrusted: false }));
+    assert!(rig.sent().is_empty());
 }
 
 #[tokio::test]
@@ -314,8 +424,14 @@ async fn nobody_signs_without_a_person() {
         request_id: fyi.clone(),
         surface: "ios".into(),
     };
-    let attempt = super::person_sign::send(&rig.state, "mac", &action, signer.as_ref()).await;
-    let super::person_sign::Attempt::Signed(Err(error)) = attempt else {
+    let node = rig.node().await;
+    let attempt =
+        super::person_sign::send(&rig.state, "mac", Some(&node), &action, signer.as_ref()).await;
+    let super::person_sign::Attempt::Signed {
+        attestation_id: None,
+        sent: Err(error),
+    } = attempt
+    else {
         panic!("a removed device was signed for");
     };
     assert!(error.contains("no longer paired"), "{error}");

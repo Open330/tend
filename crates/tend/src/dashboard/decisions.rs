@@ -3343,6 +3343,7 @@ pub(super) async fn seen_handler(
     let surface = if device.is_some() { "ios" } else { "web" };
     let hosts = fleet_hosts(&state).await;
     let remote = remote_alias(seen.host.as_deref(), &hosts);
+    let mut attestation_id = None;
     let result: Result<crate::collaboration::fyi::SeenOutcome, (StatusCode, String)> = match remote
     {
         Some(alias) if device.is_some() && !device_host(&hosts, alias) => {
@@ -3363,6 +3364,7 @@ pub(super) async fn seen_handler(
                     &seen.request_id,
                     &decider,
                     signer.as_ref(),
+                    &mut attestation_id,
                 )
                 .await
                 .map_err(|refused| {
@@ -3389,15 +3391,15 @@ pub(super) async fn seen_handler(
         Ok(_) => (StatusCode::OK, "seen".to_owned()),
         Err((code, message)) => (*code, message.clone()),
     };
-    audit(
-        state.decision_audit.as_ref(),
-        json!({
-            "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
-            "by": by, "account": account, "action": "seen", "id": seen.request_id,
-            "host": remote, "outcome": outcome, "status": code.as_u16(),
-        }),
-    )
-    .await;
+    let mut entry = json!({
+        "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+        "by": by, "account": account, "action": "seen", "id": seen.request_id,
+        "host": remote, "outcome": outcome, "status": code.as_u16(),
+    });
+    if let Some(id) = attestation_id {
+        entry["attestation_id"] = json!(id);
+    }
+    audit(state.decision_audit.as_ref(), entry).await;
     match result {
         Ok(seen) => Json(seen).into_response(),
         Err(_) => error(code, outcome),
@@ -3405,7 +3407,8 @@ pub(super) async fn seen_handler(
 }
 
 /// Seen for a card `alias` holds: signed where that host takes this
-/// dashboard's word for who is asking, else the plain request.
+/// dashboard's word for who is asking, else the plain request. A signature's
+/// id is left in `attestation`, however the request ended.
 async fn seen_on_host(
     state: &AppState,
     hosts: &[crate::fleet::FleetHostSnapshot],
@@ -3413,6 +3416,7 @@ async fn seen_on_host(
     id: &str,
     decider: &crate::fleet_decisions::Decider<'_>,
     signer: Option<&super::person_sign::Signer>,
+    attestation: &mut Option<String>,
 ) -> Result<crate::collaboration::fyi::SeenOutcome, crate::fleet_decisions::Refusal> {
     use super::person_sign::{send, with_trust_hint, Attempt};
     use crate::fleet_decisions::{seen_host, seen_remote, seen_result, Refusal};
@@ -3424,11 +3428,19 @@ async fn seen_on_host(
         request_id: id.to_owned(),
         surface: decider.surface.to_owned(),
     };
-    let untrusted = match send(state, alias, &action, signer).await {
-        Attempt::Signed(sent) => {
+    let node = hosts
+        .iter()
+        .find(|host| host.alias == alias && !host.local)
+        .and_then(|host| host.node_id.as_ref());
+    let untrusted = match send(state, alias, node, &action, signer).await {
+        Attempt::Signed {
+            attestation_id,
+            sent,
+        } => {
+            *attestation = attestation_id;
             return sent
                 .map_err(|error| Refusal::BadGateway(format!("{alias}: {error}")))
-                .and_then(|result| seen_result(*result, alias, id))
+                .and_then(|result| seen_result(*result, alias, id));
         }
         Attempt::Plain { untrusted } => untrusted,
     };

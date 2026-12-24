@@ -22,6 +22,8 @@ use axum::http::HeaderMap;
 pub(crate) struct Signer {
     credential: ApprovalCredential,
     actor: String,
+    /// Who that is in this dashboard's own decision audit.
+    account: serde_json::Value,
     device_id: Option<String>,
 }
 
@@ -42,12 +44,18 @@ impl Signer {
                 OperatorAuth::Bearer => ApprovalCredential::OperatorToken,
             },
         };
-        let (actor, _) = super::decisions::operator_identity(state, headers, device);
+        let (actor, account) = super::decisions::operator_identity(state, headers, device);
         Some(Self {
             credential,
             actor,
+            account,
             device_id: device.map(|device| device.id.clone()),
         })
+    }
+
+    /// `by` and `account` of this person's audit entries here.
+    pub(super) fn audited(&self) -> (&str, &serde_json::Value) {
+        (&self.actor, &self.account)
     }
 }
 
@@ -56,9 +64,14 @@ pub(super) enum Attempt {
     /// Not signed: send the plain request, as before. `untrusted`: the host
     /// could verify a signature but does not trust this dashboard.
     Plain { untrusted: bool },
-    /// Signed; the host's answer is final. A refusal is never retried
-    /// unsigned.
-    Signed(Result<Box<FleetCommandResult>, String>),
+    /// Final: signed, and what the host answered, or refused here before
+    /// anything was signed or sent (no `attestation_id`). A refusal is never
+    /// retried unsigned.
+    Signed {
+        /// The signature's id, which the host audits too.
+        attestation_id: Option<String>,
+        sent: Result<Box<FleetCommandResult>, String>,
+    },
 }
 
 /// What to add when an untrusting host refused the plain request because it
@@ -87,17 +100,27 @@ fn host_of<'a>(
     Some((host, host.node_id.clone()?))
 }
 
+/// Refused here: nothing was signed or sent.
+fn refused(error: String) -> Attempt {
+    Attempt::Signed {
+        attestation_id: None,
+        sent: Err(error),
+    }
+}
+
 /// Send `action` to `alias` under this dashboard's signature, if that host
-/// verifies one and trusts this dashboard.
+/// verifies one and trusts this dashboard. `node` is the machine the card was
+/// found on: an alias that has moved to another one is never signed for.
 pub(super) async fn send(
     state: &AppState,
     alias: &str,
+    node: Option<&NodeId>,
     action: &PersonAction,
     signer: Option<&Signer>,
 ) -> Attempt {
     let plain = Attempt::Plain { untrusted: false };
-    let (Some(signer), Some(fleet), Some(paths)) =
-        (signer, &state.fleet, state.owner_trust.as_deref())
+    let (Some(signer), Some(fleet), Some(paths), Some(node)) =
+        (signer, &state.fleet, state.owner_trust.as_deref(), node)
     else {
         return plain;
     };
@@ -105,9 +128,19 @@ pub(super) async fn send(
     let Some((host, audience)) = host_of(&hosts, alias) else {
         return plain;
     };
+    if audience != *node {
+        return refused(format!(
+            "{alias} is another machine now; refresh Your turn. Nothing was sent"
+        ));
+    }
     let Ok(hub) = crate::fleet::load_or_create_node_id(&paths.node_id) else {
         return plain;
     };
+    // A host never takes its own key for a person (`verify_person`). Fleet
+    // does not connect this node to itself; this keeps it so here.
+    if audience == hub {
+        return plain;
+    }
     if !host.trusted_hubs.contains(&hub) {
         // The host's trust list may be newer than its last snapshot here.
         let _ = fleet
@@ -129,12 +162,13 @@ pub(super) async fn send(
         return plain;
     };
     let text = action.encode();
+    let jti = uuid::Uuid::new_v4().to_string();
     let claims = |device: Option<&Device>| {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         PersonClaims {
             v: oa::VERSION,
             op: PersonOp::Cleanup,
-            jti: uuid::Uuid::new_v4().to_string(),
+            jti: jti.clone(),
             issuer_node: hub.clone(),
             issuer_label: crate::fleet::local_hostname().unwrap_or_else(|| "this dashboard".into()),
             audience_node: audience.clone(),
@@ -155,26 +189,26 @@ pub(super) async fn send(
                 .devices
                 .attest(id, |device| Some(key.sign_person(&claims(Some(device)))))
             else {
-                return Attempt::Signed(Err(
-                    "this device is no longer paired; nothing was recorded".into(),
-                ));
+                return refused("this device is no longer paired; nothing was recorded".into());
             };
             attestation
         }
         None => key.sign_person(&claims(None)),
     };
-    Attempt::Signed(
-        fleet
-            .execute_on_node(
-                alias.to_owned(),
-                audience,
-                FleetOperation::PersonCleanupAttested {
-                    action: text,
-                    attestation,
-                },
-                FLEET_WRITE_TIMEOUT,
-            )
-            .await
-            .map(Box::new),
-    )
+    let sent = fleet
+        .execute_on_node(
+            alias.to_owned(),
+            audience,
+            FleetOperation::PersonCleanupAttested {
+                action: text,
+                attestation,
+            },
+            FLEET_WRITE_TIMEOUT,
+        )
+        .await
+        .map(Box::new);
+    Attempt::Signed {
+        attestation_id: Some(jti),
+        sent,
+    }
 }

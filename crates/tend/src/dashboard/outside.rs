@@ -112,8 +112,18 @@ async fn set_card(
             generation: request.generation,
             waiting: request.waiting.clone(),
         };
-        let untrusted = match person_sign::send(state, host, &whole, signer).await {
-            person_sign::Attempt::Signed(sent) => return accepted(*sent?),
+        let attempt = person_sign::send(state, host, Some(&node_id), &whole, signer).await;
+        let untrusted = match attempt {
+            person_sign::Attempt::Signed {
+                attestation_id,
+                sent,
+            } => {
+                let result = sent.and_then(|reply| accepted(*reply));
+                if let (Some(attestation), Some(signer)) = (attestation_id, signer) {
+                    audit_signed(state, host, &whole, signer, &attestation, &result).await;
+                }
+                return result;
+            }
             person_sign::Attempt::Plain { untrusted } => untrusted,
         };
         let action = OnHost {
@@ -133,6 +143,42 @@ async fn set_card(
         accepted(reply)?;
     }
     Ok(())
+}
+
+/// One line for a signed change, in the shape of a Seen's. Only that there is
+/// a note is said, not the note.
+async fn audit_signed(
+    state: &AppState,
+    host: &str,
+    action: &PersonAction,
+    signer: &person_sign::Signer,
+    attestation_id: &str,
+    result: &Result<(), String>,
+) {
+    let (by, account) = signer.audited();
+    let (generation, waiting) = match action {
+        PersonAction::Outside {
+            generation,
+            waiting,
+            ..
+        } => (Some(*generation), waiting.is_some()),
+        PersonAction::Seen { .. } => (None, false),
+    };
+    let (outcome, status) = match result {
+        Ok(()) if waiting => ("waiting outside", StatusCode::NO_CONTENT),
+        Ok(()) => ("brought back", StatusCode::NO_CONTENT),
+        Err(error) => (error.as_str(), StatusCode::CONFLICT),
+    };
+    super::decisions::audit(
+        state.decision_audit.as_ref(),
+        json!({
+            "at": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),
+            "by": by, "account": account, "action": "outside", "id": action.request_id(),
+            "host": host, "generation": generation, "waiting": waiting,
+            "outcome": outcome, "status": status.as_u16(), "attestation_id": attestation_id,
+        }),
+    )
+    .await;
 }
 
 fn accepted(reply: crate::fleet::FleetCommandResult) -> Result<(), String> {
