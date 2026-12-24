@@ -637,6 +637,209 @@ async fn send_prompt_state_gate_refuses_a_busy_target_unless_forced() {
     handle.await.unwrap();
 }
 
+/// A socket name no real server on the test machine has.
+const FAILED_SOCKET: &str = "tend-failed-turn";
+
+/// Rows that read `error`: %1 a Claude whose turn failed (returned), %2 a
+/// Codex, %3 a Claude only seen on screen to fail, %4 one at its usage limit.
+async fn failed_rows(store: &Store) -> AgentId {
+    use crate::NotificationLevel;
+    let id = |kind, session: &str, pane: &str| AgentId {
+        kind,
+        session_id: session.into(),
+        surface: None,
+        pane: Some(pane.into()),
+        tmux_socket: Some(FAILED_SOCKET.into()),
+        cwd: None,
+    };
+    let failed = |id| AgentEvent::NotificationFired {
+        id,
+        level: NotificationLevel::Error,
+        message: "API Error: Can't reach the API server (ENOTFOUND)".into(),
+        at: OffsetDateTime::now_utc(),
+    };
+    let claude = id(AgentKind::ClaudeCode, "stopped", "%1");
+    store.apply(&failed(claude.clone())).await;
+    // Claude's idle reminder follows a minute later and changes nothing.
+    store
+        .apply(&AgentEvent::NotificationFired {
+            id: claude.clone(),
+            level: NotificationLevel::Info,
+            message: "Claude is waiting for your input".into(),
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    let codex = id(AgentKind::Codex, "codex", "%2");
+    store.apply(&failed(codex)).await;
+    let guessed = id(AgentKind::ClaudeCode, "guessed", "%3");
+    store
+        .apply_observed(&failed(guessed), crate::provenance::StateSource::Screen)
+        .await;
+    let limited = id(AgentKind::ClaudeCode, "limited", "%4");
+    store
+        .apply(&AgentEvent::RateLimited {
+            id: limited,
+            scope: crate::event::RateLimitScope::FiveHour,
+            resets_at: None,
+            source: crate::event::RateLimitSource::StopFailure,
+            message: None,
+            at: OffsetDateTime::now_utc(),
+        })
+        .await;
+    claude
+}
+
+/// A Claude whose turn ended on an API error waits for a message, so a gated
+/// send reaches it; a draft, a retry, a new turn, a usage limit, another
+/// provider or another source of the error does not pass for that.
+#[tokio::test]
+async fn a_gated_prompt_reaches_a_claude_stopped_on_an_api_error() {
+    use crate::agent_tui::stopped_on_error::tests::{draft_screen, stopped_screen};
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-send-error.sock");
+    let store = Store::shared();
+    let claude = failed_rows(&store).await;
+    let (backend, sends) = RecordingBackend::new(HostKind::Tmux, true);
+    let (tx, handle) = serve(&sock, store.clone(), vec![backend.clone()]).await;
+    let client = Client::new(sock);
+    let send = |pane: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .send_prompt_with_gate(
+                    pane,
+                    "continue",
+                    true,
+                    Some(FAILED_SOCKET),
+                    None,
+                    Some(false),
+                    None,
+                )
+                .await
+                .map_err(|error| error.to_string())
+        }
+    };
+
+    for (screens, why) in [
+        (vec!["$ ".into()], "does not show it waiting"),
+        (vec![draft_screen()], "unsent text"),
+        // The second read finds that the pane has moved on.
+        (vec![stopped_screen(), "$ ".into()], "does not show it"),
+        (vec![stopped_screen(), draft_screen()], "unsent text"),
+    ] {
+        backend.show(&screens);
+        let refused = send("%1").await.unwrap_err();
+        assert!(refused.contains("target_not_idle"), "{refused}");
+        assert!(refused.contains(why), "{refused}");
+    }
+    backend.show(&[stopped_screen()]);
+    for pane in ["%2", "%3", "%4"] {
+        let refused = send(pane).await.unwrap_err();
+        assert!(refused.contains("target_not_idle"), "{pane}: {refused}");
+    }
+    assert!(sends.lock().unwrap().is_empty(), "nothing typed so far");
+
+    send("%1").await.expect("a stopped Claude takes the prompt");
+    assert_eq!(
+        *sends.lock().unwrap(),
+        [
+            ("%1".to_owned(), "continue".to_owned()),
+            ("%1".to_owned(), "\r".to_owned())
+        ]
+    );
+    sends.lock().unwrap().clear();
+
+    // A turn that starts between the reads and the typing wins.
+    let (outcome, ()) = tokio::join!(send("%1"), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: claude,
+                prompt: "queued one".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+    });
+    let refused = outcome.unwrap_err();
+    assert!(refused.contains("working"), "{refused}");
+    assert!(sends.lock().unwrap().is_empty());
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
+/// `%1` exists on every tmux server. A row on this one says nothing of the
+/// pane of another server whose socket has the same name, whatever it shows,
+/// and a session that took the pane over was not the one on the screen.
+#[tokio::test]
+async fn a_failed_turn_opens_only_its_own_pane_and_session() {
+    use crate::agent_tui::stopped_on_error::tests::stopped_screen;
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-send-namesake.sock");
+    let store = Store::shared();
+    let claude = failed_rows(&store).await;
+    let (backend, sends, sockets) = RecordingBackend::new_full(HostKind::Tmux, true, true, false);
+    let (tx, handle) = serve(&sock, store.clone(), vec![backend.clone()]).await;
+    let client = Client::new(sock);
+    let send = |socket: String, session: Option<&'static str>| {
+        let client = client.clone();
+        async move {
+            let force = Some(false);
+            client
+                .send_prompt_with_gate("%1", "go on", true, Some(&socket), session, force, None)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    };
+    backend.show(&[stopped_screen()]);
+
+    for session in [None, Some("stopped")] {
+        let refused = send(format!("/elsewhere/{FAILED_SOCKET}"), session)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("target_not_idle"), "{refused}");
+    }
+
+    assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
+
+    // This server's own path is as good as its name, and the text and the
+    // Enter go to the path the name was resolved to.
+    let path = crate::tmux::socket_path_or_default(FAILED_SOCKET);
+    let server = crate::tmux::one_socket(FAILED_SOCKET, FAILED_SOCKET).unwrap();
+    for (socket, typed_on) in [
+        (path.display().to_string(), path.display().to_string()),
+        (FAILED_SOCKET.to_owned(), server.display().to_string()),
+    ] {
+        send(socket, Some("stopped"))
+            .await
+            .expect("the same server");
+        assert_eq!(sends.lock().unwrap().len(), 2);
+        let on = std::mem::take(&mut *sockets.lock().unwrap());
+        assert_eq!(on, [Some(typed_on.clone()), Some(typed_on)]);
+        sends.lock().unwrap().clear();
+    }
+
+    // Replaced between the two reads by a session that is idle.
+    let (outcome, ()) = tokio::join!(send(FAILED_SOCKET.into(), None), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let at = OffsetDateTime::now_utc();
+        let next = AgentId {
+            session_id: "next".into(),
+            ..claude.clone()
+        };
+        store
+            .apply(&AgentEvent::SessionEnded { id: claude, at })
+            .await;
+        store.apply(&AgentEvent::Started { id: next, at }).await;
+    });
+    let refused = outcome.unwrap_err();
+    assert!(refused.contains("changed while"), "{refused}");
+    assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn send_prompt_confirms_hook_without_repeating_body_or_enter() {
     assert_hook_confirms_send(None).await;

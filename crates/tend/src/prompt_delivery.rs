@@ -2,6 +2,7 @@
 //! distinct from successful keystroke injection.
 use crate::collaboration::CollaborationStore;
 use crate::{Agent, AgentKind, PromptOrigin, PromptRecord, SharedBackend, Store};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, OwnedMutexGuard};
@@ -143,20 +144,7 @@ pub fn idle_gate(
     socket: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<(), String> {
-    let live: Vec<_> = agents
-        .iter()
-        .filter(|agent| agent.state != crate::AgentState::Stopped)
-        // The same endpoint matching as the send's authority resolver, so
-        // `default` and its full `-S` path name one server.
-        .filter(|agent| {
-            socket.is_none_or(|socket| {
-                agent.tmux_socket.as_deref().is_some_and(|recorded| {
-                    crate::backend::pane_endpoints_match(Some(pane), recorded, socket)
-                })
-            })
-        })
-        .filter(|agent| session_id.is_none_or(|session| agent.session_id == session))
-        .collect();
+    let live = live_rows(pane, agents, socket, session_id);
     if live.is_empty() {
         return Err(format!(
             "{TARGET_NOT_IDLE}: no tracked agent on pane {pane}, so its state is unknown; \
@@ -175,6 +163,161 @@ pub fn idle_gate(
         ));
     }
     Ok(())
+}
+
+/// The live rows a gate judges: those on `pane`, narrowed to `socket` and
+/// `session_id` when given.
+fn live_rows<'a>(
+    pane: &str,
+    agents: &'a [Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+) -> Vec<&'a Agent> {
+    agents
+        .iter()
+        .filter(|agent| agent.state != crate::AgentState::Stopped)
+        // The same endpoint matching as the send's authority resolver, so
+        // `default` and its full `-S` path name one server.
+        .filter(|agent| {
+            socket.is_none_or(|socket| {
+                agent.tmux_socket.as_deref().is_some_and(|recorded| {
+                    crate::backend::pane_endpoints_match(Some(pane), recorded, socket)
+                })
+            })
+        })
+        .filter(|agent| session_id.is_none_or(|session| agent.session_id == session))
+        .collect()
+}
+
+/// How far apart the two screen reads of [`prompt_gate`] are: a prompt queued
+/// during the failed turn starts the next one by itself right after it.
+const ERROR_SETTLE: Duration = Duration::from_millis(400);
+
+/// [`idle_gate`], which also lets a prompt through to a Claude whose turn
+/// ended on an API error (a dropped network) and that waits for a message.
+///
+/// Its row is `Error`, not Idle, and stays so until someone types. Two facts
+/// have to agree: Claude's own hook reported the failed turn, which it does
+/// only after its last retry, and the screen, read twice, shows that error
+/// last in the transcript above an empty composer. A usage limit is not such
+/// an error: a prompt would only fail again.
+///
+/// Call it under the pane's input guard, right before typing, and type on the
+/// socket it returns: for a failed turn that is the path of the server whose
+/// screen was read, as a short name may come to mean another one meanwhile.
+pub async fn prompt_gate(
+    store: &Store,
+    backend: &SharedBackend,
+    pane: &str,
+    agents: &[Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let resolve = &crate::tmux::one_socket;
+    prompt_gate_resolving(store, backend, pane, agents, socket, session_id, resolve).await
+}
+
+/// The one server two spellings of a socket name now, if they do.
+type ResolveSocket = dyn Fn(&str, &str) -> Option<PathBuf> + Sync;
+
+async fn prompt_gate_resolving(
+    store: &Store,
+    backend: &SharedBackend,
+    pane: &str,
+    agents: &[Agent],
+    socket: Option<&str>,
+    session_id: Option<&str>,
+    resolve: &ResolveSocket,
+) -> Result<Option<String>, String> {
+    use crate::agent_tui::stopped_on_error::{stopped_on_error, StoppedOnError};
+    let Err(refused) = idle_gate(pane, agents, socket, session_id) else {
+        return Ok(socket.map(str::to_owned));
+    };
+    let live = live_rows(pane, agents, socket, session_id);
+    let Some(failed) = failed_turn(&live, socket, resolve) else {
+        return Err(refused);
+    };
+    // A path given names one server already, in the spelling its host uses.
+    let pinned = match socket {
+        Some(path) if path.contains('/') => Some(path.to_owned()),
+        _ => failed.server.to_str().map(str::to_owned),
+    };
+    if pinned.is_none() {
+        return Err(refused);
+    }
+    for read in 0..2 {
+        if read > 0 {
+            tokio::time::sleep(ERROR_SETTLE).await;
+        }
+        let (backend, on, at) = (Arc::clone(backend), pinned.clone(), pane.to_owned());
+        let screen =
+            tokio::task::spawn_blocking(move || backend.capture_pane_on(on.as_deref(), &at))
+                .await
+                .ok()
+                .flatten();
+        let why = match screen.as_deref().map(stopped_on_error) {
+            Some(StoppedOnError::Empty) => continue,
+            Some(StoppedOnError::Draft) => "there is unsent text in its prompt",
+            Some(StoppedOnError::No) => {
+                "its screen does not show it waiting at an empty prompt below that error"
+            }
+            None => "its screen could not be read",
+        };
+        return Err(format!(
+            "{TARGET_NOT_IDLE}: the agent on pane {pane} stopped on an error, but {why}; nothing \
+             was sent. Look at the pane, or pass force=true to type into it anyway."
+        ));
+    }
+    // A turn may have started while the screen was read.
+    let agents = store.by_pane(pane).await;
+    let live = live_rows(pane, &agents, socket, session_id);
+    if failed_turn(&live, socket, resolve) == Some(failed) {
+        return Ok(pinned);
+    }
+    // Another session may sit there by now, even an idle one: the screens read
+    // above say nothing of it.
+    idle_gate(pane, &agents, socket, session_id).and(Err(format!(
+        "{TARGET_NOT_IDLE}: the agent on pane {pane} changed while its screen was read; nothing \
+         was sent. Try again."
+    )))
+}
+
+/// Whose turn failed, and on which server.
+#[derive(Debug, PartialEq, Eq)]
+struct FailedTurn {
+    session: String,
+    server: PathBuf,
+}
+
+/// The pane's one live row, when that row is a Claude whose own
+/// hook reported that its turn ended on an error other than a usage limit.
+///
+/// The screen is read, and the prompt typed, on `socket`, so the row has to be
+/// known to live on that very server: `%7` exists on every tmux server, and
+/// two servers can share a socket name.
+fn failed_turn(
+    live: &[&Agent],
+    socket: Option<&str>,
+    resolve: &ResolveSocket,
+) -> Option<FailedTurn> {
+    let [agent] = live else {
+        return None;
+    };
+    let recorded = agent.tmux_socket.as_deref()?;
+    if !crate::backend::pane_endpoints_match(agent.pane.as_deref(), recorded, socket?) {
+        return None;
+    }
+    let server = resolve(recorded, socket?)?;
+    (agent.kind == AgentKind::ClaudeCode
+        && agent.state == crate::AgentState::Error
+        && agent.rate_limit_scope.is_none()
+        && agent
+            .state_source
+            .is_some_and(|state| state.source == crate::provenance::StateSource::Hook))
+    .then(|| FailedTurn {
+        session: agent.session_id.clone(),
+        server,
+    })
 }
 
 pub const WORKER_DRAINING: &str = "worker_draining: managed terminal input is paused";
@@ -353,6 +496,72 @@ mod tests {
                 at: OffsetDateTime::now_utc(),
             })
             .await;
+    }
+
+    /// Shows a Claude stopped on an API error and logs which socket was read.
+    struct Stopped(std::sync::Mutex<Vec<Option<String>>>);
+
+    impl crate::backend::PaneBackend for Stopped {
+        fn kind(&self) -> crate::backend::HostKind {
+            crate::backend::HostKind::Tmux
+        }
+        fn list_panes(&self) -> Vec<crate::tmux::PaneInfo> {
+            Vec::new()
+        }
+        fn resolve_pane(&self, _: &str) -> Option<crate::tmux::PaneInfo> {
+            None
+        }
+        fn capture_pane(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn capture_pane_on(&self, socket: Option<&str>, _: &str) -> Option<String> {
+            self.0.lock().unwrap().push(socket.map(str::to_owned));
+            Some(crate::agent_tui::stopped_on_error::tests::stopped_screen())
+        }
+        fn pane_pid_map(&self) -> std::collections::HashMap<u32, String> {
+            std::collections::HashMap::new()
+        }
+        fn current_pane(&self) -> Option<String> {
+            None
+        }
+        fn focus_pane(&self, _: &str) -> bool {
+            false
+        }
+        fn send_text(&self, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    /// `default` can move to another server between the reads, whose `%7` may
+    /// look the same. The server judged first is the one read twice and typed
+    /// into, or nothing is typed.
+    #[tokio::test]
+    async fn a_failed_turn_keeps_the_server_its_socket_name_meant_first() {
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id: tmux_id(),
+                level: crate::NotificationLevel::Error,
+                message: "API Error".into(),
+                at: OffsetDateTime::now_utc(),
+            })
+            .await;
+        let agents = store.by_pane("%7").await;
+        for (then, expected) in [("/one/default", true), ("/two/default", false)] {
+            let stopped = Arc::new(Stopped(std::sync::Mutex::default()));
+            let backend: SharedBackend = stopped.clone();
+            let lookups = std::sync::Mutex::new(vec![then, "/one/default"]);
+            let resolve = move |_: &str, _: &str| lookups.lock().unwrap().pop().map(PathBuf::from);
+            let on = Some("default");
+            let gate = prompt_gate_resolving(&store, &backend, "%7", &agents, on, None, &resolve);
+            let one = Some("/one/default".to_owned());
+            let gate = gate.await;
+            assert_eq!(gate.is_ok(), expected, "{gate:?}");
+            if let Ok(socket) = gate {
+                assert_eq!(socket, one);
+            }
+            assert_eq!(*stopped.0.lock().unwrap(), [one.clone(), one]);
+        }
     }
 
     /// The gate judges only rows on the endpoint being typed into: a live row

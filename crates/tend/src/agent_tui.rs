@@ -9,6 +9,7 @@
 //! destructive act (see `docs/DIRECTION.md`, "Deterministic first").
 
 mod live_turn;
+pub(crate) mod stopped_on_error;
 
 use crate::event::AgentKind;
 use std::time::{Duration, Instant};

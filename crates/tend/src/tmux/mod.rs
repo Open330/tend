@@ -377,11 +377,15 @@ pub fn socket_path_or_default(socket: &str) -> PathBuf {
 /// neither.
 #[must_use]
 pub fn same_socket(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
-    let (left, right) = (named_sockets(left), named_sockets(right));
-    left.len() == 1 && left == right
+    left == right || one_socket(left, right).is_some()
+}
+
+/// The path of the one server both spellings name now, else `None`. Unlike in
+/// [`same_socket`], one short name given twice proves nothing while two
+/// sockets carry it.
+pub(crate) fn one_socket(left: &str, right: &str) -> Option<PathBuf> {
+    let (mut left, right) = (named_sockets(left), named_sockets(right));
+    (left.len() == 1 && left == right).then(|| left.remove(0))
 }
 
 /// The distinct sockets `socket` may name, symlinked directories resolved.

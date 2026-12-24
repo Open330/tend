@@ -512,26 +512,31 @@ async fn send_prompt(
                 // Resolve endpoint/session authority before any input or
                 // expected-prompt registration can reach the backend.
                 let agents = store.by_pane(&pane).await;
-                match send_prompt_endpoint(
+                let endpoint = send_prompt_endpoint(
                     &pane,
                     target.kind(),
                     &agents,
                     socket.as_deref(),
                     session_id.as_deref(),
-                )
-                .and_then(|socket| {
-                    // Judged under the input guard, on the
-                    // resolved endpoint, before anything is typed.
-                    if force == Some(false) {
-                        crate::prompt_delivery::idle_gate(
+                );
+                // Judged under the input guard, on the resolved endpoint,
+                // before anything is typed; it may narrow the endpoint to
+                // the server it judged.
+                let endpoint = match endpoint {
+                    Ok(socket) if force == Some(false) => {
+                        crate::prompt_delivery::prompt_gate(
+                            store,
+                            &target,
                             &pane,
                             &agents,
                             socket.as_deref(),
                             session_id.as_deref(),
-                        )?;
+                        )
+                        .await
                     }
-                    Ok(socket)
-                }) {
+                    endpoint => endpoint,
+                };
+                match endpoint {
                     Err(error) => Response::err(error),
                     Ok(socket) => {
                         use crate::prompt_delivery::{

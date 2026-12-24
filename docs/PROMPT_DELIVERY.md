@@ -23,7 +23,18 @@ An IPC `send_prompt` request may carry `force` (`send_prompt_state_gate_v1`).
 `force: false` refuses with `target_not_idle`, before anything is typed and
 under the pane input guard, unless every live agent row on the resolved
 endpoint (and `session_id`, when given) is `idle`; an untracked pane is
-refused too. `force: true` and an absent field (older operator clients) type
+refused too. One exception: a Claude whose turn ended on an API error (a
+dropped network, for example) also takes the prompt. Its own `StopFailure` hook
+must have set the row to `error`, which Claude sends only after its last retry,
+and the pane, read twice 400ms apart, must show that error last in the
+transcript above an empty composer. The row has to be on the very tmux server
+typed into (a namesake socket elsewhere is refused; the path found first is the
+one read twice and typed into) and the session the same
+before and after the reads. The composer is sampled, not locked: a person can
+still start typing between the second read and the paste. A retry still counting down, a running
+turn, a queued prompt, unsent text, a dialog, a usage limit and any screen Tend
+does not recognise are refused, and so are other providers. Collaboration
+wakes and the work queue still need `idle`. `force: true` and an absent field (older operator clients) type
 as before. MCP `tend_send_prompt` sends `force: false` unless the caller
 passes `force=true`.
 
