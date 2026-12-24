@@ -346,13 +346,21 @@ pub struct Agent {
         with = "time::serde::rfc3339::option"
     )]
     pub last_response_at: Option<OffsetDateTime>,
-    /// What the latest finished turn last sent the model, and when: how much
-    /// a prompt now sends again if the provider's cache has expired. Set at
+    /// What the latest finished turn last sent the model, and when: about
+    /// the context sent again once the provider's cache has expired. Set at
     /// a turn's end (Claude only today), cleared by the next prompt and by a
     /// session start, which also follows a compaction and an account swap.
     /// Additive on the wire (`last_input_v1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_input: Option<LastInput>,
+    /// The latest accepted prompt or session start. A `last_input` from
+    /// before it is over, even when the stop that reports it arrives later.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub last_input_after: Option<OffsetDateTime>,
     /// The latest turn ended by asking the person something, inferred from
     /// `last_response` (`crate::awaiting_reply`). Meaningful only while the
     /// row is `Idle`; read it through [`Agent::awaiting_reply`]. A persisted
@@ -386,6 +394,29 @@ pub struct Agent {
     pub public_omit: Option<Vec<String>>,
 }
 
+impl Agent {
+    /// A prompt or session start at `at`: a request up to then no longer
+    /// describes the conversation. One made after it (the start arrived
+    /// late) still does.
+    fn end_last_input(&mut self, at: OffsetDateTime) {
+        self.last_input_after = self.last_input_after.max(Some(at));
+        if self.last_input.is_some_and(|input| input.at <= at) {
+            self.last_input = None;
+        }
+    }
+
+    /// Keep `input` unless it is from before the current turn or session, or
+    /// older than the request already held: hooks can arrive out of order,
+    /// and a transcript can still end in the previous turn.
+    fn record_last_input(&mut self, input: LastInput) {
+        let over = self.last_input_after.is_some_and(|after| input.at <= after);
+        let older = self.last_input.is_some_and(|held| input.at < held.at);
+        if !over && !older {
+            self.last_input = Some(input);
+        }
+    }
+}
+
 /// The last model request of an agent's main conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastInput {
@@ -416,12 +447,15 @@ impl LastInput {
             0..=999 => self.tokens.to_string(),
             1_000..=999_499 => format!("{}k", (self.tokens + 500) / 1_000),
             tokens => {
-                let tenths = (tokens + 50_000) / 100_000;
+                let tenths = tokens / 100_000 + u64::from(tokens % 100_000 >= 50_000);
                 format!("{}.{}M", tenths / 10, tenths % 10)
             }
         }
     }
 }
+
+/// [`LastInput`]'s fields: all a reader without text access gets of it.
+pub const LAST_INPUT_FIELDS: &[&str] = &["tokens", "at", "cache_ttl_secs"];
 
 /// Capability a daemon advertises once its rows carry `last_input`.
 pub const LAST_INPUT_CAPABILITY: &str = "last_input_v1";
@@ -709,6 +743,7 @@ impl Agent {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -1306,7 +1341,7 @@ fn mutate_for_event(
             // Claude also starts a session after compacting it, and an
             // account swap resumes on another account's cache: the old size
             // and age no longer hold.
-            agent.last_input = None;
+            agent.end_last_input(at);
             // A fresh session means whatever wall the previous turn ran
             // into has been cleared (or the user is starting over) —
             // drop the active-cap marker so the watch row stops glowing
@@ -1317,7 +1352,6 @@ fn mutate_for_event(
             agent.rate_limit_source = None;
         }
         AgentEvent::PromptSubmitted { prompt, .. } => {
-            agent.last_input = None;
             let history_key = agent
                 .pane
                 .clone()
@@ -1344,6 +1378,7 @@ fn mutate_for_event(
                 };
             }
             asserted = true;
+            agent.end_last_input(at);
             agent.pending_command = None;
             agent.last_prompt = Some(prompt.clone());
             agent.last_prompt_at = Some(at);
@@ -1438,8 +1473,8 @@ fn mutate_for_event(
         } => {
             agent.pending_command = None;
             // An observer's stop carries none and must not erase the hook's.
-            if last_input.is_some() {
-                agent.last_input = *last_input;
+            if let Some(input) = last_input {
+                agent.record_last_input(*input);
             }
             // Every response-bearing stop decides the marker afresh: an
             // answer that no longer asks clears an earlier question. A
@@ -4487,6 +4522,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -9153,6 +9189,7 @@ mod tests {
                     last_event_at: None,
                     last_response_at: None,
                     last_input: None,
+                    last_input_after: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -9198,6 +9235,7 @@ mod tests {
                     last_event_at: None,
                     last_response_at: None,
                     last_input: None,
+                    last_input_after: None,
                     awaiting_reply: None,
                     working_unverified_since: None,
                 },
@@ -9272,6 +9310,7 @@ mod tests {
                         last_event_at: None,
                         last_response_at: None,
                         last_input: None,
+                        last_input_after: None,
                         awaiting_reply: None,
                         working_unverified_since: None,
                     },
@@ -9351,6 +9390,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };
@@ -10269,10 +10309,11 @@ mod tests {
     #[tokio::test]
     async fn the_last_input_holds_only_until_the_next_prompt_or_session_start() {
         let store = Store::shared();
-        let at = datetime!(2026-12-25 01:00:00 UTC);
-        let input = LastInput {
+        let base = datetime!(2026-12-25 01:00:00 UTC);
+        let at = |seconds| base + time::Duration::seconds(seconds);
+        let input = |seconds| LastInput {
             tokens: 150_000,
-            at,
+            at: at(seconds),
             cache_ttl_secs: Some(3_600),
         };
         let stop = |last_input, seconds| AgentEvent::TurnStopped {
@@ -10282,31 +10323,52 @@ mod tests {
             ai_title: None,
             last_input,
             idle_confirmed: false,
-            at: at + time::Duration::seconds(seconds),
+            at: at(seconds),
         };
-        store.apply(&stop(Some(input), 1)).await;
-        // An observer's stop knows nothing of the transcript.
-        store.apply(&stop(None, 2)).await;
+        let prompt = |text: &str, seconds| AgentEvent::PromptSubmitted {
+            id: id("s"),
+            prompt: text.into(),
+            at: at(seconds),
+        };
+        let start = |seconds| AgentEvent::Started {
+            id: id("s"),
+            at: at(seconds),
+        };
         let last = || async { store.by_session("s").await.unwrap().last_input };
-        assert_eq!(last().await, Some(input));
 
-        store
-            .apply(&AgentEvent::PromptSubmitted {
-                id: id("s"),
-                prompt: "next".into(),
-                at: at + time::Duration::seconds(3),
-            })
-            .await;
-        assert_eq!(last().await, None);
+        store.apply(&start(0)).await;
+        store.apply(&prompt("one", 10)).await;
+        store.apply(&stop(Some(input(20)), 21)).await;
+        // An observer's stop knows nothing of the transcript.
+        store.apply(&stop(None, 22)).await;
+        assert_eq!(last().await, Some(input(20)));
 
-        store.apply(&stop(Some(input), 4)).await;
-        store
-            .apply(&AgentEvent::Started {
-                id: id("s"),
-                at: at + time::Duration::seconds(5),
-            })
-            .await;
+        // Neither a repeat of that turn's prompt, nor a start or a stop that
+        // arrives late, ends the newer measurement.
+        store.apply(&prompt("one", 10)).await;
+        store.apply(&start(5)).await;
+        store.apply(&stop(Some(input(15)), 16)).await;
+        assert_eq!(last().await, Some(input(20)));
+
+        // The next prompt ends it, and the old turn's late stop, or a new
+        // stop that still read the old turn, does not bring it back.
+        store.apply(&prompt("two", 30)).await;
         assert_eq!(last().await, None);
+        store.apply(&stop(Some(input(20)), 21)).await;
+        assert_eq!(last().await, None);
+        store.apply(&stop(Some(input(20)), 40)).await;
+        assert_eq!(last().await, None);
+        store.apply(&stop(Some(input(39)), 41)).await;
+        assert_eq!(last().await, Some(input(39)));
+
+        // The same session resumed or compacted: the same, in both orders.
+        store.apply(&start(50)).await;
+        assert_eq!(last().await, None);
+        store.apply(&stop(Some(input(39)), 41)).await;
+        assert_eq!(last().await, None);
+        store.apply(&prompt("three", 60)).await;
+        store.apply(&stop(Some(input(70)), 71)).await;
+        assert_eq!(last().await, Some(input(70)));
     }
 
     #[test]
@@ -10327,6 +10389,7 @@ mod tests {
             (999_499, "999k"),
             (999_500, "1.0M"),
             (1_240_000, "1.2M"),
+            (u64::MAX, "18446744073709.6M"),
         ] {
             assert_eq!(input(tokens, None).tokens_label(), label);
         }

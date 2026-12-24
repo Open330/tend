@@ -416,3 +416,14 @@ func usageTimestampCacheIsSafeAcrossConcurrentProjections() async {
     #expect(unknown.size == "1.2M")
     #expect(!unknown.cacheMayHaveExpired(now: .distantFuture))
 }
+
+@Test func aMalformedLastInputCostsNeitherItsAgentNorTheList() throws {
+    let at = "2026-12-25T01:00:00Z"
+    let agents = try JSONDecoder().decode([TendAgent].self, from: JSONSerialization.data(withJSONObject: [
+        ["kind": "claude", "agent_session_id": "bad", "state": "idle", "last_input": ["tokens": "bad", "at": at]],
+        ["kind": "claude", "agent_session_id": "good", "state": "idle", "last_input": ["tokens": 5, "at": at]],
+        ["kind": "claude", "agent_session_id": "null", "state": "idle", "last_input": NSNull()],
+    ]))
+    #expect(agents.map(\.agentSessionID) == ["bad", "good", "null"])
+    #expect(agents.map { $0.lastInput?.tokens } == [nil, 5, nil])
+}

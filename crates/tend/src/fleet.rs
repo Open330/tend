@@ -614,9 +614,21 @@ const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
 pub fn structural_agent(agent: &serde_json::Value) -> serde_json::Value {
     let mut row = agent.clone();
     if let Some(fields) = row.as_object_mut() {
-        fields.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
+        keep_structural(fields);
     }
     row
+}
+
+fn keep_structural(row: &mut serde_json::Map<String, serde_json::Value>) {
+    row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
+    if let Some(input) = row.get_mut("last_input") {
+        match input.as_object_mut() {
+            Some(fields) => {
+                fields.retain(|field, _| crate::state::LAST_INPUT_FIELDS.contains(&field.as_str()))
+            }
+            None => *input = serde_json::Value::Null,
+        }
+    }
 }
 
 /// A serialized Fleet snapshot (its `hosts`), or one host, as a reader other
@@ -672,7 +684,7 @@ pub fn public_remote_agents(value: &mut serde_json::Value) {
                     row.remove(field);
                 }
             }
-            _ => row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str())),
+            _ => keep_structural(row),
         }
     }
 }
@@ -3007,6 +3019,25 @@ fn valid_dns_subdomain(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_structural_agent_keeps_only_the_known_parts_of_its_last_input() {
+        let agent = |input: serde_json::Value| {
+            structural_agent(&serde_json::json!({
+                "state": "idle", "last_prompt": "text", "last_input": input,
+            }))
+        };
+        let known = serde_json::json!({
+            "tokens": 5, "at": "2026-12-25T01:00:00Z", "cache_ttl_secs": 300,
+        });
+        let mut newer = known.clone();
+        newer["prompt"] = "text".into();
+        assert_eq!(
+            agent(newer),
+            serde_json::json!({"state": "idle", "last_input": known})
+        );
+        assert!(agent("text".into())["last_input"].is_null());
+    }
 
     /// A host classifies each agent record it sends, inside the record: a
     /// newer record never takes an older record's list (the snapshot's list

@@ -77,9 +77,6 @@ const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// `awaiting_reply`'s fields the app reads.
 const AWAITING_FIELDS: &[&str] = &["question", "since"];
 
-/// `last_input`'s fields the app reads.
-const LAST_INPUT_FIELDS: &[&str] = &["tokens", "at", "cache_ttl_secs"];
-
 /// A selected value: a string capped at [`MAX_TEXT_BYTES`]; an object only
 /// through its own field list (`awaiting_reply`); anything else as is
 /// when it is a scalar, dropped when it is a structure nobody listed. A
@@ -100,7 +97,7 @@ fn bounded(field: &str, value: &Value) -> Option<Value> {
             Some(Value::Object(pick(inner, AWAITING_FIELDS)))
         }
         Value::Object(inner) if field == "last_input" => {
-            Some(Value::Object(pick(inner, LAST_INPUT_FIELDS)))
+            Some(Value::Object(pick(inner, crate::state::LAST_INPUT_FIELDS)))
         }
         Value::Object(_) | Value::Array(_) => None,
         other => Some(other.clone()),

@@ -1048,8 +1048,11 @@ Same fields as stored in the registry:
 `{ "tokens": 150000, "at": "2026-04-24T12:03:20Z", "cache_ttl_secs": 3600 }`,
 the last model request of the agent's main conversation (Claude Code only).
 `tokens` counts new, cache-written and cache-read input. `cache_ttl_secs` is
-absent when the transcript does not say; the provider can drop a cache earlier.
-It is set by `turn_stopped` and cleared by `prompt_submitted` and `started`.
+absent when the transcript does not say, or names more than one; the provider
+can drop a cache earlier. It is set by `turn_stopped` and cleared by
+`prompt_submitted` and `started`, whose latest time is `last_input_after`
+(optional): a request from before it is not taken, however late its stop
+arrives.
 
 `state_source` (capability `agent_state_source_v1`) is additive and optional:
 which kind of signal set the current `state`, and when that signal was

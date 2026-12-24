@@ -15372,6 +15372,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };
@@ -15493,6 +15494,7 @@ mod tests {
             last_event_at: None,
             last_response_at: None,
             last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };

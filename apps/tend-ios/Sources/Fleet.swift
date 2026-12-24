@@ -145,7 +145,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         lastPromptAt = text(.lastPromptAt).flatMap(Timestamp.parse)
         lastResponseAt = text(.lastResponseAt).flatMap(Timestamp.parse)
         startedAt = text(.startedAt).flatMap(Timestamp.parse)
-        lastInput = (try? values.decodeIfPresent(TendLastInput.self, forKey: .lastInput)) ?? nil
+        lastInput = try values.decodeIfPresent(TendLastInput.self, forKey: .lastInput)
     }
 
     var status: AgentStatus { AgentStatus(state: state, awaitingReply: awaitingReply) }

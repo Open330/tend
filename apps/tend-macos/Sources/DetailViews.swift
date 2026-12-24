@@ -1059,7 +1059,7 @@ private struct WindowAgentReportCard: View {
                 }
                 if let input = agent.lastInput?.text(state: agent.state) {
                     detailChip("Last input", input, systemImage: "arrow.up.circle")
-                        .help("What the agent last sent the model. Once the provider's cache expires, the next prompt sends all of it again.")
+                        .help("What the agent last sent the model. Once the provider's cache expires, resuming the conversation sends its context again without the cache.")
                 }
                 if let workload = agent.workload,
                    workload.processCount > 0 || !(agent.subagents ?? []).isEmpty {

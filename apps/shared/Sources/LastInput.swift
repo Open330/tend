@@ -2,8 +2,8 @@
 // Shared by Tend for Mac and the iOS app.
 import Foundation
 
-/// The last model request of an agent's main conversation: how much a prompt
-/// now sends again once the provider's cache has expired.
+/// The last model request of an agent's main conversation: about the context
+/// a resumed conversation sends again once the provider's cache has expired.
 struct TendLastInput: Decodable, Hashable, Sendable {
     let tokens: Int
     let at: String
@@ -43,5 +43,14 @@ struct TendLastInput: Decodable, Hashable, Sendable {
         return cacheMayHaveExpired(now: now)
             ? String(localized: "~\(size) tokens · \(age) · cache may have expired")
             : String(localized: "~\(size) tokens · \(age)")
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// A synthesized `init(from:)` picks this over the standard one: a
+    /// malformed `last_input` leaves that agent without it, and never costs
+    /// the agent or the list it is in.
+    func decodeIfPresent(_: TendLastInput.Type, forKey key: Key) throws -> TendLastInput? {
+        try? decode(TendLastInput.self, forKey: key)
     }
 }
