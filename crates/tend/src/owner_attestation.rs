@@ -681,18 +681,27 @@ mod crypto {
     /// [`open`] a person's Seen or "waiting outside". The caller then checks
     /// the action ([`super::person::check`]) and spends the id
     /// ([`super::person::SpentIds::spend`]) before it commits anything.
+    ///
+    /// This host's own dashboard changes its own cards directly and never
+    /// signs for them, so its own key is refused here: only an enrolled hub
+    /// speaks for a person.
     pub fn verify_person(
         attestation: &Attestation,
         paths: &TrustPaths,
         now: OffsetDateTime,
     ) -> Result<PersonClaims, String> {
-        open(attestation, paths, now, |claims: &PersonClaims| Bounds {
+        let claims = open(attestation, paths, now, |claims: &PersonClaims| Bounds {
             v: claims.v,
             issuer: &claims.issuer_node,
             audience: &claims.audience_node,
             iat: claims.iat,
             exp: claims.exp,
-        })
+        })?;
+        // `open` checked that the audience is this host.
+        if claims.issuer_node == claims.audience_node {
+            return Err(format!("{REFUSED}a host does not sign for its own cards"));
+        }
+        Ok(claims)
     }
 
     /// Check the envelope, the signature under a trusted hub's key (or this
@@ -1021,6 +1030,79 @@ mod tests {
         let mut later = verified.clone();
         later.verified_at += time::Duration::seconds(30);
         assert_eq!(later, verified);
+    }
+
+    fn seen() -> person::PersonAction {
+        person::PersonAction::Seen {
+            request_id: "req_1".into(),
+            surface: "web".into(),
+        }
+    }
+
+    fn person_claims(f: &Fixture, at: i64) -> person::PersonClaims {
+        person::PersonClaims {
+            v: VERSION,
+            op: person::PersonOp::Cleanup,
+            jti: uuid::Uuid::new_v4().to_string(),
+            issuer_node: f.hub_node.clone(),
+            issuer_label: "hub".into(),
+            audience_node: f.own.clone(),
+            iat: at,
+            exp: at + LIFETIME_SECS,
+            kind: person::PersonActionKind::Seen,
+            credential: crate::collaboration::ApprovalCredential::OperatorSession,
+            actor: "web:operator".into(),
+            device_id: None,
+            scope: None,
+            action_sha256: content_digest(&seen().encode()),
+        }
+    }
+
+    /// Follow-ups take this host's own key; a person's action needs a hub
+    /// enrolled here.
+    #[test]
+    fn a_persons_action_needs_an_enrolled_hub_not_this_hosts_own_key() {
+        let f = fixture();
+        let at = now().unix_timestamp();
+        let good = person_claims(&f, at);
+        assert!(verify_person(&f.hub.sign_person(&good), &f.paths, now()).is_ok());
+
+        let own_key = HubKey::load_or_create(&f.paths).unwrap();
+        let mut own = good;
+        own.issuer_node = f.own.clone();
+        let error = verify_person(&own_key.sign_person(&own), &f.paths, now()).unwrap_err();
+        assert!(error.contains("does not sign for its own cards"), "{error}");
+        // The existing operations are unchanged.
+        let mut followup = claims(&f, &input(), at);
+        followup.issuer_node = f.own.clone();
+        assert!(verify(&own_key.sign(&followup), &f.paths, now()).is_ok());
+    }
+
+    #[test]
+    fn a_followup_and_a_persons_action_never_read_as_each_other() {
+        let f = fixture();
+        let at = now().unix_timestamp();
+        let followup = f.hub.sign(&claims(&f, &input(), at));
+        let error = verify_person(&followup, &f.paths, now()).unwrap_err();
+        assert!(error.contains("claims do not parse"), "{error}");
+        let cleanup = f.hub.sign_person(&person_claims(&f, at));
+        let error = verify(&cleanup, &f.paths, now()).unwrap_err();
+        assert!(error.contains("claims do not parse"), "{error}");
+    }
+
+    #[test]
+    fn an_attestation_from_the_future_is_refused_beyond_the_clock_skew() {
+        let f = fixture();
+        let now = now();
+        let at = now.unix_timestamp();
+        let within = person_claims(&f, at + CLOCK_SKEW_SECS);
+        assert!(verify_person(&f.hub.sign_person(&within), &f.paths, now).is_ok());
+        let beyond = person_claims(&f, at + CLOCK_SKEW_SECS + 1);
+        let error = verify_person(&f.hub.sign_person(&beyond), &f.paths, now).unwrap_err();
+        assert!(error.contains("issued in the future"), "{error}");
+        let beyond = claims(&f, &input(), at + CLOCK_SKEW_SECS + 1);
+        let error = verify(&f.hub.sign(&beyond), &f.paths, now).unwrap_err();
+        assert!(error.contains("issued in the future"), "{error}");
     }
 
     #[test]
