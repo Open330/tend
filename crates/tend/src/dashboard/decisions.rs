@@ -2574,11 +2574,8 @@ pub(super) async fn provider_permission_handler(
     let (by, _) = operator_identity(&state, &headers, device.as_deref());
     // A card a paired device never gets is never its to decide: such a
     // request is answered in the agent.
-    let external = if device.is_some() {
-        provider_approval::card(id).is_some_and(|card| provider_approval::names_external(&card))
-    } else {
-        false
-    };
+    let external = device.is_some()
+        && provider_approval::card(id).is_some_and(|card| provider_approval::names_external(&card));
     let status = if answer.choice == Choice::AllowOnce && !can_allow_permission(device.as_deref()) {
         StatusCode::FORBIDDEN
     } else if external {
