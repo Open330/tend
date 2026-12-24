@@ -194,16 +194,27 @@ where
 }
 
 /// Who runs a command, as far as the processes above it tell.
+///
+/// This catches an agent that acts for the person in passing. It is no
+/// security boundary: a program of the same user can always step out of its
+/// own process tree. In particular a command whose parent became launchd or
+/// init (`nohup … &`, a double fork, a new `tmux` window) reads as
+/// [`Caller::Person`], whether an agent or an SSH session started it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
     /// An agent process is above it.
     Agent,
-    /// No agent is, up to the root of the process tree.
+    /// No agent and, on macOS, no SSH session is above it, up to the root of
+    /// the process tree. On other systems an SSH session reads as this too.
     Person,
-    /// macOS: no agent is on this host, but the command came in over SSH
-    /// with a terminal. A person does that, and so can an agent on another
-    /// host (`ssh -tt`), whose process is not in this host's tree.
+    /// macOS: no agent is above it, but it came in over SSH with a terminal.
+    /// A person does that, and so can an agent: one on another host
+    /// (`ssh -tt`), or one on this host through `ssh -tt localhost`, whose
+    /// process is not above the command either.
     PersonOverSsh,
+    /// macOS: as [`Caller::PersonOverSsh`], without a terminal. A script of
+    /// the person's, a Fleet relay and an agent all start one alike.
+    SshNoTerminal,
 }
 
 /// Who runs `start_pid`: whether an agent process (`claude`, `codex`, …) is
@@ -244,9 +255,7 @@ pub fn caller_in_ancestry(start_pid: u32) -> Option<Caller> {
     }
 }
 
-/// [`caller_in_ancestry`] over injected lookups. A command that came in over
-/// SSH with no terminal cannot be told: a script of the person's and an
-/// agent on another host start one alike.
+/// [`caller_in_ancestry`] over injected lookups.
 #[cfg(not(target_os = "linux"))]
 fn caller_with<P, A, T>(start_pid: u32, parent_of: P, argv_of: A, terminal: T) -> Option<Caller>
 where
@@ -262,11 +271,12 @@ where
         }
         Some(argv)
     })?;
-    match (agent, over_ssh.get()) {
-        (true, _) => Some(Caller::Agent),
-        (false, false) => Some(Caller::Person),
-        (false, true) => terminal().then_some(Caller::PersonOverSsh),
-    }
+    Some(match (agent, over_ssh.get()) {
+        (true, _) => Caller::Agent,
+        (false, false) => Caller::Person,
+        (false, true) if terminal() => Caller::PersonOverSsh,
+        (false, true) => Caller::SshNoTerminal,
+    })
 }
 
 /// [`crate::process_snapshot::parent_and_cmdline`] for the root process every
@@ -708,7 +718,7 @@ TracerPid:\t0
             (20, 1, "sshd-session: me [priv]"),
         ];
         assert_eq!(answer(&ssh, true), Some(Caller::PersonOverSsh));
-        assert_eq!(answer(&ssh, false), None, "no terminal");
+        assert_eq!(answer(&ssh, false), Some(Caller::SshNoTerminal));
 
         let mut agent = ssh;
         agent[1].2 = "claude --resume a";

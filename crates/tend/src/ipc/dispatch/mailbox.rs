@@ -155,8 +155,12 @@ async fn refuse_start_answer(
     if !ctx.collaboration.is_start_item(request_id).await {
         return None;
     }
-    let refused =
-        super::decisions::refuse_agent_caller(ctx, conn, "Retry, Edit draft and Discard").await?;
+    let refused = super::decisions::refuse_agent_caller(
+        ctx,
+        conn,
+        super::decisions::OwnerAction::StartAnswer,
+    )
+    .await?;
     turn.kind = "collaboration_reply";
     Some(Flow::Respond(Response::err(refused)))
 }

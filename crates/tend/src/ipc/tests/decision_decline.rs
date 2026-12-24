@@ -94,7 +94,7 @@ async fn a_person_declines_a_live_askers_question_at_the_generation_read() {
     // An SSH terminal may decline too.
     if matches!(
         caller_in_ancestry(std::process::id()),
-        None | Some(Caller::Agent)
+        None | Some(Caller::Agent | Caller::SshNoTerminal)
     ) {
         // tendd refuses a caller under an agent, which this run is: the
         // rest needs a person's terminal (CI is one).
