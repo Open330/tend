@@ -66,7 +66,7 @@ pub fn idle_composer_from_capture(raw: &str) -> bool {
         return false;
     }
     let lower = text.to_lowercase();
-    if NOT_IDLE_HINTS.iter().any(|s| lower.contains(s)) {
+    if NOT_IDLE_HINTS.iter().any(|s| lower.contains(s)) || crate::agent_tui::live_turn(&text) {
         return false;
     }
     [
@@ -144,6 +144,8 @@ pub fn interrupted_composer_from_capture(raw: &str) -> bool {
         && mode_line
         && !menu_cursor
         && !NOT_IDLE_HINTS.iter().any(|hint| hints.contains(hint))
+        // A narrow pane cuts the footer's hint and can hide the spinner.
+        && !crate::agent_tui::live_turn(&text)
 }
 
 /// Whether `message` is the row's notification for a dialog that "No" or Esc
@@ -1229,6 +1231,8 @@ mod idle_composer_tests {
             idle.replace("❯ \n", "❯ continue\n"),
             idle.replace("auto mode on", "Enter to confirm · Esc to cancel"),
             format!("✻ Thinking (esc to interrupt)\n{idle}"),
+            // A narrow pane cuts the hint in the footer.
+            idle.replace("(shift+tab to cycle)", "· 1 shell · esc to…"),
             "Permission request\n❯ 1. Yes\n  2. No\nEnter to select".into(),
             "❯\n auto mode on".into(),
             "ordinary shell prompt".into(),
@@ -1298,6 +1302,8 @@ mod idle_composer_tests {
             REFUSED.replace("❯\u{a0}\n", "❯\u{a0}use the other\n"),
             REFUSED.replace("❯\u{a0}\n", "❯\u{a0}\n  second line\n"),
             REFUSED.replace("· ← 2 agents", "· esc to interrupt"),
+            // The same hint cut at a narrow pane's edge, no spinner in view.
+            REFUSED.replace("· ← 2 agents", "· 1 shell · esc to…"),
             REFUSED.replace("\n\n  ", "\n\n❯ try again\n\n● Baking… (4s)\n  "),
             REFUSED.replace("Interrupted · What should Claude do instead?", "Done"),
             REFUSED.replace("  ⏵⏵ accept", "  Press Ctrl-C again to exit; accept"),

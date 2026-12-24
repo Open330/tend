@@ -1578,8 +1578,12 @@ mod claude_recovery_tests {
             ────────────────────────────────────────\n Bash command\n\n   make demo\n\n \
             Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n";
         let draft = REFUSED.replace("❯\u{a0}\n", "❯\u{a0}use the other\n");
+        // The next turn already runs; a narrow pane cut the footer's hint.
+        let running = REFUSED.replace("(shift+tab to cycle)", "· 1 shell · esc to…");
+        assert_ne!(running, REFUSED);
         for (message, screen) in [
             (PERMISSION, menu),
+            (PERMISSION, running.as_str()),
             (PERMISSION, draft.as_str()),
             // A held message is not a dialog the interruption closed.
             (
