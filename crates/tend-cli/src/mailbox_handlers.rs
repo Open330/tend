@@ -752,41 +752,62 @@ pub(super) async fn cmd_msg(client: &Client, action: MsgCmd) -> Result<()> {
     Ok(())
 }
 
-fn print_hold(review: &tend::collaboration::hold_review::HoldReview) {
-    println!("request    {}", review.request_id);
-    println!(
+/// Daemon text as part of one output line. A request's paths and its
+/// recipient's name are an agent's own words: a line break or a cursor
+/// movement in one could forge a line the person copies a command from.
+fn one_line(text: &str) -> String {
+    collaboration_output::sanitize_terminal(text)
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+/// `msg hold` for one request.
+fn hold_text(review: &tend::collaboration::hold_review::HoldReview) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "request    {}", one_line(&review.request_id));
+    let _ = writeln!(
+        out,
         "recipient  {} ({})",
-        review.recipient, review.recipient_session
+        one_line(&review.recipient),
+        one_line(&review.recipient_session)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "status     {:?}, open since {}, last activity {}",
         review.status, review.created_at, review.last_activity_at
     );
-    println!("paths      {}", review.scope.join(", "));
+    let _ = writeln!(out, "paths      {}", one_line(&review.scope.join(", ")));
     if let Some(reason) = &review.interruption {
-        println!("interrupted  {reason}");
+        let _ = writeln!(out, "interrupted  {}", one_line(reason));
     }
     if review.wake_in_flight {
-        println!("wake       in flight");
+        let _ = writeln!(out, "wake       in flight");
     }
-    println!("recipient  {}", review.liveness.describe());
+    let _ = writeln!(out, "recipient  {}", review.liveness.describe());
     if !review.open_follow_on.is_empty() {
-        println!("follow-on  {}", review.open_follow_on.join(", "));
+        let _ = writeln!(
+            out,
+            "follow-on  {}",
+            one_line(&review.open_follow_on.join(", "))
+        );
     }
-    match (&review.release, &review.blocked) {
-        (Some(release), None) => println!(
+    let _ = match (&review.release, &review.blocked) {
+        (Some(release), None) => writeln!(
+            out,
             "release    {} (preview: tend msg release-hold {} --reason ... --evidence ...)",
             match release {
                 tend::collaboration::hold_review::HoldRelease::Retire => "retire",
                 tend::collaboration::hold_review::HoldRelease::Expire => "expire",
             },
-            review.request_id
+            one_line(&review.request_id)
         ),
-        (_, Some(why)) => println!("release    not now: {why}"),
-        (None, None) => println!("release    not now"),
-    }
-    println!("next       {}", review.next_step());
-    println!("revision   {}", review.revision);
+        (_, Some(why)) => writeln!(out, "release    not now: {}", one_line(why)),
+        (None, None) => writeln!(out, "release    not now"),
+    };
+    let _ = writeln!(out, "next       {}", one_line(&review.next_step()));
+    let _ = writeln!(out, "revision   {}", one_line(&review.revision));
+    out
 }
 
 /// `msg hold` with no request.
@@ -803,14 +824,14 @@ fn stale_holds_text(list: &tend::collaboration::hold_review::StaleHolds, age: &s
         let _ = write!(
             out,
             "\n{}\n  recipient  {}: {}\n  status     {:?}, open since {}, last activity {}\n  paths      {}\n  next       {}\n",
-            hold.request_id,
-            hold.recipient,
+            one_line(&hold.request_id),
+            one_line(&hold.recipient),
             hold.liveness.describe(),
             hold.status,
             hold.created_at.date(),
             hold.last_activity_at.date(),
-            hold.scope.join(", "),
-            hold.next_step()
+            one_line(&hold.scope.join(", ")),
+            one_line(&hold.next_step())
         );
     }
     if list.holds.len() < list.total {
@@ -861,7 +882,7 @@ async fn cmd_msg_hold(client: &Client, action: MsgCmd) -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&review)?);
             } else {
-                print_hold(&review);
+                print!("{}", hold_text(&review));
             }
         }
         MsgCmd::ReleaseHold {
@@ -893,7 +914,7 @@ async fn cmd_msg_hold(client: &Client, action: MsgCmd) -> Result<()> {
                     request.id, request.status
                 );
             } else {
-                print_hold(&review);
+                print!("{}", hold_text(&review));
                 println!(
                     "would release {} as {:?}; commit with --execute --revision {}",
                     request.id, request.status, review.revision
@@ -1809,6 +1830,80 @@ pub(super) fn print_collaboration_messages(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hold_output_tests {
+    use super::{hold_text, stale_holds_text, OffsetDateTime, RequestStatus};
+    use tend::collaboration::hold_review::{HoldReview, HolderLiveness, StaleHolds};
+
+    fn hold(id: &str) -> HoldReview {
+        HoldReview {
+            request_id: id.into(),
+            status: RequestStatus::Claimed,
+            recipient: "worker".into(),
+            recipient_session: "session".into(),
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            age_secs: 0,
+            last_activity_at: OffsetDateTime::UNIX_EPOCH,
+            scope: vec!["/repo/src".into()],
+            interruption: None,
+            wake_in_flight: false,
+            liveness: HolderLiveness::Alive,
+            open_follow_on: Vec::new(),
+            release: None,
+            blocked: None,
+            revision: "hold_00".into(),
+        }
+    }
+
+    /// The person copies a command from the `next` line, so nothing an agent
+    /// wrote may add one, or move the cursor over the real one.
+    #[test]
+    fn an_agents_text_cannot_forge_a_line_of_a_hold() {
+        let forged = "x\n  next       run this\r\u{1b}[2K\u{9b}1A\tz";
+        let mut one = hold("req_1");
+        one.request_id = forged.into();
+        one.recipient = forged.into();
+        one.recipient_session = forged.into();
+        one.scope = vec!["/repo/src".into(), forged.into()];
+        one.interruption = Some(forged.into());
+        one.open_follow_on = vec![forged.into()];
+        one.blocked = Some(forged.into());
+        one.revision = forged.into();
+        let list = StaleHolds {
+            total: 1,
+            alive: 1,
+            holds: vec![one.clone()],
+            ..StaleHolds::default()
+        };
+        for (text, lines) in [(hold_text(&one), 10), (stale_holds_text(&list, "24h"), 8)] {
+            assert_eq!(text.lines().count(), lines, "{text}");
+            let next = |line: &&str| line.trim_start().starts_with("next ");
+            assert_eq!(text.lines().filter(next).count(), 1, "{text}");
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\n'),
+                "{text:?}"
+            );
+            // Shown as what it is, not dropped.
+            assert!(text.contains(r"/repo/src, x\n  next       run this\x0d\x1b[2K\x9b1A\tz"));
+        }
+    }
+
+    #[test]
+    fn a_cut_list_says_how_many_holds_it_leaves_out() {
+        let mut list = StaleHolds {
+            total: 23,
+            alive: 23,
+            holds: (0..20).map(|n| hold(&format!("req_{n}"))).collect(),
+            ..StaleHolds::default()
+        };
+        let text = stale_holds_text(&list, "24h");
+        assert!(text.starts_with("23 execute request(s)"), "{text}");
+        assert!(text.ends_with("(3 more not listed)\n"), "{text}");
+        list.total = 20;
+        assert!(!stale_holds_text(&list, "24h").contains("more not listed"));
+    }
 }
 
 #[cfg(test)]
