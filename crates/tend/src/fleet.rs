@@ -624,7 +624,7 @@ fn keep_structural(row: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(input) = row.get_mut("last_input") {
         match input.as_object_mut() {
             Some(fields) => {
-                fields.retain(|field, _| crate::state::LAST_INPUT_FIELDS.contains(&field.as_str()))
+                fields.retain(|field, _| crate::state::LAST_INPUT_FIELDS.contains(&field.as_str()));
             }
             None => *input = serde_json::Value::Null,
         }

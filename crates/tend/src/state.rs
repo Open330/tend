@@ -10371,6 +10371,45 @@ mod tests {
         assert_eq!(last().await, Some(input(70)));
     }
 
+    #[tokio::test]
+    async fn a_late_stop_after_a_daemon_restart_does_not_bring_an_old_input_back() {
+        let at = datetime!(2026-12-25 01:00:00 UTC);
+        let stop = |sent, stopped| AgentEvent::TurnStopped {
+            id: id("s"),
+            response: Some("done".into()),
+            recap: None,
+            ai_title: None,
+            last_input: Some(LastInput {
+                tokens: 150_000,
+                at: at + time::Duration::seconds(sent),
+                cache_ttl_secs: Some(3_600),
+            }),
+            idle_confirmed: false,
+            at: at + time::Duration::seconds(stopped),
+        };
+        let store = Store::shared();
+        store
+            .apply(&AgentEvent::PromptSubmitted {
+                id: id("s"),
+                prompt: "next".into(),
+                at,
+            })
+            .await;
+        let saved = serde_json::to_value(store.snapshot().await).unwrap();
+        assert!(saved[0].get("last_input").is_none());
+        assert_eq!(saved[0]["last_input_after"], "2026-12-25T01:00:00Z");
+
+        let restored = Store::shared();
+        restored
+            .hydrate(serde_json::from_value(saved).unwrap())
+            .await;
+        let last = || async { restored.by_session("s").await.unwrap().last_input };
+        restored.apply(&stop(-20, -19)).await;
+        assert_eq!(last().await, None);
+        restored.apply(&stop(20, 21)).await;
+        assert!(last().await.is_some());
+    }
+
     #[test]
     fn a_last_input_says_its_size_and_when_its_cache_time_passed() {
         let at = datetime!(2026-12-25 01:00:00 UTC);
