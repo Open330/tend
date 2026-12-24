@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import uuid
 
-from fleet_fixture import Host, executable, stop, wait_for
+from fleet_fixture import Host, executable, stop, wait_for, wait_listening
 
 def relay_dropping_one_reply(tend, dropped):
     with subprocess.Popen([tend, "relay", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as relay:
@@ -269,6 +269,7 @@ token = "{KEY}"
             return any(row["alias"] == "owner" and row["state"] == "online" for row in hosts)
 
         wait_for(online, "B's relay")
+        wait_listening(port, a.process)
         decide = pair(port, "decide")
         recover_start(a, b, port, dropped, decide, pair(port, "operate"))
         path = f"/api/decisions/reviews/{review}"
