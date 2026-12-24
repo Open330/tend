@@ -190,6 +190,12 @@ struct FleetWorkCard: View {
                         .font(TendType.meta)
                         .foregroundStyle(.secondary)
                 }
+                if FleetBoard.inBackground(work) {
+                    Label("In background", systemImage: "clock.arrow.circlepath")
+                        .font(TendType.meta)
+                        .foregroundStyle(.secondary)
+                        .help("What the agent left running when its turn ended. It goes on by itself when that finishes.")
+                }
                 if work.lane == .needsYou, FleetBoard.waiting(work).count > 1 {
                     Label(String(localized: "\(FleetBoard.waiting(work).count) agents wait on you"), systemImage: "person.2.badge.gearshape")
                         .font(TendType.meta)

@@ -1527,6 +1527,12 @@ private struct FleetWorkInspector: View {
                     .font(TendType.meta)
                     .foregroundStyle(.secondary)
             }
+            if FleetBoard.inBackground(work) {
+                Label("In background", systemImage: "clock.arrow.circlepath")
+                    .font(TendType.meta)
+                    .foregroundStyle(.secondary)
+                    .help("What the agent left running when its turn ended. It goes on by itself when that finishes.")
+            }
             if work.lane == .needsYou, let focus = work.focus,
                FleetBlockerAction.canControl(focus, model: model)
                    || (model.isConnected && focus.host.local && FleetChoicePanel<EmptyView>.providerWait(focus)),

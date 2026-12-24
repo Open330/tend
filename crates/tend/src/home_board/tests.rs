@@ -291,6 +291,50 @@ fn a_helper_folds_into_the_unit_it_helps_and_an_orphan_stays_marked() {
     assert_eq!(empty["empty_session"], true);
 }
 
+/// Its answer is there to read, so it stays in Finished; only its status
+/// says that it goes on by itself.
+#[test]
+fn an_agent_with_background_work_is_finished_but_says_it_is_in_background() {
+    let agent = |session: &str, extra: Value| {
+        let mut agent = json!({"agent_session_id": session, "kind": "claude_code", "pane": session,
+            "state": "idle", "last_prompt": "build it", "last_response": "Started the build.",
+            "state_entered_at": at(3)});
+        agent
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        agent
+    };
+    let b = board(BoardInput {
+        hosts: vec![host(
+            "mba",
+            true,
+            vec![
+                agent("%1", json!({"background": {"shells": 1}})),
+                agent("%2", json!({"background": {"shells": 0}})),
+                agent(
+                    "%3",
+                    json!({"background": {"shells": 1}, "awaiting_reply": {"question": "Ship it?"}}),
+                ),
+            ],
+            vec![],
+        )],
+        ..Default::default()
+    });
+    let status = |lane: &str, id: &str| {
+        items(&b, lane)
+            .into_iter()
+            .find(|unit| unit["id"] == id)
+            .map(|unit| unit["agents"][0]["status"]["status"].clone())
+    };
+    assert_eq!(
+        status("finished", "agent:mba:%1"),
+        Some(json!("background"))
+    );
+    assert_eq!(status("finished", "agent:mba:%2"), Some(json!("idle")));
+    assert_eq!(status("needs_you", "agent:mba:%3"), Some(json!("asked")));
+}
+
 #[test]
 fn a_covered_usage_cap_keeps_working_and_an_uncovered_one_needs_you() {
     let capped = |session: &str, kind: &str| {

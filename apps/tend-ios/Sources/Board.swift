@@ -64,6 +64,7 @@ indirect enum BoardText: Decodable, Hashable, Sendable {
         switch status {
         case "limited": String(localized: "Limited")
         case "asked": String(localized: "Asked you")
+        case "background": String(localized: "In background")
         case "working": String(localized: "Working")
         case "starting": String(localized: "Starting")
         case "idle": String(localized: "Idle")
@@ -129,6 +130,7 @@ struct BoardAgent: Decodable, Hashable, Sendable, Identifiable {
         switch status?.statusName {
         case "asked": AgentStatus(state: "waiting_choice")
         case "unknown": .other
+        case "background": .background
         default: AgentStatus(state: state ?? "")
         }
     }
@@ -319,6 +321,11 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
     var headlineText: String? { headline?.words.nonEmpty }
 
     var time: Date? { shownTime ?? since }
+
+    /// An agent of it goes on by itself when its background work finishes.
+    var inBackground: Bool {
+        lane != .yourTurn && agents.contains { $0.agentStatus == .background }
+    }
 
     /// The hosts it runs on, first the focus agent's.
     var hosts: [String] {

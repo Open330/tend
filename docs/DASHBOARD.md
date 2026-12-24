@@ -604,6 +604,9 @@ Home's lanes are computed in tendd, once for every client
 - **Usage caps.** A cap on this host's agent that an enabled
   `rate_limited` rule (`swap_account` or `send_prompt`) covers keeps it in
   progress, as `handled_limit`. Any other cap counts as needing you.
+- **Background work.** An idle agent whose last turn left work running
+  (`background`) has the status `background`. It stays in Finished, since its
+  answer is there to read, and its card says it is in background.
 - **Your turn order.** The decision queue (the same sections
   `/api/decisions` returns) is interleaved with the units: longest wait
   first, tend's own asks last.
