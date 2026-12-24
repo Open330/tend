@@ -131,7 +131,7 @@ def relay(tend, log_path, strip_batch):
 if __name__ == "__main__" and sys.argv[1:2] == ["--relay"]:
     relay(sys.argv[2], sys.argv[3], sys.argv[4] == "strip")
 
-from fleet_fixture import Host, executable, wait_for  # noqa: E402 (the wrapper runs isolated)
+from fleet_fixture import Host, executable, wait_for, wait_listening  # noqa: E402 (the wrapper runs isolated)
 
 
 def private_host(root, tend, tendd):
@@ -156,21 +156,6 @@ def item_ids(result):
     queue = result["decision_queue"]
     assert not queue["truncated"] and not queue.get("unavailable"), queue
     return sorted(item["id"] for item in queue["items"])
-
-
-def wait_listening(port, process, seconds=20):
-    """Wait until the dashboard accepts TCP connections, without an HTTP request.
-
-    tendd serves IPC while its dashboard task is still starting, so an online
-    Fleet host does not mean the dashboard port is open.
-    """
-    def listening():
-        assert process.poll() is None, f"tendd exited with {process.returncode} before its dashboard listened"
-        with socket.create_connection(("127.0.0.1", port), timeout=1) as probe:
-            # A closed ephemeral port can connect to itself on loopback.
-            return probe.getsockname() != probe.getpeername()
-
-    wait_for(listening, f"the dashboard on port {port}", seconds)
 
 
 def read_home(port, token):

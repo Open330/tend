@@ -17,6 +17,21 @@ def wait_for(predicate, description, seconds=20):
     raise AssertionError(f"Timed out waiting for {description}")
 
 
+def wait_listening(port, process, seconds=20):
+    """Wait until the dashboard accepts TCP connections, without an HTTP request.
+
+    tendd serves IPC while its dashboard task is still starting, so an online
+    Fleet host does not mean the dashboard port is open.
+    """
+    def listening():
+        assert process.poll() is None, f"tendd exited with {process.returncode} before its dashboard listened"
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as probe:
+            # A closed ephemeral port can connect to itself on loopback.
+            return probe.getsockname() != probe.getpeername()
+
+    wait_for(listening, f"the dashboard on port {port}", seconds)
+
+
 def stop(process):
     if process.poll() is None:
         process.terminate()
