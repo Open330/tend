@@ -322,9 +322,10 @@ struct BoardUnit: Decodable, Hashable, Sendable, Identifiable {
 
     var time: Date? { shownTime ?? since }
 
-    /// An agent of it goes on by itself when its background work finishes.
+    /// An agent of it goes on by itself when its background work finishes;
+    /// not said again under a headline that is only that status.
     var inBackground: Bool {
-        lane != .yourTurn && agents.contains { $0.agentStatus == .background }
+        lane != .yourTurn && headline?.statusName != "background" && agents.contains { $0.agentStatus == .background }
     }
 
     /// The hosts it runs on, first the focus agent's.

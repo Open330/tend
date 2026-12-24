@@ -675,9 +675,11 @@ enum FleetBoard {
         return agent.status(at: now).label(now: now)
     }
 
-    /// An agent of it goes on by itself when its background work finishes.
+    /// An agent of it goes on by itself when its background work finishes;
+    /// not said again under a headline that is only that status.
     static func inBackground(_ work: FleetWork) -> Bool {
-        work.lane != .needsYou && work.agents.contains { $0.agent.status.isBackground }
+        if let status = work.focus?.agent.status, status.isBackground, status.label() == work.headline { return false }
+        return work.lane != .needsYou && work.agents.contains { $0.agent.status.isBackground }
     }
 
     static func isHandledLimit(_ agent: TendAgent, now: Date) -> Bool {

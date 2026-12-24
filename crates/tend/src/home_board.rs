@@ -320,10 +320,10 @@ impl Status {
             Status::Asked(_) => 2,
             Status::Limited { .. } => 3,
             Status::Working => 4,
-            Status::Background => 5,
-            Status::Idle => 6,
-            Status::Done => 7,
-            Status::Other(_) => 8,
+            // One rank: background work must not move a card's focus.
+            Status::Background | Status::Idle => 5,
+            Status::Done => 6,
+            Status::Other(_) => 7,
         }
     }
     /// The status as a label key the client words.

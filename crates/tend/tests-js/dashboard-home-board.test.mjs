@@ -533,9 +533,10 @@ test("a card says an agent of it is in background, unless it needs you", () => {
     agents: [{ kind: "claude_code", host: "h", local: true, state: "idle", status: { key: "status", status } }] });
   const board = fromServerBoard({ lanes: {
     needs_you: { groups: [{ items: [unit("needs_you", "background")] }] },
-    finished: { groups: [{ items: [unit("finished", "background"), unit("finished", "idle")] }] },
+    finished: { groups: [{ items: [unit("finished", "background"), unit("finished", "idle"),
+      { ...unit("finished", "background"), id: "only-status", headline: { key: "status", status: "background" } }] }] },
   } });
   const flags = (lane) => board.lanes[lane].groups.flatMap((group) => group.units).map((item) => item.inBackground);
-  assert.deepEqual(flags("finished"), [true, false]);
+  assert.deepEqual(flags("finished"), [true, false, false]);
   assert.deepEqual(flags("needsYou"), [false]);
 });

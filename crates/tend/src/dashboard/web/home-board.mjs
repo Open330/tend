@@ -706,8 +706,9 @@ function serverUnit(item) {
     agents: (item.agents || []).map(serverAgent),
     helpers: (item.helpers || []).map(serverAgent),
     handledLimit: item.handled_limit === true,
-    // An agent of it goes on by itself when its background work finishes.
-    inBackground: lane !== "needsYou" && (item.agents || []).some((a) => a.status?.status === "background"),
+    // An agent of it goes on by itself when its background work finishes;
+    // not said again under a headline that is only that status.
+    inBackground: lane !== "needsYou" && item.headline?.status !== "background" && (item.agents || []).some((a) => a.status?.status === "background"),
     orphanHelper: item.orphan_helper === true,
     probableHelper: item.probable_helper === true,
     emptySession: item.empty_session === true,
