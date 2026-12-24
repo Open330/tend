@@ -9713,6 +9713,8 @@ mod tests {
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
             json!({ "kind": "decision_close_unanswerable", "close": { "items": [],
                 "actor": "web:someone-else", "surface": "web", "controller": "here" } }),
+            json!({ "kind": "person_cleanup_attested", "action": "{}",
+                "attestation": { "v": 1, "payload": "p", "sig": "s" } }),
         ] {
             let raw = call(
                 "/api/fleet/ctl/command".into(),
