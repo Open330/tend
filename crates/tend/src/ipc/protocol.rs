@@ -1377,6 +1377,12 @@ pub(super) enum RequestBody {
         origin: CollaborationOrigin,
         request_id: String,
     },
+    /// Review every open execute reservation with no activity for this long
+    /// (`tend msg hold` with no request). Operator console origin only.
+    CollaborationHoldList {
+        origin: CollaborationOrigin,
+        older_than_secs: u64,
+    },
     /// Preview or commit the release of one reviewed execute reservation
     /// (`tend msg release-hold`); a commit needs the preview's revision.
     CollaborationHoldRelease {
@@ -1588,6 +1594,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
     collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
+    collaboration::hold_review::HOLD_LIST_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_peek",
@@ -1877,6 +1884,8 @@ pub struct Response {
     pub collaboration_expire_summary: Option<collaboration::ExpireSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_hold: Option<collaboration::hold_review::HoldReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_holds: Option<collaboration::hold_review::StaleHolds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_plan: Option<collaboration::WorkerDrainPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2135,6 +2144,7 @@ impl Response {
             collaboration_health: None,
             collaboration_expire_summary: None,
             collaboration_hold: None,
+            collaboration_holds: None,
             worker_drain_plan: None,
             worker_drain_acquire: None,
             worker_drain_token: None,

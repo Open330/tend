@@ -117,6 +117,7 @@ pub(super) fn handle<'a>(
             Box::pin(collaboration_retire(ctx, conn, turn, body))
         }
         body @ (RequestBody::CollaborationHoldReview { .. }
+        | RequestBody::CollaborationHoldList { .. }
         | RequestBody::CollaborationHoldRelease { .. }) => {
             Box::pin(collaboration_hold(ctx, conn, turn, body))
         }
@@ -1866,6 +1867,28 @@ async fn collaboration_hold(
                 }
             } else {
                 Response::err("reviewing a hold requires an explicit operator console origin")
+            }
+        }
+        RequestBody::CollaborationHoldList {
+            origin,
+            older_than_secs,
+        } => {
+            turn.kind = "collaboration_hold_list";
+            if operator(&origin) {
+                match ctx
+                    .collaboration
+                    .stale_holds(older_than_secs, &ctx.store)
+                    .await
+                {
+                    Ok(holds) => {
+                        let mut response = Response::ok();
+                        response.collaboration_holds = Some(holds);
+                        response
+                    }
+                    Err(error) => Response::err(error.to_string()),
+                }
+            } else {
+                Response::err("listing holds requires an explicit operator console origin")
             }
         }
         RequestBody::CollaborationHoldRelease {
