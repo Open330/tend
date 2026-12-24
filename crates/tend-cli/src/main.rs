@@ -1396,7 +1396,31 @@ fn parse_args() -> Args {
     stats::check_flag_placement(&mut command, &matches).unwrap_or_else(|error| error.exit());
     Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
+/// Leave quietly when the reader of stdout has gone (`tend agents --json |
+/// head`). `println!` panics there, which showed a Rust panic for an ordinary
+/// pipeline. The exit code is the one a shell gives a tool that SIGPIPE ends.
+fn exit_quietly_on_closed_stdout() {
+    const SIGPIPE_EXIT: i32 = 128 + 13;
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| is_closed_stdout(message)) {
+            std::process::exit(SIGPIPE_EXIT);
+        }
+        default(info);
+    }));
+}
+
+/// The standard library's own message for a failed `println!`; it offers no
+/// typed error. Any other failure (a full disk) still shows.
+fn is_closed_stdout(panic: &str) -> bool {
+    panic
+        .strip_prefix("failed printing to stdout: ")
+        .is_some_and(|error| error.starts_with("Broken pipe"))
+}
+
 fn main() -> Result<()> {
+    exit_quietly_on_closed_stdout();
     let args = parse_args();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if matches!(args.cmd, Some(Cmd::Mcp)) {
