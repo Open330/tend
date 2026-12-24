@@ -2005,12 +2005,22 @@ mod folder_name_tests {
                 // The whole path, the whole name, and the name's first word.
                 let word = name(typed).split('-').next().unwrap().to_owned();
                 for query in [typed.clone(), name(typed), word] {
-                    assert_eq!(find_projects(&folders, &query), [stored.clone()], "{query}");
+                    assert_eq!(
+                        find_projects(&folders, &query),
+                        std::slice::from_ref(stored),
+                        "{query}"
+                    );
                 }
                 let asked = format!("/elsewhere/{}", name(typed));
-                assert_eq!(similar_projects(&folders, &asked), [stored.clone()]);
+                assert_eq!(
+                    similar_projects(&folders, &asked),
+                    std::slice::from_ref(stored)
+                );
             }
-            assert_eq!(find_projects(&folders, "caf\u{e9}"), [accented.clone()]);
+            assert_eq!(
+                find_projects(&folders, "caf\u{e9}"),
+                std::slice::from_ref(&accented)
+            );
         }
     }
 
