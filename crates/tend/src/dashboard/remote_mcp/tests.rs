@@ -2739,6 +2739,37 @@ async fn start_work_offers_the_session_already_running_in_that_folder() {
     assert_eq!(launched.lock().unwrap().len(), 2);
 }
 
+/// An offered session's title is the one its Fleet answer shows: a title
+/// holding an external participant's wake is left out whole, also when the
+/// wake starts past where a title is cut.
+#[tokio::test]
+async fn an_offered_sessions_title_is_classified_before_it_is_cut() {
+    let now = "2026-12-21T11:00:00Z";
+    let mut plain = agent_in("plain", "%3", "/w/tend", now);
+    plain["ai_title"] = json!("Fix the login timeout");
+    let mut woken = agent_in("woken", "%4", "/w/tend", now);
+    woken["ai_title"] = json!(format!(
+        "{}[tend:d1] @muse{}an update on your assignment.",
+        "PRIVATE-START ".repeat(10),
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    ));
+    let (app, launched) = work_start_app_with(json!([plain, woken]), true).await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    let content = content(&offered);
+    let sessions = content["existing_sessions"].as_array().unwrap();
+    let title = |id: &str| {
+        let row = sessions.iter().find(|row| row["session_id"] == id);
+        row.unwrap_or_else(|| panic!("{id} is offered: {offered}"))
+            .get("title")
+            .cloned()
+    };
+    assert_eq!(title("plain"), Some(json!("Fix the login timeout")));
+    assert_eq!(title("woken"), None);
+    assert!(!offered.to_string().contains("PRIVATE-START"), "{offered}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+}
+
 /// Every page of `list_work_options`, its final envelopes within the cap.
 #[test]
 fn work_options_keep_names_and_folders_exact_and_fit() {
