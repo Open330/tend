@@ -63,7 +63,20 @@ impl CollaborationStore {
         &self,
         id: &str,
         generation: u64,
+        waiting: Option<Plan>,
+    ) -> Result<(), CollaborationError> {
+        self.set_waiting_outside_as(id, generation, waiting, false)
+            .await
+    }
+
+    /// [`Self::set_waiting_outside`]; for a paired `device`, an external
+    /// participant's card reads as an unknown id.
+    pub async fn set_waiting_outside_as(
+        &self,
+        id: &str,
+        generation: u64,
         mut waiting: Option<Plan>,
+        device: bool,
     ) -> Result<(), CollaborationError> {
         self.ensure_enabled()?;
         let _transaction = self.transaction_lock.lock().await;
@@ -73,6 +86,7 @@ impl CollaborationStore {
             .read()
             .await
             .get(id)
+            .filter(|row| !(device && super::involves_external(row)))
             .cloned()
             .ok_or_else(|| CollaborationError::NotFound(id.into()))?;
         if !row.needs_human_response()

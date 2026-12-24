@@ -3349,18 +3349,20 @@ pub(super) async fn seen_handler(
             Err(device_unknown(alias, &seen.request_id))
         }
         Some(alias) => match &state.fleet {
-            Some(fleet) => {
+            Some(_) => {
                 let decider = crate::fleet_decisions::Decider {
                     actor: &by,
                     surface,
                     device: device.is_some(),
                 };
-                crate::fleet_decisions::seen_remote(
-                    fleet,
+                let signer = super::person_sign::Signer::of(&state, &headers, device.as_deref());
+                seen_on_host(
+                    &state,
                     &hosts,
                     alias,
                     &seen.request_id,
                     &decider,
+                    signer.as_ref(),
                 )
                 .await
                 .map_err(|refused| {
@@ -3400,6 +3402,44 @@ pub(super) async fn seen_handler(
         Ok(seen) => Json(seen).into_response(),
         Err(_) => error(code, outcome),
     }
+}
+
+/// Seen for a card `alias` holds: signed where that host takes this
+/// dashboard's word for who is asking, else the plain request.
+async fn seen_on_host(
+    state: &AppState,
+    hosts: &[crate::fleet::FleetHostSnapshot],
+    alias: &str,
+    id: &str,
+    decider: &crate::fleet_decisions::Decider<'_>,
+    signer: Option<&super::person_sign::Signer>,
+) -> Result<crate::collaboration::fyi::SeenOutcome, crate::fleet_decisions::Refusal> {
+    use super::person_sign::{send, with_trust_hint, Attempt};
+    use crate::fleet_decisions::{seen_host, seen_remote, seen_result, Refusal};
+    let Some(fleet) = &state.fleet else {
+        return Err(Refusal::NotFound("fleet is not enabled in tendd".into()));
+    };
+    seen_host(hosts, alias)?;
+    let action = crate::owner_attestation::person::PersonAction::Seen {
+        request_id: id.to_owned(),
+        surface: decider.surface.to_owned(),
+    };
+    let untrusted = match send(state, alias, &action, signer).await {
+        Attempt::Signed(sent) => {
+            return sent
+                .map_err(|error| Refusal::BadGateway(format!("{alias}: {error}")))
+                .and_then(|result| seen_result(*result, alias, id))
+        }
+        Attempt::Plain { untrusted } => untrusted,
+    };
+    seen_remote(fleet, hosts, alias, id, decider)
+        .await
+        .map_err(|refused| match refused {
+            Refusal::BadGateway(error) => {
+                Refusal::BadGateway(with_trust_hint(error, alias, untrusted))
+            }
+            other => other,
+        })
 }
 
 #[derive(Debug, Deserialize)]

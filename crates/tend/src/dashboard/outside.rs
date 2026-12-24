@@ -1,8 +1,9 @@
 //! Record outside work on the exact request visible to this operator.
-use super::{home, server::AppState};
+use super::{home, person_sign, server::AppState};
 use crate::collaboration::outside::{Change, OnHost};
 use crate::fleet::{FleetHostState, FleetOperation, HostAccessMode};
 use crate::home_board::triage::{Action, Batch, Receipt};
+use crate::owner_attestation::person::PersonAction;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -21,20 +22,31 @@ pub(super) async fn handler(
     let Some((actor, decide_only)) = home::later_scope(&state, &headers, device.as_deref()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match set(&state, &actor, decide_only, device.is_some(), request).await {
+    let signer = person_sign::Signer::of(&state, &headers, device.as_deref());
+    let set = set(
+        &state,
+        &actor,
+        decide_only,
+        device.is_some(),
+        request,
+        signer.as_ref(),
+    );
+    match set.await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response(),
     }
 }
 
 /// `device`: a paired device's change, resolved on the board that device is
-/// shown (without external cards), like [`batch`].
+/// shown (without external cards), like [`batch`]. `signer`: whom this
+/// dashboard's own route authenticated, to sign for a card on another host.
 pub(crate) async fn set(
     state: &AppState,
     profile: &str,
     decide_only: bool,
     device: bool,
     request: Change,
+    signer: Option<&person_sign::Signer>,
 ) -> Result<(), String> {
     let board = if device {
         home::evaluate_snoozes(state, home::DEFAULT_LIMIT, profile).await;
@@ -55,7 +67,7 @@ pub(crate) async fn set(
                 && card["entry"]["generation"].as_u64() == Some(request.generation)
         })
         .ok_or("question changed or cannot be updated here; refresh Your turn")?;
-    set_card(state, &board, card, request).await?;
+    set_card(state, &board, card, request, signer).await?;
     state.home_sources.forget_boards().await;
     Ok(())
 }
@@ -65,6 +77,7 @@ async fn set_card(
     board: &Value,
     card: &Value,
     request: Change,
+    signer: Option<&person_sign::Signer>,
 ) -> Result<(), String> {
     let id = card["entry"]["request_id"]
         .as_str()
@@ -94,6 +107,15 @@ async fn set_card(
         }) {
             return Err("host is unreachable or cannot be controlled".into());
         }
+        let whole = PersonAction::Outside {
+            request_id: id.into(),
+            generation: request.generation,
+            waiting: request.waiting.clone(),
+        };
+        let untrusted = match person_sign::send(state, host, &whole, signer).await {
+            person_sign::Attempt::Signed(sent) => return accepted(*sent?),
+            person_sign::Attempt::Plain { untrusted } => untrusted,
+        };
         let action = OnHost {
             node_id,
             id: id.into(),
@@ -106,14 +128,20 @@ async fn set_card(
                 FleetOperation::DecisionOutside { action },
                 crate::fleet_decisions::FLEET_WRITE_TIMEOUT,
             )
-            .await?;
-        if !reply.accepted {
-            return Err(reply
-                .message
-                .unwrap_or_else(|| "host refused waiting status".into()));
-        }
+            .await
+            .map_err(|error| person_sign::with_trust_hint(error, host, untrusted))?;
+        accepted(reply)?;
     }
     Ok(())
+}
+
+fn accepted(reply: crate::fleet::FleetCommandResult) -> Result<(), String> {
+    if reply.accepted {
+        return Ok(());
+    }
+    Err(reply
+        .message
+        .unwrap_or_else(|| "host refused waiting status".into()))
 }
 
 pub(super) async fn batch_handler(
@@ -197,7 +225,8 @@ pub(crate) async fn batch(
                     generation,
                     waiting,
                 };
-                set_card(state, board, card, change).await
+                // Several cards at once are never signed for.
+                set_card(state, board, card, change, None).await
             } else {
                 Err("this card cannot wait outside Tend; refresh Your turn".into())
             };

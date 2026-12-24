@@ -909,6 +909,15 @@ pub(super) enum RequestBody {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// `person_cleanup_attested_v1`: a person's Seen or "waiting outside" on
+    /// a card here, signed by the Fleet hub that authenticated them. The
+    /// verified signature stands in for the caller's process ancestry, for
+    /// this request only. `action` is the exact text the hub signed.
+    PersonCleanupAttested {
+        origin: CollaborationOrigin,
+        action: String,
+        attestation: crate::owner_attestation::Attestation,
+    },
     /// `trusted_hubs_local_v1`: the Fleet hubs this host trusts (node id,
     /// label, key fingerprint): public data, open to any caller.
     TrustedHubsList,

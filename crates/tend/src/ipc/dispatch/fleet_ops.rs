@@ -47,6 +47,7 @@ pub(super) async fn handle(
                 FleetOperation::DecisionKeep { .. }
                 | FleetOperation::DecisionCloseUnanswerable { .. }
                 | FleetOperation::DecisionOutside { .. }
+                | FleetOperation::PersonCleanupAttested { .. }
                 | FleetOperation::DecisionOlder { .. } => Some(
                     "Keep and Close all over Fleet are taken from the dashboard's Needs you page"
                         .into(),

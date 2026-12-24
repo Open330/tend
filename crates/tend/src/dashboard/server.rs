@@ -2074,6 +2074,7 @@ async fn fleet_command_handler(
     if matches!(
         request.operation,
         FleetOperation::DecisionOutside { .. }
+            | FleetOperation::PersonCleanupAttested { .. }
             | FleetOperation::DecisionKeep { .. }
             | FleetOperation::DecisionCloseUnanswerable { .. }
             | FleetOperation::DecisionSeen { .. }
@@ -12623,6 +12624,7 @@ mod tests {
                 generation: 0,
                 waiting: None,
             },
+            None,
         )
         .await;
         assert!(

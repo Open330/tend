@@ -780,6 +780,18 @@ impl LocalTask {
                     .map(FleetCommandResult::collaboration_request)
                     .map_err(|error| error.to_string())
             }
+            FleetOperation::PersonCleanupAttested {
+                action,
+                attestation,
+            } => {
+                audit_operation(LOCAL_HOST_ALIAS, "person_cleanup_attested", action.len());
+                let origin = tend::decision_queue::operator_origin();
+                self.client
+                    .person_cleanup_attested(&origin, &action, &attestation)
+                    .await
+                    .map(FleetCommandResult::person_cleanup)
+                    .map_err(|error| error.to_string())
+            }
             FleetOperation::CollaborationMailbox {
                 pane,
                 operator_only,
@@ -2641,7 +2653,7 @@ impl HostTask {
                         )));
                         continue;
                     }
-                    // An attested follow-up or approval goes only to a relay
+                    // An attested operation goes only to a relay
                     // that hands it to a daemon that verifies it.
                     let attested = match command.operation {
                         FleetOperation::CollaborationFollowupAttested { .. } => {
@@ -2649,6 +2661,9 @@ impl HostTask {
                         }
                         FleetOperation::DecisionApprovalAttested { .. } => {
                             Some(tend::owner_attestation::FLEET_APPROVAL_CAPABILITY)
+                        }
+                        FleetOperation::PersonCleanupAttested { .. } => {
+                            Some(tend::owner_attestation::person::FLEET_CAPABILITY)
                         }
                         _ => None,
                     };
@@ -3018,6 +3033,14 @@ impl HostTask {
                                 PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
                             );
                             RelayRequest::DecisionApprovalAttested { request_id: id, input, attestation }
+                        }
+                        FleetOperation::PersonCleanupAttested { action, attestation } => {
+                            audit_operation(&self.alias, "person_cleanup_attested", action.len());
+                            pending.insert(
+                                id.clone(),
+                                PendingRequest::new(PendingReply::Command(command.reply), command_timeout),
+                            );
+                            RelayRequest::PersonCleanupAttested { request_id: id, action, attestation }
                         }
                         FleetOperation::CollaborationMailbox { pane, operator_only, if_unchanged } => {
                             audit_operation(&self.alias, "collaboration_mailbox", 0);
