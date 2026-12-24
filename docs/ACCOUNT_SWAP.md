@@ -195,7 +195,8 @@ names off that dialog and:
   (`background_work_stopped`).
 
 Even with `--force` the agent is kept when the list names a scheduled task or
-cannot be read whole, or when the dialog changes while it is answered.
+cannot be read whole, or when the dialog changes while it is answered, or
+when the screen cannot be read once `/exit` has not ended the agent.
 
 tend never picks the dialog's "Move to background and exit". That forks the
 whole conversation into a second session on the old account, which wakes when

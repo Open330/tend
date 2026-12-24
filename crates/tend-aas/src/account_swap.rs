@@ -6215,7 +6215,7 @@ fn exit_claude(
                 send(Purpose::CancelExit, "\x1b");
                 return keep(&format!(
                     "{why}{}; left it on its account{}",
-                    task_list(&work.named),
+                    task_list(&work.named()),
                     if work.complete && !work.scheduled && !target.force {
                         "; swap it once that ends, or pass --force to stop it"
                     } else {
@@ -6223,7 +6223,7 @@ fn exit_claude(
                     }
                 ));
             }
-            *target.stopped_background.borrow_mut() = Some(work.named);
+            *target.stopped_background.borrow_mut() = Some(work.named());
             io.sleep(Duration::from_millis(500));
             continue;
         }
@@ -6250,18 +6250,19 @@ fn exit_claude(
         }
     }
     if alive() {
-        // Still asking about its background work: a signal would end that
-        // work after all, unasked.
-        if io
-            .capture()
-            .is_some_and(|screen| background_work(&screen).is_some())
-        {
+        // Still asking about its background work, or perhaps so on a screen
+        // that cannot be read: a signal would end that work after all.
+        let open = match io.capture() {
+            None => Some("its screen could not be read to tell whether that would stop its work"),
+            Some(screen) => background_work(&screen)
+                .map(|_| "the exit dialog about its background work did not close"),
+        };
+        if let Some(why) = open {
             target.stopped_background.replace(None);
             send(Purpose::CancelExit, "\x1b");
-            return keep(
-                "background_work: the exit dialog about its background work did not close; \
-                 left it on its account",
-            );
+            return keep(&format!(
+                "background_work: /exit did not end the agent and {why}; left it on its account"
+            ));
         }
         // Wedged or not reading input: fall back to the signal path.
         stop(runner, launch)?;
@@ -6286,7 +6287,10 @@ fn stop_background(runner: &Runner, work: &BackgroundWork) -> bool {
                     io.capture()
                         .and_then(|screen| background_work(&screen))
                         .is_some_and(|now| {
-                            now.to_stop == 0 && now.complete && now.named == work.named
+                            now.to_stop == 0
+                                && now.complete
+                                && !now.scheduled
+                                && now.entries == work.entries
                         })
                 });
             }
@@ -6547,7 +6551,7 @@ pub(crate) mod tests {
         // Never answered from the table: only with its cursor checked.
         assert!(pending_dialog(background, EXIT_DIALOGS, &[]).is_none());
         let work = background_work(background).unwrap();
-        assert_eq!(work.named, ["shell · bash /tmp/build.sh"]);
+        assert_eq!(work.named(), ["shell · bash /tmp/build.sh"]);
         assert!(work.complete && !work.scheduled);
         assert_eq!(work.to_stop, 0);
         let moved = background
@@ -6583,14 +6587,28 @@ pub(crate) mod tests {
         };
         let work = listed("scheduled task · mail check");
         assert!(work.scheduled && work.complete, "{work:?}");
-        assert_eq!(work.named.len(), 9);
-        assert_eq!(work.named[8], "and more");
-        assert!(work.named[1].chars().count() <= 121 && work.named[1].ends_with('…'));
+        assert_eq!((work.entries.len(), work.named().len()), (13, 9));
+        assert_eq!(work.named()[8], "and more");
+        assert!(work.named()[1].chars().count() <= 121 && work.named()[1].ends_with('…'));
         assert!(!listed("shell · build").scheduled);
+        // A description quoting the heading does not move it.
+        let quoting = background.replace(
+            "   shell · bash /tmp/build.sh\n",
+            "   scheduled task · mail check\n   shell · this will stop when you exit\n   \
+             shell · The following will stop when you exit:\n",
+        );
+        let work = background_work(&quoting).unwrap();
+        assert!(work.scheduled && work.entries.len() == 3, "{work:?}");
+        // Two such rows (one wrapped out of a description) prove neither.
+        let twice = background.replace(
+            "bash /tmp/build.sh",
+            "echo\n   The following will stop when you exit:\n   shell · x",
+        );
+        assert!(!background_work(&twice).unwrap().complete);
         // A wrapped entry stays one; a list cut short is not complete.
         let wrapped = background.replace("build.sh", "build.sh\n     --release");
         assert_eq!(
-            background_work(&wrapped).unwrap().named,
+            background_work(&wrapped).unwrap().entries,
             ["shell · bash /tmp/build.sh --release"]
         );
         let cut = background.replace("build.sh", "build.sh\n   … 3 more");

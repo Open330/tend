@@ -3195,3 +3195,63 @@ fn a_forced_swap_keeps_scheduled_and_unreadable_background_work() {
         assert_eq!(last, Some(Purpose::CancelExit));
     }
 }
+
+/// The list may change behind the same shown names: a ninth entry that has
+/// become a scheduled task by the last look gets no Enter.
+#[test]
+fn a_list_that_changed_past_its_shown_names_gets_no_enter() {
+    let nine = |last: &str| {
+        let shells: String = (1..=8).map(|n| format!("   shell · {n}\n")).collect();
+        BACKGROUND
+            .replace(
+                "   shell · Run the long check\n",
+                &format!("{shells}   {last}\n"),
+            )
+            .replace("❯ 1. Exit", "  1. Exit")
+            .replace("  2. Move", "❯ 2. Move")
+    };
+    let first = nine("shell · 9");
+    // The cursor's move up lands on a list with another ninth entry.
+    let then = nine("scheduled task · mail check")
+        .replace("  1. Exit", "❯ 1. Exit")
+        .replace("❯ 2. Move", "  2. Move");
+    let io = FakeIo::new(
+        CLAUDE_RESTING,
+        Box::new(move |io: &FakeIo, line: &str| match line {
+            "text \"\\r\"" if io.previous().as_deref() == Some(EXIT) => io.show(&first),
+            "text \"\\u{1b}[A\"" => io.show(&then),
+            "text \"\\r\"" => panic!("confirmed a changed list"),
+            _ => {}
+        }),
+    );
+    let mut target = target(AgentKind::ClaudeCode, false, false);
+    target.force = true;
+    let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+    assert!(matches!(result, Err(Refusal::Kept(_))), "{result:?}");
+    assert!(target.stopped_background.borrow().is_none());
+}
+
+/// A screen that cannot be read after `/exit` may hold the question about
+/// background work: the agent is kept, never signalled.
+#[test]
+fn a_screen_unreadable_after_exit_keeps_the_agent() {
+    for force in [false, true] {
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(|io: &FakeIo, line: &str| {
+                if line == "text \"\\r\"" && io.previous().as_deref() == Some(EXIT) {
+                    io.blind.set(usize::MAX);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = force;
+        let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let Err(Refusal::Kept(note)) = result else {
+            panic!("an unreadable screen must keep the agent");
+        };
+        assert!(note.contains("could not be read"), "{note}");
+        let sent = io.sent();
+        assert!(!sent.iter().any(|op| op.starts_with("signal")), "{sent:?}");
+    }
+}

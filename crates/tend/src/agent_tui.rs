@@ -962,6 +962,9 @@ pub fn startup_blocker(screen: &str) -> Option<StartupBlocker> {
     })
 }
 
+/// The line above its list, on a row of its own.
+const TASKS_HEADING: &str = "The following will stop when you exit:";
+
 /// The row of Claude's exit dialog that ends its background work with it.
 const STOP_ROW: &str = "Exit and stop tasks";
 
@@ -972,15 +975,34 @@ const TASK_CHARS: usize = 120;
 /// Claude's exit dialog about background work, as read off the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundWork {
-    /// The work it says exiting would stop (`shell · Run the tests`), long
-    /// lists and lines cut. Display text only: the agent wrote it.
-    pub named: Vec<String>,
+    /// The work it says exiting would stop (`shell · Run the tests`), whole.
+    /// Display text only: the agent wrote it.
+    pub entries: Vec<String>,
     /// Some of it is a scheduled task.
     pub scheduled: bool,
     /// The list was read whole, from its heading to the options.
     pub complete: bool,
     /// Rows from the cursor to [`STOP_ROW`]: 0 on it, negative above.
     pub to_stop: isize,
+}
+
+impl BackgroundWork {
+    /// The entries for a report or a prompt, long lists and lines cut.
+    pub fn named(&self) -> Vec<String> {
+        let mut named: Vec<String> = self
+            .entries
+            .iter()
+            .take(TASKS_NAMED)
+            .map(|entry| match entry.char_indices().nth(TASK_CHARS) {
+                Some((cut, _)) => format!("{}…", &entry[..cut]),
+                None => entry.clone(),
+            })
+            .collect();
+        if self.entries.len() > TASKS_NAMED {
+            named.push("and more".into());
+        }
+        named
+    }
 }
 
 /// The background work Claude's exit dialog on `screen` asks about. `None`
@@ -990,9 +1012,9 @@ pub fn background_work(screen: &str) -> Option<BackgroundWork> {
     let stop = rows.iter().position(|row| names(row, STOP_ROW))?;
     let lines: Vec<&str> = screen.lines().map(str::trim).collect();
     let options = lines.iter().rposition(|line| line.contains(STOP_ROW))?;
-    let heading = lines[..options]
-        .iter()
-        .rposition(|line| line.contains("will stop when you exit"));
+    // Two such rows leave it open where the list starts.
+    let mut headings = (0..options).filter(|&at| lines[at] == TASKS_HEADING);
+    let heading = headings.next().filter(|_| headings.next().is_none());
     // Every entry opens with its kind (`shell · …`); a line without one is
     // the wrapped rest of the entry above it.
     let mut tasks: Vec<String> = Vec::new();
@@ -1019,22 +1041,11 @@ pub fn background_work(screen: &str) -> Option<BackgroundWork> {
         }
     }
     complete &= !tasks.is_empty();
-    // Read before anything is cut.
     let scheduled = tasks
         .iter()
         .any(|task| task.to_lowercase().contains("scheduled task"));
-    for task in &mut tasks {
-        if let Some((cut, _)) = task.char_indices().nth(TASK_CHARS) {
-            task.truncate(cut);
-            task.push('…');
-        }
-    }
-    if tasks.len() > TASKS_NAMED {
-        tasks.truncate(TASKS_NAMED);
-        tasks.push("and more".into());
-    }
     Some(BackgroundWork {
-        named: tasks,
+        entries: tasks,
         scheduled,
         complete,
         to_stop: isize::try_from(stop).ok()? - isize::try_from(cursor).ok()?,
