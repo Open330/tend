@@ -363,6 +363,8 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
     var workingUnverifiedSince: String? = nil
     /// The latest adapter event tendd ingested for the row.
     var lastEventAt: String? = nil
+    /// What its latest finished turn last sent the model (`last_input_v1`).
+    var lastInput: TendLastInput? = nil
 
     var id: String { agentSessionID }
 
@@ -406,6 +408,7 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
         case awaitingReply = "awaiting_reply"
         case workingUnverifiedSince = "working_unverified_since"
         case lastEventAt = "last_event_at"
+        case lastInput = "last_input"
     }
 }
 

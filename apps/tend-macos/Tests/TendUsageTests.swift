@@ -397,3 +397,33 @@ func usageTimestampCacheIsSafeAcrossConcurrentProjections() async {
         for await passed in group { #expect(passed) }
     }
 }
+
+@Test func lastInputReadsAtRestAndSaysWhenItsCacheTimePassed() throws {
+    let fields: [String: Any] = [
+        "state": "idle",
+        "last_input": ["tokens": 149_600, "at": "2026-12-25T01:00:00.123456789Z", "cache_ttl_secs": 3600],
+    ]
+    let input = try #require(try usageAgent(fields).lastInput)
+    let sent = try #require(input.date)
+    #expect(sent == Date(timeIntervalSince1970: 1_798_160_400))
+    #expect(input.size == "150k")
+    #expect(!input.cacheMayHaveExpired(now: sent.addingTimeInterval(3599)))
+    #expect(input.cacheMayHaveExpired(now: sent.addingTimeInterval(3600)))
+    #expect(input.text(state: "working") == nil)
+    #expect(input.text(state: "idle", now: sent)?.contains("150k") == true)
+    #expect(try usageAgent([:]).lastInput == nil)
+    let unknown = try JSONDecoder().decode(TendLastInput.self, from: Data(#"{"tokens":1240000,"at":"2026-12-25T01:00:00Z"}"#.utf8))
+    #expect(unknown.size == "1.2M")
+    #expect(!unknown.cacheMayHaveExpired(now: .distantFuture))
+}
+
+@Test func aMalformedLastInputCostsNeitherItsAgentNorTheList() throws {
+    let at = "2026-12-25T01:00:00Z"
+    let agents = try JSONDecoder().decode([TendAgent].self, from: JSONSerialization.data(withJSONObject: [
+        ["kind": "claude", "agent_session_id": "bad", "state": "idle", "last_input": ["tokens": "bad", "at": at]],
+        ["kind": "claude", "agent_session_id": "good", "state": "idle", "last_input": ["tokens": 5, "at": at]],
+        ["kind": "claude", "agent_session_id": "null", "state": "idle", "last_input": NSNull()],
+    ]))
+    #expect(agents.map(\.agentSessionID) == ["bad", "good", "null"])
+    #expect(agents.map { $0.lastInput?.tokens } == [nil, 5, nil])
+}

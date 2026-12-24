@@ -354,6 +354,7 @@ mod tests {
                 response: response.map(Into::into),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: false,
                 at,
             })

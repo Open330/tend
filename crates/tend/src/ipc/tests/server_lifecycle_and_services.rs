@@ -4249,6 +4249,7 @@ async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
             response: Some("I created greeting.txt.".into()),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at: now,
         })

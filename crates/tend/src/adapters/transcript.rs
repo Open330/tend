@@ -52,6 +52,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::state::LastInput;
+
 /// Read at most this many bytes from the tail of the transcript. Long
 /// sessions can run to multi-MB; one assistant turn is realistically well
 /// under 100 KB even with verbose reasoning, so 256 KB is comfortable
@@ -232,6 +237,9 @@ pub struct SessionSummary {
     /// (hundreds of records per session vs. a handful), so it's the
     /// practical steady-state summary.
     pub ai_title: Option<String>,
+    /// The main conversation's last model request. None once a compaction
+    /// follows it: the next request no longer sends that much.
+    pub last_input: Option<LastInput>,
 }
 
 impl SessionSummary {
@@ -239,7 +247,7 @@ impl SessionSummary {
     /// all-`None` summary to an event.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.recap.is_none() && self.ai_title.is_none()
+        self.recap.is_none() && self.ai_title.is_none() && self.last_input.is_none()
     }
 }
 
@@ -269,6 +277,18 @@ pub fn last_session_summary(path: &Path) -> SessionSummary {
         match extract_summary(&line) {
             Some(Summary::Recap(t)) => out.recap = Some(t),
             Some(Summary::AiTitle(t)) => out.ai_title = Some(t),
+            Some(Summary::Input {
+                mut input,
+                only_read,
+            }) => {
+                // A request that only read the cache does not name its
+                // lifetime; the one that wrote it did.
+                if only_read {
+                    input.cache_ttl_secs = out.last_input.and_then(|last| last.cache_ttl_secs);
+                }
+                out.last_input = Some(input);
+            }
+            Some(Summary::Compacted) => out.last_input = None,
             None => {}
         }
     }
@@ -279,6 +299,12 @@ pub fn last_session_summary(path: &Path) -> SessionSummary {
 enum Summary {
     Recap(String),
     AiTitle(String),
+    /// `only_read`: the request reused the cache and wrote nothing to it.
+    Input {
+        input: LastInput,
+        only_read: bool,
+    },
+    Compacted,
 }
 
 /// Classify one transcript line as a recap or a session title.
@@ -292,12 +318,75 @@ fn extract_summary(line: &str) -> Option<Summary> {
             let cleaned = content.strip_suffix(RECAP_SUFFIX).unwrap_or(content).trim();
             (!cleaned.is_empty()).then(|| Summary::Recap(cleaned.to_string()))
         }
+        "system"
+            if v.get("subtype").and_then(serde_json::Value::as_str) == Some("compact_boundary") =>
+        {
+            (!is_sidechain(&v)).then_some(Summary::Compacted)
+        }
+        "assistant" => main_request(&v),
         "ai-title" => {
             let title = v.get("aiTitle")?.as_str()?.trim();
             (!title.is_empty()).then(|| Summary::AiTitle(title.to_string()))
         }
         _ => None,
     }
+}
+
+/// Whether a record belongs to a subagent, not the main conversation.
+fn is_sidechain(record: &serde_json::Value) -> bool {
+    record
+        .get("isSidechain")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// The request behind an assistant record of the main conversation. A
+/// subagent's and Claude's own `<synthetic>` notices are not requests that
+/// conversation sends again.
+fn main_request(record: &serde_json::Value) -> Option<Summary> {
+    if is_sidechain(record) {
+        return None;
+    }
+    let message = record.get("message")?;
+    if message.get("model").and_then(serde_json::Value::as_str) == Some("<synthetic>") {
+        return None;
+    }
+    let usage = message.get("usage")?;
+    let count = |value: &serde_json::Value, field: &str| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let written = count(usage, "cache_creation_input_tokens");
+    let read = count(usage, "cache_read_input_tokens");
+    let tokens = count(usage, "input_tokens")
+        .saturating_add(written)
+        .saturating_add(read);
+    if tokens == 0 {
+        return None;
+    }
+    let at = OffsetDateTime::parse(record.get("timestamp")?.as_str()?, &Rfc3339).ok()?;
+    let lifetimes = usage.get("cache_creation").map_or((0, 0), |by_lifetime| {
+        (
+            count(by_lifetime, "ephemeral_1h_input_tokens"),
+            count(by_lifetime, "ephemeral_5m_input_tokens"),
+        )
+    });
+    // Parts written for different lifetimes have no single expiry.
+    let cache_ttl_secs = match lifetimes {
+        (1.., 0) => Some(3_600),
+        (0, 1..) => Some(300),
+        _ => None,
+    };
+    Some(Summary::Input {
+        input: LastInput {
+            tokens,
+            at,
+            cache_ttl_secs,
+        },
+        only_read: read > 0 && written == 0 && lifetimes == (0, 0),
+    })
 }
 
 #[cfg(test)]
@@ -512,5 +601,97 @@ mod tests {
         let s = last_session_summary(f.path());
         assert_eq!(s.recap.as_deref(), Some("bare recap"));
         assert_eq!(s.ai_title, None, "blank titles must not be captured");
+    }
+
+    fn request(at: &str, new: u64, written: u64, read: u64, ttl: &str) -> String {
+        let (hour, minutes) = match ttl {
+            "1h" => (written, 0),
+            "5m" => (0, written),
+            _ => (0, 0),
+        };
+        serde_json::json!({
+            "type": "assistant", "isSidechain": false, "timestamp": at,
+            "message": {"model": "claude-opus-5-6", "content": [], "usage": {
+                "input_tokens": new, "cache_creation_input_tokens": written,
+                "cache_read_input_tokens": read, "output_tokens": 900,
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": hour,
+                    "ephemeral_5m_input_tokens": minutes,
+                },
+            }},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_last_input_is_the_main_conversations_latest_request() {
+        let subagent = request("2026-12-25T01:02:00Z", 1, 9_000, 0, "5m")
+            .replace("\"isSidechain\":false", "\"isSidechain\":true");
+        let notice =
+            request("2026-12-25T01:03:00Z", 7, 0, 0, "").replace("claude-opus-5-6", "<synthetic>");
+        let f = write(&[
+            &request("2026-12-25T01:00:00Z", 2, 40_000, 60_000, "1h"),
+            &request("2026-12-25T01:01:00.250Z", 2, 0, 150_000, ""),
+            &subagent,
+            &notice,
+        ]);
+        assert_eq!(
+            last_session_summary(f.path()).last_input,
+            Some(LastInput {
+                tokens: 150_002,
+                at: time::macros::datetime!(2026-12-25 01:01:00.250 UTC),
+                // The request that wrote the cache named its lifetime.
+                cache_ttl_secs: Some(3_600),
+            })
+        );
+        let f = write(&[&request("2026-12-25T01:00:00Z", 2, 40_000, 0, "5m")]);
+        let ttl = last_session_summary(f.path())
+            .last_input
+            .and_then(|input| input.cache_ttl_secs);
+        assert_eq!(ttl, Some(300));
+    }
+
+    #[test]
+    fn a_cache_lifetime_carries_over_only_to_requests_that_only_read_it() {
+        let ttl = |lines: &[&str]| {
+            last_session_summary(write(lines).path())
+                .last_input
+                .unwrap()
+                .cache_ttl_secs
+        };
+        let hour = request("2026-12-25T01:00:00Z", 2, 40_000, 0, "1h");
+        let read = request("2026-12-25T01:03:00Z", 2, 0, 40_000, "");
+        let uncached = request("2026-12-25T01:01:00Z", 2_000, 0, 0, "");
+        let unnamed = request("2026-12-25T01:01:00Z", 2, 9_000, 40_000, "");
+        let mixed = hour.replace(
+            "\"ephemeral_5m_input_tokens\":0",
+            "\"ephemeral_5m_input_tokens\":30000",
+        );
+        assert_ne!(mixed, hour);
+        assert_eq!(ttl(&[&hour, &read, &read]), Some(3_600));
+        assert_eq!(ttl(&[&hour, &uncached]), None);
+        assert_eq!(ttl(&[&hour, &unnamed]), None);
+        // Nor does it skip over the request that left it unknown.
+        assert_eq!(ttl(&[&hour, &unnamed, &read]), None);
+        assert_eq!(ttl(&[&mixed]), None);
+    }
+
+    #[test]
+    fn a_compaction_ends_the_last_input() {
+        let boundary =
+            r#"{"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}"#;
+        let before = request("2026-12-25T01:00:00Z", 2, 40_000, 60_000, "1h");
+        let f = write(&[&before, boundary]);
+        assert_eq!(last_session_summary(f.path()).last_input, None);
+        let after = request("2026-12-25T02:00:00Z", 2, 20_000, 0, "1h");
+        let f = write(&[&before, boundary, &after]);
+        let tokens = last_session_summary(f.path())
+            .last_input
+            .map(|input| input.tokens);
+        assert_eq!(tokens, Some(20_002));
+        // A subagent's compaction leaves the main conversation as it was.
+        let subagent = boundary.replace("{\"type\"", "{\"isSidechain\":true,\"type\"");
+        let f = write(&[&before, &subagent]);
+        assert!(last_session_summary(f.path()).last_input.is_some());
     }
 }

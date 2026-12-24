@@ -41,6 +41,7 @@ async fn idle(store: &SharedStore, id: &AgentId) {
             response: None,
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at: OffsetDateTime::now_utc(),
         })

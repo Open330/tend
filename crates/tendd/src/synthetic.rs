@@ -193,6 +193,7 @@ pub fn attention_refinement_events(
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at,
             }]
@@ -301,6 +302,7 @@ pub fn state_events(
             // synthetic `WaitingInput` row clear to `Idle` on this response-less
             // stop, without reopening the Codex response-less-stop quirk (which
             // is markerless). See `state::mutate_for_event`'s `TurnStopped` arm.
+            last_input: None,
             idle_confirmed: true,
             at,
         },
@@ -444,6 +446,8 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         }
@@ -840,6 +844,8 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };

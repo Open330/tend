@@ -719,6 +719,7 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
                     "last_response": "x".repeat(40_000), "workload": {"cpu": 1},
                     "last_response_at": "2026-11-16T00:00:01Z",
                     "awaiting_reply": {"question": "q".repeat(50_000), "since": "t", "extra": {"a": 1}},
+                    "last_input": {"tokens": 150_000, "at": "t", "cache_ttl_secs": 3600, "extra": 1},
                     "model": {"nested": "not a scalar"},
                 }],
                 "panes": [{"pane_id": "%2", "current_path": "/secret"}],
@@ -748,6 +749,10 @@ fn the_device_fleet_leaves_out_what_the_app_does_not_show() {
     assert!(agent["awaiting_reply"]["question"].as_str().unwrap().len() <= 16 * 1024 + 4);
     assert_eq!(agent["awaiting_reply"]["since"], "t");
     assert!(agent["awaiting_reply"].get("extra").is_none());
+    assert_eq!(
+        agent["last_input"],
+        json!({"tokens": 150_000, "at": "t", "cache_ttl_secs": 3600})
+    );
     assert!(
         agent.get("model").is_none(),
         "a structure nobody listed is dropped"

@@ -665,6 +665,7 @@ mod tests {
             response: None,
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: false,
             at,
         };

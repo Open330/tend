@@ -5320,6 +5320,36 @@
           }
         }
       }
+    },
+    "Last input" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "마지막 입력"
+          }
+        }
+      }
+    },
+    "~%@ tokens · %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "약 %@ 토큰 · %@"
+          }
+        }
+      }
+    },
+    "~%@ tokens · %@ · cache may have expired" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "약 %@ 토큰 · %@ · 캐시 만료 가능"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

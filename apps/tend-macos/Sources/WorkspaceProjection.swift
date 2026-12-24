@@ -181,7 +181,8 @@ enum TendProjectionEquality {
 }
 
 extension TendAgent {
-    /// This agent with what Home never shows cleared: the workload, and
+    /// This agent with what Home never shows cleared: the workload,
+    /// `lastInput`, and
     /// `lastActivityAt` when `stateEnteredAt` (which Home reads first) is
     /// set. Every field is passed, so a new one cannot be forgotten here.
     var shownOnHome: TendAgent {
@@ -198,7 +199,7 @@ extension TendAgent {
             stateEnteredAt: stateEnteredAt, workload: nil, subagents: subagents, awaitingReply: awaitingReply,
             // What Home reads of these is whether the mark holds; every
             // event moves `lastEventAt`, which alone must not redraw.
-            workingUnverifiedSince: isWorkingUnverified ? workingUnverifiedSince : nil, lastEventAt: nil
+            workingUnverifiedSince: isWorkingUnverified ? workingUnverifiedSince : nil, lastEventAt: nil, lastInput: nil
         )
     }
 }

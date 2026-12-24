@@ -2009,6 +2009,7 @@ async fn the_badge_counts_exactly_device_homes_your_turn() {
             response: Some(wake),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: true,
             at,
         })
@@ -2105,6 +2106,7 @@ async fn wake_asked_lead_at(
             response: Some(wake),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: true,
             at,
         })
@@ -2370,6 +2372,7 @@ async fn ordinary_lead_with_wake_helper(state: &AppState) {
             response: Some(wake),
             recap: None,
             ai_title: None,
+            last_input: None,
             idle_confirmed: true,
             at,
         })

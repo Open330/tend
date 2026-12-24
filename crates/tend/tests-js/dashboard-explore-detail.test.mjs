@@ -8,6 +8,7 @@ import {
   exploreHash,
   exploreSections,
   inWorkspace,
+  lastInput,
   sameSocket,
   selectionFromHash,
   sessionSelection,
@@ -212,4 +213,18 @@ test("a short socket name matches the Fleet's socket path", () => {
   assert.equal(sameSocket("/tmp/tmux-501/main", "/tmp/tmux-501/main"), true);
   assert.equal(sameSocket("/tmp/tmux-501/main", "other"), false);
   assert.equal(sameSocket("/tmp/tmux-501/main", null), true);
+});
+
+test("a card shows the last input at rest, and when its cache time has passed", () => {
+  const at = "2026-12-25T01:00:00Z";
+  const now = Date.parse("2026-12-25T02:00:00Z");
+  const agent = (state, lastInput) => ({ state, lastInput });
+  const input = { tokens: 149_600, at, cache_ttl_secs: 3600 };
+  assert.deepEqual(lastInput(agent("idle", input), now), { size: "150k", at, expired: true });
+  assert.equal(lastInput(agent("idle", input), now - 1000).expired, false);
+  assert.equal(lastInput(agent("idle", { tokens: 1_240_000, at }), now).expired, false, "an unknown lifetime never expires");
+  assert.equal(lastInput(agent("idle", { tokens: 999_500, at }), now).size, "1.0M");
+  assert.equal(lastInput(agent("working", input), now), null);
+  assert.equal(lastInput(agent("idle", null), now), null);
+  assert.equal(lastInput(null, now), null);
 });

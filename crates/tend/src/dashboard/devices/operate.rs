@@ -65,6 +65,7 @@ const AGENT_FIELDS: &[&str] = &[
     "recap",
     "ai_title",
     "model",
+    "last_input",
     "started_at",
     "state_entered_at",
     "last_activity_at",
@@ -94,6 +95,9 @@ fn bounded(field: &str, value: &Value) -> Option<Value> {
         }
         Value::Object(inner) if field == "awaiting_reply" => {
             Some(Value::Object(pick(inner, AWAITING_FIELDS)))
+        }
+        Value::Object(inner) if field == "last_input" => {
+            Some(Value::Object(pick(inner, crate::state::LAST_INPUT_FIELDS)))
         }
         Value::Object(_) | Value::Array(_) => None,
         other => Some(other.clone()),

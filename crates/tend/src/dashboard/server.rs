@@ -11452,6 +11452,7 @@ mod tests {
                 response: Some("Toast fixed.".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at,
             })
@@ -13695,6 +13696,7 @@ mod tests {
                 response: Some("Toast fixed.".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at,
             })
@@ -13834,6 +13836,7 @@ mod tests {
                     response: None,
                     recap: None,
                     ai_title: None,
+                    last_input: None,
                     idle_confirmed: true,
                     at,
                 })
@@ -13938,6 +13941,7 @@ mod tests {
                 response: None,
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at,
             })
@@ -14124,6 +14128,7 @@ mod tests {
                 response: Some("Toast fixed.".into()),
                 recap: None,
                 ai_title: None,
+                last_input: None,
                 idle_confirmed: true,
                 at,
             },
@@ -15366,6 +15371,8 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };
@@ -15486,6 +15493,8 @@ mod tests {
             last_prompt_origin: None,
             last_event_at: None,
             last_response_at: None,
+            last_input: None,
+            last_input_after: None,
             awaiting_reply: None,
             working_unverified_since: None,
         };

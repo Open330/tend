@@ -2140,6 +2140,8 @@ fn history_candidate(entry: tend::HistoryEntry, pane: &tend::tmux::PaneInfo) -> 
         last_prompt_origin: None,
         last_event_at: None,
         last_response_at: None,
+        last_input: None,
+        last_input_after: None,
         awaiting_reply: None,
         working_unverified_since: None,
     }

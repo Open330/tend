@@ -257,6 +257,7 @@ impl HookAdapter for AntigravityAdapter {
                 // agy's `Stop` payload carries `fullyIdle`, but `idle_confirmed`
                 // is reserved for SYNTHETIC producers that OBSERVED the pane go
                 // idle. A real hook must leave it false (see `state.rs`).
+                last_input: None,
                 idle_confirmed: false,
                 at,
             },

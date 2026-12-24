@@ -28466,6 +28466,46 @@
           }
         }
       }
+    },
+    "Last input" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "마지막 입력"
+          }
+        }
+      }
+    },
+    "~%@ tokens · %@" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "약 %@ 토큰 · %@"
+          }
+        }
+      }
+    },
+    "~%@ tokens · %@ · cache may have expired" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "약 %@ 토큰 · %@ · 캐시 만료 가능"
+          }
+        }
+      }
+    },
+    "What the agent last sent the model. Once the provider's cache expires, resuming the conversation sends its context again without the cache." : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트가 모델에 마지막으로 보낸 양입니다. 제공자의 캐시가 만료된 뒤 대화를 이어가면 그 문맥을 캐시 없이 다시 보냅니다."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

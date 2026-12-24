@@ -118,6 +118,7 @@ export function paneRows(fleet, attention = null) {
               promptAt: agent.last_prompt_at || null,
               activityAt: agent.last_activity_at || null,
               lastResponse: agent.last_response || "",
+              lastInput: agent.last_input || null,
               recap: agent.recap || "",
               lastNotification: agent.last_notification || "",
               lastPrompt: agent.last_prompt || "",
@@ -455,6 +456,23 @@ function present(text) {
   return value || null;
 }
 
+/// What the agent last sent the model (`last_input`): how much a prompt now
+/// may send again, when that was, and whether the provider's cache time has
+/// passed. Null while it runs (its cache is in use) or when unknown.
+export function lastInput(agent, now = Date.now()) {
+  const input = agent?.lastInput;
+  const at = Date.parse(input?.at ?? "");
+  if (!(input?.tokens > 0) || Number.isNaN(at) || agent.state === "working" || agent.state === "starting") return null;
+  const ttl = input.cache_ttl_secs;
+  return { size: tokenSize(input.tokens), at: input.at, expired: ttl > 0 && now - at >= ttl * 1000 };
+}
+
+/// 950, 150k, 1.2M: as tendd's `LastInput::tokens_label`.
+function tokenSize(tokens) {
+  if (tokens < 1000) return String(tokens);
+  return tokens < 999_500 ? `${Math.round(tokens / 1000)}k` : `${(tokens / 1e6).toFixed(1)}M`;
+}
+
 /// A pane as a detail card (WindowAgentReportCard): its agent and status,
 /// and the latest thing it answered, recapped, noted or was asked.
 export function paneCard(row) {
@@ -472,6 +490,7 @@ export function paneCard(row) {
     command: row.command,
     latest,
     activityAt: agent?.activityAt || agent?.promptAt || null,
+    lastInput: lastInput(agent),
     attention: row.attention,
   };
 }
