@@ -5,12 +5,13 @@
 //! `hub-key` (on the hub) prints this dashboard's node id, public key and
 //! fingerprint, and the line to run on each target. `trust-hub` (on the
 //! target) asks this host's tendd over its socket, so it works on a host
-//! without a dashboard. tendd refuses a caller under an agent, and a change
-//! needs the one-time enrolment code tendd keeps in a private file: the
-//! person reads it themselves and types it here (never echoed). No Tend
-//! tool returns the code, so no Tend tool an agent drives can enrol a hub
-//! on its own. `--dashboard` keeps the older route through this host's own
-//! dashboard, authorized by the dashboard token typed on the terminal.
+//! without a dashboard. tendd refuses a caller under an agent and, on macOS,
+//! one over SSH; a change needs the one-time enrolment code tendd keeps in a
+//! private file: the person reads it themselves and types it here (never
+//! echoed). No Tend tool returns the code, so no Tend tool an agent drives
+//! can enrol a hub on its own. `--dashboard` keeps the older route through
+//! this host's own dashboard, authorized by the dashboard token typed on the
+//! terminal.
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -32,9 +33,11 @@ pub(crate) struct TrustHubArgs {
 #[derive(Debug, Subcommand)]
 enum TrustHubCommand {
     /// Accept owner attestations from a Fleet hub. Run it yourself in a
-    /// terminal on this host (`ssh -t` from elsewhere): it asks for the
-    /// one-time enrolment code, which you read with `cat` from the file it
-    /// names, in a terminal no agent watches.
+    /// terminal on this host: it asks for the one-time enrolment code,
+    /// which you read with `cat` from the file it names, in a terminal no
+    /// agent watches. From elsewhere, `ssh -t` reaches a Linux host. A Mac
+    /// refuses this over SSH: use a terminal on that Mac itself, or
+    /// --dashboard.
     Add {
         /// The hub's node id (`tend fleet hub-key` on the hub).
         node_id: String,
@@ -49,8 +52,8 @@ enum TrustHubCommand {
     },
     /// List the hubs this host trusts.
     List,
-    /// Stop trusting a hub; takes effect at once (asks for the enrolment
-    /// code).
+    /// Stop trusting a hub; takes effect at once. Asks for the enrolment
+    /// code, and like `add` is refused over SSH on a Mac.
     Remove { node_id: String },
 }
 
@@ -75,19 +78,42 @@ pub(crate) fn hub_key() -> Result<()> {
     Ok(())
 }
 
-fn require_terminal(what: &str) -> Result<()> {
+/// The secret `trust-hub` asks for, by the route it goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Secret {
+    /// tendd's one-time code (the default).
+    EnrolmentCode,
+    /// The dashboard's token (`--dashboard`).
+    DashboardToken,
+}
+
+/// Why nothing was asked without a terminal, and where to run it instead.
+/// tendd on a Mac refuses the code over SSH, terminal or not; the
+/// dashboard's token goes to the dashboard, which takes it from anywhere.
+fn no_terminal(secret: Secret, macos: bool) -> String {
+    let (what, wherefrom) = match (secret, macos) {
+        (Secret::EnrolmentCode, true) => (
+            "the enrolment code",
+            "in a terminal on this Mac itself, not over SSH, or use --dashboard",
+        ),
+        (Secret::EnrolmentCode, false) => {
+            ("the enrolment code", "(over `ssh -t` for another host)")
+        }
+        (Secret::DashboardToken, _) => ("the dashboard token", "(over `ssh -t` for another host)"),
+    };
+    format!("tend fleet trust-hub asks for {what} on a terminal; run it yourself {wherefrom}")
+}
+
+fn require_terminal(secret: Secret) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        bail!(
-            "tend fleet trust-hub asks for {what} on a terminal; run it yourself \
-             (over `ssh -t` for another host)"
-        );
+        bail!(no_terminal(secret, cfg!(target_os = "macos")));
     }
     Ok(())
 }
 
 /// Ask for a secret on the terminal without echoing it.
-fn ask_secret(what: &str, prompt: &str) -> Result<String> {
-    require_terminal(what)?;
+fn ask_secret(secret: Secret, prompt: &str) -> Result<String> {
+    require_terminal(secret)?;
     eprint!("{prompt}");
     std::io::stderr().flush()?;
     let secret = read_hidden()?;
@@ -100,7 +126,7 @@ fn ask_secret(what: &str, prompt: &str) -> Result<String> {
 
 fn ask_token() -> Result<String> {
     ask_secret(
-        "the dashboard token",
+        Secret::DashboardToken,
         "This host's dashboard token (not shown): ",
     )
 }
@@ -108,7 +134,7 @@ fn ask_token() -> Result<String> {
 fn ask_code(code_path: &str) -> Result<String> {
     eprintln!("Type this host's one-time enrolment code. Read it yourself in a terminal no");
     eprintln!("agent watches (it is replaced once used):  cat '{code_path}'");
-    ask_secret("the enrolment code", "Enrolment code (not shown): ")
+    ask_secret(Secret::EnrolmentCode, "Enrolment code (not shown): ")
 }
 
 /// One line from the terminal without echoing it, so the token never lands
@@ -225,7 +251,7 @@ pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Re
             if !plausible_public_key(&public_key) {
                 bail!("that is not a hub public key (see `tend fleet hub-key` on the hub)");
             }
-            require_terminal("the enrolment code")?;
+            require_terminal(Secret::EnrolmentCode)?;
             let node_id = node_id.trim().to_owned();
             let print = fingerprint(&public_key);
             announce_add(&listing, &node_id, &print, replace)?;
@@ -244,7 +270,7 @@ pub(crate) async fn run(args: TrustHubArgs, client: &Client, cfg: &Config) -> Re
         TrustHubCommand::Remove { node_id } => {
             let node_id = node_id.trim().to_owned();
             announce_remove(&listing, &node_id)?;
-            require_terminal("the enrolment code")?;
+            require_terminal(Secret::EnrolmentCode)?;
             let code = ask_code(&code_path)?;
             let value = client.trusted_hub_remove(&node_id, &code).await?;
             println!("Removed.");
@@ -328,6 +354,34 @@ mod tests {
 
     fn listing() -> Value {
         json!({"hubs": [{"node_id": "n1", "fingerprint": "aaaa-bbbb-cccc-dddd", "label": "mini"}]})
+    }
+
+    /// tendd on a Mac refuses the code over SSH, so nothing may send the
+    /// person there; a Linux host and the dashboard's token take it.
+    #[test]
+    fn ssh_is_suggested_only_where_it_is_accepted() {
+        let mac = no_terminal(Secret::EnrolmentCode, true);
+        assert!(!mac.contains("ssh -t"), "{mac}");
+        assert!(mac.contains("not over SSH"), "{mac}");
+        assert!(mac.contains("--dashboard"), "{mac}");
+        for (secret, macos) in [
+            (Secret::EnrolmentCode, false),
+            (Secret::DashboardToken, false),
+            (Secret::DashboardToken, true),
+        ] {
+            let text = no_terminal(secret, macos);
+            assert!(text.contains("over `ssh -t`"), "{text}");
+        }
+
+        let mut command = TrustHubArgs::augment_args(clap::Command::new("trust-hub"));
+        let help = command
+            .find_subcommand_mut("add")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("`ssh -t` reaches a Linux host"), "{help}");
+        assert!(help.contains("A Mac refuses this over SSH"), "{help}");
     }
 
     #[test]

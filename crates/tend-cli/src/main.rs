@@ -865,9 +865,14 @@ enum MsgCmd {
     },
     /// Show who holds an open execute reservation: its recipient, status,
     /// age, reserved paths, whether the recipient is alive, and the revision
-    /// `release-hold` needs. Read-only; this host's operator only.
+    /// `release-hold` needs. With no request, list the reservations nothing
+    /// has happened on for a day, and how each can end; none is released for
+    /// its age. Read-only; this host's operator only.
     Hold {
-        request_id: String,
+        request_id: Option<String>,
+        /// How long without activity counts as stale, e.g. 90m, 24h, 7d.
+        #[arg(long, default_value = "24h", conflicts_with = "request_id")]
+        older_than: String,
         #[arg(long)]
         json: bool,
     },

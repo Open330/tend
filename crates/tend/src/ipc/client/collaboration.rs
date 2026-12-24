@@ -1299,6 +1299,30 @@ impl Client {
         serde_json::from_value(response["collaboration_hold"].clone()).map_err(RuntimeError::Json)
     }
 
+    /// `tend msg hold` with no request: every open execute reservation with
+    /// no activity for `older_than_secs`. `None` when the daemon predates
+    /// the list.
+    pub async fn collaboration_stale_holds(
+        &self,
+        origin: &CollaborationOrigin,
+        older_than_secs: u64,
+    ) -> Result<Option<collaboration::hold_review::StaleHolds>, RuntimeError> {
+        let hello = self.hello(CLIENT_CALL_TIMEOUT).await?;
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == collaboration::hold_review::HOLD_LIST_CAPABILITY)
+        {
+            return Ok(None);
+        }
+        let response = self
+            .call_checked(&serde_json::json!({"protocol":PROTOCOL_VERSION,"kind":"collaboration_hold_list","origin":origin,"older_than_secs":older_than_secs}))
+            .await?;
+        serde_json::from_value(response["collaboration_holds"].clone())
+            .map(Some)
+            .map_err(RuntimeError::Json)
+    }
+
     /// `tend msg release-hold`: preview, or commit with the preview's
     /// revision.
     pub async fn collaboration_hold_release(
