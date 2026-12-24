@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, OwnedMutexGuard};
 pub struct SubmissionObserver {
     receiver: broadcast::Receiver<PromptRecord>,
     session: Option<String>,
+    pane: Option<String>,
     socket: Option<String>,
     text: String,
     since: time::OffsetDateTime,
@@ -20,12 +21,13 @@ impl SubmissionObserver {
     pub fn new(store: &Store, agents: &[Agent], socket: Option<&str>, text: &str) -> Self {
         let candidates: Vec<_> = agents
             .iter()
-            .filter(|a| a.tmux_socket.as_deref() == socket)
+            .filter(|a| same_endpoint(a.pane.as_deref(), a.tmux_socket.as_deref(), socket))
             .collect();
         Self {
             receiver: store.subscribe_prompts(),
             session: (candidates.len() == 1 && !text.is_empty())
                 .then(|| candidates[0].session_id.clone()),
+            pane: candidates.first().and_then(|a| a.pane.clone()),
             socket: socket.map(str::to_owned),
             text: text.to_owned(),
             since: time::OffsetDateTime::now_utc(),
@@ -34,8 +36,12 @@ impl SubmissionObserver {
 
     fn matches(&self, record: &PromptRecord) -> bool {
         self.session.as_deref() == Some(record.id.session_id.as_str())
-            && self.socket == record.id.tmux_socket
-            && self.text == record.prompt
+            && same_endpoint(
+                self.pane.as_deref(),
+                record.id.tmux_socket.as_deref(),
+                self.socket.as_deref(),
+            )
+            && reports_prompt(&record.prompt, &self.text)
             && record.at >= self.since
     }
 
@@ -68,6 +74,37 @@ impl SubmissionObserver {
         .ok()
         .flatten()
     }
+}
+
+/// Whether a recorded endpoint and the one typed into name the same server.
+/// tmux rows hold a short name (`default`) while a caller may pass the full
+/// `-S` path, so spellings are never compared directly.
+fn same_endpoint(pane: Option<&str>, recorded: Option<&str>, socket: Option<&str>) -> bool {
+    match (recorded, socket) {
+        (Some(recorded), Some(socket)) => {
+            crate::backend::pane_endpoints_match(pane, recorded, socket)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether the prompt a provider's hook reported is exactly the text Tend
+/// typed. Claude Code reports some multi-line pastes inside its own markers;
+/// anything else around the text (a person's draft) is a different prompt.
+pub(crate) fn reports_prompt(reported: &str, sent: &str) -> bool {
+    reported == sent || sole_claude_paste(reported) == Some(sent)
+}
+
+/// The body of `<pasted_content id="3f9a">\nBODY\n</pasted_content id="3f9a">`
+/// when that one block is the whole prompt.
+fn sole_claude_paste(reported: &str) -> Option<&str> {
+    let block = reported.trim().strip_prefix("<pasted_content id=\"")?;
+    let (id, body) = block.split_once("\">\n")?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    body.strip_suffix(format!("\n</pasted_content id=\"{id}\">").as_str())
 }
 
 /// The exclusive right to type into one pane: the collaboration store's

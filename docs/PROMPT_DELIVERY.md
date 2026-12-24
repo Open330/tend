@@ -32,7 +32,10 @@ The IPC `send_prompt` response distinguishes:
 - `sent`: the host accepted prompt text; do not resend it.
 - `submitted`: the host accepted the separate Enter key.
 - `submission_confirmed: true`: Tend observed a new `PromptSubmitted` event
-  matching the original agent session, socket, and exact prompt. The observer
+  matching the original agent session, tmux/rmux server, and exact prompt. A
+  tmux server's short name and its `-S` path are the same server, and Claude
+  Code's `<pasted_content>` markers around exactly the sent text still match;
+  any other text around it does not. The observer
   subscribes before injection and waits at most 750ms after Enter. Absent evidence
   leaves this field omitted; it does not mean submission failed.
 
