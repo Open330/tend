@@ -25,6 +25,17 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use time::OffsetDateTime;
 
+/// Key hints of a running turn or an open dialog.
+const NOT_IDLE_HINTS: &[&str] = &[
+    "esc to interrupt",
+    "esc to cancel",
+    "esc to exit",
+    "enter to choose",
+    "enter to confirm",
+    "enter to select",
+    "tab to amend",
+];
+
 /// Positive evidence that a resolved built-in dialog returned to the normal
 /// composer. History alone and a bare prompt without the normal footer do not
 /// qualify; active/permission overlays retain hook authority.
@@ -55,19 +66,7 @@ pub fn idle_composer_from_capture(raw: &str) -> bool {
         return false;
     }
     let lower = text.to_lowercase();
-    if [
-        "esc to interrupt",
-        "esc to cancel",
-        "esc to exit",
-        "enter to choose",
-        "enter to confirm",
-        "enter to select",
-        "tab to amend",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-        || crate::agent_tui::live_turn(&text)
-    {
+    if NOT_IDLE_HINTS.iter().any(|s| lower.contains(s)) || crate::agent_tui::live_turn(&text) {
         return false;
     }
     [
@@ -79,6 +78,86 @@ pub fn idle_composer_from_capture(raw: &str) -> bool {
     ]
     .iter()
     .any(|mode| footer.contains(mode))
+}
+
+/// Positive evidence that the person closed a dialog with "No" or Esc and
+/// Claude is back at an empty composer. None of the hooks Tend handles reports that.
+///
+/// The interruption line must be the last thing in the transcript, directly
+/// above the composer: a turn that went on, or a new dialog, draws below it.
+/// So an answered menu further up is ignored, and a narrow pane that cuts
+/// the footer's `esc to interrupt` still cannot pass while a turn runs.
+pub fn interrupted_composer_from_capture(raw: &str) -> bool {
+    const INTERRUPTED: &str = "⎿Interrupted·WhatshouldClaudedoinstead?";
+    let text = crate::screen::prepare_capture(raw, 40);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let is_rule = |line: &str| {
+        let line = line.trim();
+        line.chars().count() >= 8 && line.chars().all(|c| c == '─')
+    };
+    let Some(prompt) = lines.iter().rposition(|line| line.trim() == "❯") else {
+        return false;
+    };
+    let (Some((top, transcript)), Some((bottom, footer))) = (
+        lines[..prompt].split_last(),
+        lines[prompt + 1..].split_first(),
+    ) else {
+        return false;
+    };
+    if !is_rule(top) || !is_rule(bottom) {
+        return false;
+    }
+
+    // Compared without whitespace: a narrow pane wraps the line.
+    let ends_interrupted = |rows: &[&str]| {
+        rows.iter()
+            .rposition(|row| row.trim_start().starts_with('⎿'))
+            .is_some_and(|at| {
+                rows[at..]
+                    .concat()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .eq(INTERRUPTED.chars())
+            })
+    };
+    // Claude right-aligns one notice above the composer ("✔ Update
+    // installed · Restart to update"); a spinner or message is never indented
+    // that far.
+    let interrupted = ends_interrupted(transcript)
+        || transcript
+            .split_last()
+            .is_some_and(|(notice, rows)| notice.starts_with("   ") && ends_interrupted(rows));
+
+    let mode_line = footer
+        .iter()
+        .any(|row| row.trim_start().starts_with(['⏵', '⏸']) || row.contains("? for shortcuts"));
+    let menu_cursor = footer
+        .iter()
+        .any(|row| row.trim_start().starts_with(['❯', '›', '>']));
+    let hints = footer
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    interrupted
+        && mode_line
+        && !menu_cursor
+        && !NOT_IDLE_HINTS.iter().any(|hint| hints.contains(hint))
+        // A narrow pane cuts the footer's hint and can hide the spinner.
+        && !crate::agent_tui::live_turn(&text)
+}
+
+/// Whether `message` is the row's notification for a dialog that "No" or Esc
+/// closes by interrupting the turn: a permission prompt, a question or a plan.
+/// A held cross-session message is not one.
+pub fn interruptible_choice(message: &str) -> bool {
+    message
+        .strip_prefix(APPROVAL_NOTIFICATION_PREFIX)
+        .is_some_and(|rest| rest.starts_with("Claude needs your permission"))
+        || message
+            .strip_prefix("waiting on ")
+            .is_some_and(is_user_blocking_tool)
 }
 
 pub struct ClaudeAdapter;
@@ -1160,5 +1239,90 @@ mod idle_composer_tests {
         ] {
             assert!(!idle_composer_from_capture(&screen), "{screen}");
         }
+    }
+
+    /// Layout of Claude Code 2.1.358 panes, 60 columns wide.
+    const REFUSED: &str = "\
+⏺ Bash(make demo)
+  ⎿ \u{a0}Interrupted · What should Claude do instead?
+
+                    ✔ Update installed · Restart to update
+────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────
+   ~/project  Opus 5.6  10%  20000  300
+  ⏵⏵ accept edits on (shift+tab to cycle) · ← 2 agents
+";
+    const MENU: &str = "\
+────────────────────────────────────────────────────────────
+ Bash command
+
+   make demo
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for: make demo
+   3. No
+
+ Esc to cancel · Tab to amend
+";
+
+    #[test]
+    fn a_refused_prompt_is_an_empty_composer_below_the_interruption() {
+        assert!(interrupted_composer_from_capture(REFUSED));
+        for footer in ["⏸ manual mode on", "? for shortcuts"] {
+            let screen = REFUSED.replace("⏵⏵ accept edits on (shift+tab to cycle)", footer);
+            assert!(interrupted_composer_from_capture(&screen), "{screen}");
+        }
+        // The answered menu is still in the scrollback above the box.
+        let old_menu = format!("{MENU}\n{REFUSED}");
+        assert!(interrupted_composer_from_capture(&old_menu), "{old_menu}");
+    }
+
+    #[test]
+    fn a_refused_prompt_is_read_in_a_narrow_pane() {
+        let narrow = "  ⎿ \u{a0}Interrupted ·\n     What should\n     Claude do\n     instead?\n\n   \
+            ✔ Update in…\n─────────────────\n❯\u{a0}\n─────────────────\n   ~/project …\n  ⏵⏵ bypass\n";
+        assert!(interrupted_composer_from_capture(narrow));
+        // The cut footer cannot say a turn runs; the spinner still does.
+        let running = narrow.replace("\n\n   ✔ Update in…", "\n\n● Baking… (4s)\n   ✔ Update in…");
+        assert_ne!(running, narrow);
+        assert!(!interrupted_composer_from_capture(&running));
+    }
+
+    #[test]
+    fn an_open_menu_a_draft_or_a_running_turn_is_not_a_refused_prompt() {
+        let interruption = "  ⎿ \u{a0}Interrupted · What should Claude do instead?\n\n";
+        for screen in [
+            MENU.to_owned(),
+            format!("{interruption}{MENU}"),
+            format!("{interruption}❯ try again\n\n{MENU}"),
+            // Even with an old composer drawn above the open menu.
+            format!("{REFUSED}{MENU}"),
+            REFUSED.replace("❯\u{a0}\n", "❯\u{a0}use the other\n"),
+            REFUSED.replace("❯\u{a0}\n", "❯\u{a0}\n  second line\n"),
+            REFUSED.replace("· ← 2 agents", "· esc to interrupt"),
+            // The same hint cut at a narrow pane's edge, no spinner in view.
+            REFUSED.replace("· ← 2 agents", "· 1 shell · esc to…"),
+            REFUSED.replace("\n\n  ", "\n\n❯ try again\n\n● Baking… (4s)\n  "),
+            REFUSED.replace("Interrupted · What should Claude do instead?", "Done"),
+            REFUSED.replace("  ⏵⏵ accept", "  Press Ctrl-C again to exit; accept"),
+            interruption.to_owned(),
+        ] {
+            assert_ne!(screen, REFUSED);
+            assert!(!interrupted_composer_from_capture(&screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn only_a_dialog_the_interruption_closes_is_interruptible() {
+        assert!(interruptible_choice(
+            "Claude approval required: Claude needs your permission to use Bash"
+        ));
+        assert!(interruptible_choice("waiting on ExitPlanMode"));
+        assert!(!interruptible_choice(
+            "Claude approval required: A message from another session needs your approval"
+        ));
+        assert!(!interruptible_choice("Claude is waiting for your input"));
     }
 }

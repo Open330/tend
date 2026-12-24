@@ -196,6 +196,30 @@ pane a real row owns, so one would flap in and out on every hook event. Such
 panes are also never added to the detector's `tracked` set: that set drives the
 stop-sweep, and a real row is not screen detection's to stop.
 
+## A refused Claude dialog
+
+When a person closes a permission prompt, question or plan with "No" or Esc,
+Claude Code interrupts the turn, and none of the hooks Tend handles reports
+that. The row would stay `waiting_choice` and `send_prompt` would keep
+refusing. For a row waiting on one of those, the
+detector may release the real row to `idle`, on two captures in a row with no
+hook in between, when the pane ends in:
+
+```text
+  ⎿  Interrupted · What should Claude do instead?
+
+────────────────────
+❯
+────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)
+```
+
+The interruption must be the last transcript line, the composer empty, and
+nothing below it a menu or key hint of one, nor a sign of a running turn (a
+cut `esc to…` included). Any other screen, including a
+draft, keeps the wait. An unchanged waiting pane is captured every 30 seconds,
+so the release can take about that long.
+
 ## Codex conversation recap observation
 
 Codex emits only an opaque compaction item in its rollout, but renders a short
