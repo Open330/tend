@@ -87,7 +87,7 @@ fn claude_spinner(text: &str, bullet_is_spinner: bool) -> bool {
         "●" | "⏺" => {
             let timed = rest
                 .strip_prefix('(')
-                .is_some_and(|inside| inside.split(" · ").any(starts_with_elapsed));
+                .is_some_and(|inside| inside.split(" · ").any(is_elapsed));
             let quoted = label.contains(['✢', '✳', '✶', '✻', '✽', '"', '`']);
             let lone_verb = mark == "●"
                 && bullet_is_spinner
@@ -165,6 +165,19 @@ fn starts_with_elapsed(text: &str) -> bool {
     unit.len() < text.len()
         && matches!(chars.next(), Some('s' | 'm' | 'h'))
         && !chars.next().is_some_and(char::is_alphanumeric)
+}
+
+/// `38s`, `2m 40s)` or one cut short (`2m 4…`), and nothing else: a message
+/// may say `(run 12 · 5m elapsed)` or `(2h from now)`.
+fn is_elapsed(text: &str) -> bool {
+    let mut words = text.trim().trim_end_matches(')').split_whitespace();
+    words.next().is_some_and(starts_with_elapsed)
+        && words.all(|word| {
+            starts_with_elapsed(word)
+                || word
+                    .strip_suffix('…')
+                    .is_some_and(|cut| cut.chars().all(|c| c.is_ascii_digit()))
+        })
 }
 
 fn is_rule(line: &str) -> bool {
@@ -343,6 +356,17 @@ mod tests {
                 "  ⏵⏵ auto mode on · ← 2 agents",
             ),
             (39, "⏺ Waiting…", "  ⏵⏵ auto mode on · ← 2 agents"),
+            // A message naming a time is not the turn's counter.
+            (
+                80,
+                "⏺ Waiting for CI… (run 4512 · 12m elapsed)",
+                "  ⏵⏵ auto mode on",
+            ),
+            (
+                80,
+                "⏺ Next check is scheduled… (2h from now)",
+                "  ⏵⏵ auto mode on",
+            ),
             (
                 80,
                 "⏺ The footer ends in · esc to…",
