@@ -365,6 +365,101 @@ mod tests {
         assert_eq!(observer.confirm().await, None);
     }
 
+    /// A Claude row in a native tmux pane, recorded with the short socket name
+    /// its hooks report.
+    fn tmux_id() -> AgentId {
+        AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "original".into(),
+            surface: None,
+            pane: Some("%7".into()),
+            tmux_socket: Some("default".into()),
+            cwd: None,
+        }
+    }
+
+    async fn tmux_event(store: &Store, prompt: Option<&str>) -> Vec<Agent> {
+        let (id, at) = (tmux_id(), OffsetDateTime::now_utc());
+        let event = match prompt {
+            Some(prompt) => AgentEvent::PromptSubmitted {
+                id,
+                prompt: prompt.into(),
+                at,
+            },
+            None => AgentEvent::Started { id, at },
+        };
+        store.apply(&event).await;
+        store.by_pane("%7").await
+    }
+
+    /// MCP sends the `-S` path from its own `$TMUX`; the row holds `default`.
+    #[tokio::test]
+    async fn a_tmux_socket_path_and_its_short_name_confirm_as_one_server() {
+        let store = Store::shared();
+        let agents = tmux_event(&store, None).await;
+        let path = Some("/private/tmp/tmux-1000/default");
+        let observer = SubmissionObserver::new(&store, &agents, path, "continue");
+        let elsewhere = Some("/private/tmp/tmux-1000/other");
+        let other = SubmissionObserver::new(&store, &agents, elsewhere, "continue");
+        tmux_event(&store, Some("continue")).await;
+        assert_eq!(observer.confirm().await, Some(true));
+        assert_eq!(other.confirm().await, None);
+    }
+
+    /// rmux endpoints are full paths: one basename in two directories is two
+    /// servers.
+    #[tokio::test]
+    async fn rmux_paths_sharing_a_basename_do_not_confirm_each_other() {
+        let store = Store::shared();
+        let agents = start(&store).await;
+        let observer =
+            SubmissionObserver::new(&store, &agents, Some("/elsewhere/test.sock"), "continue");
+        submit(&store, "original", "/test.sock", "continue").await;
+        assert_eq!(observer.confirm().await, None);
+    }
+
+    /// Claude Code reports a multi-line paste inside its own markers.
+    #[tokio::test]
+    async fn a_prompt_reported_as_a_claude_paste_confirms_and_keeps_its_origin() {
+        let store = Store::shared();
+        let agents = tmux_event(&store, None).await;
+        let text = "Run the checks.\n\n- lint\n- unit tests";
+        let observer = SubmissionObserver::new(&store, &agents, Some("default"), text);
+        let mut prompts = store.subscribe_prompts();
+        let token = store
+            .expect_prompt("%7", Some("default"), text, PromptOrigin::Peer)
+            .await;
+        assert!(token.is_some());
+        let reported =
+            format!("\n\n<pasted_content id=\"3f9a\">\n{text}\n</pasted_content id=\"3f9a\">\n");
+        tmux_event(&store, Some(&reported)).await;
+        assert_eq!(observer.confirm().await, Some(true));
+        assert_eq!(prompts.recv().await.unwrap().origin, PromptOrigin::Peer);
+    }
+
+    #[test]
+    fn only_a_paste_of_exactly_the_sent_text_reports_it() {
+        let paste = |open: &str, body: &str, close: &str| {
+            format!("<pasted_content id=\"{open}\">\n{body}\n</pasted_content id=\"{close}\">")
+        };
+        let sent = "line one\nline two\nline three";
+        assert!(reports_prompt(sent, sent));
+        assert!(reports_prompt(&paste("3f9a", sent, "3f9a"), sent));
+        let whole = paste("3f9a", sent, "3f9a");
+        for other in [
+            // The person's own draft was submitted along with it.
+            format!("{whole}\n\n and also this"),
+            format!("my draft {whole}"),
+            format!("{whole}\n{whole}"),
+            paste("3f9a", sent, "77b0"),
+            paste("3f9a", "line one\nline two", "3f9a"),
+            paste("", sent, ""),
+            format!("{sent}\n"),
+        ] {
+            assert!(!reports_prompt(&other, sent), "{other:?}");
+        }
+    }
+
     #[test]
     fn native_prompt_boundaries_do_not_need_a_timer() {
         assert!(crate::backend::prompt_submit_grace("rmux:%7").is_zero());
