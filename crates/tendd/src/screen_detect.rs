@@ -1496,4 +1496,77 @@ mod claude_recovery_tests {
             AgentState::WaitingInput
         );
     }
+
+    /// Claude's own row after `PermissionRequest` opened a dialog, then the
+    /// pane showing `screen` for three ticks.
+    async fn waiting_choice_after_screen(message: &str, screen: &str) -> Vec<tend::Agent> {
+        let store = tend::Store::shared();
+        let id = AgentId {
+            kind: AgentKind::ClaudeCode,
+            session_id: "claude-permission".into(),
+            pane: Some("%1".into()),
+            tmux_socket: None,
+            surface: None,
+            cwd: None,
+        };
+        store
+            .apply(&AgentEvent::Started {
+                id: id.clone(),
+                at: AT,
+            })
+            .await;
+        store
+            .apply(&AgentEvent::NotificationFired {
+                id,
+                level: NotificationLevel::NeedsChoice,
+                message: message.into(),
+                at: AT,
+            })
+            .await;
+        let captures = Arc::new(Mutex::new(HashMap::from([("%1".into(), screen.into())])));
+        let backend: SharedBackend =
+            Arc::new(FakeBackend::tmux(vec![pane("%1", "claude")], captures));
+        let mut d = detector(vec![backend], store.clone());
+        for _ in 0..3 {
+            d.run_tick().await;
+        }
+        store.by_pane("%1").await
+    }
+
+    const PERMISSION: &str = "Claude approval required: Claude needs your permission to use Bash";
+    const REFUSED: &str = "⏺ Bash(make demo)\n  ⎿ \u{a0}Interrupted · What should Claude do instead?\n\n\
+        ────────────────────────────────────────\n❯\u{a0}\n────────────────────────────────────────\n   \
+        ~/project  Opus 5.6  10%\n  ⏵⏵ accept edits on (shift+tab to cycle)\n";
+
+    /// No hook fires when a person answers "No": the row kept saying
+    /// `waiting_choice` over an empty composer and every send was refused.
+    #[tokio::test]
+    async fn a_refused_permission_prompt_stops_blocking_sends() {
+        for message in [PERMISSION, "waiting on AskUserQuestion"] {
+            let agents = waiting_choice_after_screen(message, REFUSED).await;
+            assert_eq!(agents[0].state, AgentState::Idle, "{message}");
+            assert!(tend::prompt_delivery::idle_gate("%1", &agents, None, None).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_or_unclear_choice_keeps_refusing_sends() {
+        let menu = "  ⎿ \u{a0}Interrupted · What should Claude do instead?\n\n❯ try again\n\n\
+            ────────────────────────────────────────\n Bash command\n\n   make demo\n\n \
+            Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n";
+        let draft = REFUSED.replace("❯\u{a0}\n", "❯\u{a0}use the other\n");
+        for (message, screen) in [
+            (PERMISSION, menu),
+            (PERMISSION, draft.as_str()),
+            // A held message is not a dialog the interruption closed.
+            (
+                "Claude approval required: A message from another session needs your approval",
+                REFUSED,
+            ),
+        ] {
+            let agents = waiting_choice_after_screen(message, screen).await;
+            assert_eq!(agents[0].state, AgentState::WaitingChoice, "{screen}");
+            assert!(tend::prompt_delivery::idle_gate("%1", &agents, None, None).is_err());
+        }
+    }
 }
