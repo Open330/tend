@@ -377,9 +377,12 @@ pub fn socket_path_or_default(socket: &str) -> PathBuf {
 /// neither.
 #[must_use]
 pub fn same_socket(left: &str, right: &str) -> bool {
-    if left == right {
-        return true;
-    }
+    left == right || one_socket(left, right)
+}
+
+/// [`same_socket`], but one short name given twice proves nothing either while
+/// two sockets carry it.
+pub(crate) fn one_socket(left: &str, right: &str) -> bool {
     let (left, right) = (named_sockets(left), named_sockets(right));
     left.len() == 1 && left == right
 }

@@ -214,9 +214,9 @@ pub async fn prompt_gate(
     let Err(refused) = idle_gate(pane, agents, socket, session_id) else {
         return Ok(());
     };
-    if !failed_turn(&live_rows(pane, agents, socket, session_id)) {
+    let Some(failed) = failed_turn(&live_rows(pane, agents, socket, session_id), socket) else {
         return Err(refused);
-    }
+    };
     for read in 0..2 {
         if read > 0 {
             tokio::time::sleep(ERROR_SETTLE).await;
@@ -246,25 +246,39 @@ pub async fn prompt_gate(
     }
     // A turn may have started while the screen was read.
     let agents = store.by_pane(pane).await;
-    if failed_turn(&live_rows(pane, &agents, socket, session_id)) {
-        Ok(())
-    } else {
-        idle_gate(pane, &agents, socket, session_id)
+    if failed_turn(&live_rows(pane, &agents, socket, session_id), socket) == Some(failed) {
+        return Ok(());
     }
+    // Another session may sit there by now, even an idle one: the screens read
+    // above say nothing of it.
+    idle_gate(pane, &agents, socket, session_id).and(Err(format!(
+        "{TARGET_NOT_IDLE}: the agent on pane {pane} changed while its screen was read; nothing \
+         was sent. Try again."
+    )))
 }
 
-/// Whether the pane's one live row is a Claude whose own hook reported that
-/// its turn ended on an error other than a usage limit.
-fn failed_turn(live: &[&Agent]) -> bool {
+/// The session of the pane's one live row, when that row is a Claude whose own
+/// hook reported that its turn ended on an error other than a usage limit.
+///
+/// The screen is read, and the prompt typed, on `socket`, so the row has to be
+/// known to live on that very server: `%7` exists on every tmux server, and
+/// two servers can share a socket name.
+fn failed_turn(live: &[&Agent], socket: Option<&str>) -> Option<String> {
     let [agent] = live else {
-        return false;
+        return None;
     };
-    agent.kind == crate::AgentKind::ClaudeCode
+    let recorded = agent.tmux_socket.as_deref()?;
+    let on_this_server =
+        crate::backend::pane_endpoints_match(agent.pane.as_deref(), recorded, socket?)
+            && crate::tmux::one_socket(recorded, socket?);
+    (on_this_server
+        && agent.kind == AgentKind::ClaudeCode
         && agent.state == crate::AgentState::Error
         && agent.rate_limit_scope.is_none()
         && agent
             .state_source
-            .is_some_and(|state| state.source == crate::provenance::StateSource::Hook)
+            .is_some_and(|state| state.source == crate::provenance::StateSource::Hook))
+    .then(|| agent.session_id.clone())
 }
 
 pub const WORKER_DRAINING: &str = "worker_draining: managed terminal input is paused";

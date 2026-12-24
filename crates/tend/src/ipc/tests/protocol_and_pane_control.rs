@@ -765,6 +765,69 @@ async fn a_gated_prompt_reaches_a_claude_stopped_on_an_api_error() {
     handle.await.unwrap();
 }
 
+/// `%1` exists on every tmux server. A row on this one says nothing of the
+/// pane of another server whose socket has the same name, whatever it shows,
+/// and a session that took the pane over was not the one on the screen.
+#[tokio::test]
+async fn a_failed_turn_opens_only_its_own_pane_and_session() {
+    use crate::agent_tui::stopped_on_error::tests::stopped_screen;
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("tend-send-namesake.sock");
+    let store = Store::shared();
+    let claude = failed_rows(&store).await;
+    let (backend, sends) = RecordingBackend::new(HostKind::Tmux, true);
+    let (tx, handle) = serve(&sock, store.clone(), vec![backend.clone()]).await;
+    let client = Client::new(sock);
+    let send = |socket: String, session: Option<&'static str>| {
+        let client = client.clone();
+        async move {
+            let force = Some(false);
+            client
+                .send_prompt_with_gate("%1", "go on", true, Some(&socket), session, force, None)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    };
+    backend.show(&[stopped_screen()]);
+
+    for session in [None, Some("stopped")] {
+        let refused = send("/elsewhere/default".into(), session)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("target_not_idle"), "{refused}");
+    }
+
+    assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
+
+    // This server's own path is as good as its name.
+    let path = crate::tmux::socket_path_or_default("default");
+    send(path.display().to_string(), Some("stopped"))
+        .await
+        .expect("the same server, spelled as a path");
+    assert_eq!(sends.lock().unwrap().len(), 2);
+    sends.lock().unwrap().clear();
+
+    // Replaced between the two reads by a session that is idle.
+    let (outcome, ()) = tokio::join!(send("default".into(), None), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let at = OffsetDateTime::now_utc();
+        let next = AgentId {
+            session_id: "next".into(),
+            ..claude.clone()
+        };
+        store
+            .apply(&AgentEvent::SessionEnded { id: claude, at })
+            .await;
+        store.apply(&AgentEvent::Started { id: next, at }).await;
+    });
+    let refused = outcome.unwrap_err();
+    assert!(refused.contains("changed while"), "{refused}");
+    assert!(sends.lock().unwrap().is_empty(), "nothing was typed");
+
+    tx.send(()).unwrap();
+    handle.await.unwrap();
+}
+
 #[tokio::test]
 async fn send_prompt_confirms_hook_without_repeating_body_or_enter() {
     assert_hook_confirms_send(None).await;
