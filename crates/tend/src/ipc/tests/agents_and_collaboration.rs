@@ -3472,3 +3472,204 @@ async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
     let _ = stop.send(());
     serving.await.unwrap();
 }
+
+const BATCH_REVIEW: &str = "Merged after xreq_18e7f3fc81ee47e8_36_x";
+const BATCH_QUESTION: &str = "Which repository should the participant use?";
+
+/// A server whose `hide`, `ordinary` and `only` queues all differ: a review
+/// a device reads in other words, and an external participant's question.
+async fn queue_batch_server(
+    socket: &Path,
+) -> (
+    Arc<CollaborationAuditLog>,
+    broadcast::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let audit = CollaborationAuditLog::in_memory();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let from: collaboration::Participant = serde_json::from_value(serde_json::json!({
+        "agent_kind": "codex", "agent_session_id": "external:p1:e1", "pane": "%1",
+        "room": {"host": "tmux", "window_id": "@1"}, "state": "idle",
+    }))
+    .unwrap();
+    mailbox
+        .create(
+            from,
+            collaboration::Participant::operator_console(),
+            collaboration::NewRequest {
+                body: BATCH_QUESTION.into(),
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let server = Server::new(socket.to_path_buf(), Store::shared())
+        .with_collaboration(mailbox)
+        .with_collaboration_audit(audit.clone());
+    let (stop, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(socket).await;
+    let created = raw_call(
+        socket,
+        &serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "review_create", "review": {
+                "target": {"kind": "session", "session_id": "s1"},
+                "summary": BATCH_REVIEW,
+                "requested_by": {"kind": "agent"},
+            },
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    (audit, stop, serving)
+}
+
+/// Each read of a `decision_queues` batch answers what its own
+/// `decision_queue` read would, against its own validator only, and leaves
+/// that outcome on its own ledger line.
+#[tokio::test]
+async fn a_queue_batch_answers_and_audits_each_read_as_its_own() {
+    use crate::fleet::{DecisionQueueBatchRead, FleetCommandResult};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-batch.sock");
+    let (audit, stop, serving) = queue_batch_server(&socket).await;
+    let origin = crate::decision_queue::operator_origin();
+
+    // A single read is stamped with a token only when it sends a validator,
+    // so each sends a stale one; the batch stamps every read.
+    let mut singles = HashMap::new();
+    for external in ["hide", "ordinary", "only"] {
+        let single = raw_call(
+            &socket,
+            &serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queue", "limit": 10,
+                "origin": origin, "external": external, "if_unchanged": "dq1:stale",
+            }),
+        )
+        .await;
+        assert_eq!(single["ok"], true, "{single}");
+        let queue: crate::decision_queue::PendingQueue =
+            serde_json::from_value(single["decision_queue"].clone()).unwrap();
+        let token = single["decision_queue_token"].as_str().unwrap().to_owned();
+        let text = single.to_string();
+        assert_eq!(text.contains(BATCH_REVIEW), external == "ordinary");
+        assert_eq!(text.contains(BATCH_QUESTION), external == "only");
+        assert!(external != "hide" || !text.contains("xreq_"), "{text}");
+        singles.insert(external, (queue, token));
+    }
+    let token = |external: &str| Some(singles[external].1.as_str());
+
+    // (filter, validator sent, conditional outcome). The second batch swaps
+    // two filters' validators: neither may match the other's queue.
+    for reads in [
+        vec![
+            ("hide", Some("dq1:stale"), Some(false)),
+            ("ordinary", token("ordinary"), Some(true)),
+            ("only", None, None),
+        ],
+        vec![
+            ("ordinary", token("hide"), Some(false)),
+            ("hide", token("ordinary"), Some(false)),
+            ("only", token("only"), Some(true)),
+        ],
+        vec![
+            ("only", token("only"), Some(true)),
+            ("ordinary", None, None),
+        ],
+    ] {
+        audit.flush().await;
+        let before = audit.entries().await.len();
+        let sent: Vec<DecisionQueueBatchRead> = reads
+            .iter()
+            .map(|(external, held, _)| DecisionQueueBatchRead {
+                request_id: format!("read-{external}"),
+                limit: 10,
+                external: serde_json::from_value((*external).into()).unwrap(),
+                if_unchanged: held.map(str::to_owned),
+            })
+            .collect();
+        let reply = raw_call(
+            &socket,
+            &serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queues",
+                "origin": origin, "reads": sent,
+            }),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply.get("decision_queues_split").is_none(), "{reply}");
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|(external, held, _)| {
+                let (queue, token) = &singles[external];
+                let result = FleetCommandResult::decision_queue_since(queue.clone(), *held);
+                assert_eq!(result.decision_queue_token.as_ref(), Some(token));
+                serde_json::json!({
+                    "request_id": format!("read-{external}"), "external": external,
+                    "result": {"Ok": result},
+                })
+            })
+            .collect();
+        assert_eq!(reply["decision_queues"], serde_json::json!(expected));
+
+        audit.flush().await;
+        let entries = audit.entries().await.split_off(before);
+        assert_eq!(entries.len(), reads.len(), "{entries:?}");
+        for (read, (external, _, outcome)) in sent.iter().zip(&reads) {
+            let line = entries
+                .iter()
+                .find(|entry| entry.decision_filter == Some(read.external))
+                .unwrap();
+            assert!(line.ok && line.decision_relay, "{line:?}");
+            assert_eq!(line.conditional_unchanged, *outcome, "{external}");
+        }
+    }
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// Only the operator console reads a batch. Unlike `decision_queue`, which
+/// gives another caller the device's view, a batch is refused whole: no
+/// queue text or external card in the reply, no read in the ledger.
+#[tokio::test]
+async fn a_queue_batch_shows_a_non_console_caller_nothing() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-batch-refused.sock");
+    let (audit, stop, serving) = queue_batch_server(&socket).await;
+    let denied = collaboration::CollaborationError::ScopeDenied.to_string();
+    for origin in [
+        serde_json::Value::Null,
+        serde_json::json!({"pane": "%1", "console": false}),
+    ] {
+        let reply = raw_call(
+            &socket,
+            &serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queues", "origin": origin,
+                "reads": [
+                    {"request_id": "a", "limit": 10, "external": "ordinary"},
+                    {"request_id": "b", "limit": 10, "external": "only"},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], denied);
+        assert!(reply.get("decision_queues").is_none(), "{reply}");
+        let text = reply.to_string();
+        assert!(
+            !text.contains(BATCH_REVIEW) && !text.contains(BATCH_QUESTION),
+            "{text}"
+        );
+    }
+    audit.flush().await;
+    let entries = audit.entries().await;
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.operation != CollaborationAuditOperation::DecisionQueue),
+        "{entries:?}"
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}

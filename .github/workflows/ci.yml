@@ -74,6 +74,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: python3 scripts/task-finish-fleet-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/triage-fleet-check.py target/debug/tend target/debug/tendd
+      - run: python3 scripts/fleet-queue-wire-check.py target/debug/tend target/debug/tendd
+      - run: python3 scripts/decision-batch-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/stale-triage-check.py target/debug/tend target/debug/tendd
       - run: python3 scripts/test_collaboration_cost_audit.py
       # `tend health` on synthetic idle, burst and failure ledgers in a

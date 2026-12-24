@@ -160,6 +160,173 @@ fn decision_audit(body: &RequestBody) -> Option<CollaborationAuditContext> {
     }
 }
 
+/// `decision_queues`: each read answered and audited as the operator
+/// console's own relay-tagged `decision_queue`, all over one snapshot of the
+/// waiting agents. A refused batch reads nothing and leaves no entry.
+pub(super) async fn queues(
+    ctx: &ServerCtx,
+    conn: &mut Conn,
+    turn: &mut Turn,
+    origin: Option<CollaborationOrigin>,
+    reads: Vec<crate::fleet::DecisionQueueBatchRead>,
+) -> Response {
+    turn.kind = "decision_queues";
+    let Some(origin) = origin.filter(|origin| origin.console) else {
+        return Response::err(collaboration::CollaborationError::ScopeDenied.to_string());
+    };
+    let first = reads.first().map_or("", |read| read.request_id.as_str());
+    if let Err(error) = crate::fleet::validate_decision_batch(first, &reads) {
+        return Response::err(error);
+    }
+    let mut response = Response::ok();
+    let mut results = Vec::with_capacity(reads.len());
+    // Distinct filters: at least one of them reads the waiting agents.
+    let agents = ctx.store.decision_agents().await;
+    for read in reads {
+        #[cfg_attr(not(feature = "dashboard"), allow(unused_mut))]
+        let mut queue = Box::pin(crate::decision_queue::read_pending_for(
+            &ctx.reviews,
+            &ctx.collaboration,
+            &agents,
+            read.limit,
+            true,
+            read.external,
+        ))
+        .await;
+        #[cfg(feature = "dashboard")]
+        if let Some(state) = &ctx.home_state {
+            Box::pin(crate::dashboard::turn_people::enrich(
+                state, &mut queue, None,
+            ))
+            .await;
+        }
+        let held = read.if_unchanged.as_deref();
+        let result = Box::new(FleetCommandResult::decision_queue_since(queue, held));
+        // As for a single read: no outcome without a validator on both sides.
+        let unchanged = (held.is_some() && result.decision_queue_token.is_some())
+            .then_some(result.decision_queue_unchanged);
+        audit_batch_read(conn, turn, &origin, &read, unchanged, &response);
+        results.push(crate::fleet::DecisionQueueBatchResult {
+            request_id: read.request_id,
+            external: read.external,
+            result: Ok(result),
+        });
+    }
+    response.decision_queues = Some(results);
+    response
+}
+
+/// Add one batch read's entry, from the single read's own context so the
+/// ledger reads (and coalesces) the two alike. Not async: its large
+/// temporaries stay out of the frame that polls the reads.
+fn audit_batch_read(
+    conn: &Conn,
+    turn: &mut Turn,
+    origin: &CollaborationOrigin,
+    read: &crate::fleet::DecisionQueueBatchRead,
+    unchanged: Option<bool>,
+    response: &Response,
+) {
+    let context = decision_audit(&RequestBody::DecisionQueue {
+        limit: read.limit,
+        origin: Some(origin.clone()),
+        external: read.external,
+        if_unchanged: None,
+        relay: true,
+    });
+    turn.batch_audit.extend(context.map(|context| {
+        let mut entry = collaboration_audit_entry(&conn.collaboration_actor, context, response);
+        entry.conditional_unchanged = unchanged;
+        entry
+    }));
+}
+
+/// Turn a batch reply whose encoded line is over the IPC cap into the split
+/// signal. Whether it did.
+pub(super) fn split_oversized(response: &mut Response, line_bytes: usize) -> bool {
+    if response.decision_queues.is_none() || line_bytes <= MAX_IPC_LINE_BYTES {
+        return false;
+    }
+    response.decision_queues = None;
+    response.decision_queues_split = true;
+    true
+}
+
+/// What one batch cost on the wire, to be shared among its entries.
+pub(super) struct BatchCost {
+    pub(super) response: usize,
+    pub(super) request: usize,
+    pub(super) started: Instant,
+    /// The reply went out in the current protocol, so its parts are measured.
+    pub(super) current: bool,
+}
+
+/// Share a batch's cost among its entries so that each counter adds up to
+/// what the one request cost. A read's response bytes are its own result's,
+/// the first read's also the envelope around them; request bytes and elapsed
+/// time, which no read owns, are shared evenly.
+pub(super) fn share_batch_cost(
+    entries: &mut [crate::collaboration_audit::CollaborationAuditEntry],
+    response: &Response,
+    cost: &BatchCost,
+) {
+    let results = response.decision_queues.as_deref().unwrap_or_default();
+    let sizes: Vec<usize> = results.iter().map(json_len).collect();
+    let shares = response_shares(cost.response, &sizes);
+    let elapsed = usize::try_from(cost.started.elapsed().as_micros()).unwrap_or(usize::MAX);
+    let count = entries.len();
+    for (index, (entry, bytes)) in entries.iter_mut().zip(shares).enumerate() {
+        let even = |total: usize| total / count + if index == 0 { total % count } else { 0 };
+        entry.response_bytes = Some(bytes);
+        entry.request_bytes = Some(even(cost.request));
+        entry.elapsed_us = Some(u64::try_from(even(elapsed)).unwrap_or(u64::MAX));
+        if cost.current {
+            // As `response_cost::measure` has it for any queue read: a queue
+            // carries no mailbox request bodies, so every byte is extra.
+            entry.response_body_bytes = Some(0);
+            entry.response_body_json_bytes = Some(0);
+            entry.response_unique_body_bytes = Some(0);
+            entry.response_duplicate_body_bytes = Some(0);
+            entry.response_extra_unique_bytes = Some(bytes);
+            entry.response_extra_bytes = Some(bytes);
+            entry.response_structure_bytes = Some(bytes);
+            entry.response_escape_bytes = Some(0);
+        }
+    }
+}
+
+/// `total` split by `sizes`, the first also taking what they leave. Always
+/// adds up to `total`, even when an older protocol's line is shorter than
+/// the sizes measured here.
+fn response_shares(total: usize, sizes: &[usize]) -> Vec<usize> {
+    let mut left = total;
+    let mut shares = sizes.to_vec();
+    for share in shares.iter_mut().skip(1) {
+        *share = (*share).min(left);
+        left -= *share;
+    }
+    if let Some(first) = shares.first_mut() {
+        *first = left;
+    }
+    shares
+}
+
+/// A value's JSON size, without keeping the JSON.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
+}
+
 // Keep Older out of the shared decisions dispatch frame. Its two reply
 // payloads stay boxed in Response so their size does not tax other requests.
 pub(super) async fn older(
@@ -1139,6 +1306,47 @@ mod relay_audit_tests {
             "kind": "decision_history", "limit": 10, "hide_external": true,
         }));
         assert_eq!(history.decision_filter, None);
+    }
+}
+
+#[cfg(test)]
+mod batch_cost_tests {
+    use super::{json_len, response_shares, split_oversized, Response, MAX_IPC_LINE_BYTES};
+
+    #[test]
+    fn shares_always_add_up_to_the_line() {
+        for (total, sizes, expected) in [
+            (100, vec![20, 30, 10], vec![60, 30, 10]),
+            // An older protocol's line can be shorter than its measured parts.
+            (35, vec![20, 30, 10], vec![0, 30, 5]),
+            (7, vec![3, 3], vec![4, 3]),
+        ] {
+            let shares = response_shares(total, &sizes);
+            assert_eq!(shares, expected);
+            assert_eq!(shares.iter().sum::<usize>(), total);
+        }
+        let value = serde_json::json!({"text": "한글\n\"", "n": [1, 2]});
+        assert_eq!(json_len(&value), serde_json::to_vec(&value).unwrap().len());
+    }
+
+    #[test]
+    fn only_a_batch_over_the_cap_is_split() {
+        let mut other = Response::ok();
+        assert!(!split_oversized(&mut other, MAX_IPC_LINE_BYTES + 1));
+        assert!(!other.decision_queues_split);
+        let mut batch = Response {
+            decision_queues: Some(Vec::new()),
+            ..Response::ok()
+        };
+        // The cap itself, newline included, is a line a client still reads.
+        assert!(!split_oversized(&mut batch, MAX_IPC_LINE_BYTES));
+        assert!(batch.decision_queues.is_some() && !batch.decision_queues_split);
+        assert!(split_oversized(&mut batch, MAX_IPC_LINE_BYTES + 1));
+        assert!(batch.ok && batch.decision_queues.is_none() && batch.decision_queues_split);
+        // A plain reply carries neither field.
+        let plain = serde_json::to_value(Response::ok()).unwrap();
+        assert!(plain.get("decision_queues").is_none());
+        assert!(plain.get("decision_queues_split").is_none());
     }
 }
 
