@@ -606,14 +606,16 @@ pub(super) fn state_age_text(
         ]));
     }
     let (symbol, style) = state_marker(agent.state, theme, spin);
+    // Idle, but it goes on by itself when its background work finishes.
+    let label = if agent.background().is_some() {
+        "BG"
+    } else {
+        state_age_label(agent.state)
+    };
     Text::from(Line::from(vec![
         Span::styled(format!("{symbol} "), style),
         Span::styled(
-            format!(
-                "{} {}",
-                state_age_label(agent.state),
-                relative_time(agent.state_entered_at, now)
-            ),
+            format!("{label} {}", relative_time(agent.state_entered_at, now)),
             style,
         ),
     ]))

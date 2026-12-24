@@ -258,6 +258,7 @@ impl HookAdapter for AntigravityAdapter {
                 // is reserved for SYNTHETIC producers that OBSERVED the pane go
                 // idle. A real hook must leave it false (see `state.rs`).
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at,
             },

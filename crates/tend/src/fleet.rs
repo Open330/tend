@@ -597,6 +597,7 @@ const STRUCTURAL_AGENT_FIELDS: &[&str] = &[
     "model",
     "context_used_pct",
     "last_input",
+    "background",
     "rate_limited_until",
     "rate_limit_scope",
     "started_at",
@@ -621,12 +622,16 @@ pub fn structural_agent(agent: &serde_json::Value) -> serde_json::Value {
 
 fn keep_structural(row: &mut serde_json::Map<String, serde_json::Value>) {
     row.retain(|field, _| STRUCTURAL_AGENT_FIELDS.contains(&field.as_str()));
-    if let Some(input) = row.get_mut("last_input") {
-        match input.as_object_mut() {
-            Some(fields) => {
-                fields.retain(|field, _| crate::state::LAST_INPUT_FIELDS.contains(&field.as_str()));
-            }
-            None => *input = serde_json::Value::Null,
+    for (field, known) in [
+        ("last_input", crate::state::LAST_INPUT_FIELDS),
+        ("background", crate::state::BACKGROUND_FIELDS),
+    ] {
+        let Some(value) = row.get_mut(field) else {
+            continue;
+        };
+        match value.as_object_mut() {
+            Some(fields) => fields.retain(|field, _| known.contains(&field.as_str())),
+            None => *value = serde_json::Value::Null,
         }
     }
 }
@@ -3019,6 +3024,17 @@ fn valid_dns_subdomain(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_structural_agent_keeps_only_the_counts_of_its_background_work() {
+        let row = structural_agent(&serde_json::json!({
+            "background": {"shells": 1, "scheduled": 0, "command": "text"},
+        }));
+        assert_eq!(
+            row,
+            serde_json::json!({"background": {"shells": 1, "scheduled": 0}})
+        );
+    }
 
     #[test]
     fn a_structural_agent_keeps_only_the_known_parts_of_its_last_input() {

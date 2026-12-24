@@ -198,11 +198,42 @@ pub struct Input {
     /// transcript tail may still end on the turn's previous text.
     #[serde(default)]
     pub last_assistant_message: Option<String>,
+    /// `Stop` only: the tasks in flight when the turn ended, and the
+    /// session's own scheduled prompts. Kept raw, so a shape this build does
+    /// not know never costs the stop itself ([`background_work`]).
+    #[serde(default)]
+    pub background_tasks: Option<serde_json::Value>,
+    #[serde(default)]
+    pub session_crons: Option<serde_json::Value>,
     /// `PreToolUse` only: the tool's input object. We read only the `Task`
     /// fields (`subagent_type`, `description`) to surface subagents; every
     /// other tool's input is ignored.
     #[serde(default)]
     pub tool_input: Option<ToolInput>,
+}
+
+/// What a `Stop` payload says is still running or scheduled, as counts.
+/// None when it does not carry the task list (an older Claude Code).
+fn background_work(
+    tasks: Option<&serde_json::Value>,
+    crons: Option<&serde_json::Value>,
+) -> Option<crate::state::BackgroundWork> {
+    let tasks = tasks?.as_array()?;
+    let mut work = crate::state::BackgroundWork {
+        scheduled: crons
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, |crons| u32::try_from(crons.len()).unwrap_or(u32::MAX)),
+        ..Default::default()
+    };
+    for task in tasks {
+        let kind = match task.get("type").and_then(serde_json::Value::as_str) {
+            Some("shell") => &mut work.shells,
+            Some("subagent" | "teammate" | "workflow" | "cloud session") => &mut work.agents,
+            _ => &mut work.others,
+        };
+        *kind = kind.saturating_add(1);
+    }
+    Some(work)
 }
 
 /// Narrow view of a tool's input — just the `Task` fields tend needs to
@@ -333,6 +364,10 @@ impl HookAdapter for ClaudeAdapter {
                     .unwrap_or_default();
                 let recap = summary.recap.map(|r| truncate(r, 2_000));
                 let last_input = summary.last_input;
+                let background = background_work(
+                    input.background_tasks.as_ref(),
+                    input.session_crons.as_ref(),
+                );
                 let ai_title = summary.ai_title.map(|t| truncate(t, 200));
                 let outcome = input
                     .transcript_path
@@ -348,6 +383,7 @@ impl HookAdapter for ClaudeAdapter {
                         recap,
                         ai_title,
                         last_input,
+                        background,
                         idle_confirmed: false,
                         at,
                     },
@@ -357,6 +393,7 @@ impl HookAdapter for ClaudeAdapter {
                         recap,
                         ai_title,
                         last_input,
+                        background,
                         idle_confirmed: false,
                         at,
                     },
@@ -1063,6 +1100,58 @@ mod tests {
             }
             _ => panic!("expected TurnStopped"),
         }
+    }
+
+    /// The payload Claude Code 2.1.358 sent, captured from its hook, and
+    /// the kinds its documentation names.
+    #[test]
+    fn stop_counts_the_work_it_left_running() {
+        let background = |extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"session_id": "s", "cwd": "/repo"});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let input: Input = serde_json::from_value(payload).unwrap();
+            match ClaudeAdapter::normalize(Event::Stop, input, None) {
+                AgentEvent::TurnStopped { background, .. } => background,
+                other => panic!("expected TurnStopped, got {other:?}"),
+            }
+        };
+        let work = |shells, agents, others, scheduled| {
+            Some(crate::state::BackgroundWork {
+                shells,
+                agents,
+                others,
+                scheduled,
+            })
+        };
+        assert_eq!(
+            background(serde_json::json!({
+                "background_tasks": [{"id": "b1", "type": "shell", "status": "running",
+                    "description": "Sleep in background", "command": "sleep 12"}],
+                "session_crons": [],
+            })),
+            work(1, 0, 0, 0)
+        );
+        assert_eq!(
+            background(serde_json::json!({
+                "background_tasks": [{"type": "subagent"}, {"type": "workflow"},
+                    {"type": "monitor"}, {"type": "new kind"}, 7],
+                "session_crons": [{"id": "c", "schedule": "0 9 * * *", "recurring": true}],
+            })),
+            work(0, 2, 3, 1)
+        );
+        assert_eq!(
+            background(serde_json::json!({"background_tasks": [], "session_crons": []})),
+            work(0, 0, 0, 0)
+        );
+        // An older Claude Code, or a shape this build cannot read: unknown.
+        assert_eq!(background(serde_json::json!({})), None);
+        assert_eq!(
+            background(serde_json::json!({"background_tasks": "many"})),
+            None
+        );
     }
 
     #[test]

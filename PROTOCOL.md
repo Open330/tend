@@ -1054,6 +1054,15 @@ can drop a cache earlier. It is set by `turn_stopped` and cleared by
 (optional): a request from before it is not taken, however late its stop
 arrives.
 
+`background` (capability `background_work_v1`) is additive and optional:
+`{ "shells": 1, "agents": 0, "others": 0, "scheduled": 0 }`, what the agent
+left running or scheduled when its latest turn ended (Claude Code only).
+`agents` counts subagents, teammates, workflows and cloud sessions; `others`
+counts monitors, MCP tasks and kinds the daemon does not know. All zero means
+the agent reported nothing left; absent means it did not report. It is set by
+`turn_stopped`, cleared as `last_input` is, and means something only while
+`state` is `idle`. Commands and descriptions are never carried.
+
 `state_source` (capability `agent_state_source_v1`) is additive and optional:
 which kind of signal set the current `state`, and when that signal was
 observed. It is absent on rows restored from a snapshot written before it

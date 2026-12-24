@@ -1989,6 +1989,7 @@ async fn a_refusing_pane_is_retried_on_the_next_idle_turn_not_in_a_loop() {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: true,
             at: OffsetDateTime::now_utc(),
         })
@@ -2179,6 +2180,7 @@ async fn a_redelivery_rechecks_the_recipient_after_taking_the_pane_guard() {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at: long_ago,
             })
@@ -3757,6 +3759,7 @@ async fn a_held_idle_primary_pointer_records_why() {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: true,
             at: OffsetDateTime::now_utc() - time::Duration::minutes(2),
         })

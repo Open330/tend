@@ -355,6 +355,7 @@ mod tests {
                 recap: None,
                 ai_title: None,
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at,
             })

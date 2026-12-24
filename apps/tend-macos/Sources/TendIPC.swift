@@ -365,6 +365,8 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
     var lastEventAt: String? = nil
     /// What its latest finished turn last sent the model (`last_input_v1`).
     var lastInput: TendLastInput? = nil
+    /// What that turn left running (`background_work_v1`); nil when unknown.
+    var background: TendBackgroundWork? = nil
 
     var id: String { agentSessionID }
 
@@ -409,6 +411,7 @@ struct TendAgent: Decodable, Hashable, Identifiable, Sendable {
         case workingUnverifiedSince = "working_unverified_since"
         case lastEventAt = "last_event_at"
         case lastInput = "last_input"
+        case background
     }
 }
 

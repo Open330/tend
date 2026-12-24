@@ -136,7 +136,7 @@ enum TendAgentActions {
                 actions.append(.init(kind: .moveToAccount, isPrimary: false, isInProgress: swapping))
             }
         // An agent that asked is at its prompt: the answer, not "continue".
-        case .asked, .working, .idle, .done, .other:
+        case .asked, .working, .background, .idle, .done, .other:
             if target.canSwitchAccount {
                 actions.append(.init(kind: .moveToAccount, isPrimary: false, isInProgress: swapping))
             }

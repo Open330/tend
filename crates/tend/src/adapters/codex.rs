@@ -235,6 +235,7 @@ impl HookAdapter for CodexAdapter {
                 // Codex `Stop` can fire while a permission prompt is still on
                 // screen, so it must NOT clear a waiting row (see state.rs).
                 last_input: None,
+                background: None,
                 idle_confirmed: false,
                 at,
             },
@@ -286,6 +287,7 @@ mod tests {
                 AgentEvent::TurnStopped {
                     response: None,
                     last_input: None,
+                    background: None,
                     idle_confirmed: false,
                     ..
                 }

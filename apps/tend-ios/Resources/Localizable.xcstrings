@@ -5321,6 +5321,76 @@
         }
       }
     },
+    "Background work" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "백그라운드 작업"
+          }
+        }
+      }
+    },
+    "In background" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "백그라운드 작업 중"
+          }
+        }
+      }
+    },
+    "None left" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "남은 작업 없음"
+          }
+        }
+      }
+    },
+    "Shells %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "셸 %lld"
+          }
+        }
+      }
+    },
+    "Agents %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "에이전트 %lld"
+          }
+        }
+      }
+    },
+    "Tasks %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "작업 %lld"
+          }
+        }
+      }
+    },
+    "Scheduled %lld" : {
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "예약 %lld"
+          }
+        }
+      }
+    },
     "Last input" : {
       "localizations" : {
         "ko" : {

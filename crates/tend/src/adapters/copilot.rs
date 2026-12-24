@@ -278,6 +278,7 @@ fn normalize(event: Event, input: Input, pane: Option<String>) -> Option<AgentEv
             ai_title: None,
             // Reserved for producers that observed the pane go idle.
             last_input: None,
+            background: None,
             idle_confirmed: false,
             id,
             at,

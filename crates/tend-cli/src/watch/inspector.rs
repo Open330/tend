@@ -177,6 +177,19 @@ fn last_input_line(agent: &Agent, now: OffsetDateTime) -> String {
     )
 }
 
+/// What an idle agent waits on by itself, or that nothing is left.
+fn background_line(agent: &Agent) -> String {
+    let what = match agent
+        .background
+        .filter(|_| agent.state == tend::AgentState::Idle)
+    {
+        None => "—".into(),
+        Some(work) if work.is_empty() => "none".into(),
+        Some(work) => work.label(),
+    };
+    format!("background  {what}")
+}
+
 fn inspector_field_line(
     label: &'static str,
     value: String,
@@ -928,6 +941,7 @@ pub(super) fn render_topology_inspector(
                             .map_or_else(|| "—".into(), |value| format!("${value:.2}"))
                     )),
                     Line::from(last_input_line(agent, now)),
+                    Line::from(background_line(agent)),
                     Line::from(format!(
                         "processes  {}  ·  shells {}  ·  subagents {}",
                         agent.workload.process_count,

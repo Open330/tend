@@ -2793,7 +2793,7 @@ fn build_rows(
                     detail: format!(
                         "{} · {} · {}",
                         agent.session_id,
-                        state_label(agent.state),
+                        agent_state_label(agent),
                         agent_summary(agent)
                     ),
                     state: Some(agent.state),
@@ -3559,7 +3559,7 @@ fn swarm_row(
                     (
                         safe_text(&format!("{} · {}", agent.kind, pane.key.pane_id)),
                         Line::from(Span::styled(
-                            format!("{} {}", state_marker(agent.state), state_label(agent.state)),
+                            format!("{} {}", state_marker(agent.state), agent_state_label(agent)),
                             theme.state_style(agent.state),
                         )),
                         format_age(agent.state_entered_at, now),
@@ -3578,7 +3578,7 @@ fn swarm_row(
             (
                 format!("{} · paneless", agent.kind),
                 Line::from(Span::styled(
-                    format!("{} {}", state_marker(agent.state), state_label(agent.state)),
+                    format!("{} {}", state_marker(agent.state), agent_state_label(agent)),
                     theme.state_style(agent.state),
                 )),
                 format_age(agent.state_entered_at, now),
@@ -3808,7 +3808,7 @@ fn session_inspector(
                 pane.key.pane_id,
                 pane.agent.as_ref().map_or_else(
                     || safe_text(&pane.current_command),
-                    |agent| format!("{} {}", agent.kind, state_label(agent.state))
+                    |agent| format!("{} {}", agent.kind, agent_state_label(agent))
                 ),
                 pane.agent
                     .as_ref()
@@ -3880,7 +3880,7 @@ fn window_inspector(host: Option<&FleetHostSnapshot>, window: &WindowNode) -> Ve
             pane.key.pane_id,
             pane.agent
                 .as_ref()
-                .map_or("process", |agent| state_label(agent.state)),
+                .map_or("process", |agent| agent_state_label(agent)),
             pane.agent
                 .as_ref()
                 .map_or_else(|| safe_text(&pane.current_command), agent_summary)
@@ -3913,7 +3913,7 @@ fn pane_inspector(host: Option<&FleetHostSnapshot>, pane: &PaneNode) -> Vec<Line
                 "state",
                 &format!(
                     "{} · {}",
-                    state_label(agent.state),
+                    agent_state_label(agent),
                     format_age(agent.state_entered_at, now)
                 ),
             ),
@@ -3981,7 +3981,7 @@ fn paneless_agent_inspector(
             "state",
             &format!(
                 "{} · {}",
-                state_label(agent.state),
+                agent_state_label(agent),
                 format_age(agent.state_entered_at, now)
             ),
         ),
@@ -4744,6 +4744,14 @@ fn state_label(state: AgentState) -> &'static str {
         AgentState::Error => "error",
         AgentState::Stopped => "stopped",
     }
+}
+
+/// An agent's state, naming the background work an idle one waits on.
+fn agent_state_label(agent: &Agent) -> String {
+    agent.background().map_or_else(
+        || state_label(agent.state).to_owned(),
+        |work| format!("background · {}", work.label()),
+    )
 }
 
 fn host_state_label(state: FleetHostState) -> &'static str {

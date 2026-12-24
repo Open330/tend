@@ -288,7 +288,7 @@ pub(super) struct TreeRows {
 
 impl TreeRows {
     pub(super) fn agent(&self, label: String, agent: &Agent) -> Vec<Cell> {
-        let state = status_state_label(agent.state, self.layout).to_string();
+        let state = agent_state_label(agent, self.layout).to_string();
         let headline = status_text(agent);
         let prompt = headline.lines().next().unwrap_or("");
         vec![
@@ -923,7 +923,7 @@ pub(super) fn render_status_table(
 
     for a in agents {
         let pane = pane_display(a, panes);
-        let state_txt = status_state_label(a.state, layout).to_string();
+        let state_txt = agent_state_label(a, layout).to_string();
         let last_activity = relative_time(now, a.last_activity_at);
         let prompt_raw = status_text(a);
         let prompt = prompt_raw.lines().next().unwrap_or("");
@@ -1026,6 +1026,15 @@ pub(super) fn status_prompt_width(terminal_width: usize, layout: StatusTableLayo
     terminal_width
         .saturating_sub(fixed_width + border_and_padding_width)
         .clamp(MIN_STATUS_PROMPT_WIDTH, MAX_STATUS_PROMPT_WIDTH)
+}
+
+/// An agent's state, or that it waits on background work of its own.
+pub(super) fn agent_state_label(agent: &Agent, layout: StatusTableLayout) -> &'static str {
+    match (agent.background(), layout) {
+        (None, _) => status_state_label(agent.state, layout),
+        (Some(_), StatusTableLayout::Full) => "background",
+        (Some(_), _) => "bg",
+    }
 }
 
 pub(super) fn status_state_label(state: AgentState, layout: StatusTableLayout) -> &'static str {

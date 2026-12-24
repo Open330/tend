@@ -33,7 +33,7 @@ struct TendBrandMark: Equatable, Sendable {
             case .limited(let cap): if !cap.covered { waiting = true }
             case .working: working = true
             case .done: done = true
-            case .idle, .other: break
+            case .background, .idle, .other: break
             }
         }
     }

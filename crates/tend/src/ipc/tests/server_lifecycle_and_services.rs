@@ -4250,6 +4250,7 @@ async fn accepting_a_turn_result_the_agent_moved_past_leaves_the_task_open() {
             recap: None,
             ai_title: None,
             last_input: None,
+            background: None,
             idle_confirmed: false,
             at: now,
         })

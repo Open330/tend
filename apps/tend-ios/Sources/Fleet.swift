@@ -98,6 +98,8 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
     let startedAt: Date?
     /// What its latest finished turn last sent the model (`last_input_v1`).
     let lastInput: TendLastInput?
+    /// What that turn left running (`background_work_v1`); nil when unknown.
+    let background: TendBackgroundWork?
 
     var id: String { sessionID.isEmpty ? (pane ?? "") : sessionID }
 
@@ -117,6 +119,7 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         case lastResponseAt = "last_response_at"
         case startedAt = "started_at"
         case lastInput = "last_input"
+        case background
     }
 
     init(from decoder: Decoder) throws {
@@ -146,9 +149,12 @@ struct FleetAgent: Decodable, Sendable, Equatable, Hashable, Identifiable {
         lastResponseAt = text(.lastResponseAt).flatMap(Timestamp.parse)
         startedAt = text(.startedAt).flatMap(Timestamp.parse)
         lastInput = try values.decodeIfPresent(TendLastInput.self, forKey: .lastInput)
+        background = try values.decodeIfPresent(TendBackgroundWork.self, forKey: .background)
     }
 
-    var status: AgentStatus { AgentStatus(state: state, awaitingReply: awaitingReply) }
+    var status: AgentStatus {
+        AgentStatus(state: state, awaitingReply: awaitingReply, inBackground: background?.isEmpty == false)
+    }
     var running: Bool { state == "working" || state == "starting" }
     var since: Date? { stateEnteredAt ?? lastActivityAt }
     /// Its last turn: the last prompt or response, whichever is later, else
