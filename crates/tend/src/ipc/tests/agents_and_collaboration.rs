@@ -3472,3 +3472,241 @@ async fn a_non_console_ipc_read_of_the_queue_is_the_devices() {
     let _ = stop.send(());
     serving.await.unwrap();
 }
+
+const BATCH_REVIEW: &str = "Merged after xreq_18e7f3fc81ee47e8_36_x";
+const BATCH_QUESTION: &str = "Which repository should the participant use?";
+
+/// A server whose `hide`, `ordinary` and `only` queues all differ: a review
+/// a device reads in other words, and an external participant's question.
+async fn queue_batch_server(
+    socket: &Path,
+) -> (
+    CollaborationAuditLog,
+    broadcast::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let audit = CollaborationAuditLog::in_memory();
+    let mailbox = CollaborationStore::in_memory(CollaborationOptions::default());
+    let from: collaboration::Participant = serde_json::from_value(serde_json::json!({
+        "agent_kind": "codex", "agent_session_id": "external:p1:e1", "pane": "%1",
+        "room": {"host": "tmux", "window_id": "@1"}, "state": "idle",
+    }))
+    .unwrap();
+    mailbox
+        .create(
+            from,
+            collaboration::Participant::operator_console(),
+            collaboration::NewRequest {
+                body: BATCH_QUESTION.into(),
+                human_action: Some(collaboration::HumanAction::Choice),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let server = Server::new(socket.to_path_buf(), Store::shared())
+        .with_collaboration(mailbox)
+        .with_collaboration_audit(audit.clone());
+    let (stop, rx) = broadcast::channel(1);
+    let serving = tokio::spawn(async move { server.run(rx).await.unwrap() });
+    wait_for_socket(socket).await;
+    let created = raw_call(
+        socket,
+        &serde_json::json!({
+            "protocol": PROTOCOL_VERSION, "kind": "review_create", "review": {
+                "target": {"kind": "session", "session_id": "s1"},
+                "summary": BATCH_REVIEW,
+                "requested_by": {"kind": "agent"},
+            },
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    (audit, stop, serving)
+}
+
+/// Each read of a `decision_queues` batch answers what its own
+/// `decision_queue` read would, against its own validator only, and leaves
+/// its own relay-tagged ledger line.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one daemon fixture: single reads, then the batches they predict
+async fn a_queue_batch_answers_and_audits_each_read_as_its_own() {
+    use crate::fleet::{DecisionQueueBatchRead, FleetCommandResult};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-batch.sock");
+    let (audit, stop, serving) = queue_batch_server(&socket).await;
+    let origin = crate::decision_queue::operator_origin();
+    let hello = raw_call(
+        &socket,
+        &serde_json::json!({"protocol": PROTOCOL_VERSION, "kind": "hello", "client": "test"}),
+    )
+    .await;
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&"decision_queue_batch_v1".into()));
+
+    let mut singles = HashMap::new();
+    for external in ["hide", "ordinary", "only"] {
+        let single = raw_call(
+            &socket,
+            &serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queue", "limit": 10,
+                "origin": origin, "external": external, "if_unchanged": "dq1:stale",
+            }),
+        )
+        .await;
+        assert_eq!(single["ok"], true, "{single}");
+        let queue: crate::decision_queue::PendingQueue =
+            serde_json::from_value(single["decision_queue"].clone()).unwrap();
+        let token = single["decision_queue_token"].as_str().unwrap().to_owned();
+        let text = single.to_string();
+        assert_eq!(text.contains(BATCH_REVIEW), external == "ordinary");
+        assert_eq!(text.contains(BATCH_QUESTION), external == "only");
+        singles.insert(external, (queue, token));
+    }
+    let token = |external: &str| Some(singles[external].1.as_str());
+
+    // (filter, validator sent, conditional outcome). The second batch swaps
+    // two filters' validators: neither may match the other's queue.
+    for reads in [
+        vec![
+            ("hide", Some("dq1:stale"), Some(false)),
+            ("ordinary", token("ordinary"), Some(true)),
+            ("only", None, None),
+        ],
+        vec![
+            ("ordinary", token("hide"), Some(false)),
+            ("hide", token("ordinary"), Some(false)),
+            ("only", token("only"), Some(true)),
+        ],
+        vec![
+            ("only", token("only"), Some(true)),
+            ("ordinary", None, None),
+        ],
+    ] {
+        audit.flush().await;
+        let before = audit.entries().await.len();
+        let sent: Vec<DecisionQueueBatchRead> = reads
+            .iter()
+            .map(|(external, held, _)| DecisionQueueBatchRead {
+                request_id: format!("read-{external}"),
+                limit: 10,
+                external: serde_json::from_value((*external).into()).unwrap(),
+                if_unchanged: held.map(str::to_owned),
+            })
+            .collect();
+        let reply = raw_call(
+            &socket,
+            &serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queues",
+                "origin": origin, "reads": sent,
+            }),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply.get("decision_queues_split").is_none(), "{reply}");
+        let expected: Vec<_> = reads
+            .iter()
+            .map(|(external, held, _)| {
+                let (queue, token) = &singles[external];
+                let result = FleetCommandResult::decision_queue_since(queue.clone(), *held);
+                assert_eq!(result.decision_queue_token.as_ref(), Some(token));
+                serde_json::json!({
+                    "request_id": format!("read-{external}"), "external": external,
+                    "result": {"Ok": result},
+                })
+            })
+            .collect();
+        assert_eq!(reply["decision_queues"], serde_json::json!(expected));
+
+        audit.flush().await;
+        let entries = audit.entries().await.split_off(before);
+        assert_eq!(entries.len(), reads.len(), "{entries:?}");
+        for (read, (external, _, outcome)) in sent.iter().zip(&reads) {
+            let lines: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.decision_filter == Some(read.external))
+                .collect();
+            assert_eq!(lines.len(), 1, "{external}: {entries:?}");
+            let line = lines[0];
+            assert_eq!(line.operation, CollaborationAuditOperation::DecisionQueue);
+            assert!(line.ok && line.decision_relay && line.represented_origin.console);
+            assert_eq!(line.query_limit, Some(10));
+            assert_eq!(line.coalesced_reads, None, "{external}");
+            assert_eq!(line.conditional_unchanged, *outcome, "{external}");
+        }
+    }
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}
+
+/// A batch from anyone but the operator console, or one that breaks a batch
+/// rule, is refused whole: no queue in the reply, no successful read in the
+/// ledger.
+#[tokio::test]
+async fn a_queue_batch_is_refused_whole_for_a_pane_or_a_broken_rule() {
+    use crate::fleet::{validate_decision_batch, DecisionQueueBatchRead};
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("queue-batch-refused.sock");
+    let (audit, stop, serving) = queue_batch_server(&socket).await;
+    let refused = |origin: serde_json::Value, reads: serde_json::Value| {
+        let socket = socket.clone();
+        async move {
+            let request = serde_json::json!({
+                "protocol": PROTOCOL_VERSION, "kind": "decision_queues",
+                "origin": origin, "reads": reads,
+            });
+            let reply = raw_call(&socket, &request).await;
+            assert_eq!(reply["ok"], false, "{request}: {reply}");
+            assert!(reply.get("decision_queues").is_none(), "{reply}");
+            assert!(reply.get("decision_queues_split").is_none(), "{reply}");
+            let text = reply.to_string();
+            assert!(!text.contains(BATCH_REVIEW) && !text.contains(BATCH_QUESTION));
+            reply["error"].as_str().unwrap().to_owned()
+        }
+    };
+    let read = |id: &str, limit: usize, external: &str| serde_json::json!({"request_id": id, "limit": limit, "external": external});
+
+    let valid = serde_json::json!([read("a", 10, "hide"), read("b", 10, "only")]);
+    for origin in [
+        serde_json::Value::Null,
+        serde_json::json!({"pane": "%1", "console": false}),
+    ] {
+        let error = refused(origin, valid.clone()).await;
+        assert!(error.contains("operator-console"), "{error}");
+    }
+
+    let console = serde_json::json!(crate::decision_queue::operator_origin());
+    for reads in [
+        serde_json::json!([]),
+        serde_json::json!([read("a", 10, "hide")]),
+        serde_json::json!([read("a", 10, "include"), read("b", 10, "only")]),
+        serde_json::json!([read("a", 10, "hide"), read("b", 10, "include")]),
+        serde_json::json!([read("a", 10, "hide"), read("b", 10, "hide")]),
+        serde_json::json!([read("a", 10, "hide"), read("a", 10, "only")]),
+        serde_json::json!([read("a", 10, "hide"), read("b", 20, "only")]),
+    ] {
+        let parsed: Vec<DecisionQueueBatchRead> = serde_json::from_value(reads.clone()).unwrap();
+        let first = parsed.first().map_or("", |read| read.request_id.as_str());
+        let rule = validate_decision_batch(first, &parsed).unwrap_err();
+        let error = refused(console.clone(), reads).await;
+        assert!(error.contains(&rule), "{rule}: {error}");
+    }
+    // An unknown or missing filter is never read as `include`.
+    for broken in [
+        read("b", 10, "everything"),
+        serde_json::json!({"request_id": "b", "limit": 10}),
+    ] {
+        let reads = serde_json::json!([read("a", 10, "hide"), broken]);
+        refused(console.clone(), reads).await;
+    }
+
+    audit.flush().await;
+    for entry in audit.entries().await {
+        let served = entry.ok && entry.operation == CollaborationAuditOperation::DecisionQueue;
+        assert!(!served, "{entry:?}");
+    }
+    stop.send(()).unwrap();
+    serving.await.unwrap();
+}

@@ -255,6 +255,10 @@ mod tests {
 
     impl Relay {
         fn serve(batches: bool, window: Duration) -> Self {
+            Self::serve_with_timeout(batches, window, 10)
+        }
+
+        fn serve_with_timeout(batches: bool, window: Duration, command_timeout_secs: u64) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let requests = dir.path().join("requests");
             let connected = connection(&requests, batches, window);
@@ -265,6 +269,7 @@ mod tests {
             task.shutdown = shutdown;
             task.fleet.refresh_secs = 3600;
             task.fleet.keepalive_secs = 3600;
+            task.fleet.command_timeout_secs = command_timeout_secs;
             let served = tokio::spawn(async move {
                 let mut desired = true;
                 task.serve_connection(connected, &mut desired).await
@@ -313,7 +318,7 @@ mod tests {
         /// Disconnects; every request the connection ever sent after the
         /// initial snapshot.
         async fn disconnect(self) -> Vec<RelayRequest> {
-            let _ = self.command(FleetOperation::Disconnect).await;
+            drop(self.command(FleetOperation::Disconnect).await);
             self.served.await.unwrap().unwrap();
             recorded(&self.requests).into_iter().skip(1).collect()
         }
@@ -445,6 +450,41 @@ mod tests {
         );
         for reply in [sent, held] {
             assert!(reply.await.unwrap().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_read_that_times_out_is_answered_and_never_sent() {
+        let relay = Relay::serve_with_timeout(true, NEVER, 1);
+        let expired = relay.read(100, Hide).await;
+        let error = tokio::time::timeout(Duration::from_secs(5), expired)
+            .await
+            .expect("a held read still times out")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+
+        // The connection goes on, without the expired read.
+        let _only = relay.read(100, Only).await;
+        let _refresh = relay.command(FleetOperation::Refresh).await;
+        let sent = relay.sent(2).await;
+        assert_eq!(single(&sent[0]), (100, Only));
+        assert!(matches!(sent[1], RelayRequest::Snapshot { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_takes_no_other_callers_read_with_it() {
+        let relay = Relay::serve(true, NEVER);
+        drop(relay.read(100, Hide).await);
+        // Joins the held read: one of its own would send that one alone.
+        let joined = relay.read(100, Hide).await;
+        let only = relay.read(100, Only).await;
+        let ordinary = relay.read(100, Ordinary).await;
+        assert_eq!(filters(&relay.sent(1).await[0]), [Hide, Only, Ordinary]);
+
+        assert_eq!(relay.disconnect().await.len(), 1);
+        for reply in [joined, only, ordinary] {
+            assert!(reply.await.unwrap().is_err(), "each is still answered");
         }
     }
 

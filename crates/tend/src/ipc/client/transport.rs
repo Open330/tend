@@ -4,6 +4,20 @@ use super::{
     RuntimeError, Stream, TransitionStream, CLIENT_CALL_TIMEOUT, MAX_IPC_LINE_BYTES,
     PROTOCOL_VERSION, WORK_COMMAND_CLIENT_TIMEOUT,
 };
+
+/// Whether a `hello` answer lists `capability`.
+fn lists(hello: &serde_json::Value, capability: &str) -> bool {
+    hello["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(capability)))
+}
+
+fn lacks(capability: &str) -> RuntimeError {
+    RuntimeError::Daemon(format!(
+        "the daemon on this connection does not have {capability}"
+    ))
+}
+
 impl Client {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
@@ -323,6 +337,20 @@ impl Client {
         R: tokio::io::AsyncRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
+        self.exchange_hello(reader, writer).await.map(|_| ())
+    }
+
+    /// [`Self::send_hello`], also returning this connection's answer (or why
+    /// it is not JSON) for a caller that picks its request by it.
+    async fn exchange_hello<R, W>(
+        &self,
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+    ) -> Result<Result<serde_json::Value, serde_json::Error>, RuntimeError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         let mut bytes = serde_json::to_vec(&serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "kind": "hello",
@@ -344,18 +372,11 @@ impl Client {
         // capability: then this connection's daemon must list it.
         let ack = serde_json::from_str::<serde_json::Value>(ack.trim());
         for &required in &self.required_capabilities {
-            let listed = ack.as_ref().is_ok_and(|ack| {
-                ack["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(required)))
-            });
-            if !listed {
-                return Err(RuntimeError::Daemon(format!(
-                    "the daemon on this connection does not have {required}"
-                )));
+            if !ack.as_ref().is_ok_and(|ack| lists(ack, required)) {
+                return Err(lacks(required));
             }
         }
-        Ok(())
+        Ok(ack)
     }
 
     pub async fn call(&self, req: &serde_json::Value) -> Result<serde_json::Value, RuntimeError> {
@@ -400,23 +421,74 @@ impl Client {
         &self,
         req: &serde_json::Value,
     ) -> Result<serde_json::Value, RuntimeError> {
-        // Connect-time ECONNREFUSED/ENOENT mean the daemon socket isn't there
-        // or nothing is listening — surface a friendly message that names the
-        // socket path. Other IO errors (timeouts, permission denied, …) keep
-        // their existing display via the `Io(#[from] _)` impl.
-        let stream = Stream::connect(&self.socket_path)
+        let (reader, mut writer) = self.connect().await?.into_split();
+        let mut reader = BufReader::new(reader);
+        self.send_hello(&mut reader, &mut writer).await?;
+        Self::exchange(&mut reader, &mut writer, req).await
+    }
+
+    /// Send `req` only if this very connection's `hello` was accepted and
+    /// lists `capability`; `None`, with nothing sent, when it does not. A
+    /// daemon that lists it but not everything in `needed` is refused, also
+    /// with nothing sent. One attempt under one deadline, as
+    /// [`Self::call_with_timeout`].
+    pub(super) async fn call_if_listed(
+        &self,
+        capability: &str,
+        needed: &[&str],
+        req: &serde_json::Value,
+        deadline: Duration,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
+        tokio::time::timeout(deadline, self.call_if_listed_inner(capability, needed, req))
+            .await
+            .map_err(|_| RuntimeError::Timeout(deadline))?
+    }
+
+    async fn call_if_listed_inner(
+        &self,
+        capability: &str,
+        needed: &[&str],
+        req: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
+        let (reader, mut writer) = self.connect().await?.into_split();
+        let mut reader = BufReader::new(reader);
+        let hello = self.exchange_hello(&mut reader, &mut writer).await??;
+        if hello["ok"].as_bool() != Some(true) || !lists(&hello, capability) {
+            return Ok(None);
+        }
+        if let Some(missing) = needed.iter().find(|needed| !lists(&hello, needed)) {
+            return Err(lacks(missing));
+        }
+        Self::exchange(&mut reader, &mut writer, req)
+            .await
+            .map(Some)
+    }
+
+    /// Connect-time ECONNREFUSED/ENOENT mean the daemon socket isn't there
+    /// or nothing is listening — surface a friendly message that names the
+    /// socket path. Other IO errors (timeouts, permission denied, …) keep
+    /// their existing display via the `Io(#[from] _)` impl.
+    async fn connect(&self) -> Result<Stream, RuntimeError> {
+        Stream::connect(&self.socket_path)
             .await
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
                     RuntimeError::NotConnected(self.socket_path.clone())
                 }
                 _ => RuntimeError::Io(e),
-            })?;
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
+            })
+    }
 
-        self.send_hello(&mut reader, &mut writer).await?;
-
+    /// One request line and its one reply line, after the `hello`.
+    async fn exchange<R, W>(
+        reader: &mut BufReader<R>,
+        writer: &mut W,
+        req: &serde_json::Value,
+    ) -> Result<serde_json::Value, RuntimeError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         let mut bytes = serde_json::to_vec(req)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_IPC_LINE_BYTES {
@@ -426,7 +498,7 @@ impl Client {
         writer.flush().await?;
 
         let mut line = String::new();
-        if read_limited_line(&mut reader, &mut line).await? == 0 {
+        if read_limited_line(reader, &mut line).await? == 0 {
             return Err(RuntimeError::Disconnected);
         }
         Ok(serde_json::from_str(line.trim())?)

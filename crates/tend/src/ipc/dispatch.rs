@@ -73,6 +73,9 @@ struct Turn {
     /// mis-attributing the timing.
     kind: &'static str,
     pending_audit: Option<crate::collaboration_audit::CollaborationAuditEntry>,
+    /// A `decision_queues` batch's entries, one per read in result order;
+    /// empty for every other request.
+    batch_audit: Vec<crate::collaboration_audit::CollaborationAuditEntry>,
     response_view: collaboration::CollaborationReadView,
     /// The request's own `protocol` field.
     protocol: u32,
@@ -158,6 +161,7 @@ pub(super) async fn handle(
         let mut turn = Turn {
             kind: "dispatch_unknown",
             pending_audit: None,
+            batch_audit: Vec::new(),
             response_view: collaboration::CollaborationReadView::Full,
             protocol: 0,
         };
@@ -209,6 +213,7 @@ pub(super) async fn handle(
         let Turn {
             kind,
             pending_audit,
+            mut batch_audit,
             response_view,
             ..
         } = turn;
@@ -217,7 +222,24 @@ pub(super) async fn handle(
         if let Some(request) = &mut resp.collaboration_request {
             response_view.apply(request);
         }
-        let bytes = encode_line(&resp, negotiated.unwrap_or(PROTOCOL_VERSION))?;
+        let mut bytes = encode_line(&resp, negotiated.unwrap_or(PROTOCOL_VERSION))?;
+        if decisions::split_oversized(&mut resp, bytes.len()) {
+            // Nothing was served: the single reads that follow are audited.
+            batch_audit.clear();
+            bytes = encode_line(&resp, negotiated.unwrap_or(PROTOCOL_VERSION))?;
+        }
+        if !batch_audit.is_empty() {
+            let cost = decisions::BatchCost {
+                response: bytes.len(),
+                request: n,
+                started,
+                current: negotiated.unwrap_or(PROTOCOL_VERSION) == PROTOCOL_VERSION,
+            };
+            decisions::share_batch_cost(&mut batch_audit, &resp, &cost);
+            for entry in batch_audit {
+                ctx.collaboration_audit.append(entry).await;
+            }
+        }
         if let Some(mut entry) = pending_audit {
             entry.response_bytes = Some(bytes.len());
             entry.request_bytes = Some(n);
@@ -317,6 +339,11 @@ fn route<'a>(
                     choice,
                 ))
                 .await,
+            ))
+        }),
+        RequestBody::DecisionQueues { origin, reads } => Box::pin(async move {
+            Ok(Flow::Respond(
+                Box::pin(decisions::queues(ctx, conn, turn, origin, reads)).await,
             ))
         }),
         #[cfg(feature = "dashboard")]

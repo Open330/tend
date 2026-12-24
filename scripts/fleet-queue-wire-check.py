@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Count the decision queue frames one cold Home read costs on the real relay.
+"""Count the decision queue requests one cold Home read costs on the real relay.
 
 A controller and an owner host run as private daemons. Only SSH is replaced,
-by a wrapper that logs the queue frames passing through `tend relay --stdio`.
-With `fleet_decision_batch_v1` the three reads share one request and one
-reply. A second controller, whose relay Hello has that capability removed,
-must send three single reads and show the same cards.
+by a wrapper that logs the queue frames passing through `tend relay --stdio`
+and, from a private socket in front of the owner's daemon, the queue requests
+the relay sends that daemon. With `fleet_decision_batch_v1` and
+`decision_queue_batch_v1` the three reads share one Fleet request, one reply
+and one daemon request. A second controller, whose relay Hello has the Fleet
+capability removed, must send three single reads, each its own daemon request,
+and show the same cards.
 """
-from contextlib import closing
+from contextlib import closing, suppress
 import json
 import os
 from pathlib import Path
@@ -22,31 +25,78 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
 BATCH = "fleet_decision_batch_v1"
+DAEMON_BATCH = "decision_queue_batch_v1"
+QUEUE_KINDS = ("decision_queue", "decision_queues")
 FILTERS = ["hide", "only", "ordinary"]
 HOME_LIMIT = 100
+
+
+def forward_ipc(client, daemon_path, record):
+    """Join one relay connection to the daemon, bytes and half-closes unchanged.
+
+    A subscriber closes its sending side and keeps reading, so each direction
+    ends on its own.
+    """
+    with client, socket.socket(socket.AF_UNIX) as daemon:
+        daemon.connect(daemon_path)
+
+        def forward_replies():
+            with suppress(OSError):  # Either end may hang up mid-reply.
+                while chunk := daemon.recv(65536):
+                    client.sendall(chunk)
+                client.shutdown(socket.SHUT_WR)
+
+        replies = threading.Thread(target=forward_replies, daemon=True)
+        replies.start()
+        with suppress(OSError), client.makefile("rb") as lines:
+            for line in lines:
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    request = None  # The daemon's to refuse.
+                if isinstance(request, dict) and request.get("kind") in QUEUE_KINDS:
+                    record("ipc", request)
+                daemon.sendall(line)
+            daemon.shutdown(socket.SHUT_WR)
+        replies.join()
+
+
+def serve_ipc(listener, daemon_path, record):
+    while True:
+        client, _ = listener.accept()
+        threading.Thread(target=forward_ipc, args=(client, daemon_path, record), daemon=True).start()
 
 
 def relay(tend, log_path, strip_batch):
     """Forward every line unchanged, except a Hello whose capability is removed.
 
     A line is logged before it is forwarded, so whatever a controller has
-    acted on is already in the log.
+    acted on is already in the log. The relay reaches its daemon only through
+    this process's own socket, beside the log in the run's private folder.
     """
     lock = threading.Lock()
     queue_ids = set()
+    ipc_path = f"{log_path}.{os.getpid()}"
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(ipc_path)
+    listener.listen(64)
     with open(log_path, "a", encoding="utf-8") as log, subprocess.Popen(
-            [tend, "relay", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            [tend, "relay", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env={**os.environ, "TEND_SOCKET": ipc_path}) as child:
 
         def record(direction, frame):
             with lock:
                 log.write(json.dumps({"direction": direction, "frame": frame}) + "\n")
                 log.flush()
 
+        threading.Thread(target=serve_ipc, args=(listener, os.environ["TEND_SOCKET"], record),
+                         daemon=True).start()
+
         def forward_requests():
             try:
                 for line in sys.stdin.buffer:
                     frame = json.loads(line)
-                    if frame["kind"] in ("decision_queue", "decision_queues"):
+                    if frame["kind"] in QUEUE_KINDS:
                         queue_ids.add(frame["request_id"])
                         queue_ids.update(read["request_id"] for read in frame.get("reads", []))
                         record("request", frame)
@@ -104,7 +154,11 @@ def item_ids(result):
 
 
 def cold_home(root, tend, tendd, owner, strip_batch):
-    """Read Home once on a new controller; return its cards and the queue frames."""
+    """Read Home once on a new controller.
+
+    Returns its cards, the Fleet queue requests and responses, and the queue
+    requests the owner's daemon received.
+    """
     wire = root.with_suffix(".jsonl")
     token = uuid.uuid4().hex
     with socket.socket() as probe:
@@ -145,7 +199,7 @@ token = "{token}"
             hellos = frames("response")
             assert [frame["kind"] for frame in hellos] == ["hello"], hellos
             assert BATCH in hellos[0]["hello"]["capabilities"], f"the relay does not advertise {BATCH}"
-            assert not frames("request"), "a queue was read before Home asked"
+            assert not frames("request") and not frames("ipc"), "a queue was read before Home asked"
 
             request = Request(f"http://127.0.0.1:{port}/api/home", headers={"Authorization": f"Bearer {token}"})
             with build_opener(ProxyHandler({})).open(request, timeout=35) as response:
@@ -156,21 +210,27 @@ token = "{token}"
             raise
         cards = sorted(card["id"] for group in board["lanes"]["needs_you"]["groups"]
                        for card in group["items"] if card["host"] == "owner")
-        return cards, frames("request"), frames("response")[1:]
+        return cards, frames("request"), frames("response")[1:], frames("ipc")
+
+
+def check_filters(reads):
+    assert sorted(read["external"] for read in reads) == FILTERS, reads
+    assert all(read["limit"] == HOME_LIMIT and read.get("if_unchanged") is None for read in reads), reads
 
 
 def check_reads(reads):
-    assert sorted(read["external"] for read in reads) == FILTERS, reads
-    assert all(read["limit"] == HOME_LIMIT and read.get("if_unchanged") is None for read in reads), reads
+    check_filters(reads)
     asked = {read["request_id"]: read["external"] for read in reads}
     assert len(asked) == len(FILTERS) and all(asked), reads
     return asked
 
 
-def check_batched(requests, responses):
+def check_batched(requests, responses, ipc):
     assert [frame["kind"] for frame in requests] == ["decision_queues"], requests
     asked = check_reads(requests[0]["reads"])
     assert requests[0]["request_id"] == requests[0]["reads"][0]["request_id"], requests
+    assert [request["kind"] for request in ipc] == ["decision_queues"], ipc
+    assert check_reads(ipc[0]["reads"]) == asked, (ipc, requests)
     assert [frame["kind"] for frame in responses] == ["decision_queues"], responses
     results = responses[0]["results"]
     assert len(results) == len(asked), results
@@ -179,9 +239,11 @@ def check_batched(requests, responses):
     return {result["external"]: item_ids(result["result"]["Ok"]) for result in results}
 
 
-def check_single(requests, responses):
+def check_single(requests, responses, ipc):
     assert [frame["kind"] for frame in requests] == ["decision_queue"] * len(FILTERS), requests
     asked = check_reads(requests)
+    assert [request["kind"] for request in ipc] == ["decision_queue"] * len(FILTERS), ipc
+    check_filters(ipc)
     assert [frame["kind"] for frame in responses] == ["result"] * len(FILTERS), responses
     assert {frame["request_id"] for frame in responses} == set(asked), responses
     return {asked[frame["request_id"]]: item_ids(frame["result"]) for frame in responses}
@@ -190,22 +252,24 @@ def check_single(requests, responses):
 def test(root, tend, tendd):
     with closing(private_host(root / "owner", tend, tendd)) as owner:
         owner.start("[collaboration]\nenabled = true\n[notifier]\nenabled = false\n", "--no-dashboard")
+        capabilities = owner.ipc("hello")["capabilities"]
+        assert DAEMON_BATCH in capabilities, f"the owner's daemon does not advertise {DAEMON_BATCH}"
         reviews = sorted(owner.ipc("review_create", review={
             "target": {"kind": "work", "workspace": "release", "work": f"task-{i}"},
             "summary": f"Review {i}", "requested_by": {"kind": "agent"},
         })["review_item"]["id"] for i in range(2))
         expected = {"hide": reviews, "only": [], "ordinary": reviews}
 
-        cards, requests, responses = cold_home(root / "batched", tend, tendd, owner, strip_batch=False)
-        assert check_batched(requests, responses) == expected, responses
+        cards, *wire = cold_home(root / "batched", tend, tendd, owner, strip_batch=False)
+        assert check_batched(*wire) == expected, wire
         assert len(cards) == len(reviews), cards
-        batched = (len(requests), len(responses))
+        batched = tuple(map(len, wire))
 
-        older_cards, requests, responses = cold_home(root / "single", tend, tendd, owner, strip_batch=True)
-        assert check_single(requests, responses) == expected, responses
+        older_cards, *wire = cold_home(root / "single", tend, tendd, owner, strip_batch=True)
+        assert check_single(*wire) == expected, wire
         assert older_cards == cards, (older_cards, cards)
-        print(f"Cold /api/home queue frames (requests, responses): batched {batched}, "
-              f"without {BATCH} {(len(requests), len(responses))}; same {len(cards)} cards.")
+        print(f"Cold /api/home queue traffic (Fleet requests, Fleet responses, daemon requests): "
+              f"batched {batched}, without {BATCH} {tuple(map(len, wire))}; same {len(cards)} cards.")
 
 
 if __name__ == "__main__":
