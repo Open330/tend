@@ -1,6 +1,8 @@
 //! `owner_followup_attested_v1` over IPC: a hub-signed follow-up becomes the
 //! owner's verified command on this host; nothing else can mint the stamp.
 use super::*;
+
+mod person;
 use crate::owner_attestation::{
     self as oa, Attestation, Claims, FollowupInput, HubKey, TrustPaths,
 };

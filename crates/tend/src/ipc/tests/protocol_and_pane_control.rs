@@ -1558,6 +1558,15 @@ async fn fleet_snapshot_selector_and_command_round_trip_over_ipc() {
                 device: false,
             },
         },
+        // Nor an action that only the dashboard's own routes sign.
+        FleetOperation::PersonCleanupAttested {
+            action: "{}".into(),
+            attestation: crate::owner_attestation::Attestation {
+                v: 1,
+                payload: "p".into(),
+                sig: "s".into(),
+            },
+        },
     ] {
         let refused = client
             .fleet_execute("dev", &operation)

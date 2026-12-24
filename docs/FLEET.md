@@ -478,7 +478,7 @@ own verified command once that host trusts this dashboard as its **hub**:
 
 ```sh
 tend fleet hub-key                 # on the hub: prints the line below
-# on each host, yourself, in a terminal no agent watches (`ssh -t` is fine):
+# on each host, yourself, in a terminal no agent watches (on a Mac, not over SSH):
 cat "$HOME/Library/Application Support/tend/trust-hub-code"   # macOS; Linux: ~/.local/share/tend/
 tend fleet trust-hub add <node-id> <public-key> --label <hub>  # type that code
 tend fleet trust-hub list | remove <node-id>
@@ -489,7 +489,13 @@ dashboard. A change needs the host's **one-time enrolment code**, which tendd
 keeps in an owner-only file and never returns through any Tend surface; the
 CLI asks for it on the terminal without echoing it, and tendd replaces it after
 every change. tendd also refuses the request from a
-process under an agent. Changing a trusted hub's key needs `--replace`.
+process under an agent and, on macOS, from an SSH session: an agent, on another
+host or through `ssh -tt localhost`, looks the same there as you do. Use a
+terminal on that Mac, or `--dashboard`. That check catches an agent acting for
+you in passing; it is no security boundary. A command detached from its parent
+(`nohup … &`, a new `tmux` window) reads as yours, over SSH too, and then only
+the code is in its way, which any program running as you can read. Changing a
+trusted hub's key needs `--replace`.
 `--dashboard` keeps the older route through the host's dashboard, authorized
 by the dashboard token typed on the terminal (the CLI checks for a key change
 first, because a dashboard older than this change replaces a key without
@@ -510,6 +516,13 @@ or `read` scope, observe-only hosts, and hosts that are older or do not
 trust the hub keep the refusal, with what to do instead. See
 [design/paired-device-provenance.md](design/paired-device-provenance.md) for
 the protocol and its residual same-user risk.
+
+It also lets the dashboard mark an FYI **seen**, or set one question to **wait
+outside Tend**, on a Mac host. Such a host cannot tell a person from an agent
+behind a Fleet connection and refuses the unsigned request; a trusted hub signs
+who it authenticated, for that one card. Older cleanup, setting several cards
+aside at once, and the same actions from the Mac app or the CLI are not signed.
+See [design/fleet-person-cleanup.md](design/fleet-person-cleanup.md).
 
 ### Event-driven replies and progress
 

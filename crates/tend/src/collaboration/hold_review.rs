@@ -6,6 +6,9 @@
 //! nor a lost binding lets a request through. What this adds is for the
 //! person who owns the host:
 //!
+//! - [`CollaborationStore::stale_holds`] lists the reservations nothing has
+//!   happened on for a while, with that review of each: a hold is otherwise
+//!   met only when a new request is refused over it.
 //! - [`CollaborationStore::review_hold`] names the holder: its recipient,
 //!   status, age, reserved paths and whether the recipient is alive, judged
 //!   by the subject check's evidence model ([`super::subject_check`]: a live
@@ -36,6 +39,16 @@ use time::OffsetDateTime;
 /// `hello` capability: `collaboration_hold_review` and
 /// `collaboration_hold_release` are served.
 pub const HOLD_REVIEW_CAPABILITY: &str = "collaboration_hold_review_v1";
+
+/// `hello` capability: `collaboration_hold_list` is served.
+pub const HOLD_LIST_CAPABILITY: &str = "collaboration_hold_list_v1";
+
+/// Most reviews one list carries; the counts cover every stale hold.
+const MAX_LISTED: usize = 20;
+
+/// What to do when the recipient is not there and Tend still cannot tell:
+/// waiting alone may never settle it (`subject_check::present_state`).
+const STILL_UNKNOWN: &str = "If the recipient is not there, review the hold again in a few minutes. It can stay unknown, and cannot be released, while an agent Tend has no session for runs on this host: give that agent a prompt or close it, then review again";
 
 /// Whether the holder's recipient is still there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +123,81 @@ pub struct HoldReview {
     pub revision: String,
 }
 
+/// The open execute reservations with no activity for `older_than_secs`.
+/// Listing changes nothing, and none is ever released for its age.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleHolds {
+    pub older_than_secs: u64,
+    pub total: usize,
+    /// How many of `total` have a recipient established gone, alive, and
+    /// neither.
+    pub gone: usize,
+    pub alive: usize,
+    pub unknown: usize,
+    /// Gone first, then unknown, then alive, oldest first in each; at most
+    /// [`MAX_LISTED`].
+    pub holds: Vec<HoldReview>,
+}
+
 impl HoldReview {
+    /// What the person does to end this hold, from its state now.
+    #[must_use]
+    pub fn next_step(&self) -> String {
+        let id = &self.request_id;
+        if self.release.is_some() {
+            return format!(
+                "preview its release with `tend msg release-hold {id} --reason ... --evidence ...`, then commit it with `--execute --revision` from the preview"
+            );
+        }
+        // The same exemption as `needs_reviewed_release`: its launch never
+        // became a session, so no later review can establish it gone.
+        if self
+            .recipient_session
+            .starts_with(super::PENDING_LAUNCH_PREFIX)
+            && self.interruption.as_deref()
+                == Some(super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE)
+        {
+            return format!(
+                "its worker launch closed before claiming it: check the launch with `tend workers`, then preview `tend msg retire {id} --reason ... --evidence ...` and commit it with `--execute`"
+            );
+        }
+        if self.wake_in_flight {
+            return match &self.liveness {
+                HolderLiveness::Gone { .. } => format!(
+                    "a wake to it was started and is not confirmed, so it cannot be released while that stays open, and Tend has no command that ends it: resume the recipient's session and have it reply to {id}"
+                ),
+                _ => format!(
+                    "a wake to it was started and is not confirmed: open the recipient's pane and ask it to reply to {id}; if it is not there, resume its session first"
+                ),
+            };
+        }
+        match &self.liveness {
+            HolderLiveness::Alive if self.status == RequestStatus::Queued => format!(
+                "ask the recipient to claim and answer it, or have the session that sent it cancel it (`tend msg cancel {id}`, refused from anywhere else)"
+            ),
+            HolderLiveness::Alive => format!(
+                "open the recipient's pane and ask it to reply to {id} (completed, blocked or declined); only that ends the hold while it is alive"
+            ),
+            HolderLiveness::Unknown if self.status == RequestStatus::Queued => format!(
+                "nobody claimed it: the session that sent it can cancel it (`tend msg cancel {id}`, refused from anywhere else), or look at the recipient's pane and ask it to claim and answer it. {STILL_UNKNOWN}"
+            ),
+            HolderLiveness::Unknown => format!(
+                "look at the recipient's pane: if it still works there, ask it to reply to {id}. {STILL_UNKNOWN}"
+            ),
+            HolderLiveness::Gone { .. } if !self.open_follow_on.is_empty() => format!(
+                "end its open follow-on work first: {}",
+                self.open_follow_on.join(", ")
+            ),
+            HolderLiveness::Gone { .. } if self.status == RequestStatus::Claimed && self.interruption.is_none() => format!(
+                "tend has not marked it interrupted yet, which it does minutes after the recipient's session is gone; then review it again with `tend msg hold {id}`"
+            ),
+            HolderLiveness::Gone { .. } => format!(
+                "it is not released here ({}); inspect it with `tend msg list --request-id {id} --full`",
+                self.blocked.as_deref().unwrap_or("no reason given")
+            ),
+        }
+    }
+
     /// One line for an overlap refusal shown on this host.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -350,7 +437,7 @@ fn blocked_reason(
         Some("only an original request that expects a reply is released here".to_owned())
     } else if release.is_none() {
         Some(
-            "claimed work is released only once tend has marked it interrupted; ask its recipient to reply or cancel it"
+            "claimed work is released only once tend has marked it interrupted; ask its recipient to reply"
                 .to_owned(),
         )
     } else if request.wake_delivery.is_some() {
@@ -454,6 +541,69 @@ impl CollaborationStore {
             .ok_or_else(|| CollaborationError::NotFound(request_id.into()))?;
         let hold = registry.hold().await;
         Ok(self.review_held(request, &requests, &hold, OffsetDateTime::now_utc()))
+    }
+
+    /// Every open execute reservation with no activity for
+    /// `older_than_secs`, reviewed (read-only).
+    pub async fn stale_holds(
+        &self,
+        older_than_secs: u64,
+        registry: &crate::state::Store,
+    ) -> Result<StaleHolds, CollaborationError> {
+        self.ensure_enabled()?;
+        let now = OffsetDateTime::now_utc();
+        let age = i64::try_from(older_than_secs).unwrap_or(i64::MAX);
+        // The evidence as it stands: nothing is decided from this list, so
+        // neither the mailbox nor the registry is held still for it.
+        let (agents, scan, bindings, facts) = {
+            let hold = registry.hold().await;
+            let observations = hold.observations();
+            let mut facts = self.subject.facts();
+            facts.extend(observations.peek_facts());
+            (
+                hold.agents(),
+                observations.scan(),
+                observations.bindings(),
+                facts,
+            )
+        };
+        let inputs = SubjectInputs {
+            agents: &agents,
+            scan: scan.as_deref(),
+            bindings: &bindings,
+        };
+        let requests = self.requests.read().await;
+        let mut stale: Vec<(u8, &CollaborationRequest)> = Vec::new();
+        let mut list = StaleHolds {
+            older_than_secs,
+            ..StaleHolds::default()
+        };
+        for request in requests.values().filter(|request| {
+            // Either way: activity dated far ahead (the clock was set back)
+            // says nothing recent happened, and would hide the hold until
+            // then. Less than `age` ahead counts as recent.
+            (now - super::request_latest_activity(request))
+                .whole_seconds()
+                .abs()
+                >= age
+                && is_hold(request)
+        }) {
+            list.total += 1;
+            let (rank, count) = match judge_holder(request, &inputs, &facts, now) {
+                HolderLiveness::Gone { .. } => (0, &mut list.gone),
+                HolderLiveness::Unknown => (1, &mut list.unknown),
+                HolderLiveness::Alive => (2, &mut list.alive),
+            };
+            *count += 1;
+            stale.push((rank, request));
+        }
+        stale.sort_by(|(a, x), (b, y)| (a, x.created_at, &x.id).cmp(&(b, y.created_at, &y.id)));
+        list.holds = stale
+            .into_iter()
+            .take(MAX_LISTED)
+            .map(|(_, request)| review(request, &requests, &inputs, &facts, now))
+            .collect();
+        Ok(list)
     }
 
     /// Release one reviewed execute reservation: preview with `dry_run`, or
@@ -752,6 +902,147 @@ mod tests {
         action.status = RequestStatus::Queued;
         // As production stores it, the item keeps a copy of the episode.
         store.commit_request_rows(&[parent, action]).await.unwrap();
+    }
+
+    /// A request nobody ended held a checkout for six weeks, and only the
+    /// senders it refused ever met it.
+    #[tokio::test]
+    async fn stale_holds_are_listed_with_their_recipient_and_way_out_and_never_released() {
+        const DAY: u64 = 86_400;
+        let fx = fixture();
+        let store = load(&fx.db).await;
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let long_ago = OffsetDateTime::now_utc() - time::Duration::days(3);
+        let mut ids = Vec::new();
+        // Claimed; claimed and interrupted; never claimed; recent; read-only.
+        for n in 0..5 {
+            let mut new = task();
+            if n == 4 {
+                new.work_mode = WorkMode::ReadOnly;
+            }
+            let request = store
+                .create(lead.clone(), holder.clone(), new)
+                .await
+                .unwrap();
+            if n < 2 {
+                store.claim_by_id(&holder, &request.id).await.unwrap();
+            }
+            let mut row = get(&store, &request.id).await;
+            if n != 3 {
+                row.created_at = long_ago + time::Duration::minutes(n);
+                row.claimed_at = row.claimed_at.map(|_| row.created_at);
+            }
+            store.commit_request_rows(&[row.clone()]).await.unwrap();
+            if n == 1 {
+                interrupt(&store, &row, "binding_unavailable").await;
+            }
+            ids.push(request.id);
+        }
+        let before = store.requests.read().await.clone();
+
+        let live = gone();
+        resume(&live, "holder").await;
+        let alive = store.stale_holds(DAY, &live).await.unwrap();
+        assert_eq!(
+            (alive.total, alive.gone, alive.alive, alive.unknown),
+            (3, 0, 3, 0)
+        );
+        let listed: Vec<_> = alive.holds.iter().map(|h| h.request_id.clone()).collect();
+        assert_eq!(
+            listed,
+            ids[..3],
+            "oldest first; recent and read-only left out"
+        );
+        assert!(alive.holds.iter().all(|hold| hold.release.is_none()));
+        assert!(alive.holds[0].next_step().contains("ask it to reply"));
+        // Claiming alone ends nothing, and only the sender's session cancels.
+        let queued = alive.holds[2].next_step();
+        assert!(queued.contains("claim and answer it"), "{queued}");
+        assert!(queued.contains("tend msg cancel"), "{queued}");
+        assert!(queued.contains("refused from anywhere else"), "{queued}");
+
+        let left = store.stale_holds(DAY, &gone()).await.unwrap();
+        assert_eq!((left.total, left.gone), (3, 3));
+        assert!(left.holds[0]
+            .next_step()
+            .contains("not marked it interrupted"));
+        for hold in &left.holds[1..] {
+            assert!(hold.release.is_some(), "{hold:?}");
+            assert!(hold.next_step().contains("release-hold"));
+        }
+        // No complete scan: not established either way, and not releasable.
+        let blind = crate::state::Store::default();
+        let unknown = store.stale_holds(DAY, &blind).await.unwrap();
+        assert_eq!((unknown.total, unknown.unknown), (3, 3));
+        assert!(unknown.holds.iter().all(|hold| hold.release.is_none()));
+        assert!(unknown.holds[0].next_step().contains("look at"));
+        assert!(unknown.holds[2].next_step().contains("tend msg cancel"));
+        // Neither ends once both sides are gone: it says what settles it.
+        for hold in &unknown.holds {
+            assert!(hold.next_step().contains(STILL_UNKNOWN), "{hold:?}");
+        }
+
+        // A closed launch is never established gone; its way out is retire.
+        let mut launch = unknown.holds[2].clone();
+        launch.recipient_session = format!("{}x", super::super::PENDING_LAUNCH_PREFIX);
+        launch.interruption =
+            Some(super::super::spawn_coordination::LAUNCH_CLOSED_AFTER_WAKE.into());
+        assert!(launch.next_step().contains("tend msg retire"));
+        // A wake that never finished blocks the release of a gone recipient.
+        let mut woken = left.holds[0].clone();
+        woken.wake_in_flight = true;
+        assert!(woken.next_step().contains("cannot be released while"));
+        assert!(woken.next_step().contains("resume the recipient's session"));
+        woken.liveness = HolderLiveness::Alive;
+        assert!(woken.next_step().contains("ask it to reply"));
+
+        assert_eq!(store.stale_holds(0, &gone()).await.unwrap().total, 4);
+        assert_eq!(store.stale_holds(30 * DAY, &gone()).await.unwrap().total, 0);
+        assert_eq!(*store.requests.read().await, before, "nothing changed");
+    }
+
+    /// More holds than one list carries, some dated ahead of the clock.
+    #[tokio::test]
+    async fn a_cut_list_counts_every_hold_and_a_date_far_ahead_hides_none() {
+        const DAY: u64 = 86_400;
+        let fx = fixture();
+        let store = load(&fx.db).await;
+        let lead = agent("%1", "lead", &fx.repo);
+        let holder = agent("%42", "holder", &fx.home);
+        let now = OffsetDateTime::now_utc();
+        let mut rows = Vec::new();
+        for n in 0..=MAX_LISTED {
+            // The same request again within a while is the same row.
+            let new = NewRequest {
+                body: format!("edit {n}"),
+                ..task()
+            };
+            let request = store
+                .create(lead.clone(), holder.clone(), new)
+                .await
+                .unwrap();
+            let mut row = get(&store, &request.id).await;
+            row.created_at = if n == 0 {
+                now + time::Duration::days(40)
+            } else {
+                now - time::Duration::days(3) + time::Duration::minutes(i64::try_from(n).unwrap())
+            };
+            rows.push(row);
+        }
+        store.commit_request_rows(&rows).await.unwrap();
+
+        let list = store.stale_holds(DAY, &gone()).await.unwrap();
+        assert_eq!((list.total, list.gone), (MAX_LISTED + 1, MAX_LISTED + 1));
+        let listed: Vec<_> = list.holds.iter().map(|h| h.request_id.as_str()).collect();
+        let oldest: Vec<_> = rows[1..].iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(listed, oldest, "the oldest, cut at the limit");
+
+        // A date a little ahead is recent, not stale.
+        rows[0].created_at = now + time::Duration::hours(1);
+        store.commit_request_rows(&rows[..1]).await.unwrap();
+        let list = store.stale_holds(DAY, &gone()).await.unwrap();
+        assert_eq!(list.total, MAX_LISTED);
     }
 
     #[tokio::test]

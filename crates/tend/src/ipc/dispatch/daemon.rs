@@ -51,6 +51,7 @@ pub(super) async fn handle(
                         capabilities.extend([
                             crate::owner_attestation::DAEMON_FOLLOWUP_CAPABILITY,
                             crate::owner_attestation::DAEMON_APPROVAL_CAPABILITY,
+                            crate::owner_attestation::person::DAEMON_CAPABILITY,
                             crate::owner_attestation::DAEMON_TRUST_LOCAL_CAPABILITY,
                         ]);
                     }

@@ -5560,6 +5560,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "icu_normalizer",
  "jiff",
  "libc",
  "nix 0.29.0",

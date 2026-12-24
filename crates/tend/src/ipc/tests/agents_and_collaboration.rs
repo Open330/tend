@@ -335,6 +335,55 @@ async fn bounded_fleet_claim_refuses_legacy_daemon_before_any_claim() {
     server.await.unwrap();
 }
 
+/// A daemon without the hold list is told apart by its hello, and is never
+/// sent the kind it lacks.
+#[tokio::test]
+async fn listing_holds_asks_an_older_daemon_nothing_but_hello() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("legacy-holds.sock");
+    let listener = crate::transport::Listener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        // The two frames of one `hello`, as in the claim test above.
+        for _ in 0..2 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+                "hello"
+            );
+            reader
+                .get_mut()
+                .write_all(
+                    b"{\"ok\":true,\"protocol\":6,\"capabilities\":[\"collaboration_hold_review_v1\"]}\n",
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "an older daemon must not receive collaboration_hold_list"
+        );
+    });
+    let operator = CollaborationOrigin {
+        exact_session: false,
+        pane: String::new(),
+        socket: None,
+        console: true,
+        agent_session_id: None,
+    };
+    let holds = Client::new(socket)
+        .collaboration_stale_holds(&operator, 86_400)
+        .await
+        .unwrap();
+    assert_eq!(holds, None);
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn fleet_recent_mailbox_bounds_transfer_without_losing_full_contracts() {
     let dir = tempdir().unwrap();
@@ -966,6 +1015,7 @@ async fn retirement_ipc_requires_operator_origin_and_previews_before_commit() {
 /// reviewed and released only by the operator console, never through the
 /// unguarded retirement, and an unknown holder stays held.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one hold, every operator read of it
 async fn an_overlap_refusal_names_its_holder_and_only_the_operator_reviews_it() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("hold.sock");
@@ -1042,6 +1092,17 @@ async fn an_overlap_refusal_names_its_holder_and_only_the_operator_reviews_it() 
         collaboration::hold_review::HolderLiveness::Alive
     );
     assert!(review.release.is_none());
+    // The list names it too, to this host's operator only.
+    assert!(client.collaboration_stale_holds(&origin, 0).await.is_err());
+    let holds = client
+        .collaboration_stale_holds(&operator, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((holds.total, holds.alive), (1, 1));
+    assert_eq!(holds.holds[0].request_id, held.id);
+    let recent = client.collaboration_stale_holds(&operator, 86_400).await;
+    assert_eq!(recent.unwrap().unwrap().total, 0);
     let refused = client
         .collaboration_hold_release(&operator, &held.id, "r", "e", Some(&review.revision), false)
         .await
