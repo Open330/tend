@@ -1259,22 +1259,31 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
         return Vec::new();
     };
     let snapshot = fleet.store.snapshot_selected(None).await;
-    let Some(remote) = snapshot
+    let Some((section, remote)) = snapshot
         .hosts
         .iter()
         .find(|section| section.alias == host)
-        .and_then(|section| section.remote.as_ref())
+        .and_then(|section| Some((section, section.remote.as_ref()?)))
     else {
         return Vec::new();
     };
+    // Each agent as a device's Fleet answer shows it: what its own host
+    // classified as private, or all free text from a host that classifies
+    // nothing, is gone before anything here is matched or cut.
+    let mut shown = serde_json::to_value(section).unwrap_or_default();
+    crate::fleet::public_remote_agents(&mut shown);
     let wanted = project.trim_end_matches(['/', '\\']);
     let mut rows = Vec::new();
-    for agent in &remote.agents {
+    for (index, agent) in remote.agents.iter().enumerate() {
+        let mut shown = shown
+            .pointer_mut(&format!("/remote/agents/{index}"))
+            .map(Value::take)
+            .unwrap_or_default();
+        crate::home_board::device_row(&mut shown);
         if agent.pane.is_none()
             || agent.session_id.is_empty()
-            || agent
-                .cwd
-                .as_deref()
+            || shown["cwd"]
+                .as_str()
                 .map(|cwd| cwd.trim_end_matches(['/', '\\']))
                 != Some(wanted)
             || rows
@@ -1293,11 +1302,8 @@ async fn running_in(state: &AppState, host: &str, project: &str) -> Vec<Value> {
             "state": agent.state,
             "followup": followup,
         });
-        // The title as a device's Fleet answer shows it, classified whole:
-        // cut first, one naming an external participant's part past the cut
-        // would keep its beginning.
-        let mut shown = serde_json::to_value(agent).unwrap_or_default();
-        crate::home_board::device_row(&mut shown);
+        // Classified whole: cut first, a title naming an external
+        // participant's part past the cut would keep its beginning.
         if let Some(title) = shown["ai_title"]
             .as_str()
             .map(compact::line)
