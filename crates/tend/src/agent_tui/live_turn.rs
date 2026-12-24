@@ -274,6 +274,13 @@ mod tests {
                 "● Doodling… (running PostToolUse hook · 38s · ↓ 1.1k tokens)\n  ⎿  Tip: Use /btw to ask\n     Claude",
                 "  ⏵⏵ auto mode on · 4 background tasks · /tasks to see subagent…",
             ),
+            // Agents listed under the footer push the spinner out of the last
+            // twelve lines.
+            (
+                67,
+                "● Doodling… (1m 11s · ↓ 5.5k tokens)\n  ⎿  Tip: Use /btw to ask\n     Claude",
+                "   ~/p/demo  40%\n   ⎇ main  (+0,-0)\n  ⏵⏵ bypass permissions on · 5 background tasks · esc to interru…\n\n  ⏺ main\n  ◯ general-purpose  One…  6m 22s\n  ◯ general-purpose  Two…  6m 16s\n  ◯ general-purpose  Three…  6m 12s\n  ◯ general-purpose  Four…  6m 6s\n  ◯ general-purpose  Five…  6m 0s",
+            ),
             (
                 80,
                 "● Doodling… (running Stop hooks… 0/2 · 3m 30s · ↓ 17.5k tokens)\n\n❯ then run it",
