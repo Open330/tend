@@ -8,8 +8,12 @@
 //! check here reads the screen, so none of it alone may trigger a
 //! destructive act (see `docs/DIRECTION.md`, "Deterministic first").
 
+mod live_turn;
+
 use crate::event::AgentKind;
 use std::time::{Duration, Instant};
+
+pub(crate) use live_turn::live_turn;
 
 /// The screen must hold still this long to count as drawn.
 pub const READY_QUIET: Duration = Duration::from_millis(1500);
@@ -35,7 +39,8 @@ impl Clock for RealClock {
 
 /// Does the bottom of `screen` show a turn in progress? Both TUIs print an
 /// interrupt hint while working; Claude's spinner line also counts up
-/// (`✻ Thinking… (12s · ↓ 300 tokens)`).
+/// (`✻ Thinking… (12s · ↓ 300 tokens)`). A narrow pane cuts or wraps both, so
+/// the indicator beside the composer is read as well (`live_turn`).
 pub fn turn_running(screen: &str) -> bool {
     let tail = screen_tail(screen, 12);
     tail.contains("esc to interrupt")
@@ -46,6 +51,7 @@ pub fn turn_running(screen: &str) -> bool {
                 digits > 0 && matches!(rest[digits..].chars().next(), Some('s' | 'm'))
             })
         })
+        || live_turn(screen)
 }
 
 /// Placeholder text an empty Codex composer shows.
