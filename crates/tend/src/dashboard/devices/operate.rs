@@ -784,14 +784,16 @@ fn target(
 }
 
 /// This host and every folder a task may start in on it: what a start is
-/// checked against. An answer lists them with [`list_projects`].
+/// checked against. An answer lists them with [`list_projects`]. For a
+/// paired device (`device`), none it may not see ([`hidden_folder`]).
 pub(in crate::dashboard) async fn local_projects(
     state: &AppState,
+    device: bool,
 ) -> Option<(String, Vec<String>)> {
     let snapshot = state.fleet.as_ref()?.store.snapshot_selected(None).await;
     let host = snapshot.hosts.iter().find(|host| host.local)?;
-    let mut resolved = target(&snapshot, &host.alias, false).ok()?;
-    include_approved_projects(state, &mut resolved, Vec::new(), false);
+    let mut resolved = target(&snapshot, &host.alias, device).ok()?;
+    include_approved_projects(state, &mut resolved, Vec::new(), device);
     Some((resolved.alias, resolved.projects))
 }
 

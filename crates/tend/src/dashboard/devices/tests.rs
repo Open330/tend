@@ -2326,14 +2326,17 @@ async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_loc
 }
 
 /// The task form lists twelve folders. The rest were neither listed nor
-/// accepted, so a task could not start there at all.
+/// accepted, so a task could not start there at all. A paired device still
+/// cannot start in a folder its Fleet view hides, even by its exact path.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // One host's folders, for the operator and a phone.
 async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
     use crate::dashboard::{TaskAgent, TaskAgents, TaskLauncher};
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let folders: Vec<_> = (0..14).map(|n| root.join(format!("site-{n:02}"))).collect();
+    let mut folders: Vec<_> = (0..14).map(|n| root.join(format!("site-{n:02}"))).collect();
+    folders.push(root.join("kestrel-xreq_0123456789abcdef_8_x"));
     for folder in &folders {
         std::fs::create_dir(folder).unwrap();
     }
@@ -2378,7 +2381,7 @@ async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["projects"], json!(folders[..12]));
     assert_eq!(first["projects_truncated"], true);
-    assert_eq!(first["projects_total"], 14);
+    assert_eq!(first["projects_total"], 15);
     assert!(first.get("projects_matched").is_none(), "{first}");
 
     let last = &folders[13];
@@ -2413,6 +2416,23 @@ async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
     assert_eq!(info["source"], json!(last));
     let (status, _) = preview(json!(root.join("site-99"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let hidden = &folders[14];
+    let (status, info) = preview(json!(hidden)).await;
+    assert_eq!(status, StatusCode::OK, "the operator sees it: {info}");
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    for (folder, expected) in [(hidden, StatusCode::BAD_REQUEST), (last, StatusCode::OK)] {
+        let task = json!({
+            "project": folder, "request": "check", "agent": "claude",
+            "expect_head": "abc", "worktree": false,
+        });
+        let start = json!({"idempotency_key": KEY, "task": task.clone()});
+        for (path, body) in [("task-preview", task), ("task-start", start)] {
+            let path = format!("/api/device/{path}");
+            let (status, answer) = call(&app, "POST", &path, Some(&operate), Some(body)).await;
+            assert_eq!(status, expected, "{path} {folder:?}: {answer}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -173,7 +173,7 @@ pub(super) async fn options(
         Ok(search) => search,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let Some((host, projects)) = devices::local_projects(&state).await else {
+    let Some((host, projects)) = devices::local_projects(&state, false).await else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "The dashboard host is unavailable.",
@@ -187,9 +187,12 @@ pub(super) async fn options(
     Json(answer).into_response()
 }
 
+/// The launcher, once `task` may start: for a paired device (`device`), only
+/// in a folder it may see.
 async fn allowed<'a>(
     state: &'a AppState,
     task: &TaskInput,
+    device: bool,
 ) -> Result<&'a TaskLauncher, (StatusCode, &'static str)> {
     let launcher = launcher(state)?;
     if task.request.trim().is_empty() || task.request.len() > 8192 {
@@ -198,7 +201,7 @@ async fn allowed<'a>(
             "Enter a task prompt up to 8192 bytes.",
         ));
     }
-    let Some((host, projects)) = devices::local_projects(state).await else {
+    let Some((host, projects)) = devices::local_projects(state, device).await else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "The dashboard host is unavailable.",
@@ -234,7 +237,18 @@ pub(super) async fn preview(
     State(state): State<AppState>,
     Json(task): Json<TaskInput>,
 ) -> Response {
-    let launcher = match allowed(&state, &task).await {
+    preview_task(&state, task, false).await
+}
+
+pub(super) async fn device_preview(
+    State(state): State<AppState>,
+    Json(task): Json<TaskInput>,
+) -> Response {
+    preview_task(&state, task, true).await
+}
+
+async fn preview_task(state: &AppState, task: TaskInput, device: bool) -> Response {
+    let launcher = match allowed(state, &task, device).await {
         Ok(launcher) => launcher,
         Err((status, message)) => return error(status, message),
     };
@@ -267,7 +281,15 @@ pub(super) async fn operator_start(
     let (actor, credential) = super::decisions::operator_identity(&state, &headers, None);
     let audit = json!({ "actor": actor, "credential": credential });
     let person = super::turn_people::viewer(&state, &headers, None);
-    start(state, devices::OPERATOR_START_ID, audit, body, person).await
+    start(
+        state,
+        devices::OPERATOR_START_ID,
+        audit,
+        body,
+        person,
+        false,
+    )
+    .await
 }
 
 pub(super) async fn device_start(
@@ -278,7 +300,7 @@ pub(super) async fn device_start(
     let audit =
         json!({ "device": device.id, "name": device.name, "approved_by": device.approved_by });
     let person = super::turn_people::paired(&device.approved_by);
-    start(state, &device.id, audit, body, person).await
+    start(state, &device.id, audit, body, person, true).await
 }
 
 async fn start(
@@ -287,6 +309,7 @@ async fn start(
     audit: Value,
     body: StartBody,
     person: Option<String>,
+    device: bool,
 ) -> Response {
     use devices::Reservation;
     use sha2::{Digest, Sha256};
@@ -315,7 +338,7 @@ async fn start(
         }
         None => None,
     };
-    let launcher = match allowed(&state, &body.task).await {
+    let launcher = match allowed(&state, &body.task, device).await {
         Ok(launcher) => launcher.clone(),
         Err((status, message)) => return error(status, message),
     };
