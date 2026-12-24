@@ -4142,8 +4142,10 @@ mod tests {
             .id;
         let app = router(public_read_state("tok").with_collaboration(mailbox));
         let fragment = external[..12].to_owned();
-        // A made-up piece of the same shape.
-        let random = format!("{}{}", &external[..10], "0".repeat(2));
+        // A made-up piece of the same shape, whatever digits the real one has:
+        // they come from the clock, so a fixed ending matched now and then.
+        let other = if fragment.ends_with('0') { '1' } else { '0' };
+        let random = format!("{}{other}", &fragment[..11]);
         assert_ne!(fragment, random);
         let mut answers = Vec::new();
         for id in [&fragment, &random] {
