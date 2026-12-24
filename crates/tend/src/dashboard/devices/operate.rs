@@ -760,12 +760,13 @@ fn target(
     } else {
         agents.sort_by_key(|agent| std::cmp::Reverse(agent.last_activity_at));
     }
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for cwd in agents.iter().filter_map(|agent| agent.cwd.as_deref()) {
         let absolute = cwd.starts_with('/') || cwd.get(1..3) == Some(":\\");
         if absolute
             && !cwd.contains("..")
-            && !(device && hidden_folder(cwd))
+            && !hidden(cwd)
             && !projects.iter().any(|p: &String| p == cwd)
         {
             projects.push(cwd.to_owned());
@@ -817,12 +818,13 @@ fn include_approved_projects(
     } else {
         remote
     };
+    let hidden = |path: &str| device && hidden_folder(path);
     let mut projects = Vec::new();
     for path in approved
         .into_iter()
         .chain(std::mem::take(&mut target.projects))
     {
-        if !projects.contains(&path) && !(device && hidden_folder(&path)) {
+        if !projects.contains(&path) && !hidden(&path) {
             projects.push(path);
         }
         if projects.len() == MAX_KNOWN_PROJECTS {
