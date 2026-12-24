@@ -962,78 +962,99 @@ pub fn startup_blocker(screen: &str) -> Option<StartupBlocker> {
     })
 }
 
-/// The answer that stopped an exiting agent's background work.
-pub const STOPPED_BACKGROUND: &str = "stopped its background work";
+/// The row of Claude's exit dialog that ends its background work with it.
+const STOP_ROW: &str = "Exit and stop tasks";
 
-/// How many of an exit dialog's tasks are named, and how much of each.
+/// How many lines of an exit dialog's list are kept, and how much of each.
 const TASKS_NAMED: usize = 8;
 const TASK_CHARS: usize = 120;
 
-/// The background work Claude's exit dialog on `screen` says exiting would
-/// stop, one entry a task (`shell · Run the tests`). `None` without that
-/// dialog; empty when its list cannot be read.
-pub fn background_work(screen: &str) -> Option<Vec<String>> {
-    let (rows, _) = option_rows(screen)?;
-    if !rows.iter().any(|row| names(row, "Exit and stop tasks")) {
-        return None;
-    }
+/// Claude's exit dialog about background work, as read off the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundWork {
+    /// The work it says exiting would stop (`shell · Run the tests`), long
+    /// lists and lines cut. Display text only: the agent wrote it.
+    pub named: Vec<String>,
+    /// Some of it is a scheduled task.
+    pub scheduled: bool,
+    /// The list was read whole, from its heading to the options.
+    pub complete: bool,
+    /// Rows from the cursor to [`STOP_ROW`]: 0 on it, negative above.
+    pub to_stop: isize,
+}
+
+/// The background work Claude's exit dialog on `screen` asks about. `None`
+/// without that dialog.
+pub fn background_work(screen: &str) -> Option<BackgroundWork> {
+    let (rows, cursor) = option_rows(screen)?;
+    let stop = rows.iter().position(|row| names(row, STOP_ROW))?;
     let lines: Vec<&str> = screen.lines().map(str::trim).collect();
-    let Some(heading) = lines
+    let options = lines.iter().rposition(|line| line.contains(STOP_ROW))?;
+    let heading = lines[..options]
         .iter()
-        .rposition(|line| line.contains("will stop when you exit"))
-    else {
-        return Some(Vec::new());
-    };
-    let mut tasks: Vec<String> = lines[heading + 1..]
-        .iter()
-        .take_while(|line| !line.contains("Exit and stop tasks"))
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let line: String = line.chars().filter(|c| !c.is_control()).collect();
-            match line.char_indices().nth(TASK_CHARS) {
-                Some((cut, _)) => format!("{}…", &line[..cut]),
-                None => line,
+        .rposition(|line| line.contains("will stop when you exit"));
+    // Every entry opens with its kind (`shell · …`); a line without one is
+    // the wrapped rest of the entry above it.
+    let mut tasks: Vec<String> = Vec::new();
+    let mut complete = heading.is_some();
+    for line in &lines[heading.map_or(0, |at| at + 1)..options] {
+        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+        if heading.is_none() || line.is_empty() {
+            continue;
+        }
+        // The list itself cut short: `… 3 more`, `+3 more`.
+        if line.starts_with(['…', '+']) {
+            complete = false;
+        }
+        match tasks.last_mut() {
+            Some(last) if !line.contains(" · ") => {
+                last.push(' ');
+                last.push_str(&line);
             }
-        })
-        .collect();
-    if tasks.len() > TASKS_NAMED {
-        let more = tasks.len() - TASKS_NAMED;
-        tasks.truncate(TASKS_NAMED);
-        tasks.push(format!("{more} more"));
+            Some(_) => tasks.push(line),
+            None => {
+                complete &= line.contains(" · ");
+                tasks.push(line);
+            }
+        }
     }
-    Some(tasks)
+    complete &= !tasks.is_empty();
+    // Read before anything is cut.
+    let scheduled = tasks
+        .iter()
+        .any(|task| task.to_lowercase().contains("scheduled task"));
+    for task in &mut tasks {
+        if let Some((cut, _)) = task.char_indices().nth(TASK_CHARS) {
+            task.truncate(cut);
+            task.push('…');
+        }
+    }
+    if tasks.len() > TASKS_NAMED {
+        tasks.truncate(TASKS_NAMED);
+        tasks.push("and more".into());
+    }
+    Some(BackgroundWork {
+        named: tasks,
+        scheduled,
+        complete,
+        to_stop: isize::try_from(stop).ok()? - isize::try_from(cursor).ok()?,
+    })
 }
 
 /// What `/exit` may ask before Claude quits, and what a swap answers.
-pub const EXIT_DIALOGS: &[Dialog] = &[
-    // Background shells or agents: stopped with the exit, and only where the
-    // swap may stop them ([`background_work`]). Never "Move to background
-    // and exit": that forks the whole conversation into a second session on
-    // the old account, which wakes when the work ends and carries the same
-    // task on next to the moved one.
-    Dialog {
-        needles: &["Exit and stop tasks", "Enter to confirm"],
-        keys: &[ENTER],
-        pick: Some("Exit and stop tasks"),
-        rows: &[],
-        footer: None,
-        label: STOPPED_BACKGROUND,
-        max: 1,
-        pause: Duration::from_millis(500),
-        consent: Consent::None,
-    },
-    Dialog {
-        needles: &["Keep worktree", "Enter to confirm"],
-        keys: &[ENTER],
-        pick: Some("Keep worktree"),
-        rows: &[],
-        footer: None,
-        label: "kept the worktree",
-        max: 1,
-        pause: Duration::from_millis(500),
-        consent: Consent::None,
-    },
-];
+/// Its question about background work is not here: that one is answered only
+/// with its cursor read again right before the key ([`background_work`]).
+pub const EXIT_DIALOGS: &[Dialog] = &[Dialog {
+    needles: &["Keep worktree", "Enter to confirm"],
+    keys: &[ENTER],
+    pick: Some("Keep worktree"),
+    rows: &[],
+    footer: None,
+    label: "kept the worktree",
+    max: 1,
+    pause: Duration::from_millis(500),
+    consent: Consent::None,
+}];
 
 /// The first dialog of `table` on `screen` that this swap may still answer.
 pub fn pending_dialog<'a>(

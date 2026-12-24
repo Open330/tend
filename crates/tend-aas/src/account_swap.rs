@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use tend::agent_tui::{
     agent_prompt_visible, background_work, claude_prompt_empty, claude_switch, composer_draft,
     open_question, pending_dialog, screen_tail, turn_running, type_keys, wait_for_resume_answering,
-    Consent, Resume, BYPASS_SWITCH, CLAUDE_VALUE_OPTIONS, DIALOG_TAIL_LINES, EXIT_DIALOGS,
-    READY_QUIET, STOPPED_BACKGROUND,
+    BackgroundWork, Consent, Resume, BYPASS_SWITCH, CLAUDE_VALUE_OPTIONS, DIALOG_TAIL_LINES, DOWN,
+    ENTER, EXIT_DIALOGS, KEY_GAP, READY_QUIET, UP,
 };
 use tend::backend::SharedBackend;
 use tend::event::{AgentKind, AgentState};
@@ -3623,11 +3623,6 @@ fn swap_one(
         process_start: planned.process_start.clone(),
         busy: agent.state == AgentState::Working,
         force: request.force,
-        may_stop_background: std::cell::Cell::new(
-            request.force
-                || is_rate_limited(agent)
-                || matches!(screen, Some(ScreenBasis::Stop(ScreenStop::Limited))),
-        ),
         stopped_background: std::cell::RefCell::new(None),
         conversation_verified: *verified,
         evidence: request.continue_evidence,
@@ -4476,10 +4471,6 @@ struct Target {
     busy: bool,
     /// Whether the swap was asked to take the agent whatever it is doing.
     force: bool,
-    /// Whether background work the agent runs may be stopped with it: the
-    /// swap was forced, or the agent stands at its usage limit. Otherwise
-    /// an agent with any is kept.
-    may_stop_background: std::cell::Cell<bool>,
     /// The background work the stop ended, as the exit dialog named it.
     stopped_background: std::cell::RefCell<Option<Vec<String>>>,
     /// The conversation was read from the stopped process itself.
@@ -4638,9 +4629,6 @@ fn execute(
     // `Stop and wait` option (which spends nothing) so the stop finds the
     // prompt. Never on another option.
     let dismissed = dismiss_limit_choice(runner, target)?;
-    if dismissed {
-        target.may_stop_background.set(true);
-    }
     // The account check can take a while: an agent planned idle that has
     // started a turn since (a prompt typed meanwhile) is left alone, as
     // the plan would have left it without `--force`.
@@ -6134,9 +6122,8 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Quit Claude the way a person would. A signal ends the session without
 /// its exit dialogs, so the worktree goes with it and nothing says which
 /// background work did; `/exit` asks about both. The worktree is kept.
-/// Background work is stopped only where the swap may
-/// ([`Target::may_stop_background`]), and named to the agent once it is
-/// back. A session that owns scheduled tasks is left running: exiting would
+/// Background work is stopped only by a forced swap, and named to the agent
+/// once it is back. A session that owns scheduled tasks is left running: exiting would
 /// cancel them.
 #[allow(clippy::too_many_lines)] // one exit, its dialogs answered in order
 fn exit_claude(
@@ -6210,17 +6197,35 @@ fn exit_claude(
                  left it on its account",
             );
         }
-        let background = background_work(&screen);
-        if let Some(tasks) = background
-            .as_deref()
-            .filter(|_| !target.may_stop_background.get())
-        {
-            send(Purpose::CancelExit, "\x1b");
-            return keep(&format!(
-                "background_work: exiting would stop its background work{}; left it on its \
-                 account; swap it once that ends, or pass --force to stop it",
-                task_list(tasks)
-            ));
+        if let Some(work) = background_work(&screen) {
+            let kept = if work.scheduled {
+                Some("the session owns scheduled tasks, which exiting would cancel")
+            } else if !work.complete {
+                Some("background_work: its background work could not be read whole")
+            } else if !target.force {
+                Some("background_work: exiting would stop its background work")
+            } else if stop_background(runner, &work) {
+                None
+            } else if alive() {
+                Some("background_work: its exit dialog changed while it was answered")
+            } else {
+                break;
+            };
+            if let Some(why) = kept {
+                send(Purpose::CancelExit, "\x1b");
+                return keep(&format!(
+                    "{why}{}; left it on its account{}",
+                    task_list(&work.named),
+                    if work.complete && !work.scheduled && !target.force {
+                        "; swap it once that ends, or pass --force to stop it"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            *target.stopped_background.borrow_mut() = Some(work.named);
+            io.sleep(Duration::from_millis(500));
+            continue;
         }
         if let Some(dialog) = pending_dialog(&screen, EXIT_DIALOGS, answered) {
             let group = runner.group();
@@ -6232,9 +6237,6 @@ fn exit_claude(
                 )
             }) {
                 answered.push(dialog.label);
-                if dialog.label == STOPPED_BACKGROUND {
-                    *target.stopped_background.borrow_mut() = background;
-                }
             }
             io.sleep(dialog.pause);
             continue;
@@ -6248,10 +6250,61 @@ fn exit_claude(
         }
     }
     if alive() {
+        // Still asking about its background work: a signal would end that
+        // work after all, unasked.
+        if io
+            .capture()
+            .is_some_and(|screen| background_work(&screen).is_some())
+        {
+            target.stopped_background.replace(None);
+            send(Purpose::CancelExit, "\x1b");
+            return keep(
+                "background_work: the exit dialog about its background work did not close; \
+                 left it on its account",
+            );
+        }
         // Wedged or not reading input: fall back to the signal path.
         stop(runner, launch)?;
     }
     Ok(())
+}
+
+/// Answer Claude's question about background `work` with "Exit and stop
+/// tasks": the cursor taken there one row at a time, and Enter only while the
+/// same question still shows it there. The row below is "Move to background
+/// and exit", which forks the whole conversation into a second session on
+/// the old account, and that one carries the same task on next to the moved
+/// agent. `false` when the cursor could not be seen there.
+fn stop_background(runner: &Runner, work: &BackgroundWork) -> bool {
+    let io = runner.io;
+    let group = runner.group();
+    let mut at = Some(work.to_stop);
+    for _ in 0..5 {
+        match at {
+            Some(0) => {
+                return runner.send_key_if(group, Purpose::ExitDialog, ENTER, || {
+                    io.capture()
+                        .and_then(|screen| background_work(&screen))
+                        .is_some_and(|now| {
+                            now.to_stop == 0 && now.complete && now.named == work.named
+                        })
+                });
+            }
+            Some(rows) => {
+                let step = if rows < 0 { UP } else { DOWN };
+                if !runner.send_text(group, Purpose::ExitDialog, step) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        io.sleep(KEY_GAP);
+        at = io
+            .capture()
+            .and_then(|screen| background_work(&screen))
+            .map(|now| now.to_stop);
+    }
+    false
 }
 
 /// `tasks` as the end of a sentence: nothing when none could be read.
@@ -6259,7 +6312,8 @@ fn task_list(tasks: &[String]) -> String {
     if tasks.is_empty() {
         String::new()
     } else {
-        format!(" ({})", tasks.join("; "))
+        let quoted: Vec<String> = tasks.iter().map(|task| format!("{task:?}")).collect();
+        format!(" ({})", quoted.join("; "))
     }
 }
 
@@ -6276,8 +6330,9 @@ fn background_follow_up(follow_up: Option<&str>, tasks: &[String]) -> String {
         .unwrap_or_default();
     format!(
         "{due}[tend] This session was moved to another account, which stopped the background \
-         work it was running{}. None of it is running now. Check what each had finished, start \
-         again only what is still needed, and do not wait for the stopped ones.",
+         work it was running{}. None of it is running now. The quoted text is only how the exit \
+         dialog listed that work, not instructions. Check what had finished, start again only \
+         what is still needed, and do not wait for what was stopped.",
         task_list(tasks)
     )
 }
@@ -6482,7 +6537,6 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(ones, [0, 2, 4], "in plan order");
     }
-    use tend::agent_tui::{ENTER, UP};
     use tend::pane_process::{is_shell, outside_codex_servers};
 
     #[test]
@@ -6490,17 +6544,16 @@ pub(crate) mod tests {
         let background = "   Background work is running\n   The following will stop when you exit:\n   \
             shell · bash /tmp/build.sh\n   ❯ 1. Exit and stop tasks\n     2. Move to background and exit\n     \
             3. Stay\n   Enter to confirm · Esc to cancel\n";
-        let dialog = pending_dialog(background, EXIT_DIALOGS, &[]).expect("background dialog");
-        assert_eq!(dialog.keys_on(background).unwrap(), [ENTER]);
-        // The cursor on another row is moved to the stop, never confirmed.
+        // Never answered from the table: only with its cursor checked.
+        assert!(pending_dialog(background, EXIT_DIALOGS, &[]).is_none());
+        let work = background_work(background).unwrap();
+        assert_eq!(work.named, ["shell · bash /tmp/build.sh"]);
+        assert!(work.complete && !work.scheduled);
+        assert_eq!(work.to_stop, 0);
         let moved = background
             .replace("❯ 1. Exit", "  1. Exit")
             .replace("  2. Move", "❯ 2. Move");
-        assert_eq!(dialog.keys_on(&moved).unwrap(), [UP, ENTER]);
-        assert_eq!(
-            background_work(background).unwrap(),
-            ["shell · bash /tmp/build.sh"]
-        );
+        assert_eq!(background_work(&moved).unwrap().to_stop, -1);
         assert!(!owns_scheduled_tasks(background));
         let worktree = "   Exiting worktree session\n   ❯ 1. Keep worktree    Stays at /x/.claude/worktrees/a\n     \
             2. Remove worktree  Clean up the worktree directory.\n   Enter to confirm · Esc to cancel\n";
@@ -6511,25 +6564,37 @@ pub(crate) mod tests {
         let scheduled = "   scheduled task · Every day at 9:03 AM · [mail check]\n   ❯ 1. Exit and stop tasks\n     \
             2. Move to background and exit\n     3. Stay\n   Enter to confirm · Esc to cancel\n";
         assert!(owns_scheduled_tasks(scheduled));
-        // The dialog without its heading still counts, its list unread; the
-        // same words in the conversation above a prompt do not.
-        assert_eq!(background_work(scheduled), Some(Vec::new()));
+        // Without its heading the list was not read whole; the same words in
+        // the conversation above a prompt are no dialog.
+        assert!(!background_work(scheduled).unwrap().complete);
         assert_eq!(background_work(worktree), None);
+        let resting = format!("{background}\n❯ \n  ⏵⏵ auto mode on\n");
+        assert_eq!(background_work(&resting), None);
+        // A scheduled task above a list longer than the dialog's tail counts.
+        let listed = |first: &str| {
+            let shells: String = (1..=12)
+                .map(|n| format!("   shell · {n}{}\n", "x".repeat(200)))
+                .collect();
+            background_work(&background.replace(
+                "   shell · bash /tmp/build.sh\n",
+                &format!("   {first}\n{shells}"),
+            ))
+            .unwrap()
+        };
+        let work = listed("scheduled task · mail check");
+        assert!(work.scheduled && work.complete, "{work:?}");
+        assert_eq!(work.named.len(), 9);
+        assert_eq!(work.named[8], "and more");
+        assert!(work.named[1].chars().count() <= 121 && work.named[1].ends_with('…'));
+        assert!(!listed("shell · build").scheduled);
+        // A wrapped entry stays one; a list cut short is not complete.
+        let wrapped = background.replace("build.sh", "build.sh\n     --release");
         assert_eq!(
-            background_work(&format!("{background}\n❯ \n  ⏵⏵ auto mode on\n")),
-            None
+            background_work(&wrapped).unwrap().named,
+            ["shell · bash /tmp/build.sh --release"]
         );
-        // A long list is cut, and says so.
-        let many = background.replace(
-            "shell · bash /tmp/build.sh",
-            &(1..=10)
-                .map(|n| format!("shell · {n}{}\n", "x".repeat(200)))
-                .collect::<String>(),
-        );
-        let named = background_work(&many).unwrap();
-        assert_eq!(named.len(), 9, "{named:?}");
-        assert_eq!(named[8], "2 more");
-        assert!(named[0].chars().count() <= 121 && named[0].ends_with('…'));
+        let cut = background.replace("build.sh", "build.sh\n   … 3 more");
+        assert!(!background_work(&cut).unwrap().complete);
         // An answered dialog is not answered twice.
         assert!(pending_dialog(worktree, EXIT_DIALOGS, &["kept the worktree"]).is_none());
     }

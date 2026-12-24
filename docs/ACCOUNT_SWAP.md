@@ -185,14 +185,17 @@ names off that dialog and:
 
 - **keeps the agent** on its account, cancelling the exit, and reports it as
   skipped with the work named. Swap it again once the work ends, or pass
-  `--force` to stop the work;
-- with `--force`, or for an agent stopped at its usage limit, **stops the
-  work with the agent** and, once the conversation is resumed, tells the agent
+  `--force` to stop the work. This holds for an agent at its usage limit too:
+  the limit says nothing about whether its shells may be interrupted;
+- with `--force`, **stops the work with the agent** and, once the conversation is resumed, tells the agent
   what was stopped, so it can check how far each got and start again what is
   still needed. This prompt is sent under `continue_when = "limited"` too,
   because a resumed Claude starts no turn on its own. With `--no-continue`
   nothing is typed and only the report names the work
   (`background_work_stopped`).
+
+Even with `--force` the agent is kept when the list names a scheduled task or
+cannot be read whole, or when the dialog changes while it is answered.
 
 tend never picks the dialog's "Move to background and exit". That forks the
 whole conversation into a second session on the old account, which wakes when

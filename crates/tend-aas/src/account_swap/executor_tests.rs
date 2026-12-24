@@ -343,7 +343,6 @@ fn target(kind: AgentKind, direct: bool, busy: bool) -> Target {
         process_start: Some("start".into()),
         busy,
         force: busy,
-        may_stop_background: Cell::new(busy),
         stopped_background: RefCell::new(None),
         conversation_verified: true,
         evidence: super::ContinueEvidence::Binding,
@@ -3099,7 +3098,7 @@ fn a_moved_agent_is_told_which_background_work_was_stopped() {
     for (due, continues) in [(None, true), (Some("continue"), true), (None, false)] {
         let io = FakeIo::new(CLAUDE_RESTING, claude_with_background_work());
         let mut target = target(AgentKind::ClaudeCode, false, false);
-        target.may_stop_background.set(true);
+        target.force = true;
         target.continue_limited = continues.then(|| "continue".to_owned());
         let (result, _, _) = run(&io, &target, &claude_launch(), due, &mut NoObserver);
         assert!(result.is_ok(), "{result:?}\n{:?}", io.sent());
@@ -3121,7 +3120,78 @@ fn a_moved_agent_is_told_which_background_work_was_stopped() {
             continue;
         }
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("(shell · Run the long check)"));
+        assert!(prompts[0].contains("shell · Run the long check"));
         assert_eq!(prompts[0].starts_with("prompt \"continue"), due.is_some());
+    }
+}
+
+/// The cursor on "Move to background and exit" is taken up first, and Enter
+/// goes only where the screen shows it on the stop. A cursor that never moves
+/// gets no Enter and no signal.
+#[test]
+fn the_move_to_background_is_never_confirmed() {
+    let on_move = BACKGROUND
+        .replace("❯ 1. Exit", "  1. Exit")
+        .replace("  2. Move", "❯ 2. Move");
+    assert_ne!(on_move, BACKGROUND);
+    for moves in [true, false] {
+        let plain = claude_with_background_work();
+        let shown = on_move.clone();
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(move |io: &FakeIo, line: &str| {
+                if line == "text \"\\r\"" && io.screen.borrow().as_str() == shown {
+                    panic!("confirmed the move to the background");
+                }
+                if line == "text \"\\u{1b}[A\"" {
+                    if moves {
+                        io.show(BACKGROUND);
+                    }
+                    return;
+                }
+                let asked = io.previous().as_deref() == Some(EXIT);
+                plain(io, line);
+                if line == "text \"\\r\"" && asked {
+                    io.show(&shown);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        let (result, _, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let sent = io.sent();
+        assert_eq!(result.is_ok(), moves, "{result:?} {sent:?}");
+        assert_eq!(target.stopped_background.borrow().is_some(), moves);
+        assert!(!sent.iter().any(|op| op.starts_with("signal")), "{sent:?}");
+    }
+}
+
+/// Scheduled work, or a list that cannot be read whole, keeps even a forced
+/// swap's agent.
+#[test]
+fn a_forced_swap_keeps_scheduled_and_unreadable_background_work() {
+    for (from, to, why) in [
+        ("shell · Run", "scheduled task · Run", "scheduled tasks"),
+        ("shell · Run the long check", "… 3 more", "read whole"),
+    ] {
+        let shown = BACKGROUND.replace(from, to);
+        assert_ne!(shown, BACKGROUND);
+        let io = FakeIo::new(
+            CLAUDE_RESTING,
+            Box::new(move |io: &FakeIo, line: &str| {
+                if line == "text \"\\r\"" && io.previous().as_deref() == Some(EXIT) {
+                    io.show(&shown);
+                }
+            }),
+        );
+        let mut target = target(AgentKind::ClaudeCode, false, false);
+        target.force = true;
+        let (result, log, _) = run(&io, &target, &claude_launch(), None, &mut NoObserver);
+        let Err(Refusal::Kept(note)) = result else {
+            panic!("{why}: the agent must be kept");
+        };
+        assert!(note.contains(why), "{note}");
+        let last = log.last().map(|(effect, _)| effect.purpose);
+        assert_eq!(last, Some(Purpose::CancelExit));
     }
 }
