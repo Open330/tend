@@ -11,16 +11,21 @@ capability removed, must send three single reads, each its own daemon request,
 and show the same cards.
 """
 from contextlib import closing, suppress
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import socket
+from socketserver import TCPServer
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
@@ -153,6 +158,70 @@ def item_ids(result):
     return sorted(item["id"] for item in queue["items"])
 
 
+def wait_listening(port, process, seconds=20):
+    """Wait until the dashboard accepts TCP connections, without an HTTP request.
+
+    tendd serves IPC while its dashboard task is still starting, so an online
+    Fleet host does not mean the dashboard port is open.
+    """
+    def listening():
+        assert process.poll() is None, f"tendd exited with {process.returncode} before its dashboard listened"
+        with socket.create_connection(("127.0.0.1", port), timeout=1) as probe:
+            # A closed ephemeral port can connect to itself on loopback.
+            return probe.getsockname() != probe.getpeername()
+
+    wait_for(listening, f"the dashboard on port {port}", seconds)
+
+
+def read_home(port, token):
+    """Send one GET. A failure is the check's result, so it is never retried."""
+    request = Request(f"http://127.0.0.1:{port}/api/home", headers={"Authorization": f"Bearer {token}"})
+    with build_opener(ProxyHandler({})).open(request, timeout=35) as response:
+        return json.load(response)
+
+
+def check_readiness():
+    """The wait outlasts a late listener, sends no request, and is bounded."""
+    requests = []
+
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_error(503)
+
+        def log_message(self, *_):
+            pass
+
+    def fails(error, call):
+        try:
+            call()
+        except error as caught:
+            return str(caught)
+        raise AssertionError(f"expected {error.__name__}")
+
+    running = SimpleNamespace(poll=lambda: None)
+    exited = SimpleNamespace(poll=lambda: 1, returncode=1)
+    with TCPServer(("127.0.0.1", 0), Unavailable, bind_and_activate=False) as server:
+        server.server_bind()  # Bound but not listening: connections are refused.
+        port = server.server_address[1]
+        assert "Connection refused" in fails(URLError, lambda: read_home(port, "token"))
+        assert "Timed out" in fails(AssertionError, lambda: wait_listening(port, running, seconds=0.3))
+        assert "exited with 1" in fails(AssertionError, lambda: wait_listening(port, exited))
+
+        def serve_late():
+            time.sleep(0.3)
+            server.server_activate()
+            server.serve_forever(poll_interval=0.05)
+
+        serving = threading.Thread(target=serve_late, daemon=True)
+        serving.start()
+        wait_listening(port, running, seconds=5)
+        assert "503" in fails(HTTPError, lambda: read_home(port, "token"))
+        server.shutdown()
+        serving.join()
+    assert requests == ["/api/home"], requests
+
+
 def cold_home(root, tend, tendd, owner, strip_batch):
     """Read Home once on a new controller.
 
@@ -196,14 +265,13 @@ token = "{token}"
             wait_for(lambda: any(host["alias"] == "owner" and host["state"] == "online"
                                  for host in controller.ipc("fleet_snapshot")["fleet"]["hosts"]),
                      "the owner's relay")
+            wait_listening(port, controller.process)
             hellos = frames("response")
             assert [frame["kind"] for frame in hellos] == ["hello"], hellos
             assert BATCH in hellos[0]["hello"]["capabilities"], f"the relay does not advertise {BATCH}"
             assert not frames("request") and not frames("ipc"), "a queue was read before Home asked"
 
-            request = Request(f"http://127.0.0.1:{port}/api/home", headers={"Authorization": f"Bearer {token}"})
-            with build_opener(ProxyHandler({})).open(request, timeout=35) as response:
-                board = json.load(response)
+            board = read_home(port, token)
         except Exception:
             print((controller.root / "daemon.log").read_text()[-8000:]
                   if (controller.root / "daemon.log").exists() else "no daemon log", file=sys.stderr)
@@ -275,5 +343,6 @@ def test(root, tend, tendd):
 if __name__ == "__main__":
     if len(sys.argv) != 3:
         sys.exit(f"usage: {sys.argv[0]} TEND TENDD")
+    check_readiness()
     with tempfile.TemporaryDirectory(prefix="fqw-", dir="/tmp") as scratch:
         test(Path(scratch).resolve(), *(Path(arg).resolve(strict=True) for arg in sys.argv[1:]))

@@ -54,6 +54,11 @@ class Relay:
         assert len(line.rstrip(b"\n")) <= MAX_FRAME_BYTES, f"{len(line)} byte frame"
         return json.loads(line)
 
+    def expect_hello(self):
+        hello = self.next_frame(time.monotonic() + 20)
+        assert hello and hello["kind"] == "hello", brief(hello)
+        assert CAPABILITY in hello["hello"]["capabilities"], brief(hello)
+
     def send(self, **request):
         self.process.stdin.write(json.dumps(request).encode() + b"\n")
         self.process.stdin.flush()
@@ -65,7 +70,7 @@ class Relay:
             frame = self.next_frame(deadline)
             assert frame is not None, f"The relay exited before answering {ids}"
             answered = answered_ids(frame)
-            assert "" not in answered, f"The relay could not decode a request: {frame}"
+            assert "" not in answered, f"The relay could not decode a request: {brief(frame)}"
             if answered & ids:
                 return frame
             if answered:
@@ -207,9 +212,7 @@ def running(root, tend, tendd, padding=0):
     try:
         host.start_daemon("--no-dashboard")
         relay = Relay(host, tend)
-        hello = relay.next_frame(time.monotonic() + 20)
-        assert hello and hello["kind"] == "hello", hello
-        assert CAPABILITY in hello["hello"]["capabilities"], hello
+        relay.expect_hello()
         yield host, relay
         relay.finish()
     except Exception:
@@ -238,7 +241,7 @@ def check_reads(host, relay):
     ordinary = {"ordinary-card", first}
     assert [cards(answer) for answer in full] == [ordinary, ordinary, {"external-card"}], brief(full)
     held = dict(zip(FILTERS, (answer["decision_queue_token"] for answer in full), strict=True))
-    assert all(held.values()), held
+    assert all(held.values()), brief(held)
 
     def unchanged(wanted):
         answers = same_answers(relay, 50, wanted)
@@ -299,7 +302,34 @@ def check_split(relay):
     print("An oversized batch was answered by individual frames.")
 
 
+def check_failure_output():
+    """A failure over a frame of several MiB must not flood the CI log."""
+    padding = "x" * (MAX_FRAME_BYTES // 2)
+
+    def failure(frame, check):
+        relay = Relay.__new__(Relay)  # No process: the frame is already queued.
+        relay.lines = queue.Queue()
+        relay.lines.put(json.dumps(frame).encode() + b"\n")
+        try:
+            check(relay)
+        except AssertionError as error:
+            return str(error)
+        raise AssertionError(f"Accepted a bad {frame['kind']} frame")
+
+    failures = [
+        failure({"kind": "error", "request_id": "", "message": padding}, lambda relay: relay.receive({"read"})),
+        failure({"kind": "error", "request_id": "read", "message": padding},
+                lambda relay: result_of(relay.receive({"read"}))),
+        failure({"kind": "result", "request_id": "read", "result": padding}, Relay.expect_hello),
+        failure({"kind": "hello", "hello": {"capabilities": [padding]}}, Relay.expect_hello),
+    ]
+    for message in failures:
+        assert '"kind"' in message and len(message) < 2500, f"{len(message)} characters: {message[:200]}"
+    print("Failures over large frames stayed short.")
+
+
 def main():
+    check_failure_output()
     tend, tendd = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     # Unwind on termination too, so the daemons and scratch home always go.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
