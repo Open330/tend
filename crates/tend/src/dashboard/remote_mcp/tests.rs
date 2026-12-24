@@ -2338,18 +2338,53 @@ async fn work_start_app() -> (
     Router,
     Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
 ) {
+    let now = "2026-11-16T00:00:00Z";
+    work_start_app_with(
+        json!([{
+            "kind": "claude_code", "agent_session_id": "s1", "pane": "%3", "cwd": "/w/tend",
+            "state": "idle", "started_at": now, "last_activity_at": now, "state_entered_at": now
+        }]),
+        false,
+    )
+    .await
+}
+
+/// A work-start dashboard whose one remote host `mini` runs `agents`;
+/// `followups` turns on `allow_session_followup` (and the host can address
+/// one session).
+async fn work_start_app_with(
+    agents: Value,
+    followups: bool,
+) -> (
+    Router,
+    Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
+) {
+    let capabilities = [
+        crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY,
+        crate::fleet::FLEET_AGENT_PUBLIC_VIEW_CAPABILITY,
+    ];
+    work_start_app_on(&capabilities, agents, followups).await
+}
+
+/// [`work_start_app_with`], the host advertising exactly `capabilities`.
+async fn work_start_app_on(
+    capabilities: &[&str],
+    agents: Value,
+    followups: bool,
+) -> (
+    Router,
+    Arc<std::sync::Mutex<Vec<crate::work_control::WorkUpRequest>>>,
+) {
     use crate::fleet::{FleetCommandResult, FleetOperation};
     let store = Arc::new(crate::fleet::FleetStore::new());
     let now = "2026-11-16T00:00:00Z";
     let host: crate::fleet::FleetHostSnapshot = serde_json::from_value(json!({
         "alias": "mini", "local": false, "ssh_target": "jiun@mini", "labels": {}, "annotations": {},
         "mode": "control", "state": "online",
+        "capabilities": capabilities,
         "remote": {
             "revision": 1, "observed_at": now, "sessions": [], "backends": [], "panes": [],
-            "agents": [{
-                "kind": "claude_code", "agent_session_id": "s1", "pane": "%3", "cwd": "/w/tend",
-                "state": "idle", "started_at": now, "last_activity_at": now, "state_entered_at": now
-            }]
+            "agents": agents,
         }
     }))
     .unwrap();
@@ -2370,7 +2405,10 @@ async fn work_start_app() -> (
                                 {"name": "리뷰 \"two\" \\ é", "agents": []}
                             ],
                             "routes": [],
-                            "work_projects": ["/w/approved", "/w/프로젝트 \"q\""],
+                            "work_projects": [
+                                "/w/approved", "/w/프로젝트 \"q\"",
+                                "/r/kestrel-xreq_0123456789abcdef_8_x",
+                            ],
                         })
                         .to_string(),
                     );
@@ -2391,6 +2429,7 @@ async fn work_start_app() -> (
     config.token = Some(TOKEN.into());
     config.remote_mcp_origin = Some(ORIGIN.to_owned());
     config.allow_work_start = true;
+    config.allow_session_followup = followups;
     let state = AppState::new(
         crate::Store::shared(),
         Arc::new(config),
@@ -2434,6 +2473,7 @@ async fn a_model_discovers_the_pipelines_and_folders_start_work_accepts() {
             "host": "mini", "allow_work_start": true,
             "pipelines": [{"name": "solo", "description": "one implementer"}, {"name": "pair-review"}, {"name": odd_name}],
             "projects": ["/w/approved", odd_folder, "/w/tend"],
+            "projects_total": 3, "projects_truncated": false,
             "total": 3, "truncated": false,
         })
     );
@@ -2504,6 +2544,322 @@ async fn a_model_discovers_the_pipelines_and_folders_start_work_accepts() {
         sent[0].cwd.as_deref(),
         Some(std::path::Path::new(odd_folder))
     );
+}
+
+fn agent_in(session: &str, pane: &str, cwd: &str, at: &str) -> Value {
+    json!({
+        "kind": "claude_code", "agent_session_id": session, "pane": pane, "cwd": cwd,
+        "state": "idle", "started_at": at, "last_activity_at": at, "state_entered_at": at
+    })
+}
+
+fn start_args(project: &str) -> Value {
+    json!({"idempotency_key": uuid::Uuid::new_v4().to_string(), "host": "mini",
+           "project": project, "pipeline": "solo", "request": "fix the login"})
+}
+
+/// The phone case: the project's folder was the 13th
+/// or later one its agents use, so `start_work` refused it ("must be one of
+/// the folders listed") and the model started the work in the home folder,
+/// which was listed. Now every such folder can be found and is accepted,
+/// a refused one names the folders like it, and the home folder needs the
+/// person's explicit choice.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // the whole 12/21 sequence, step by step
+async fn a_folder_past_the_first_twelve_is_found_and_never_rerouted_home() {
+    let mut agents = vec![agent_in("home", "%1", "/Users/sam", "2026-12-21T11:00:00Z")];
+    for n in 0..13 {
+        agents.push(agent_in(
+            &format!("p{n}"),
+            &format!("%{}", n + 10),
+            &format!("/Users/sam/workspace/p{n:02}"),
+            &format!("2026-12-21T10:{:02}:00Z", 50 - n),
+        ));
+    }
+    // The oldest activity: cut from the first page.
+    agents.push(agent_in(
+        "kestrel",
+        "%40",
+        "/Users/sam/workspace/kestrel",
+        "2026-12-20T00:00:00Z",
+    ));
+    let (app, launched) = work_start_app_with(json!(agents), false).await;
+    let operate = connect(&app, "", "operate").await;
+
+    let options =
+        content(&tool(&app, &operate, "list_work_options", json!({"host": "mini"})).await);
+    let listed = options["projects"].as_array().unwrap();
+    assert_eq!(listed.len(), 12, "{options}");
+    assert!(!listed.contains(&json!("/Users/sam/workspace/kestrel")));
+    assert_eq!(options["projects_truncated"], true, "{options}");
+    assert_eq!(options["projects_total"], 2 + 1 + 13 + 1, "{options}");
+
+    // A search finds it among all of them.
+    let found = content(
+        &tool(
+            &app,
+            &operate,
+            "list_work_options",
+            json!({"host": "mini", "query": "KESTREL"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        found["projects"],
+        json!(["/Users/sam/workspace/kestrel"]),
+        "{found}"
+    );
+    assert_eq!(found["projects_matched"], 1);
+    assert_eq!(found["projects_truncated"], false);
+    for query in [json!("kong\u{7}bu"), json!("k".repeat(201))] {
+        let bad = tool(
+            &app,
+            &operate,
+            "list_work_options",
+            json!({"host": "mini", "query": query}),
+        )
+        .await;
+        assert_eq!(content(&bad)["status"], 400, "{bad}");
+    }
+
+    // A near miss is refused with the folders named like it, and the home
+    // folder is refused without the person's choice: nothing starts.
+    let near = content(
+        &tool(
+            &app,
+            &operate,
+            "start_work",
+            start_args("/Users/sam/kestrel"),
+        )
+        .await,
+    );
+    assert_eq!(
+        near["error"],
+        "project must be one of the folders listed for this host"
+    );
+    assert_eq!(
+        near["similar_projects"],
+        json!(["/Users/sam/workspace/kestrel"]),
+        "{near}"
+    );
+    assert_eq!(near["projects_truncated"], true);
+    assert!(near["hint"]
+        .as_str()
+        .unwrap()
+        .contains("never fall back to the home folder"));
+    let home = tool(&app, &operate, "start_work", start_args("/Users/sam")).await;
+    assert_eq!(home["isError"], true, "{home}");
+    assert_eq!(content(&home)["status"], 400);
+    assert!(content(&home)["error"]
+        .as_str()
+        .unwrap()
+        .contains("home folder"));
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+
+    // The folder past the first page starts, as chosen.
+    let started = tool(
+        &app,
+        &operate,
+        "start_work",
+        start_args("/Users/sam/workspace/kestrel"),
+    )
+    .await;
+    assert_eq!(content(&started)["state"], "started", "{started}");
+    // The home folder starts only when the person chose it.
+    let mut chosen = start_args("/Users/sam/");
+    chosen["project"] = json!("/Users/sam");
+    chosen["confirm_home"] = json!(true);
+    let home = tool(&app, &operate, "start_work", chosen).await;
+    assert_eq!(content(&home)["state"], "started", "{home}");
+    let sent = launched.lock().unwrap();
+    let cwds: Vec<_> = sent.iter().map(|r| r.cwd.clone().unwrap()).collect();
+    assert_eq!(
+        cwds,
+        [
+            std::path::PathBuf::from("/Users/sam/workspace/kestrel"),
+            std::path::PathBuf::from("/Users/sam"),
+        ]
+    );
+}
+
+#[test]
+fn home_folders_are_told_from_projects() {
+    use super::tools::home_folder_for_test as home;
+    for path in [
+        "/Users/sam",
+        "/Users/sam/",
+        "/home/sam",
+        "/root",
+        "/var/home/sam",
+        "/export/home/sam",
+        "/mnt/c/Users/sam",
+        "C:\\Users\\sam",
+        "C:\\USERS\\sam",
+        "c:/users/sam",
+        "\\\\?\\C:\\Users\\sam",
+    ] {
+        assert!(home(path), "{path}");
+    }
+    for path in [
+        "/Users/sam/workspace/kestrel",
+        "/Users",
+        "/Users/Shared",
+        "/home",
+        "/w/tend",
+        "/mnt/data/Users/x",
+        "C:\\Users\\sam\\src",
+    ] {
+        assert!(!home(path), "{path}");
+    }
+}
+
+/// A start in a folder where a session already runs offers that session
+/// to continue with `send_followup`; `new_session` starts another, and a
+/// retry of that start returns its first outcome.
+#[tokio::test]
+async fn start_work_offers_the_session_already_running_in_that_folder() {
+    let now = "2026-12-21T11:00:00Z";
+    let (app, launched) = work_start_app_with(
+        json!([
+            agent_in("s1", "%3", "/w/tend", now),
+            agent_in("other", "%4", "/w/elsewhere", now),
+        ]),
+        true,
+    )
+    .await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    assert_eq!(offered["isError"], true, "{offered}");
+    let offered = content(&offered);
+    assert_eq!(offered["status"], 409);
+    let sessions = offered["existing_sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{offered}");
+    assert_eq!(sessions[0]["session_id"], "s1");
+    assert!(sessions[0]["followup"]
+        .as_str()
+        .unwrap()
+        .starts_with("available"));
+    assert!(offered["hint"].as_str().unwrap().contains("send_followup"));
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+
+    // The person wants a separate session: it starts, once.
+    let mut separate = start_args("/w/tend");
+    separate["new_session"] = json!(true);
+    let started = tool(&app, &operate, "start_work", separate.clone()).await;
+    assert_eq!(content(&started)["state"], "started", "{started}");
+    separate.as_object_mut().unwrap().remove("new_session");
+    let again = tool(&app, &operate, "start_work", separate).await;
+    assert_eq!(content(&again)["state"], "started", "{again}");
+    assert_eq!(launched.lock().unwrap().len(), 1, "a retry starts nothing");
+
+    // A folder no session runs in starts directly.
+    let fresh = tool(&app, &operate, "start_work", start_args("/w/approved")).await;
+    assert_eq!(content(&fresh)["state"], "started", "{fresh}");
+    assert_eq!(launched.lock().unwrap().len(), 2);
+}
+
+/// An offered session's title is the one its Fleet answer shows: a title
+/// holding an external participant's wake is left out whole, also when the
+/// wake starts past where a title is cut.
+#[tokio::test]
+async fn an_offered_sessions_title_is_classified_before_it_is_cut() {
+    let now = "2026-12-21T11:00:00Z";
+    let mut plain = agent_in("plain", "%3", "/w/tend", now);
+    plain["ai_title"] = json!("Fix the login timeout");
+    plain["public_omit"] = json!([]);
+    // Private by its own host's word, and one that host never classified.
+    let mut private = agent_in("private", "%5", "/w/tend", now);
+    private["ai_title"] = json!("PRIVATE-START of a quarterly plan");
+    private["public_omit"] = json!(["ai_title"]);
+    let mut unlisted = agent_in("unlisted", "%6", "/w/tend", now);
+    unlisted["ai_title"] = json!("PRIVATE-START without a list");
+    let mut woken = agent_in("woken", "%4", "/w/tend", now);
+    woken["ai_title"] = json!(format!(
+        "{}[tend:d1] @muse{}an update on your assignment.",
+        "PRIVATE-START ".repeat(10),
+        crate::collaboration::EXTERNAL_NOTICE_MARK
+    ));
+    woken["public_omit"] = json!([]);
+    let agents = json!([plain, woken, private, unlisted]);
+    let (app, launched) = work_start_app_with(agents, true).await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    let content = content(&offered);
+    let sessions = content["existing_sessions"].as_array().unwrap();
+    let title = |id: &str| {
+        let row = sessions.iter().find(|row| row["session_id"] == id);
+        row.unwrap_or_else(|| panic!("{id} is offered: {offered}"))
+            .get("title")
+            .cloned()
+    };
+    assert_eq!(title("plain"), Some(json!("Fix the login timeout")));
+    for id in ["woken", "private", "unlisted"] {
+        assert_eq!(title(id), None, "{id}");
+    }
+    assert!(!offered.to_string().contains("PRIVATE-START"), "{offered}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+}
+
+/// A host too old to classify its agents: the session is still offered, its
+/// title is not, whatever list its record carries.
+#[tokio::test]
+async fn an_older_hosts_session_is_offered_without_its_title() {
+    let mut agent = agent_in("s1", "%3", "/w/tend", "2026-12-21T11:00:00Z");
+    agent["ai_title"] = json!("Fix the login timeout");
+    agent["public_omit"] = json!([]);
+    let session = [crate::fleet::FLEET_COLLABORATION_SESSION_CAPABILITY];
+    let (app, launched) = work_start_app_on(&session, json!([agent]), true).await;
+    let operate = connect(&app, "", "operate").await;
+    let offered = tool(&app, &operate, "start_work", start_args("/w/tend")).await;
+    let offered = content(&offered);
+    let sessions = offered["existing_sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{offered}");
+    assert_eq!(sessions[0]["session_id"], "s1");
+    assert!(sessions[0].get("title").is_none(), "{offered}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
+}
+
+/// A folder named after an external participant's request, an agent's or a
+/// registered one, is never listed, found, suggested or started in.
+#[tokio::test]
+async fn a_folder_naming_an_external_request_stays_hidden() {
+    let now = "2026-12-21T11:00:00Z";
+    let hidden = "/w/kestrel-xreq_0123456789abcdef_9_x";
+    let (app, launched) = work_start_app_with(
+        json!([
+            agent_in("s1", "%3", hidden, now),
+            agent_in("s2", "%4", "/w/kestrel-app", now),
+        ]),
+        true,
+    )
+    .await;
+    let operate = connect(&app, "", "operate").await;
+    let found = tool(
+        &app,
+        &operate,
+        "list_work_options",
+        json!({"host": "mini", "query": "kestrel"}),
+    )
+    .await;
+    let options = content(&found);
+    assert_eq!(options["projects"], json!(["/w/kestrel-app"]), "{found}");
+    assert_eq!(options["projects_matched"], 1, "{found}");
+    // The two registered folders it may see and the ordinary agent's.
+    assert_eq!(options["projects_total"], 3, "{found}");
+    let refused = tool(&app, &operate, "start_work", start_args("/other/kestrel")).await;
+    assert_eq!(
+        content(&refused)["similar_projects"],
+        json!(["/w/kestrel-app"])
+    );
+    for answer in [&found, &refused] {
+        assert!(!answer.to_string().contains("xreq_"), "{answer}");
+    }
+    // Naming it starts nothing and confirms no session there.
+    let named = tool(&app, &operate, "start_work", start_args(hidden)).await;
+    let named = content(&named);
+    assert_eq!(named["status"], 400, "{named}");
+    assert!(named.get("existing_sessions").is_none(), "{named}");
+    assert!(launched.lock().unwrap().is_empty(), "nothing started");
 }
 
 /// Every page of `list_work_options`, its final envelopes within the cap.

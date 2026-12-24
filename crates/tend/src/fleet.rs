@@ -244,6 +244,7 @@ pub const FLEET_CAPABILITIES: &[&str] = &[
     crate::collaboration::outside::CAPABILITY,
     crate::owner_attestation::FLEET_FOLLOWUP_CAPABILITY,
     crate::owner_attestation::FLEET_APPROVAL_CAPABILITY,
+    crate::owner_attestation::person::FLEET_CAPABILITY,
 ];
 
 /// Read one UTF-8 line without allowing a peer that withholds `\n` to grow
@@ -1092,6 +1093,14 @@ pub enum RelayRequest {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// [`crate::owner_attestation::person::FLEET_CAPABILITY`]: a person's
+    /// Seen or "waiting outside" as the hub signed it. `action` is the exact
+    /// text signed; the host's daemon verifies and parses it.
+    PersonCleanupAttested {
+        request_id: String,
+        action: String,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         request_id: String,
         pane: PaneKey,
@@ -1218,6 +1227,7 @@ impl RelayRequest {
             | Self::CollaborationSendContract { request_id, .. }
             | Self::CollaborationFollowupAttested { request_id, .. }
             | Self::DecisionApprovalAttested { request_id, .. }
+            | Self::PersonCleanupAttested { request_id, .. }
             | Self::CollaborationReplyContract { request_id, .. }
             | Self::DecisionAnswer { request_id, .. }
             | Self::WorkCommand { request_id, .. } => request_id,
@@ -1485,6 +1495,13 @@ pub enum FleetOperation {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// [`crate::owner_attestation::person::FLEET_CAPABILITY`]: a person's
+    /// Seen or "waiting outside" on that host's card, signed by this
+    /// dashboard. Sent only to a host that lists the capability.
+    PersonCleanupAttested {
+        action: String,
+        attestation: crate::owner_attestation::Attestation,
+    },
     CollaborationMailbox {
         pane: PaneKey,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1686,6 +1703,7 @@ impl FleetOperation {
                 | Self::CollaborationSend { .. }
                 | Self::CollaborationFollowupAttested { .. }
                 | Self::DecisionApprovalAttested { .. }
+                | Self::PersonCleanupAttested { .. }
                 | Self::CollaborationGet { .. }
                 | Self::CollaborationClaim { .. }
                 | Self::CollaborationReply { .. }
@@ -1804,6 +1822,16 @@ impl FleetCommandResult {
             task_finish: Some(answer),
             ..Self::accepted("task finish")
         }
+    }
+
+    /// How a [`FleetOperation::PersonCleanupAttested`] ended: the Seen mark,
+    /// or the waiting status recorded.
+    #[must_use]
+    pub fn person_cleanup(seen: Option<crate::collaboration::fyi::SeenOutcome>) -> Self {
+        seen.map_or_else(
+            || Self::accepted("waiting status recorded"),
+            Self::decision_seen,
+        )
     }
 
     #[must_use]

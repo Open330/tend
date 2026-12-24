@@ -909,6 +909,15 @@ pub(super) enum RequestBody {
         input: crate::owner_attestation::ApprovalInput,
         attestation: crate::owner_attestation::Attestation,
     },
+    /// `person_cleanup_attested_v1`: a person's Seen or "waiting outside" on
+    /// a card here, signed by the Fleet hub that authenticated them. The
+    /// verified signature stands in for the caller's process ancestry, for
+    /// this request only. `action` is the exact text the hub signed.
+    PersonCleanupAttested {
+        origin: CollaborationOrigin,
+        action: String,
+        attestation: crate::owner_attestation::Attestation,
+    },
     /// `trusted_hubs_local_v1`: the Fleet hubs this host trusts (node id,
     /// label, key fingerprint): public data, open to any caller.
     TrustedHubsList,
@@ -1377,6 +1386,12 @@ pub(super) enum RequestBody {
         origin: CollaborationOrigin,
         request_id: String,
     },
+    /// Review every open execute reservation with no activity for this long
+    /// (`tend msg hold` with no request). Operator console origin only.
+    CollaborationHoldList {
+        origin: CollaborationOrigin,
+        older_than_secs: u64,
+    },
     /// Preview or commit the release of one reviewed execute reservation
     /// (`tend msg release-hold`); a commit needs the preview's revision.
     CollaborationHoldRelease {
@@ -1588,6 +1603,7 @@ pub(super) const CAPABILITIES: &[&str] = &[
     QUIET_GROUP_EXPIRE_CAPABILITY,
     collaboration::RETIRE_CAPABILITY,
     collaboration::hold_review::HOLD_REVIEW_CAPABILITY,
+    collaboration::hold_review::HOLD_LIST_CAPABILITY,
     "collaboration_lifecycle",
     "collaboration_wait",
     "collaboration_peek",
@@ -1877,6 +1893,8 @@ pub struct Response {
     pub collaboration_expire_summary: Option<collaboration::ExpireSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_hold: Option<collaboration::hold_review::HoldReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_holds: Option<collaboration::hold_review::StaleHolds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_drain_plan: Option<collaboration::WorkerDrainPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2135,6 +2153,7 @@ impl Response {
             collaboration_health: None,
             collaboration_expire_summary: None,
             collaboration_hold: None,
+            collaboration_holds: None,
             worker_drain_plan: None,
             worker_drain_acquire: None,
             worker_drain_token: None,

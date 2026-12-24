@@ -941,7 +941,12 @@ host is alive; a pending launch, a partial or stale scan, or a pane id reused
 by a restarted server is unknown; only an end hook, a replacement, a pane gone
 from a complete scan or an exited agent is gone). A paired device's follow-up
 gets only a generic conflict, never the holder's id, recipient or paths.
-`tend msg hold <request>` shows the same review with a revision.
+`tend msg hold <request>` shows the same review with a revision and what ends
+the hold. `tend msg hold` with no request lists every open execute reservation
+with no activity for a day (`--older-than` changes that), recipients
+established gone first, and `tend doctor` counts them; listing releases
+nothing. A live recipient ends a claimed one by replying; its sender cannot
+cancel it.
 `tend msg release-hold <request> --reason ... --evidence ...` previews a
 release, and `--execute --revision <revision>` commits it under the mailbox
 lock only if nothing the review read has changed (session, launch, status,

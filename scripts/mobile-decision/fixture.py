@@ -19,7 +19,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fleet_fixture import Host, executable, wait_for
+from fleet_fixture import Host, executable, wait_for, wait_listening
 
 # Consecutive lost replies before the client is relaunched.
 MIN_DROPS = 3
@@ -56,6 +56,7 @@ token = "{token}"
 ''')
         wait_for(lambda: any(h["alias"] == "build" and h["state"] == "online"
                              for h in controller.ipc("fleet_snapshot")["fleet"]["hosts"]), "remote relay")
+        wait_listening(port, controller.process)
         exercise(owner, port, token, review, command)
     finally:
         controller.close()

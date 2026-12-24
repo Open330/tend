@@ -21,6 +21,7 @@ dashboard = [
     "dep:hmac",
     "dep:p256",
     "dep:qrcode",
+    "dep:icu_normalizer",
     # The remote MCP endpoint calls the dashboard's own routes in-process.
     "dep:tower",
     # APNs (iOS push) speaks HTTP/2 only.
@@ -70,6 +71,10 @@ tempfile = "3"
 # The dashboard's server proof (`/api/proof`): HMAC-SHA256 under the token.
 hmac = { version = "0.12", optional = true }
 qrcode = { version = "0.14.1", default-features = false, optional = true }
+# Folder search compares names in one Unicode form: macOS keeps some names
+# decomposed (NFD), a keyboard types them composed (NFC). The same version and
+# features `url` already pulls in.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"], optional = true }
 # The APNs provider token (ES256) for iOS push. The same 0.14 openidconnect
 # already pulls in.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "pem"], optional = true }
