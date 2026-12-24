@@ -382,7 +382,10 @@ fn request_reads(request: &RelayRequest) -> u32 {
 /// daemon that does not batch them, or one whose batched answer would not
 /// fit an IPC line, each runs concurrently as the single
 /// [`RelayRequest::DecisionQueue`] it stands for (its own token and device
-/// guard, [`handle_request`]) and fails alone. A batched request that fails
+/// guard, [`handle_request`]) and fails alone. Each goes only over a
+/// connection whose own `hello` lists its filter
+/// ([`batch_filter_capability`]): the daemon may have been replaced since the
+/// batch was tried. A batched request that fails
 /// is every read's error, never retried as single reads: those would only
 /// add load to a daemon that is already failing. An invalid batch is refused
 /// whole, under the batch's own id, with nothing read.
@@ -426,6 +429,10 @@ async fn answer_decision_batch(
             external,
             if_unchanged,
         } = read;
+        let client = match batch_filter_capability(external) {
+            Some(capability) => client.requiring(capability),
+            None => client.clone(),
+        };
         let answer = handle_request(
             RelayRequest::DecisionQueue {
                 request_id: request_id.clone(),
@@ -433,7 +440,7 @@ async fn answer_decision_batch(
                 if_unchanged,
                 external,
             },
-            client.clone(),
+            client,
             backends.to_vec(),
             Arc::clone(revision),
         )
@@ -450,6 +457,20 @@ async fn answer_decision_batch(
     });
     let results = futures_util::future::join_all(reads).await;
     decision_batch_frames(results, FLEET_MAX_FRAME_BYTES)
+}
+
+/// What a daemon must list to apply `external` to a single queue read: an
+/// older one ignores a filter it does not know and answers the whole queue.
+/// The device's redaction (`Hide`) is required by [`handle_request`].
+fn batch_filter_capability(external: tend::collaboration::ExternalCards) -> Option<&'static str> {
+    use tend::collaboration::ExternalCards;
+    match external {
+        ExternalCards::Include => None,
+        ExternalCards::Hide | ExternalCards::Only => {
+            Some(tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY)
+        }
+        ExternalCards::Ordinary => Some(tend::decision_queue::DECISION_ORDINARY_CAPABILITY),
+    }
 }
 
 /// Why a batched queue read failed, in fixed words: the error itself may
@@ -2292,7 +2313,7 @@ mod tests {
                             log.lock().unwrap().push("hello".into());
                             serde_json::json!({
                                 "ok": true,
-                                "capabilities": [],
+                                "capabilities": FILTERING,
                                 "protocol": tend::event::PROTOCOL_VERSION,
                             })
                         } else {
@@ -2372,11 +2393,12 @@ mod tests {
     /// The request kinds a [`batch_daemon`] was sent, per connection.
     type Connections = Arc<Mutex<Vec<Vec<String>>>>;
 
-    /// A daemon whose hello lists `capabilities` and which treats every other
-    /// request as `reply` says.
+    /// A daemon whose hello lists `first` on its first connection and `later`
+    /// on every other, and which treats every other request as `reply` says.
     fn batch_daemon(
         socket: &std::path::Path,
-        capabilities: &'static [&'static str],
+        first: &'static [&'static str],
+        later: &'static [&'static str],
         reply: Answer,
     ) -> (Connections, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
@@ -2391,6 +2413,7 @@ mod tests {
                     log.push(Vec::new());
                     log.len() - 1
                 };
+                let capabilities = if connection == 0 { first } else { later };
                 tokio::spawn(async move {
                     let (reader, mut writer) = tokio::io::split(stream);
                     let mut lines = tokio::io::BufReader::new(reader).lines();
@@ -2433,7 +2456,7 @@ mod tests {
         use tend::collaboration::ExternalCards::{Only, Ordinary};
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("batch.sock");
-        let (connections, server) = batch_daemon(&socket, capabilities, reply);
+        let (connections, server) = batch_daemon(&socket, capabilities, capabilities, reply);
         let results = one_batch(
             answer_batch(
                 &Client::new(socket),
@@ -2454,7 +2477,17 @@ mod tests {
         (results, connections)
     }
 
-    const BATCHING: &[&str] = &["decision_queue_batch_v1"];
+    /// A daemon that applies every filter but neither batches nor redacts.
+    const FILTERING: &[&str] = &[
+        tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
+        tend::decision_queue::DECISION_ORDINARY_CAPABILITY,
+    ];
+    const BATCHING: &[&str] = &[
+        "decision_queue_batch_v1",
+        tend::decision_queue::DECISION_EXTERNAL_FILTER_CAPABILITY,
+        tend::decision_queue::DECISION_ORDINARY_CAPABILITY,
+        tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY,
+    ];
 
     fn single_queue() -> Reply {
         Reply::Line(serde_json::json!({
@@ -2502,7 +2535,7 @@ mod tests {
     /// says its answer is too big for a line is asked read by read.
     #[tokio::test]
     async fn a_batch_falls_back_to_single_reads() {
-        let (results, connections) = batch_over(&[], |request| {
+        let (results, connections) = batch_over(FILTERING, |request| {
             assert_eq!(request["kind"], "decision_queue");
             single_queue()
         })
@@ -2525,6 +2558,76 @@ mod tests {
         assert!(results.iter().all(|read| read.result.is_ok()));
         let batch = vec!["hello".to_string(), "decision_queues".to_string()];
         assert_eq!(connections, [batch, single.clone(), single]);
+    }
+
+    /// A daemon that split the batch may be replaced by an older one before
+    /// the single reads: each read is sent only if its own connection lists
+    /// its filter (and redaction, for the device's), and otherwise fails
+    /// alone, so an ignored filter never passes the whole queue off as its
+    /// view.
+    #[tokio::test]
+    async fn a_daemon_downgraded_after_the_split_is_sent_only_what_it_filters() {
+        use tend::collaboration::redact::DEVICE_REDACTION_CAPABILITY as REDACTION;
+        use tend::collaboration::ExternalCards::{Hide, Only, Ordinary};
+        use tend::decision_queue::{
+            DECISION_EXTERNAL_FILTER_CAPABILITY as EXTERNAL,
+            DECISION_ORDINARY_CAPABILITY as ORDINARY,
+        };
+        // What the later daemon lists, and what the device's, the ordinary
+        // and the external-only read then lack.
+        type Lacks = [Option<&'static str>; 3];
+        let cases: [(&'static [&'static str], Lacks); 6] = [
+            (&[], [Some(EXTERNAL), Some(ORDINARY), Some(EXTERNAL)]),
+            (
+                &[REDACTION],
+                [Some(EXTERNAL), Some(ORDINARY), Some(EXTERNAL)],
+            ),
+            (&[EXTERNAL], [Some(REDACTION), Some(ORDINARY), None]),
+            (&[ORDINARY], [Some(EXTERNAL), None, Some(EXTERNAL)]),
+            (FILTERING, [Some(REDACTION), None, None]),
+            (&[EXTERNAL, ORDINARY, REDACTION], [None, None, None]),
+        ];
+        for (later, lacks) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("downgraded.sock");
+            let (connections, server) = batch_daemon(&socket, BATCHING, later, |request| {
+                if request["kind"] == "decision_queues" {
+                    Reply::Line(serde_json::json!({"ok": true, "decision_queues_split": true}))
+                } else {
+                    single_queue()
+                }
+            });
+            let results = one_batch(
+                answer_batch(
+                    &Client::new(socket),
+                    vec![
+                        batch_read("h", Hide, None),
+                        batch_read("o", Ordinary, None),
+                        batch_read("x", Only, Some("dq1:held".into())),
+                    ],
+                )
+                .await,
+            );
+            server.abort();
+            assert_eq!(results.len(), lacks.len(), "{later:?}");
+            for (read, lacks) in results.iter().zip(lacks) {
+                match (&read.result, lacks) {
+                    (Ok(_), None) => {}
+                    (Err(error), Some(missing)) => assert!(error.contains(missing), "{error}"),
+                    _ => panic!("{later:?}: {read:?}"),
+                }
+            }
+            // A refused read's connection carried nothing past its hello.
+            let connections = connections.lock().unwrap().clone();
+            assert_eq!(connections.len(), 4, "{later:?}");
+            assert_eq!(connections[0], ["hello", "decision_queues"]);
+            let sent = connections[1..]
+                .iter()
+                .filter(|kinds| **kinds != ["hello"])
+                .count();
+            let allowed = lacks.iter().filter(|lacks| lacks.is_none()).count();
+            assert_eq!(sent, allowed, "{later:?}: {connections:?}");
+        }
     }
 
     /// A batch that times out, is cut off or is refused fails every read

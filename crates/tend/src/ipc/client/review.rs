@@ -1,4 +1,4 @@
-use super::{Client, RuntimeError, PROTOCOL_VERSION};
+use super::{Client, RuntimeError, DECISION_QUEUE_BATCH_CAPABILITY, PROTOCOL_VERSION};
 use crate::fleet::{DecisionQueueBatchRead, DecisionQueueBatchResult};
 use crate::review::{
     DispositionKind, NewReview, ReviewActor, ReviewItem, ReviewPage, ReviewQuery, ReviewSummary,
@@ -59,8 +59,12 @@ fn decision_queue_request(
     req
 }
 
-/// `hello` capability: the daemon answers `decision_queues`.
-const DECISION_QUEUE_BATCH_CAPABILITY: &str = "decision_queue_batch_v1";
+/// Deadline of one `decision_queues` call, connection and `hello` included.
+/// The daemon runs the batch's reads one after another, so it gets longer
+/// than a single read's [`super::CLIENT_CALL_TIMEOUT`]. A split found at the
+/// very end still leaves the relay time for its concurrent single reads
+/// within the Fleet's default 10 s command timeout.
+const DECISION_QUEUE_BATCH_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// What a daemon must list to serve `reads` filtered, and a paired device's
 /// (`Hide`) redacted: one without them would answer with more than was asked.
@@ -214,12 +218,24 @@ mod decision_queue_batch_tests {
         json!({"ok": true, "capabilities": capabilities})
     }
 
+    /// Let `total` pass on the runtime's clock, a third per read, without
+    /// waiting for it. The clock is paused only here, where nothing waits on
+    /// the socket: a paused runtime idling on I/O would skip to the deadline.
+    async fn work_for(total: Duration) {
+        tokio::time::pause();
+        for _ in 0..3 {
+            tokio::time::advance(total / 3).await;
+        }
+        tokio::time::resume();
+    }
+
     /// Serve one connection, answering its first line with `hello` and the
-    /// next with `reply` (`None`: never), and return the lines it carried.
-    /// Fails if the client opens a second connection.
+    /// next, after `work`, with `reply` (`None`: never), and return the lines
+    /// it carried. Fails if the client opens a second connection.
     async fn serve(
         listener: crate::transport::Listener,
         hello: Value,
+        work: Duration,
         reply: Option<Value>,
     ) -> Vec<Value> {
         let mut stream = BufReader::new(listener.accept().await.unwrap());
@@ -229,6 +245,9 @@ mod decision_queue_batch_tests {
         while stream.read_line(&mut line).await.unwrap() > 0 {
             seen.push(serde_json::from_str(&line).unwrap());
             line.clear();
+            if seen.len() == 2 && !work.is_zero() {
+                work_for(work).await;
+            }
             if let Some(answer) = answers.next() {
                 let answer = format!("{answer}\n");
                 stream.get_mut().write_all(answer.as_bytes()).await.unwrap();
@@ -246,10 +265,20 @@ mod decision_queue_batch_tests {
         hello: Value,
         reply: Option<Value>,
     ) -> (Outcome, Vec<Value>) {
+        ask_slow(reads, hello, Duration::ZERO, reply).await
+    }
+
+    /// [`ask`] of a daemon that spends `work` on the batch.
+    async fn ask_slow(
+        reads: &[DecisionQueueBatchRead],
+        hello: Value,
+        work: Duration,
+        reply: Option<Value>,
+    ) -> (Outcome, Vec<Value>) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("batch.sock");
         let listener = crate::transport::Listener::bind(&socket).unwrap();
-        let server = tokio::spawn(serve(listener, hello, reply));
+        let server = tokio::spawn(serve(listener, hello, work, reply));
         let outcome = Client::new(socket).decision_queues_for_relay(reads).await;
         (outcome, server.await.unwrap())
     }
@@ -330,21 +359,27 @@ mod decision_queue_batch_tests {
     }
 
     #[tokio::test]
+    async fn a_batch_slower_than_a_single_read_may_take_is_awaited() {
+        let work = Duration::from_millis(4_800);
+        assert!(work > crate::ipc::CLIENT_CALL_TIMEOUT);
+        let reply = json!({"ok": true, "decision_queues": [
+            unchanged("r1", "hide", "dq1:held"),
+            whole("r2", "only"),
+        ]});
+        let (outcome, seen) = ask_slow(&reads(), hello(&ALL), work, Some(reply)).await;
+        assert_eq!(outcome.unwrap().unwrap().len(), 2);
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
     async fn a_timeout_is_final() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("batch.sock");
-        let listener = crate::transport::Listener::bind(&socket).unwrap();
-        let server = tokio::spawn(serve(listener, hello(&ALL), None));
-        let outcome = Client::new(socket)
-            .call_if_listed(
-                DECISION_QUEUE_BATCH_CAPABILITY,
-                &[],
-                &json!({"kind": "decision_queues"}),
-                Duration::from_millis(500),
-            )
-            .await;
-        assert!(matches!(outcome, Err(RuntimeError::Timeout(_))));
-        assert_eq!(server.await.unwrap().len(), 2);
+        let deadline = Duration::from_secs(6);
+        let (outcome, seen) = ask_slow(&reads(), hello(&ALL), deadline, None).await;
+        assert!(
+            matches!(outcome, Err(RuntimeError::Timeout(after)) if after == deadline),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.len(), 2);
     }
 
     #[tokio::test]
@@ -849,7 +884,7 @@ impl Client {
             DECISION_QUEUE_BATCH_CAPABILITY,
             &batch_filter_capabilities(reads),
             &req,
-            super::CLIENT_CALL_TIMEOUT,
+            DECISION_QUEUE_BATCH_TIMEOUT,
         )
         .await?
         .map_or(Ok(None), |response| batch_results(response, reads))

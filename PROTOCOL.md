@@ -92,6 +92,9 @@ and distinct `external` filters among `hide`, `ordinary` and `only`; `include`
 is refused. The outer `request_id` is the first read's. `if_unchanged` is
 optional and belongs to its own read. The capability covers batching only: each
 read still needs the capabilities the same single `decision_queue` read needs.
+A relay advertises it only over a daemon that serves every filter a batch may
+name and redacts the device's view. It does not say that the daemon batches too
+(see `decision_queue_batch_v1` below).
 
 ```json
 { "kind": "decision_queues", "results": [
@@ -104,6 +107,40 @@ that read's cached queue, so one read's error does not fail the others. When the
 reply would exceed the 8 MiB frame limit, the relay sends the usual `result` or
 `error` frame for each read instead. A controller sends single `decision_queue`
 requests to a relay without the capability.
+
+Between the relay and its own daemon, the local IPC capability
+`decision_queue_batch_v1` does the same with one `decision_queues` request:
+
+```json
+{ "protocol": 6, "kind": "decision_queues", "origin": <console origin>, "reads": [ … ] }
+{ "ok": true, "decision_queues": [ … ] }
+{ "ok": true, "decision_queues_split": true }
+```
+
+- **Shape.** `reads` and the results have the Fleet shapes and rules above, with
+  no outer `request_id`. Results come in request order, all read over one
+  snapshot of the waiting agents.
+- **Handshake.** The relay sends the batch only on a connection whose own `hello`
+  lists the capability, never on the strength of an earlier connection. That
+  `hello` must also list what the filters need: `decision_external_filter_v1` for
+  `hide` and `only`, `device_redaction_v3` for `hide`, `decision_ordinary_v1` for
+  `ordinary`. If one is missing, the batch fails with nothing sent.
+- **Authorization.** Only the operator console origin is served, the
+  caller-declared origin that single `decision_queue` reads use. Any other origin,
+  or a batch that breaks a rule, is refused whole: nothing is read or audited.
+- **Audit.** One request is still two or three logical operations: each read
+  leaves its own relay-tagged `decision_queue` entry with its own filter and
+  conditional outcome. The entries' costs add up to the one physical request. A
+  read's response bytes are its own result's, and the first read also takes the
+  envelope. Request bytes and elapsed time are split evenly, the first read taking
+  the remainder, so a per-read `elapsed_us` is a share, not a measured latency.
+- **Oversized reply.** When the results together exceed the 8 MiB IPC line, the
+  daemon sends only `decision_queues_split` and audits nothing for the batch. The
+  relay then sends the single reads, which are audited as usual.
+- **Compatibility.** Without the capability the relay sends the single reads
+  concurrently and still answers the controller with one Fleet batch. Only a
+  missing capability or `decision_queues_split` causes this fallback. A timeout,
+  disconnect, refusal or invalid reply is every read's error and is not retried.
 
 The controller itself is always represented as host `local`. Its snapshot and
 commands use the same `FleetSnapshot`/`FleetOperation` schema and exact pane
@@ -559,6 +596,7 @@ Capability tags currently advertised:
 | `work_command_v1` | server accepts `work_command` and the `host` field on `work_up`. |
 | `restart`        | server accepts `restart` and can re-exec itself in place. |
 | `daemon_boot_id_v1` | `hello` carries `boot_id`, a random per-process daemon identity. |
+| `decision_queue_batch_v1` | server accepts `decision_queues`: two or three filters' queue reads in one request (see [Transport](#transport)). |
 
 #### v1-compat downgrade
 
