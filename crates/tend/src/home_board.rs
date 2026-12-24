@@ -294,8 +294,12 @@ enum Status {
     Error,
     NeedsInput(String),
     Asked(String),
-    Limited { covered: bool },
+    Limited {
+        covered: bool,
+    },
     Working,
+    /// Idle, but its turn left work running that wakes it when done.
+    Background,
     Idle,
     Done,
     Other(String),
@@ -316,7 +320,8 @@ impl Status {
             Status::Asked(_) => 2,
             Status::Limited { .. } => 3,
             Status::Working => 4,
-            Status::Idle => 5,
+            // One rank: background work must not move a card's focus.
+            Status::Background | Status::Idle => 5,
             Status::Done => 6,
             Status::Other(_) => 7,
         }
@@ -336,6 +341,7 @@ impl Status {
                 ],
             ),
             Status::Asked(_) => Text::with("status", vec![("status", Text::plain("asked"))]),
+            Status::Background => Text::with("status", vec![("status", Text::plain("background"))]),
             Status::Other(other) if other == "unknown" => {
                 Text::with("status", vec![("status", Text::plain("unknown"))])
             }
@@ -486,6 +492,15 @@ fn working_unverified(agent: &Value) -> bool {
     })
 }
 
+/// Whether the agent's last turn left work running (`background`).
+fn in_background(agent: &Value) -> bool {
+    agent.get("background").is_some_and(|work| {
+        crate::state::BACKGROUND_FIELDS
+            .iter()
+            .any(|kind| work.get(kind).and_then(Value::as_u64).unwrap_or(0) > 0)
+    })
+}
+
 fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status {
     let state = str_of(agent, "state").unwrap_or("");
     if matches!(state, "error" | "failed" | "idle") && current_cap(agent, now) {
@@ -499,6 +514,9 @@ fn status_of(agent: &Value, coverage: &Coverage, now: OffsetDateTime) -> Status 
             .and_then(|a| non_empty(a, "question"))
         {
             return Status::Asked(question.to_owned());
+        }
+        if in_background(agent) {
+            return Status::Background;
         }
     }
     if state == "working" && working_unverified(agent) {

@@ -1170,6 +1170,12 @@ function workCard(unit) {
     flag.append(icon("hourglass"), el("span", null, S.limitHandled));
     inset.append(flag);
   }
+  if (unit.inBackground) {
+    const flag = el("div", "flag");
+    flag.title = S.backgroundHelp;
+    flag.append(icon("hourglass"), el("span", null, S.inBackground));
+    inset.append(flag);
+  }
   if (inset.children.length) card.append(inset);
   const marks = (unit.products?.length ? unit.products : [unit.product]).slice(0, 3).map(logo).filter(Boolean);
   card.append(metaLine(unit.lane, [

@@ -404,7 +404,7 @@ struct WorkCard: View {
             if unit.lane != .finished || unit.stages.count > 1 {
                 StageBar(unit: unit)
             }
-            if cardHeadline != nil || unit.handledLimit {
+            if cardHeadline != nil || unit.handledLimit || unit.inBackground {
                 InsetBox {
                     if let headline = cardHeadline {
                         // One paragraph on the card; the detail shows it whole.
@@ -418,6 +418,11 @@ struct WorkCard: View {
                     }
                     if unit.handledLimit {
                         Label(String(localized: "Rate limited · the limit policy will resume it"), systemImage: "arrow.triangle.2.circlepath")
+                            .font(TendType.meta)
+                            .foregroundStyle(TendInk.secondary)
+                    }
+                    if unit.inBackground {
+                        Label(AgentStatus.background.label, systemImage: AgentStatus.background.symbol)
                             .font(TendType.meta)
                             .foregroundStyle(TendInk.secondary)
                     }

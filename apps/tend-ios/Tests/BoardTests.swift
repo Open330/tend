@@ -90,6 +90,16 @@ final class BoardTests: XCTestCase {
     /// decisions only. An in-between tendd that left an FYI in Your turn
     /// still has it listed under FYI; one nobody can answer stays in Can't
     /// be answered; an older tendd (no `attention`) has no FYI.
+    func testABoardAgentInBackgroundWearsThatStatus() throws {
+        func agent(_ status: String) throws -> BoardAgent {
+            let json = #"{"host":"h","kind":"claude_code","state":"idle","status":{"key":"status","status":""# + status + #""}}"#
+            return try JSONDecoder().decode(BoardAgent.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try agent("background").agentStatus, .background)
+        XCTAssertEqual(try agent("background").status?.words, String(localized: "In background"))
+        XCTAssertEqual(try agent("idle").agentStatus, .idle)
+    }
+
     func testFYIIsApartFromYourTurnAndItsNumber() throws {
         let question = { (id: String, extra: String) in
             #"{"kind": "human_request", "request_id": "\#(id)", "body": "\#(id)", "from_session_id": "s", "from_pane": "%1", "created_at": "2026-11-16T09:59:14Z", "host": "a", "actionable": true\#(extra)}"#

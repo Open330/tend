@@ -443,3 +443,16 @@ func usageTimestampCacheIsSafeAcrossConcurrentProjections() async {
     let asked: [String: Any] = ["state": "idle", "background": ["shells": 1], "awaiting_reply": ["question": "Ship it?"]]
     #expect(try usageAgent(asked).status == .asked("Ship it?"))
 }
+
+@Test func aHomeCardSaysItsAgentIsInBackgroundUnlessItNeedsYou() throws {
+    func work(_ lane: FleetLane, background: [String: Any]) throws -> FleetWork {
+        let agent = try hosted(["state": "idle", "background": background])
+        return FleetWork(
+            source: .agent("a"), title: "Build", repo: "tend", lane: lane, stages: [], headline: "Started the build.",
+            since: nil, agents: [agent], focus: agent, handledLimit: false, lastChange: nil
+        )
+    }
+    #expect(FleetBoard.inBackground(try work(.finished, background: ["shells": 1])))
+    #expect(!FleetBoard.inBackground(try work(.finished, background: ["shells": 0])))
+    #expect(!FleetBoard.inBackground(try work(.needsYou, background: ["shells": 1])))
+}

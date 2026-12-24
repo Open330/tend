@@ -433,7 +433,7 @@ const EN = {
   layoutCompact: "Compact list",
   layoutHelp: "Card layout: status emphasis or compact list",
   // The daemon's board (crates/tend/src/home_board.rs) words.
-  status: (v) => (v.status === "limited" ? "Limited" : v.status === "asked" ? "Asked you" : EN.stateLabels[v.status] || v.status || ""),
+  status: (v) => (v.status === "limited" ? "Limited" : v.status === "asked" ? "Asked you" : v.status === "background" ? EN.inBackground : EN.stateLabels[v.status] || v.status || ""),
   background_task: "⟳ Background task",
   reply_ready: (v) => `Reply from ${v.who} is ready`,
   kind_on_host: (v) => `${v.kind} on ${v.host}`,
@@ -1167,7 +1167,7 @@ const KO = {
   layoutEmphasis: "상태 강조",
   layoutCompact: "간결한 목록",
   layoutHelp: "카드 레이아웃: 상태 강조 또는 간결한 목록",
-  status: (v) => (v.status === "limited" ? "제한됨" : v.status === "asked" ? "답을 기다림" : KO_STATES[v.status] || v.status || ""),
+  status: (v) => (v.status === "limited" ? "제한됨" : v.status === "asked" ? "답을 기다림" : v.status === "background" ? KO.inBackground : KO_STATES[v.status] || v.status || ""),
   background_task: "⟳ 백그라운드 작업",
   reply_ready: (v) => `${v.who}의 회신 도착`,
   kind_on_host: (v) => `${v.host}의 ${v.kind}`,

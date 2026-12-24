@@ -527,3 +527,16 @@ test("the External group carries approvals, questions and results, and nothing w
   assert.equal(fromServerBoard({ lanes: {} }, {}).lanes.needsYou.external.count, 0);
   assert.deepEqual(externalGroup({ pending: "nope" }), { count: 0, pending: [], questions: [], results: [] });
 });
+
+test("a card says an agent of it is in background, unless it needs you", () => {
+  const unit = (lane, status) => ({ id: `${lane}-${status}`, lane, title: "Build", stages: [{ name: "claude", state: "done" }],
+    agents: [{ kind: "claude_code", host: "h", local: true, state: "idle", status: { key: "status", status } }] });
+  const board = fromServerBoard({ lanes: {
+    needs_you: { groups: [{ items: [unit("needs_you", "background")] }] },
+    finished: { groups: [{ items: [unit("finished", "background"), unit("finished", "idle"),
+      { ...unit("finished", "background"), id: "only-status", headline: { key: "status", status: "background" } }] }] },
+  } });
+  const flags = (lane) => board.lanes[lane].groups.flatMap((group) => group.units).map((item) => item.inBackground);
+  assert.deepEqual(flags("finished"), [true, false, false]);
+  assert.deepEqual(flags("needsYou"), [false]);
+});

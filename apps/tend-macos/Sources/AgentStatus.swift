@@ -104,10 +104,10 @@ enum TendAgentStatus: Hashable, Sendable {
         case .asked: 2
         case .limited: 3
         case .working: 4
-        case .background: 5
-        case .idle: 6
-        case .done: 7
-        case .other: 8
+        // One rank: background work must not move a card's focus.
+        case .background, .idle: 5
+        case .done: 6
+        case .other: 7
         }
     }
 
@@ -192,7 +192,7 @@ extension TendWatchPane {
     var needsAttention: Bool { agentStatus?.needsAttention ?? false }
 
     /// For sorting panes: agents by status, plain shells last.
-    var statusPriority: Int { agentStatus?.priority ?? 9 }
+    var statusPriority: Int { agentStatus?.priority ?? 8 }
 }
 
 /// The dot and short label every agent row uses, so a status reads the same
