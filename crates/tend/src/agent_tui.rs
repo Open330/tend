@@ -962,16 +962,62 @@ pub fn startup_blocker(screen: &str) -> Option<StartupBlocker> {
     })
 }
 
+/// The answer that stopped an exiting agent's background work.
+pub const STOPPED_BACKGROUND: &str = "stopped its background work";
+
+/// How many of an exit dialog's tasks are named, and how much of each.
+const TASKS_NAMED: usize = 8;
+const TASK_CHARS: usize = 120;
+
+/// The background work Claude's exit dialog on `screen` says exiting would
+/// stop, one entry a task (`shell · Run the tests`). `None` without that
+/// dialog; empty when its list cannot be read.
+pub fn background_work(screen: &str) -> Option<Vec<String>> {
+    let (rows, _) = option_rows(screen)?;
+    if !rows.iter().any(|row| names(row, "Exit and stop tasks")) {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().map(str::trim).collect();
+    let Some(heading) = lines
+        .iter()
+        .rposition(|line| line.contains("will stop when you exit"))
+    else {
+        return Some(Vec::new());
+    };
+    let mut tasks: Vec<String> = lines[heading + 1..]
+        .iter()
+        .take_while(|line| !line.contains("Exit and stop tasks"))
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+            match line.char_indices().nth(TASK_CHARS) {
+                Some((cut, _)) => format!("{}…", &line[..cut]),
+                None => line,
+            }
+        })
+        .collect();
+    if tasks.len() > TASKS_NAMED {
+        let more = tasks.len() - TASKS_NAMED;
+        tasks.truncate(TASKS_NAMED);
+        tasks.push(format!("{more} more"));
+    }
+    Some(tasks)
+}
+
 /// What `/exit` may ask before Claude quits, and what a swap answers.
 pub const EXIT_DIALOGS: &[Dialog] = &[
-    // Background shells or agents: keep them running past the exit.
+    // Background shells or agents: stopped with the exit, and only where the
+    // swap may stop them ([`background_work`]). Never "Move to background
+    // and exit": that forks the whole conversation into a second session on
+    // the old account, which wakes when the work ends and carries the same
+    // task on next to the moved one.
     Dialog {
-        needles: &["Move to background and exit", "Enter to confirm"],
-        keys: &[DOWN, ENTER],
-        pick: Some("Move to background and exit"),
+        needles: &["Exit and stop tasks", "Enter to confirm"],
+        keys: &[ENTER],
+        pick: Some("Exit and stop tasks"),
         rows: &[],
         footer: None,
-        label: "moved background work out of the way",
+        label: STOPPED_BACKGROUND,
         max: 1,
         pause: Duration::from_millis(500),
         consent: Consent::None,

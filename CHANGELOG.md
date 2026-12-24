@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An account swap no longer drops a Claude agent's background shells without a word, or leaves a second copy of the agent on the old account. It used to answer the exit dialog with "Move to background and exit", which forks the conversation into a session that carries the same task on. Now an agent with background work is kept and the work named, and with `--force` (or at its usage limit) the work is stopped and the resumed agent is told what was. See "Background work" in `docs/ACCOUNT_SWAP.md`.
+
 ## [0.10.87] - 2026-12-24
 
 ### Changed
