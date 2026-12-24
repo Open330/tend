@@ -226,21 +226,27 @@ struct ChatClient: Sendable {
         let allowed: Bool
         /// The folders new work may start in on that computer.
         let projects: [String]
+        /// There are more than the answer lists: find them by name. False
+        /// from a dashboard that cannot search.
+        let projectsTruncated: Bool
         let pipelines: [String]
-        enum CodingKeys: String, CodingKey { case projects, pipelines, allowed = "allow_work_start" }
+        enum CodingKeys: String, CodingKey { case projects, pipelines, allowed = "allow_work_start", projectsTruncated = "projects_truncated" }
         private struct Named: Decodable, Sendable { let name: String }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             allowed = ((try? values.decodeIfPresent(Bool.self, forKey: .allowed)) ?? nil) ?? false
             projects = ((try? values.decodeIfPresent([TendLenient<String>].self, forKey: .projects)) ?? nil)?.compactMap(\.value) ?? []
+            projectsTruncated = ((try? values.decodeIfPresent(Bool.self, forKey: .projectsTruncated)) ?? nil) ?? false
             pipelines = ((try? values.decodeIfPresent([TendLenient<Named>].self, forKey: .pipelines)) ?? nil)?.compactMap { $0.value?.name } ?? []
         }
     }
 
-    func workOptions(host: String) async throws -> WorkOptions {
-        let query = host.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? host
-        let (status, data) = try await send("GET", "/api/device/work-options?host=\(query)")
+    /// `find` lists the folders matching a name, among all of that computer's.
+    func workOptions(host: String, find: String = "") async throws -> WorkOptions {
+        func escaped(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text }
+        let search = find.isEmpty ? "" : "&q=\(escaped(find))"
+        let (status, data) = try await send("GET", "/api/device/work-options?host=\(escaped(host))\(search)")
         try check(status, data)
         return try decode(WorkOptions.self, data)
     }

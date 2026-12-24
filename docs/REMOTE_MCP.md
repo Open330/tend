@@ -139,9 +139,9 @@ folder's session. Now:
   for a session the client could not continue.
 
 Both checks are the remote MCP endpoint's; the person picks from the phone
-app's own start form, which still lists only the first 12 folders. A retry with an
-`idempotency_key` already used returns the first start's outcome without
-either check.
+app's own start form, which lists the first 12 folders and finds the others
+by name (**Find another folder**). A retry with an `idempotency_key` already
+used returns the first start's outcome without either check.
 
 ## Follow-ups
 

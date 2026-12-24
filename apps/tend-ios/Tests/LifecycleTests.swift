@@ -265,6 +265,20 @@ final class LifecycleTests: XCTestCase {
         XCTAssertFalse(StubProtocol.seen.contains("/api/device/work"))
     }
 
+    func testAFolderSearchNeverPicksOneOfSeveral() throws {
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: "/w/z"), "")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: "/w/b"), "/w/b")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a"], picked: "/w/z"), "/w/a")
+        XCTAssertEqual(WorkOptions.chosen(among: [], picked: "/w/z"), "")
+        XCTAssertEqual(WorkOptions.chosen(among: ["/w/a", "/w/b"], picked: ""), "", "a default among them is not a pick")
+        func read(_ json: String) throws -> WorkOptions { try JSONDecoder().decode(WorkOptions.self, from: Data(json.utf8)) }
+        let more = try read(#"{"allow_work_start":true,"projects":["/w/a","/w/b"],"projects_truncated":true}"#)
+        XCTAssertTrue(more.projectsTruncated)
+        XCTAssertEqual(more.listed(keeping: "/w/z"), ["/w/z", "/w/a", "/w/b"])
+        XCTAssertEqual(more.listed(keeping: "/w/b"), ["/w/a", "/w/b"])
+        XCTAssertFalse(try read(#"{"allow_work_start":true,"projects":["/w/a"]}"#).projectsTruncated, "an older dashboard has no search")
+    }
+
     func testAllClearNeedsCompleteQueues() throws {
         func hosts(_ json: String) throws -> [HostQueue] {
             struct Hosts: Decodable { let hosts: [HostQueue] }

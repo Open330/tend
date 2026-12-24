@@ -1250,10 +1250,10 @@ final class AppModel {
         }
     }
 
-    func workOptions(host: String) async throws -> WorkOptions {
+    func workOptions(host: String, find: String = "") async throws -> WorkOptions {
         guard let client else { throw DashboardError.signedOut }
         guard canStartWork else { throw DashboardError.notAllowed }
-        return try await client.workOptions(host: host)
+        return try await client.workOptions(host: host, find: find)
     }
 
     func taskPreview(_ request: StartWorkRequest) async throws -> TaskPreview {

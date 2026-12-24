@@ -260,7 +260,9 @@ struct ChatMessage: Identifiable, Hashable, Sendable, Codable {
         /// Tend asks where a new task should run.
         case chooseWhere(request: String, computers: [String])
         /// Then, when that computer has several, which project.
-        case chooseProject(request: String, computer: String, projects: [String])
+        /// `more`: it has more than these, found by name (nil: a card kept
+        /// from before there was a search).
+        case chooseProject(request: String, computer: String, projects: [String], more: Bool? = nil)
         /// A line across the chat: what is new since you were last here.
         case divider
         /// A short line from Tend about what happened.

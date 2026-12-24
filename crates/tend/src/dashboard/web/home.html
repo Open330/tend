@@ -106,6 +106,8 @@
     <label><span data-t="description">What to do</span><textarea name="body" id="start-body" rows="4" maxlength="8192" autofocus></textarea></label>
     <div class="start-fields" id="start-quick">
       <label><span data-t="startProject">Project</span><select id="start-project"></select></label>
+      <label id="start-find" hidden><span data-t="startFindProject">Find another folder</span><input type="search" id="start-project-search" maxlength="200" autocomplete="off" spellcheck="false"></label>
+      <p id="start-find-status" class="meta" role="status"></p>
       <label><span data-t="startAgent">Agent</span><select id="start-agent"></select></label>
       <label><span data-t="startCheckout">Where to edit</span><select id="start-checkout">
         <option value="checkout" data-t="startThisCheckout">Use this checkout</option>

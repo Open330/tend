@@ -169,7 +169,7 @@ pub(in crate::dashboard) fn operate_routes(state: AppState) -> Router<AppState> 
         )
         .route(
             "/api/device/task-preview",
-            post(super::super::task_start::preview).layer(DefaultBodyLimit::max(16 * 1024)),
+            post(super::super::task_start::device_preview).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/device/task-start",

@@ -2325,6 +2325,116 @@ async fn review_evidence_respects_decision_scope_and_accepts_only_the_review_loc
     );
 }
 
+/// The task form lists twelve folders. The rest were neither listed nor
+/// accepted, so a task could not start there at all. A paired device still
+/// cannot start in a folder its Fleet view hides, even by its exact path.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One host's folders, for the operator and a phone.
+async fn a_task_can_start_in_a_folder_past_the_first_twelve() {
+    use crate::dashboard::{TaskAgent, TaskAgents, TaskLauncher};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut folders: Vec<_> = (0..14).map(|n| root.join(format!("site-{n:02}"))).collect();
+    folders.push(root.join("kestrel-xreq_0123456789abcdef_8_x"));
+    for folder in &folders {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let store = Arc::new(crate::fleet::FleetStore::new());
+    store
+        .upsert_host(
+            serde_json::from_value(json!({
+                "alias": "mini", "local": true, "ssh_target": "", "labels": {}, "annotations": {},
+                "mode": "control", "state": "online",
+            }))
+            .unwrap(),
+        )
+        .await;
+    let (runtime, _commands) = crate::fleet::FleetRuntime::new(store);
+    let mut state = state(Some(TOKEN))
+        .with_fleet(Some(runtime))
+        .with_devices(Devices::open(None).await.unwrap());
+    let cfg = Arc::make_mut(&mut state.config);
+    cfg.allow_work_start = true;
+    cfg.work_projects.clone_from(&folders);
+    state.task_launcher = Some(TaskLauncher {
+        agents: Arc::new(|| TaskAgents {
+            agents: vec![TaskAgent {
+                id: "claude".into(),
+                label: "Claude".into(),
+            }],
+            default_agent: None,
+        }),
+        mint_id: |_| "TASK-CHECK-12345678".into(),
+        run: Arc::new(|task, _| Box::pin(async move { Ok(json!({"source": task.project})) })),
+    });
+    let app = router(state);
+    let options = |query: &str| {
+        let (app, path) = (
+            app.clone(),
+            format!("/api/work-control/task-options{query}"),
+        );
+        async move { call(&app, "GET", &path, Some(TOKEN), None).await }
+    };
+
+    let (status, first) = options("").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["projects"], json!(folders[..12]));
+    assert_eq!(first["projects_truncated"], true);
+    assert_eq!(first["projects_total"], 15);
+    assert!(first.get("projects_matched").is_none(), "{first}");
+
+    let last = &folders[13];
+    let (_, found) = options("?q=%20SITE-13%20").await;
+    assert_eq!(found["projects"], json!([last]), "{found}");
+    assert_eq!(found["projects_truncated"], false);
+    assert_eq!(found["projects_matched"], 1);
+    assert_eq!(found["agents"][0]["id"], "claude");
+    let (_, many) = options("?q=site").await;
+    assert_eq!(many["projects"].as_array().unwrap().len(), 12);
+    assert_eq!(many["projects_matched"], 14);
+    let (_, none) = options("?q=absent").await;
+    assert_eq!(none["projects"], json!([]));
+    for bad in [
+        format!("?q={}", "k".repeat(201)),
+        "?q=a%07b".into(),
+        "?host=mini".into(),
+    ] {
+        assert_eq!(options(&bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let preview = |project: Value| {
+        let app = app.clone();
+        let task = json!({"project": project, "request": "check", "agent": "claude"});
+        async move {
+            let path = "/api/work-control/task-preview";
+            call(&app, "POST", path, Some(TOKEN), Some(task)).await
+        }
+    };
+    let (status, info) = preview(json!(last)).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["source"], json!(last));
+    let (status, _) = preview(json!(root.join("site-99"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let hidden = &folders[14];
+    let (status, info) = preview(json!(hidden)).await;
+    assert_eq!(status, StatusCode::OK, "the operator sees it: {info}");
+    let (operate, _) = pair_with(&app, "phone", Some("operate"), Some("operate")).await;
+    for (folder, expected) in [(hidden, StatusCode::BAD_REQUEST), (last, StatusCode::OK)] {
+        let task = json!({
+            "project": folder, "request": "check", "agent": "claude",
+            "expect_head": "abc", "worktree": false,
+        });
+        let start = json!({"idempotency_key": KEY, "task": task.clone()});
+        for (path, body) in [("task-preview", task), ("task-start", start)] {
+            let path = format!("/api/device/{path}");
+            let (status, answer) = call(&app, "POST", &path, Some(&operate), Some(body)).await;
+            assert_eq!(status, expected, "{path} {folder:?}: {answer}");
+        }
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // One task, its failed attempts, and its durable receipt.
 async fn single_agent_task_start_keeps_scope_project_and_retry_boundaries() {
